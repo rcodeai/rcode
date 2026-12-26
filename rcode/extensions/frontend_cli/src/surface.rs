@@ -169,6 +169,8 @@ pub(crate) struct UiView<'a> {
     #[cfg(feature = "tui")]
     pub(crate) show_thinking: bool,
     #[cfg(feature = "tui")]
+    pub(crate) tool_result_mode: crate::config::ToolResultMode,
+    #[cfg(feature = "tui")]
     pub(crate) prompt_explicit: bool,
     #[cfg(feature = "tui")]
     pub(crate) status_items: &'a BTreeMap<String, String>,

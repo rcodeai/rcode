@@ -127,6 +127,7 @@ File custody is permitted only when the OS credential backend is confirmed unava
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
 | `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. This CLI-local read is not a daemon command. |
 | `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally; local navigation can expand or collapse tool entries and follow child references in the existing scrollable popup without submitting input. This CLI-local read is not a daemon command. |
+| `/toolresult [hidden\|brief\|full]` | TUI-only local display command. Choose a result-frame mode or cycle hidden → brief → full → hidden; invalid arguments change nothing. Temporary for this TUI instance until a newer effective configuration version, never persisted; Plain mode does not expose it. |
 | `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear\|reset>`<br>`/model reset` | Inspect focused-session model selections; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change, clear, or reset only the fallback list; or reset both selections to the current `agent_runtime` defaults (`CLI-API-06`). |
 | `/inject`<br>`/inject [to <execution_id>]`<br>`/inject [to <execution_id>] list`<br>`/inject [to <execution_id>] pop {user\|system}`<br>`/inject [to <execution_id>] remove <id>`<br>`/inject [to <execution_id>] {user\|system} [--timeout <ms>] <text>` | Manage pending turn injections for the focused live session root by default or an exact live execution within it. Bare or list is a read; enqueue, pop, and remove are actions. Text is one shell-like token: quote whitespace. Timeout is unsigned milliseconds; omitted waits with no deadline and `0` interrupts immediately. |
 | `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request; never creates or attaches a session, queues behind active work, or fabricates turn events on rejection. A rejected retry reports private feedback and leaves the conversation transcript unchanged; CLI input recall is separate from conversation history. |
@@ -189,11 +190,21 @@ A tool preview contains `title`, `message` (plain text), `max_lines` (1–32 vis
 
 Clients use different colors for title and message, prioritize the single-line title, and truncate only its end with an ellipsis if necessary. The wrapped message keeps its latest rows within `max_lines`, marking a clipped beginning with an ellipsis. Insert `: ` only between a visible title and visible message text; if no message fits, show only the title. Apply this at the client's width.
 
-A tool may implement the optional deterministic callback `Tool::render_result(&self, call, result, extra) -> Option<String>`, defaulting to `None`. It is called once after hooks, output limits, and validation with the original call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
+A tool may implement the optional deterministic callback `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`, defaulting to `None`. It is called once after hooks, output limits, and validation with the original call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
 
 Nonempty returned Markdown renders directly below the tool inside a four-sided frame without horizontal padding. The header is embedded in the top edge with the frame corner replacing the status glyph, aligned with unframed headers, preserving state color and status information. Tools without a result are not framed.
 
 Sanitize previews and Markdown, wrap inside borders at available width, and preserve the outer transcript inset. Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary, identical live and restored. Frames are local paint only and never alter history, Plain output, or daemon events.
+
+`ToolResultDisplay` carries Markdown, an optional `max_lines` visual-row hint, and an optional `header_suffix`. `result_max_lines` applies only with Markdown and is advisory, never a server-side cut; `result_header_suffix` is terminal-safe single-line text of at most 256 UTF-8 bytes at the very end of the header and may stand alone with empty Markdown.
+
+`[frontend.cli].tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 8, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch.
+
+`brief` counts visual wrapped rows, not source lines or bytes; `result_max_lines` is advisory. Rendered Markdown keeps the 64 KiB byte cap with its `[truncated]` marker at a UTF-8 boundary, identical live and restored. Changes reproject retained and live results across sessions and child inspectors, while explicit `/tools` detail remains available.
+
+In the TUI, `/toolresult [hidden|brief|full]` chooses a mode or cycles hidden → brief → full → hidden until a newer effective configuration version; it is never persisted, and invalid arguments change nothing. Plain CLI and daemon do not use it.
+
+Clients show a separate rewrite notice once when `hook_rewritten` is true, even when frames are hidden, without replacing failure reasons. Confirmed failures still show their bounded reason once in the terminal header, and `/tools` exposes the full stored error.
 
 `ToolPresentationHandle::submit_extra` accepts one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical result. It is excluded from LLM input, hooks, raw events, presentation DTOs, accounting, fingerprints, and cache identity; callback Markdown is never stored.
 
@@ -201,13 +212,15 @@ Optional stable `display_id` and display eligibility are recorded in compact met
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent.
 
-Built-in `execute_command` calls use `stream`; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-in tools use the generic `collapsible` projection. `execute_command` pushes a bounded `tool` preview and renders canonical output as literal Markdown code through its callback.
+Built-in `execute_command` uses `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown code. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-ins use generic `collapsible` unless noted below.
+
+`read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame.
 
 Legacy stored tool messages without valid presentation metadata use the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the complete display and replay rules.
 
 A running child reference's preview uses only one latest visible activity from the exact linked child's authoritative session and execution identity, never guessed history, arguments, or bridge text. It is live-only, retired on completion or ownership loss, and adds no parent messages, persistence, model input, or event payloads.
 
-Previews and framed results honor `show_tool_output` and thinking visibility. `show_tool_output = false` hides live previews and framed results in live and replayed transcripts while keeping concise headers and summaries; explicit `/tools` and `/subagent` inspection remains available.
+Previews and framed results honor `show_tool_output` and thinking visibility. `show_tool_output = false` hides live previews and framed results in live and replayed transcripts while keeping concise headers and summaries; explicit `/tools` and `/subagent` inspection remains available. `tool_result_mode` controls result-frame verbosity only while `show_tool_output` is true.
 
 Plain prints at most one start and one terminal summary per execution. Failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection. A transferred call prints its acknowledgement as `backgrounded` and its terminal report as a separate execution.
 
@@ -596,5 +609,7 @@ On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESC
 If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
 Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend.cli]` to enable it; the setting hot-reloads.
+
+Result-frame verbosity in the TUI is set with `tool_result_mode = "hidden" | "brief" | "full"` (default `"brief"`) in `[frontend.cli]`; it hot-reloads, and `show_tool_output` remains the master switch. Use `/toolresult` in the TUI to choose a mode or cycle; the override lasts until a newer effective configuration version.
 
 For optional terminal-native mouse selection examples, see [Terminal-native mouse selection](/configuration/frontend-cli#terminal-native-mouse-selection).

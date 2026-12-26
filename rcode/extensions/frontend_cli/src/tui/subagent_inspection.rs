@@ -345,6 +345,7 @@ impl SubagentInspection {
         highlight: bool,
         show_thinking: bool,
         show_tool_output: bool,
+        tool_result_mode: ToolResultMode,
         notification_grouping: NotificationGrouping,
         hidden_notifications: &[String],
         turn_footer: &[String],
@@ -352,6 +353,10 @@ impl SubagentInspection {
         let mut changed = false;
         let show_tool_output_changed = self.transcript.show_tool_output != show_tool_output;
         changed |= show_tool_output_changed;
+        if self.transcript.tool_result_mode != tool_result_mode {
+            self.transcript.set_tool_result_mode(tool_result_mode);
+            changed = true;
+        }
         if self.transcript.highlight != highlight {
             self.transcript.highlight = highlight;
             self.transcript.refresh_projection_highlight();
@@ -393,6 +398,8 @@ impl SubagentInspection {
             parent.highlight = highlight;
             parent.show_thinking = show_thinking;
             parent.show_tool_output = show_tool_output;
+            parent.tool_result_mode = tool_result_mode;
+            parent.config_tool_result_mode = tool_result_mode;
             parent.notification_grouping = notification_grouping;
             parent.hidden_notifications.clear();
             parent
@@ -554,6 +561,8 @@ fn new_child_transcript(parent: &TuiModel) -> Box<TuiModel> {
     transcript.highlight = parent.highlight;
     transcript.show_thinking = parent.show_thinking;
     transcript.show_tool_output = parent.show_tool_output;
+    transcript.tool_result_mode = parent.tool_result_mode;
+    transcript.config_tool_result_mode = parent.config_tool_result_mode;
     transcript.notification_grouping = parent.notification_grouping;
     transcript.hidden_notifications.clone_from(&parent.hidden_notifications);
     transcript.turn_footer.clone_from(&parent.turn_footer);
@@ -704,15 +713,19 @@ fn remap_tool_reading(
             (state.block == anchor.block).then_some(execution_id)
         })?;
     let state = replacement.streams.tool_executions.get(execution_id)?;
-    let has_visible_body = replacement.show_tool_output
-        && (state.result.is_some()
-            || state
-                .presentation
-                .preview
-                .as_ref()
-                .is_some_and(|preview| {
-                    replacement.show_thinking || preview.kind != ToolPreviewKind::Thinking
-                }));
+    let has_visible_result = replacement.show_tool_output
+        && replacement.tool_result_mode != ToolResultMode::Hidden
+        && state.result.is_some();
+    let has_visible_preview = replacement.show_tool_output
+        && state.result.is_none()
+        && state
+            .presentation
+            .preview
+            .as_ref()
+            .is_some_and(|preview| {
+                replacement.show_thinking || preview.kind != ToolPreviewKind::Thinking
+            });
+    let has_visible_body = has_visible_result || has_visible_preview;
     if anchor.source_line > 0 && !has_visible_body {
         return Some(TranscriptAnchor {
             block: state.block,

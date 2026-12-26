@@ -172,6 +172,7 @@ fn cli_field_guidance(path: &'static str) -> &'static str {
         "frontend.cli.notification_grouping" => {
             "use one of global, normal, all, or none"
         }
+        "frontend.cli.tool_result_mode" => "use one of hidden, brief, or full",
         "frontend.cli.keybindings" => "configure keybindings as a table of key chords",
         "frontend.cli.keybindings.submit"
         | "frontend.cli.keybindings.newline"
@@ -324,6 +325,11 @@ fn validate_cli_field_types(section: &Value) -> Result<(), ConfigReadError> {
             ))
         }
     }
+    match object.get("tool_result_mode") {
+        None => {}
+        Some(Value::String(value)) if ToolResultMode::parse(value).is_some() => {}
+        Some(_) => return Err(ConfigReadError::CliField("frontend.cli.tool_result_mode")),
+    }
     #[cfg(feature = "tui")]
     match object.get("keybindings") {
         None => {}
@@ -416,6 +422,47 @@ pub enum NotificationGrouping {
     None,
 }
 
+/// How much of a tool result frame the TUI renders (`CLI-API-02`, `CLI-API-10`).
+///
+/// Spec: CLI-API-02
+#[derive(Debug, Clone, Copy, Default, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultMode {
+    Hidden,
+    #[default]
+    Brief,
+    Full,
+}
+
+impl ToolResultMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Brief => "brief",
+            Self::Full => "full",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "hidden" => Some(Self::Hidden),
+            "brief" => Some(Self::Brief),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Cycles hidden -> brief -> full -> hidden for the TUI-local override.
+    #[cfg(any(feature = "tui", test))]
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Hidden => Self::Brief,
+            Self::Brief => Self::Full,
+            Self::Full => Self::Hidden,
+        }
+    }
+}
+
 /// User-facing terminal frontend settings (`CLI-API-02`).
 ///
 /// Spec: CLI-API-02
@@ -442,6 +489,8 @@ pub struct CliConfig {
     pub notification_grouping: NotificationGrouping,
     /// Renders tool start/completion notices and raw tool output chunks.
     pub show_tool_output: bool,
+    /// TUI-only final tool result frame detail; `show_tool_output` remains the master switch.
+    pub tool_result_mode: ToolResultMode,
     /// Expands retained provider thinking in TUI mode (`CLI-API-07`).
     pub show_thinking: bool,
     /// Named or hexadecimal divider color (`CLI-API-07`).
@@ -463,6 +512,7 @@ impl Default for CliConfig {
             hidden_notifications: Vec::new(),
             notification_grouping: NotificationGrouping::default(),
             show_tool_output: true,
+            tool_result_mode: ToolResultMode::default(),
             show_thinking: false,
             divider_color: "dark_gray".to_string(),
             #[cfg(feature = "tui")]
@@ -726,6 +776,49 @@ mod tests {
             .expect_err("unsupported notification grouping rejects");
             assert!(matches!(error, ConfigReadError::Section("frontend.cli")));
         }
+    }
+
+    #[test]
+    fn tool_result_mode_defaults_to_brief_and_accepts_exact_values() {
+        let absent =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert_eq!(absent.cli.tool_result_mode, ToolResultMode::Brief);
+        let serialized =
+            serde_json::to_value(CliConfig::default()).expect("CLI config serializes");
+        assert_eq!(serialized["tool_result_mode"], "brief");
+
+        for (value, expected) in [
+            ("hidden", ToolResultMode::Hidden),
+            ("brief", ToolResultMode::Brief),
+            ("full", ToolResultMode::Full),
+        ] {
+            let config = read(json!({ "tool_result_mode": value }), Some("/home/user"))
+                .expect("supported tool result mode deserializes");
+            assert_eq!(config.cli.tool_result_mode, expected);
+            assert_eq!(
+                serde_json::to_value(expected).expect("mode serializes"),
+                value
+            );
+        }
+        assert_eq!(ToolResultMode::Brief.next(), ToolResultMode::Full);
+        assert_eq!(ToolResultMode::Full.next(), ToolResultMode::Hidden);
+        assert_eq!(ToolResultMode::Hidden.next(), ToolResultMode::Brief);
+    }
+
+    #[test]
+    fn tool_result_mode_rejects_unknown_and_wrong_typed_values_with_owner_diagnostic() {
+        for value in [json!("abbreviated"), json!("Brief"), json!(""), json!(true)] {
+            let error = read(json!({ "tool_result_mode": value }), Some("/home/user"))
+                .expect_err("invalid tool result mode rejects");
+            let ConfigReadError::CliField("frontend.cli.tool_result_mode") = error else {
+                panic!("invalid tool result mode must be a typed CLI field error");
+            };
+        }
+        let diagnostic =
+            ConfigReadError::CliField("frontend.cli.tool_result_mode").into_diagnostic();
+        assert_eq!(diagnostic.owner(), CLI_OWNER);
+        assert_eq!(diagnostic.field(), "frontend.cli.tool_result_mode");
+        assert_eq!(diagnostic.guidance(), "use one of hidden, brief, or full");
     }
 
     #[test]

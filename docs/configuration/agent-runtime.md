@@ -158,13 +158,15 @@ After handoff, transferred work survives ordinary turn completion and cancellati
 
 Every terminal outcome saves one distinct `Role::System` report in the owning agent context under every policy. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback. Private task provenance and display metadata never enter model input, hooks, cache identity, or public wire fields. Rendered Markdown is never persisted.
 
+Background reports preserve display-only result fields (`result_max_lines`, `result_header_suffix`) and the `hook_rewritten` flag in compact metadata and report provenance; the runtime copies no extra raw content. Clients apply the same result modes and rewrite notices to reports as to ordinary results, preserving byte budgets, and the runtime applies no line-based shortening.
+
 Reports deliver through the shared owner-context injection path and are not pending user injections: `/inject` list, pop, and remove never touch them, and delivery does not require a live execution. Frontends show a report independently from the acknowledgement using the original call, true result, accepted display extra, and result callback rules; replay shows it once without a duplicate system row.
 
 `always` wakes on any terminal outcome, `on_failure` only on unsuccessful outcomes, and `never` never wakes. Policy gates wake only; reports persist under all policies. `bgtask_wait` observes completion, not persistence or delivery, and never acquires a competing session lease.
 
 Eligible completions for one agent context share a trailing-edge quiet window set by `tool_runtime.bgtask_wake_delay_ms` (default 5 seconds). Each new eligible completion restarts the window; after quiet, one continuation processes the group. Busy agents consume reports at their next settled boundary without a duplicate wake, while idle root agents and completed children continue in their original context.
 
-The quiet window does not hold the session lease or block later turns or closure. A terminal result observed through `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, but never its report. An in-flight wait does not cause duplicate continuations for the same eligible completion.
+The quiet window does not hold the session lease or block later turns or closure. A terminal result observed through `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, but never its report. A wait consumes terminal results in its returned snapshots even on timeout, including snapshots from incomplete groups. An in-flight wait does not cause duplicate continuations for the same eligible completion. See [grouped waits](/configuration/tool-runtime#background-tool-calls).
 
 ## Recovery and explicit retry
 

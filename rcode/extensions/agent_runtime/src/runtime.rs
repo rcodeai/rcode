@@ -6495,13 +6495,13 @@ impl SessionController for RuntimeCore {
                     &messages,
                     execution_id,
                 ) {
-                    if let Some(markdown) = crate::tool_presentation::history_result_at(
+                    if let Some(display) = crate::tool_presentation::history_result_display_at(
                         session_id,
                         &messages,
                         Some(registry),
                         index,
                     ) {
-                        detail.presentation.result_markdown = Some(markdown);
+                        detail.presentation.set_result_display(Some(display));
                     }
                 }
             }

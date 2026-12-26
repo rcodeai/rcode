@@ -9,11 +9,16 @@ use common::{
     call, caller, caller_with_policy, execute, initialized, policy, register_tool, section,
     EchoTool,
 };
-use rcode_core::{BoxFuture, CoreResult, HookOutcome, Scope, StateKey};
+use rcode_core::{
+    BoxFuture, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter, StateKey,
+};
 use rcode_protocol::{
-    hooks, ParamType, ToolErrorHookPayload, ToolRegistry,
+    hooks, topics, AgentId, DialogMessage, ParamType, SessionId, ToolCallRequest,
+    ToolCallResult, ToolErrorHookPayload, ToolExecuteHookPayload, ToolPresentation,
+    ToolPresentationOwner, ToolPresentationStatus, ToolRegistry, ToolResultDisplay, TurnId,
 };
 use serde_json::json;
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -440,4 +445,313 @@ async fn legitimate_symlink_workspace_root_is_preserved() {
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(results[0].output, "rooted");
+}
+
+fn drain<T: Clone + Send + Sync + 'static>(receiver: &mut EventReceiver<T>) -> Vec<T> {
+    receiver
+        .drain_observer_snapshot()
+        .expect("observer subscription")
+        .into_iter()
+        .map(|envelope| (*envelope.payload).clone())
+        .collect()
+}
+
+fn rewrite_write_content<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if payload.call.name == "write_file" {
+            payload
+                .call
+                .arguments
+                .insert("content".to_string(), json!("rewritten-value!"));
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn replay_result_display(
+    registry: &ToolRegistry,
+    request: &ToolCallRequest,
+    result: &ToolCallResult,
+) -> ToolResultDisplay {
+    let session_id = SessionId::new("session-1");
+    let owner = ToolPresentationOwner::new(ToolPresentation::running(
+        session_id.clone(),
+        AgentId::new("session-1.agent-0"),
+        TurnId::new("turn-1"),
+        format!("replay-{}", request.id),
+        None,
+        true,
+        request,
+    ));
+    let tool = registry.get(&request.name).expect("registered replay tool");
+    owner
+        .handle()
+        .bind_provider(Arc::clone(&tool), request.clone());
+    owner
+        .finish(ToolPresentationStatus::Succeeded, Some(result))
+        .expect("sealed replay snapshot");
+    let mut message = DialogMessage::tool_result(result, 2);
+    owner.write_metadata(&mut message);
+    let messages = vec![
+        DialogMessage::assistant("replay", vec![request.clone()], 1),
+        message,
+    ];
+    let mut replay = ToolPresentation::history_results(&session_id, &messages, registry);
+    replay.remove(&1).expect("replayed tool result display")
+}
+
+#[tokio::test]
+async fn write_file_projects_original_requested_content_as_additions_only_diff() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _extension) = initialized(section(&workspace)).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let content = "first\n\n```third\nlast";
+    let request = call(
+        "write-diff",
+        "write_file",
+        json!({ "path": "notes/diff.txt", "content": content }),
+    );
+    let results = execute(&caller, vec![request.clone()]).await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes/diff.txt")).expect("written file"),
+        content
+    );
+
+    let write_completed = drain(&mut completed);
+    assert_eq!(write_completed.len(), 1);
+    assert_eq!(write_completed[0].status, ToolPresentationStatus::Succeeded);
+    assert!(!write_completed[0].hook_rewritten);
+    assert_eq!(write_completed[0].result_header_suffix, None);
+    assert_eq!(write_completed[0].result_max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        write_completed[0].result_markdown.as_deref(),
+        Some("Requested additions\n\n````diff\n+first\n+\n+```third\n+last\n````")
+    );
+
+    let empty = execute(
+        &caller,
+        vec![call(
+            "write-empty",
+            "write_file",
+            json!({ "path": "notes/empty.txt", "content": "" }),
+        )],
+    )
+    .await;
+    assert!(!empty[0].is_error, "{}", empty[0].output);
+    let empty_completed = drain(&mut completed);
+    assert_eq!(empty_completed.len(), 1);
+    assert_eq!(empty_completed[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(empty_completed[0].result_markdown, None);
+    assert_eq!(empty_completed[0].result_max_lines, None);
+    assert_eq!(empty_completed[0].result_header_suffix, None);
+    assert!(workspace.join("notes/empty.txt").is_file());
+
+    // The live result replays through persisted presentation metadata and history projection.
+    let registry = common::registry(&root);
+    let replay = replay_result_display(&registry, &request, &results[0]);
+    assert_eq!(
+        replay.markdown,
+        "Requested additions\n\n````diff\n+first\n+\n+```third\n+last\n````"
+    );
+    assert_eq!(replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(replay.header_suffix, None);
+}
+
+#[tokio::test]
+async fn write_file_rewritten_request_is_labelled_as_original_request() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _extension) = initialized(section(&workspace)).await;
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_write_content)
+        .expect("before_execute hook registration");
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    // The diff always labels the original requested content, even when a hook rewrote what was
+    // actually written.
+    let results = execute(
+        &caller,
+        vec![call(
+            "write-rewritten",
+            "write_file",
+            json!({ "path": "notes/rewritten.txt", "content": "original-content" }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes/rewritten.txt")).expect("rewritten file"),
+        "rewritten-value!"
+    );
+
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].hook_rewritten);
+    assert_eq!(completed[0].result_header_suffix, None);
+    assert_eq!(completed[0].result_max_lines, NonZeroU16::new(8));
+    assert_eq!(
+        completed[0].result_markdown.as_deref(),
+        Some("Requested additions\n\n```diff\n+original-content\n```")
+    );
+}
+
+#[tokio::test]
+async fn read_file_suffix_distinguishes_whole_and_partial_reads() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let content = "alpha\nbeta\ngamma\n";
+    write(&workspace.join("info.txt"), content);
+    let (root, _extension) = initialized(section(&workspace)).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let whole = execute(
+        &caller,
+        vec![call("whole", "read_file", json!({ "path": "info.txt" }))],
+    )
+    .await;
+    assert!(!whole[0].is_error, "{}", whole[0].output);
+    assert_eq!(whole[0].output, content);
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(completed[0].result_markdown, None);
+    assert_eq!(completed[0].result_max_lines, None);
+    assert_eq!(completed[0].result_header_suffix.as_deref(), Some("3 lines, 17 B"));
+
+    let partial_caller = caller_with_policy(
+        &root,
+        policy(Vec::new(), workspace.clone(), 5_000, 8, Vec::new()),
+    );
+    let mut partial_completed = partial_caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("partial presentation completed subscription");
+    let partial = execute(
+        &partial_caller,
+        vec![call("partial", "read_file", json!({ "path": "info.txt" }))],
+    )
+    .await;
+    assert!(!partial[0].is_error, "{}", partial[0].output);
+    assert!(partial[0].truncated);
+    assert_eq!(partial[0].output.len(), 8);
+    let partial_completed = drain(&mut partial_completed);
+    assert_eq!(partial_completed.len(), 1);
+    assert_eq!(partial_completed[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(partial_completed[0].result_markdown, None);
+    assert_eq!(partial_completed[0].result_max_lines, None);
+    assert_eq!(
+        partial_completed[0].result_header_suffix.as_deref(),
+        Some("2 lines shown (partial), 17 B file")
+    );
+
+    // Without the observed file length only the verifiable returned-line count is shown.
+    let registry = common::registry(&root);
+    let tool = registry.get("read_file").expect("read_file tool");
+    let request = call("direct", "read_file", json!({ "path": "info.txt" }));
+    let result = ToolCallResult {
+        call_id: "direct".to_string(),
+        name: "read_file".to_string(),
+        output: "one\ntwo".to_string(),
+        is_error: false,
+        truncated: false,
+    };
+    let display = tool
+        .render_result(&request, &result, None)
+        .expect("whole read display");
+    assert_eq!(display.markdown, "");
+    assert_eq!(display.max_lines, None);
+    assert_eq!(display.header_suffix.as_deref(), Some("2 lines"));
+    let partial_result = ToolCallResult {
+        truncated: true,
+        ..result
+    };
+    let display = tool
+        .render_result(&request, &partial_result, None)
+        .expect("partial read display");
+    assert_eq!(display.header_suffix.as_deref(), Some("2 lines shown (partial)"));
+}
+
+#[tokio::test]
+async fn read_file_suffix_replays_from_saved_observation_metadata() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    write(&workspace.join("replay.txt"), "one\ntwo\n");
+    let (root, _extension) = initialized(section(&workspace)).await;
+    let caller = caller(&root);
+    let registry = common::registry(&root);
+    let tool = registry.get("read_file").expect("read_file tool");
+    let request = call("read-replay", "read_file", json!({ "path": "replay.txt" }));
+    let owner = ToolPresentationOwner::new(ToolPresentation::running(
+        SessionId::new("session-1"),
+        AgentId::new("session-1.agent-0"),
+        TurnId::new("turn-1"),
+        "read-replay-exec".to_string(),
+        None,
+        true,
+        &request,
+    ));
+    owner
+        .handle()
+        .bind_provider(Arc::clone(&tool), request.clone());
+    let workspace_policy = policy(Vec::new(), workspace.clone(), 5_000, 4_096, Vec::new());
+    let output = tool
+        .execute_presented(
+            &caller,
+            &workspace_policy,
+            request.arguments.clone(),
+            owner.handle(),
+        )
+        .await
+        .expect("presented read");
+    let result = ToolCallResult {
+        call_id: request.id.clone(),
+        name: request.name.clone(),
+        output,
+        is_error: false,
+        truncated: false,
+    };
+    let snapshot = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("sealed snapshot");
+    assert_eq!(snapshot.result_markdown, None);
+    assert_eq!(snapshot.result_max_lines, None);
+    assert_eq!(snapshot.result_header_suffix.as_deref(), Some("2 lines, 8 B"));
+
+    let mut tool_message = DialogMessage::tool_result(&result, 2);
+    owner.write_metadata(&mut tool_message);
+    let messages = vec![
+        DialogMessage::assistant("read it", vec![request], 1),
+        tool_message,
+    ];
+    let replay = ToolPresentation::history_results(
+        &SessionId::new("session-1"),
+        &messages,
+        registry.as_ref(),
+    );
+    let display = replay.get(&1).expect("replayed read display");
+    assert_eq!(display.markdown, "");
+    assert_eq!(display.max_lines, None);
+    assert_eq!(display.header_suffix.as_deref(), Some("2 lines, 8 B"));
 }

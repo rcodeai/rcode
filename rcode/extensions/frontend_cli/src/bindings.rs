@@ -1,6 +1,6 @@
 use crate::config::{
     resolve_history_file_value, resolve_local_state_dir_value, CliConfig, NotificationGrouping,
-    ResolvedFrontendConfig, SharedFrontendTemplates, CLI_OWNER, SHARED_OWNER,
+    ResolvedFrontendConfig, SharedFrontendTemplates, ToolResultMode, CLI_OWNER, SHARED_OWNER,
 };
 #[cfg(feature = "tui")]
 use crate::config::TuiKeybindings;
@@ -113,6 +113,18 @@ const TOOL_OUTPUT_FINAL: FactKey<bool> =
     FactKey::new("frontend.cli.show_tool_output.final");
 const TOOL_OUTPUT_PRESENTATION: PresentationKey =
     PresentationKey::new("frontend.cli.show_tool_output", PATH_TOOL_OUTPUT);
+
+const FIELD_TOOL_RESULT_MODE: FieldKey = FieldKey::new("frontend.cli.tool_result_mode");
+const PATH_TOOL_RESULT_MODE: FieldPath =
+    FieldPath::new(&["frontend", "cli", "tool_result_mode"]);
+const TOOL_RESULT_MODE_DEFAULT: FactKey<ToolResultMode> =
+    FactKey::new("frontend.cli.tool_result_mode.default");
+const TOOL_RESULT_MODE_FINAL: FactKey<ToolResultMode> =
+    FactKey::new("frontend.cli.tool_result_mode.final");
+const TOOL_RESULT_MODE_PRESENTATION: PresentationKey = PresentationKey::new(
+    "frontend.cli.tool_result_mode",
+    PATH_TOOL_RESULT_MODE,
+);
 
 const FIELD_SHOW_THINKING: FieldKey = FieldKey::new("frontend.cli.show_thinking");
 const PATH_SHOW_THINKING: FieldPath =
@@ -383,6 +395,7 @@ impl CliBindings {
                 hidden_notifications: (*cli.get(&HIDDEN_NOTIFICATIONS_FINAL)?).clone(),
                 notification_grouping: *cli.get(&NOTIFICATION_GROUPING_FINAL)?,
                 show_tool_output: *cli.get(&TOOL_OUTPUT_FINAL)?,
+                tool_result_mode: *cli.get(&TOOL_RESULT_MODE_FINAL)?,
                 show_thinking: *cli.get(&SHOW_THINKING_FINAL)?,
                 divider_color: (*cli.get(&DIVIDER_COLOR_FINAL)?).clone(),
 
@@ -472,6 +485,15 @@ fn cli_declaration() -> OwnerDeclaration {
             PATH_TOOL_OUTPUT,
             TOOL_OUTPUT_DEFAULT.id(),
             TOOL_OUTPUT_FINAL.id(),
+            FieldNull::Reject,
+            safe,
+            ordinary,
+        ),
+        declared_field(
+            FIELD_TOOL_RESULT_MODE,
+            PATH_TOOL_RESULT_MODE,
+            TOOL_RESULT_MODE_DEFAULT.id(),
+            TOOL_RESULT_MODE_FINAL.id(),
             FieldNull::Reject,
             safe,
             ordinary,
@@ -942,6 +964,26 @@ fn final_notification_grouping(
     })
 }
 
+fn default_tool_result_mode(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<ToolResultMode> {
+    Ok(ToolResultMode::default())
+}
+
+fn final_tool_result_mode(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<ToolResultMode> {
+    let default = inputs.get(&TOOL_RESULT_MODE_DEFAULT)?;
+    with_raw_field(candidate, &FIELD_TOOL_RESULT_MODE, |raw, _| match raw {
+        None => Ok(*default),
+        Some(Value::String(value)) => ToolResultMode::parse(value)
+            .ok_or_else(|| invalid_field("frontend.cli.tool_result_mode")),
+        Some(_) => Err(invalid_field("frontend.cli.tool_result_mode")),
+    })
+}
+
 fn default_hidden_notifications(
     _: &Candidate<'_>,
     _: &DeclaredInputs<'_>,
@@ -1217,6 +1259,15 @@ fn register_cli_facts(
         default_tool_output,
         final_tool_output
     );
+    register_fact_pair!(
+        owner,
+        context,
+        TOOL_RESULT_MODE_DEFAULT,
+        TOOL_RESULT_MODE_FINAL,
+        FIELD_TOOL_RESULT_MODE,
+        default_tool_result_mode,
+        final_tool_result_mode
+    );
     register_string_or_bool_pair!(
         owner,
         context,
@@ -1445,6 +1496,15 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         TOOL_OUTPUT_DEFAULT,
         TOOL_OUTPUT_FINAL,
         FIELD_TOOL_OUTPUT
+    );
+    register_presentation!(
+        owner,
+        TOOL_RESULT_MODE_PRESENTATION,
+        "choose how much tool result detail the TUI shows",
+        InputSyntax::Enum(&["hidden", "brief", "full"]),
+        TOOL_RESULT_MODE_DEFAULT,
+        TOOL_RESULT_MODE_FINAL,
+        FIELD_TOOL_RESULT_MODE
     );
     register_presentation!(
         owner,
@@ -1695,6 +1755,10 @@ fn render_notification_grouping(value: &NotificationGrouping) -> SafeDisplayValu
     })
 }
 
+fn render_tool_result_mode(value: &ToolResultMode) -> SafeDisplayValue {
+    SafeDisplayValue::string(value.as_str())
+}
+
 fn render_string(value: &String) -> SafeDisplayValue {
     SafeDisplayValue::string(value.clone())
 }
@@ -1832,6 +1896,16 @@ fn present_cli_config(
             &TOOL_OUTPUT_FINAL,
             PATH_TOOL_OUTPUT,
             render_bool,
+        )?;
+    } else if key == TOOL_RESULT_MODE_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TOOL_RESULT_MODE_DEFAULT,
+            &TOOL_RESULT_MODE_FINAL,
+            PATH_TOOL_RESULT_MODE,
+            render_tool_result_mode,
         )?;
     } else if key == SHOW_THINKING_PRESENTATION {
         register_presentation_row(
@@ -2410,6 +2484,107 @@ mod tests {
         ));
         assert!(matches!(&row.pending, Disclosure::Known(None)));
         assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
+    }
+
+    #[tokio::test]
+    async fn tool_result_mode_binding_and_config_editor_projection_are_registered() {
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&owner_scope, &test_context())
+            .expect("CLI bindings register");
+
+        let defaults = bindings
+            .resolve(owner_scope.config())
+            .expect("default CLI config resolves");
+        assert_eq!(defaults.cli.tool_result_mode, ToolResultMode::Brief);
+
+        let graph = bindings.verify().expect("owner graph verifies");
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &TOOL_RESULT_MODE_PRESENTATION)
+            .expect("tool result mode presentation is registered")
+            .clone();
+        assert_eq!(
+            metadata.key().path().segments(),
+            PATH_TOOL_RESULT_MODE.segments()
+        );
+        assert_eq!(
+            metadata.description(),
+            "choose how much tool result detail the TUI shows"
+        );
+        assert_eq!(
+            metadata.syntax(),
+            Some(InputSyntax::Enum(&["hidden", "brief", "full"]))
+        );
+
+        let snapshot = scope_with_frontend(json!({
+            "cli": { "tool_result_mode": "full" }
+        }))
+        .config();
+        let configured = bindings
+            .resolve(Arc::clone(&snapshot))
+            .expect("configured tool result mode resolves");
+        assert_eq!(configured.cli.tool_result_mode, ToolResultMode::Full);
+
+        let field_sources = metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence {
+                path: *field.path(),
+                source: SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        let evidence = PresentationEvidence::from_exact_view(
+            Arc::clone(&snapshot),
+            EvidenceSet::new(
+                field_sources,
+                Some(PendingObservation::from_core_admission(
+                    Arc::clone(&snapshot),
+                    Vec::new(),
+                )),
+            ),
+        );
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            Arc::clone(&snapshot),
+            evidence,
+        );
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata,
+        };
+        let batch = PresentationBatch::new(vec![(request, input)], graph)
+            .expect("effective request binds to graph");
+        let rows = batch
+            .dispatch(&owner_scope)
+            .await
+            .expect("tool result mode config projects safely");
+        let row = rows
+            .first()
+            .expect("tool result mode row is projected");
+
+        assert!(matches!(
+            &row.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "\"brief\""
+        ));
+        assert!(matches!(
+            &row.effective,
+            Disclosure::Known(value) if value.as_str() == "\"full\""
+        ));
+        assert!(matches!(
+            &row.apply,
+            Disclosure::Known(ApplyTiming::Immediate)
+        ));
+        assert!(matches!(&row.pending, Disclosure::Known(None)));
+        assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
+
+        let invalid = scope_with_frontend(json!({
+            "cli": { "tool_result_mode": "abbreviated" }
+        }))
+        .config();
+        assert!(bindings.resolve(invalid).is_err());
     }
 
     #[tokio::test]

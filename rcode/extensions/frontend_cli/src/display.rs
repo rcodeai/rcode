@@ -11,6 +11,9 @@ use std::collections::HashMap;
 
 pub(crate) const LLM_ERROR_PREFIX: &str = "llm error: ";
 pub(crate) const TURN_FAILED_PREFIX: &str = "turn failed: ";
+/// Separate notice shown once when a before/after hook changed an invocation
+/// (`PROTO-API-13`, `CLI-API-10`). Distinct from any failure reason.
+pub(crate) const TOOL_REWRITE_NOTICE: &str = "rewritten by hook";
 
 pub(crate) fn llm_error_notice(message: &str, retryable: bool) -> String {
     if retryable {
@@ -132,6 +135,14 @@ pub(crate) fn tool_display_summary(presentation: &ToolPresentation) -> Option<St
     (summary != status && summary != "outcome_unknown").then_some(summary)
 }
 
+/// Terminal-safe single-line provider header suffix (`PROTO-API-13`).
+pub(crate) fn tool_header_suffix(presentation: &ToolPresentation) -> Option<String> {
+    presentation
+        .result_header_suffix
+        .as_deref()
+        .and_then(single_line_display_text)
+}
+
 pub(crate) fn tool_reference_ids(presentation: &ToolPresentation) -> Vec<String> {
     presentation
         .references
@@ -177,6 +188,17 @@ fn plain_tool_presentation_for(
         line.push_str(" · ");
         line.push_str(&summary);
     }
+    if let Some(suffix) = tool_header_suffix(presentation) {
+        line.push_str(" · ");
+        line.push_str(&suffix);
+    }
+    if presentation.hook_rewritten && presentation.status != ToolPresentationStatus::Running {
+        line.push('\n');
+        line.push_str("[tool] ");
+        line.push_str(&title);
+        line.push_str(" · ");
+        line.push_str(TOOL_REWRITE_NOTICE);
+    }
     let kind = if presentation.status == ToolPresentationStatus::Failed {
         OutputKind::Error
     } else {
@@ -213,6 +235,9 @@ pub(crate) fn tool_presentation_list_line_with_duration(
     let references = tool_reference_ids(presentation);
     if !references.is_empty() {
         parts.push(format!("children: {}", references.join(", ")));
+    }
+    if let Some(suffix) = tool_header_suffix(presentation) {
+        parts.push(suffix);
     }
     parts.join(" · ")
 }
@@ -279,6 +304,12 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
     {
         lines.push("truncated: yes".to_string());
     }
+    if let Some(suffix) = tool_header_suffix(presentation) {
+        lines.push(format!("result suffix: {suffix}"));
+    }
+    if presentation.hook_rewritten {
+        lines.push(TOOL_REWRITE_NOTICE.to_string());
+    }
     if let Some(preview) = presentation.preview.as_ref() {
         if let Some(title) = single_line_display_text(&preview.title) {
             lines.push(format!("preview: {title}"));
@@ -290,7 +321,7 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
     if let Some(markdown) = presentation
         .result_markdown
         .as_deref()
-        .filter(|markdown| !markdown.is_empty())
+        .filter(|markdown| !markdown.trim().is_empty())
     {
         lines.push(format!("result markdown:\n{markdown}"));
     }
@@ -630,7 +661,7 @@ pub(crate) fn plain_subagent_view(
 mod tests {
     use super::{
         plain_subagent_summary, plain_subagent_view, plain_tool_detail, plain_tool_list,
-        plain_tool_presentation,
+        plain_tool_presentation, TOOL_REWRITE_NOTICE,
     };
     use crate::surface::OutputKind;
     use rcode_protocol::{
@@ -669,6 +700,9 @@ mod tests {
             turn_interval: None,
             preview: None,
             result_markdown: None,
+            result_max_lines: None,
+            result_header_suffix: None,
+            hook_rewritten: false,
         }
     }
 
@@ -758,6 +792,44 @@ mod tests {
         let summary_line = plain_subagent_summary(&summary);
         assert!(summary_line.contains("writer role · running · retryable"));
         assert!(!summary_line.contains("failed"));
+    }
+
+    #[test]
+    fn plain_tool_presentation_keeps_suffix_at_header_end_and_separate_rewrite_notice() {
+        let mut presentation = test_presentation(
+            "exec-suffix",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            1,
+            "stored failure body",
+            true,
+        );
+        presentation.summary = "permission denied".to_string();
+        presentation.result_header_suffix = Some("42 lines".to_string());
+        presentation.hook_rewritten = true;
+        let (kind, text) = plain_tool_presentation(&presentation, true)
+            .expect("failed presentation with suffix renders");
+        assert_eq!(kind, OutputKind::Error);
+        let mut lines = text.lines();
+        let header = lines.next().expect("header line");
+        assert!(header.ends_with(" · permission denied · 42 lines"), "{text}");
+        assert!(!header.contains(TOOL_REWRITE_NOTICE), "{text}");
+        assert_eq!(lines.collect::<Vec<_>>(), vec!["[tool] Shell · rewritten by hook"]);
+
+        let mut running = presentation.clone();
+        running.status = ToolPresentationStatus::Running;
+        let (_, running_text) = plain_tool_presentation(&running, true)
+            .expect("running presentation renders once");
+        assert!(!running_text.contains(TOOL_REWRITE_NOTICE), "{running_text}");
+
+        let list = plain_tool_list(std::slice::from_ref(&presentation));
+        assert!(list.ends_with(" · 42 lines"), "{list}");
+        let detail = plain_tool_detail(&ToolPresentationDetail {
+            presentation,
+            next_offset: None,
+        });
+        assert!(detail.contains("result suffix: 42 lines"), "{detail}");
+        assert!(detail.contains(TOOL_REWRITE_NOTICE), "{detail}");
     }
 
     #[test]

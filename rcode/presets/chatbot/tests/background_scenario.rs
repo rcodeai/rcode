@@ -23,11 +23,13 @@ use rcode_protocol::{
     LlmEventStream, LlmProvider, LlmRequest, LlmResponse, OperationContext, OperationIdIssuer,
     Role, SessionController, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus,
-    ToolRegistry, TokenUsage, TurnCompletedEvent, TurnCompletionStatus, TurnId, WorkspacePolicy,
+    ToolRegistry, ToolResultDisplay, TokenUsage, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    WorkspacePolicy,
     BGTASK_KEY, BGTASK_REPORT_EXECUTION_PREFIX, BGTASK_REPORT_KEY, TOOL_PRESENTATION_KEY,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -150,7 +152,7 @@ impl Tool for ManagedTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         self.render_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -163,7 +165,13 @@ impl Tool for ManagedTool {
             .and_then(|extra| extra.get("badge"))
             .and_then(Value::as_str)
             .unwrap_or("no-extra");
-        Some(format!("RENDERED:{}:{badge}", result.output))
+        let mut display = ToolResultDisplay::markdown(format!(
+            "RENDERED:{}:{badge}\nline-two\nline-three",
+            result.output
+        ));
+        display.max_lines = NonZeroU16::new(2);
+        display.header_suffix = Some("rendered suffix".to_string());
+        Some(display)
     }
 
     fn execute<'life0, 'life1, 'life2, 'async_trait>(
@@ -551,7 +559,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
 
     let temporary = tempfile::tempdir().expect("create isolated data directory");
     let expected_extra = provider_extra(BADGE);
-    let rendered = format!("RENDERED:{OUTPUT}:{BADGE}");
+    let rendered = format!("RENDERED:{OUTPUT}:{BADGE}\nline-two\nline-three");
     let tool = Arc::new(ManagedTool::new(OUTPUT, expected_extra.clone()));
     let provider = Arc::new(ScriptedProvider::new(
         PROVIDER_ID,
@@ -803,6 +811,8 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert!(!ack_metadata.contains_key("provider_extra"));
     assert!(!ack_metadata.contains_key("display_id"));
     assert!(!ack_metadata.contains_key("result_markdown"));
+    assert!(!ack_metadata.contains_key("result_max_lines"));
+    assert!(!ack_metadata.contains_key("result_header_suffix"));
 
     let stored_report_message = &messages[4];
     assert_eq!(stored_report_message.role, Role::System);
@@ -830,6 +840,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert_eq!(stored_report.provider_extra.as_ref(), Some(&expected_extra));
     assert_eq!(stored_report.display_id.as_deref(), Some(TOOL_DISPLAY_ID));
     assert!(stored_report.display_eligible);
+    assert!(!stored_report.hook_rewritten);
     let stored_report_json = serde_json::to_string(
         stored_report_message
             .extra
@@ -863,6 +874,9 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .expect("acknowledgement row listed");
     assert_eq!(listed_ack.status, ToolPresentationStatus::Backgrounded);
     assert_eq!(listed_ack.result_markdown, None);
+    assert_eq!(listed_ack.result_max_lines, None);
+    assert_eq!(listed_ack.result_header_suffix, None);
+    assert!(!listed_ack.hook_rewritten);
     assert_eq!(listed_ack.content, None);
     let listed_report = page
         .items
@@ -872,6 +886,10 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert_eq!(listed_report.status, ToolPresentationStatus::Succeeded);
     assert_eq!(listed_report.call_id, "bg-call");
     assert_eq!(listed_report.name, TOOL_NAME);
+    assert_eq!(listed_report.result_markdown, None);
+    assert_eq!(listed_report.result_max_lines, None);
+    assert_eq!(listed_report.result_header_suffix, None);
+    assert!(!listed_report.hook_rewritten);
 
     let ack_detail = scenario
         .controller
@@ -884,6 +902,9 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         ToolPresentationStatus::Backgrounded
     );
     assert_eq!(ack_detail.presentation.result_markdown, None);
+    assert_eq!(ack_detail.presentation.result_max_lines, None);
+    assert_eq!(ack_detail.presentation.result_header_suffix, None);
+    assert!(!ack_detail.presentation.hook_rewritten);
 
     let report_detail = scenario
         .controller
@@ -899,6 +920,15 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         report_detail.presentation.result_markdown.as_deref(),
         Some(rendered.as_str())
     );
+    assert_eq!(
+        report_detail.presentation.result_max_lines,
+        NonZeroU16::new(2)
+    );
+    assert_eq!(
+        report_detail.presentation.result_header_suffix.as_deref(),
+        Some("rendered suffix")
+    );
+    assert!(!report_detail.presentation.hook_rewritten);
     assert_eq!(
         report_detail.presentation.content.as_deref(),
         Some(OUTPUT)
@@ -956,12 +986,15 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .iter()
         .position(|message| message.role == Role::System)
         .expect("report row in replay");
+    let replayed_result = replay
+        .tool_results
+        .get(&replay_report_index)
+        .expect("report row carries callback result display");
+    assert_eq!(replayed_result.markdown, rendered);
+    assert_eq!(replayed_result.max_lines, NonZeroU16::new(2));
     assert_eq!(
-        replay
-            .tool_results
-            .get(&replay_report_index)
-            .map(String::as_str),
-        Some(rendered.as_str())
+        replayed_result.header_suffix.as_deref(),
+        Some("rendered suffix")
     );
     assert!(
         !replay.tool_results.contains_key(&replay_ack_index),
@@ -1141,6 +1174,9 @@ async fn forced_foreground_ignores_auto_threshold_and_never_wakes() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].status, ToolPresentationStatus::Succeeded);
     assert_eq!(page.items[0].call_id, "fg-call");
+    assert_eq!(page.items[0].result_markdown, None);
+    assert_eq!(page.items[0].result_max_lines, None);
+    assert_eq!(page.items[0].result_header_suffix, None);
 
     scenario.stop().await;
 }

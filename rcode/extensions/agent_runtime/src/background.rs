@@ -534,6 +534,7 @@ fn build_report(
         provider_extra,
         display_eligible,
         display_id,
+        hook_rewritten: presentation.hook_rewritten(),
         duration_ms,
     };
     if report.validate().is_err() {
@@ -869,22 +870,29 @@ impl BgSupervisor {
     fn collect_wait(
         &self,
         targets: &[BgTaskId],
+        groups: Option<&[Vec<usize>]>,
         mode: BgTaskWaitMode,
     ) -> (bool, Vec<BgTaskSnapshot>) {
         let state = lock_or_recover(&self.book.state);
-        let snapshots = targets
-            .iter()
-            .filter_map(|task_id| {
-                state
-                    .tasks
-                    .get(&(self.agent_id.clone(), task_id.clone()))
-                    .map(TaskEntry::snapshot)
-            })
-            .collect::<Vec<_>>();
-        let matched = match mode {
-            BgTaskWaitMode::Any => snapshots.iter().any(|snapshot| snapshot.status.is_terminal()),
-            BgTaskWaitMode::All => {
-                !snapshots.is_empty() && snapshots.iter().all(|snapshot| snapshot.status.is_terminal())
+        let mut terminal = Vec::with_capacity(targets.len());
+        let mut snapshots = Vec::with_capacity(targets.len());
+        for task_id in targets {
+            let entry = state.tasks.get(&(self.agent_id.clone(), task_id.clone()));
+            terminal.push(entry.is_some_and(|entry| entry.status.is_terminal()));
+            if let Some(entry) = entry {
+                snapshots.push(entry.snapshot());
+            }
+        }
+        let matched = if let Some(groups) = groups {
+            let complete = |group: &Vec<usize>| group.iter().all(|&index| terminal[index]);
+            match mode {
+                BgTaskWaitMode::Any => groups.iter().any(complete),
+                BgTaskWaitMode::All => groups.iter().all(complete),
+            }
+        } else {
+            match mode {
+                BgTaskWaitMode::Any => terminal.iter().any(|&done| done),
+                BgTaskWaitMode::All => !terminal.is_empty() && terminal.iter().all(|&done| done),
             }
         };
         (matched, snapshots)
@@ -1272,9 +1280,37 @@ impl BgTaskOwner for BgSupervisor {
                 ));
             }
         }
-        let targets = {
+        if let (Some(groups), Some(current)) = (&request.groups, &current_task) {
+            if groups.iter().flatten().any(|id| id == current) {
+                return Err(task_error(
+                    "background task wait cannot target the caller's own current task",
+                ));
+            }
+        }
+        let (targets, groups) = {
             let state = lock_or_recover(&self.book.state);
-            match &request.ids {
+            if let Some(groups) = &request.groups {
+                let mut targets = Vec::new();
+                let mut indices = HashMap::new();
+                let mut membership = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let mut members = Vec::with_capacity(group.len());
+                    for task_id in group {
+                        if !state.tasks.contains_key(&(self.agent_id.clone(), task_id.clone())) {
+                            return Err(task_error("background task wait target is not owned by the caller"));
+                        }
+                        let index = *indices.entry(task_id).or_insert_with(|| {
+                            let index = targets.len();
+                            targets.push(task_id.clone());
+                            index
+                        });
+                        members.push(index);
+                    }
+                    membership.push(members);
+                }
+                (targets, Some(membership))
+            } else {
+            let targets = match &request.ids {
                 Some(ids) => ids
                     .iter()
                     .filter(|task_id| {
@@ -1304,6 +1340,8 @@ impl BgTaskOwner for BgSupervisor {
                         .map(|summary| summary.task_id)
                         .collect()
                 }
+            };
+            (targets, None)
             }
         };
         if targets.is_empty() {
@@ -1327,7 +1365,7 @@ impl BgTaskOwner for BgSupervisor {
                 if caller_scope.cancellation().is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                let (matched, snapshots) = self.collect_wait(&targets, request.mode);
+                let (matched, snapshots) = self.collect_wait(&targets, groups.as_deref(), request.mode);
                 if matched {
                     return Ok(BgTaskWaitOutcome {
                         matched: true,
@@ -1657,6 +1695,7 @@ mod tests {
             provider_extra: None,
             display_eligible,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: Some(10),
         }
     }
@@ -2001,6 +2040,7 @@ mod tests {
             invocation_handle
                 .submit_extra(extra)
                 .expect("provider extra accepted while running");
+            invocation_handle.mark_hook_rewritten();
             result_for(&call_id, &tool_name, "finished")
         }));
         assert!(!polled.load(Ordering::SeqCst));
@@ -2127,6 +2167,7 @@ mod tests {
         let _ = release_tx.send(());
         let wait = BgTaskWaitRequest {
             ids: Some(vec![ack.task_id.clone()]),
+            groups: None,
             mode: BgTaskWaitMode::Any,
             timeout_ms: Some(2_000),
         };
@@ -2187,6 +2228,7 @@ mod tests {
         assert_eq!(report.task_id, BgTaskId::new("job-1"));
         assert_eq!(report.status, BgTaskStatus::Succeeded);
         assert!(report.display_eligible);
+        assert!(report.hook_rewritten);
         assert_eq!(report.display_id.as_deref(), Some("stub-display"));
         assert_eq!(
             report
@@ -2349,6 +2391,18 @@ mod tests {
             .await
             .expect("owner a list")
             .is_empty());
+        assert!(owner_a
+            .wait(
+                &scope_a,
+                BgTaskWaitRequest {
+                    ids: None,
+                    groups: Some(vec![vec![BgTaskId::new("job")]]),
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(0),
+                },
+            )
+            .await
+            .is_err());
         assert!(owner_a
             .get(&other_scope, &BgTaskId::new("job"))
             .await
@@ -2581,6 +2635,7 @@ mod tests {
                 &check_scope,
                 BgTaskWaitRequest {
                     ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
                     mode: BgTaskWaitMode::Any,
                     timeout_ms: Some(2_000),
                 },
@@ -2640,6 +2695,7 @@ mod tests {
             &scope,
             BgTaskWaitRequest {
                 ids: Some(vec![ack_one.task_id.clone(), ack_two.task_id.clone()]),
+                groups: None,
                 mode: BgTaskWaitMode::Any,
                 timeout_ms: Some(2_000),
             },
@@ -2682,6 +2738,7 @@ mod tests {
                 &scope,
                 BgTaskWaitRequest {
                     ids: None,
+                    groups: None,
                     mode: BgTaskWaitMode::All,
                     timeout_ms: Some(0),
                 },
@@ -2701,6 +2758,7 @@ mod tests {
             &scope,
             BgTaskWaitRequest {
                 ids: Some(vec![ack_one.task_id.clone(), ack_two.task_id.clone()]),
+                groups: None,
                 mode: BgTaskWaitMode::All,
                 timeout_ms: Some(2_000),
             },
@@ -2735,6 +2793,7 @@ mod tests {
                 &self_scope,
                 BgTaskWaitRequest {
                     ids: Some(vec![BgTaskId::new("two")]),
+                    groups: None,
                     mode: BgTaskWaitMode::Any,
                     timeout_ms: Some(0),
                 },
@@ -2748,6 +2807,7 @@ mod tests {
                 &self_scope,
                 BgTaskWaitRequest {
                     ids: None,
+                    groups: None,
                     mode: BgTaskWaitMode::All,
                     timeout_ms: Some(0),
                 },
@@ -2771,6 +2831,7 @@ mod tests {
                 &unrelated_scope,
                 BgTaskWaitRequest {
                     ids: None,
+                    groups: None,
                     mode: BgTaskWaitMode::All,
                     timeout_ms: Some(0),
                 },
@@ -2829,6 +2890,7 @@ mod tests {
                 &cancelled_scope,
                 BgTaskWaitRequest {
                     ids: Some(vec![BgTaskId::new("one")]),
+                    groups: None,
                     mode: BgTaskWaitMode::Any,
                     timeout_ms: None,
                 },
@@ -2836,6 +2898,90 @@ mod tests {
             .await
             .expect_err("cancelled waiter returns cancellation");
         assert!(matches!(cancelled, CoreError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn grouped_wait_respects_membership_and_receipts() {
+        let env = test_env("background-grouped-wait").await;
+        let (inv_a, pres_a) = make_invocation(&env, "exec-a", "call-a", Some("a"));
+        let (inv_b, pres_b) = make_invocation(&env, "exec-b", "call-b", Some("b"));
+        let (inv_c, pres_c) = make_invocation(&env, "exec-c", "call-c", Some("c"));
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![pres_a, pres_b, pres_c],
+        );
+        let scope = query_scope(&env);
+        let mut releases = Vec::new();
+        let mut ids = Vec::new();
+        let mut self_scope = None;
+        for (inv, call_id) in [(inv_a, "call-a"), (inv_b, "call-b"), (inv_c, "call-c")] {
+            let admission = owner.admit(&scope, &inv).expect("admit");
+            if self_scope.is_none() {
+                self_scope = Some(admission.scope.clone());
+            }
+            let (tx, rx) = oneshot::channel();
+            let work = BgTaskWork::Future(Box::pin(async move {
+                let _ = rx.await;
+                result_for(call_id, "mock", "done")
+            }));
+            ids.push(owner.transfer(admission, inv, work).expect("transfer").task_id);
+            releases.push(Some(tx));
+        }
+        let groups = vec![vec![ids[0].clone(), ids[1].clone()], vec![ids[2].clone(), ids[0].clone()]];
+        let request = |mode, timeout_ms| BgTaskWaitRequest {
+            ids: None,
+            groups: Some(groups.clone()),
+            mode,
+            timeout_ms: Some(timeout_ms),
+        };
+        let flat = |id: BgTaskId| BgTaskWaitRequest {
+            ids: Some(vec![id]),
+            groups: None,
+            mode: BgTaskWaitMode::Any,
+            timeout_ms: Some(2_000),
+        };
+
+        releases[0].take().unwrap().send(()).unwrap();
+        assert!(owner.wait(&scope, flat(ids[0].clone())).await.unwrap().matched);
+        take_bgtask_wait_receipt(&scope).unwrap().release();
+        let partial = owner.wait(&scope, request(BgTaskWaitMode::Any, 0)).await.unwrap();
+        assert!(!partial.matched && partial.timed_out);
+        assert_eq!(partial.tasks.iter().map(|task| &task.task_id).collect::<Vec<_>>(),
+            vec![&ids[0], &ids[1], &ids[2]]);
+        assert!(!env.handle.background.result_consumed(&env.agent_id, &ids[0]));
+        let receipt = take_bgtask_wait_receipt(&scope).expect("partial receipt");
+        receipt.accept();
+        assert!(!env.handle.background.result_consumed(&env.agent_id, &ids[0]));
+        receipt.commit();
+        assert!(env.handle.background.result_consumed(&env.agent_id, &ids[0]));
+        assert!(!env.handle.background.result_consumed(&env.agent_id, &ids[1]));
+        assert!(!env.handle.background.result_consumed(&env.agent_id, &ids[2]));
+
+        releases[2].take().unwrap().send(()).unwrap();
+        let matched = owner.wait(&scope, request(BgTaskWaitMode::Any, 2_000)).await.unwrap();
+        assert!(matched.matched && !matched.timed_out);
+        assert_eq!(matched.tasks[1].status, BgTaskStatus::Running);
+        take_bgtask_wait_receipt(&scope).unwrap().release();
+        let incomplete = owner.wait(&scope, request(BgTaskWaitMode::All, 0)).await.unwrap();
+        assert!(!incomplete.matched && incomplete.timed_out);
+        take_bgtask_wait_receipt(&scope).unwrap().release();
+
+        releases[1].take().unwrap().send(()).unwrap();
+        let complete = owner.wait(&scope, request(BgTaskWaitMode::All, 2_000)).await.unwrap();
+        assert!(complete.matched);
+        assert!(complete.tasks.iter().all(|task| task.status.is_terminal()));
+        take_bgtask_wait_receipt(&scope).unwrap().release();
+
+        let unknown = BgTaskWaitRequest {
+            ids: None,
+            groups: Some(vec![vec![ids[0].clone(), BgTaskId::new("missing")]]),
+            mode: BgTaskWaitMode::Any,
+            timeout_ms: Some(0),
+        };
+        assert!(owner.wait(&scope, unknown).await.is_err());
+        assert!(owner.wait(&self_scope.unwrap(), request(BgTaskWaitMode::Any, 0)).await.is_err());
     }
 
     #[tokio::test]
@@ -2860,6 +3006,7 @@ mod tests {
         let _ = release_tx.send(());
         let request = BgTaskWaitRequest {
             ids: Some(vec![ack.task_id.clone()]),
+            groups: None,
             mode: BgTaskWaitMode::Any,
             timeout_ms: Some(2_000),
         };
@@ -2976,6 +3123,7 @@ mod tests {
                 &wait_scope,
                 BgTaskWaitRequest {
                     ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
                     mode: BgTaskWaitMode::Any,
                     timeout_ms: None,
                 },

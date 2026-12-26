@@ -7,8 +7,8 @@ use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::{
     keys, strip_bgtask_extra, topics, AgentId, BgTaskReport, DialogMessage, Role, SessionId,
     Tool, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationHandle,
-    ToolPresentationOwner, ToolPresentationStatus, ToolReference, ToolRegistry, TurnId,
-    TOOL_PRESENTATION_KEY,
+    ToolPresentationOwner, ToolPresentationStatus, ToolReference, ToolRegistry, ToolResultDisplay,
+    TurnId, TOOL_PRESENTATION_KEY,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -177,13 +177,13 @@ pub(crate) fn seal_invocation(
     owner.finish(status, result)
 }
 
-/// Projects display-only Markdown results for one exact agent's persisted history.
-pub(crate) fn history_result_markdown_for_agent(
+/// Projects display-only results for one exact agent's persisted history.
+pub(crate) fn history_result_displays_for_agent(
     session_id: &SessionId,
     agent_id: &AgentId,
     messages: &[DialogMessage],
     registry: Option<&ToolRegistry>,
-) -> BTreeMap<usize, String> {
+) -> BTreeMap<usize, ToolResultDisplay> {
     match registry {
         Some(registry) => {
             ToolPresentation::history_results_for_agent(session_id, agent_id, messages, registry)
@@ -192,13 +192,14 @@ pub(crate) fn history_result_markdown_for_agent(
     }
 }
 
-/// Projects display-only Markdown for one persisted tool message without running other callbacks.
-pub(crate) fn history_result_at(
+/// Projects one display-only result for a persisted tool message without running other
+/// callbacks.
+pub(crate) fn history_result_display_at(
     session_id: &SessionId,
     messages: &[DialogMessage],
     registry: Option<&ToolRegistry>,
     index: usize,
-) -> Option<String> {
+) -> Option<ToolResultDisplay> {
     registry.and_then(|registry| {
         ToolPresentation::history_result_at(session_id, messages, registry, index)
     })
@@ -230,8 +231,8 @@ pub(crate) fn project_replay_messages(
     agent_id: &AgentId,
     messages: &mut [DialogMessage],
     registry: Option<&ToolRegistry>,
-) -> BTreeMap<usize, String> {
-    let results = history_result_markdown_for_agent(session_id, agent_id, messages, registry);
+) -> BTreeMap<usize, ToolResultDisplay> {
+    let results = history_result_displays_for_agent(session_id, agent_id, messages, registry);
     for message in messages.iter_mut() {
         if message.role != Role::System {
             continue;
@@ -281,6 +282,7 @@ pub(crate) fn report_presentation(
     presentation.title = report.description.clone();
     presentation.status = report.presentation_status();
     presentation.revision = 1;
+    presentation.hook_rewritten = report.hook_rewritten;
     presentation
 }
 
@@ -706,12 +708,16 @@ mod tests {
             _call: &ToolCallRequest,
             result: &ToolCallResult,
             extra: Option<&serde_json::Map<String, serde_json::Value>>,
-        ) -> Option<String> {
+        ) -> Option<ToolResultDisplay> {
             let marker = extra
                 .and_then(|extra| extra.get("kind"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("none");
-            Some(format!("rendered:{}:{marker}", result.output))
+            Some(ToolResultDisplay {
+                markdown: format!("rendered:{}:{marker}", result.output),
+                max_lines: std::num::NonZeroU16::new(8),
+                header_suffix: Some("2 lines".to_string()),
+            })
         }
 
         fn display_id(&self) -> Option<&str> {
@@ -763,6 +769,7 @@ mod tests {
             provider_extra: Some(provider_extra),
             display_eligible: true,
             display_id: Some("stable-display".to_string()),
+            hook_rewritten: true,
             duration_ms: Some(9),
         }
     }
@@ -788,15 +795,22 @@ mod tests {
             presentation.result_markdown.as_deref(),
             Some("rendered:done:extra")
         );
+        assert_eq!(presentation.result_max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(
+            presentation.result_header_suffix.as_deref(),
+            Some("2 lines")
+        );
+        assert!(presentation.hook_rewritten);
         assert_eq!(presentation.duration_ms, Some(9));
 
         let mut mismatched = report.clone();
         mismatched.display_id = Some("other-display".to_string());
         mismatched.validate().expect("still structurally valid");
-        assert_eq!(
-            report_presentation(&mismatched, Some(tool_ref)).result_markdown,
-            None
-        );
+        let mismatched_presentation = report_presentation(&mismatched, Some(tool_ref));
+        assert_eq!(mismatched_presentation.result_markdown, None);
+        assert_eq!(mismatched_presentation.result_max_lines, None);
+        assert_eq!(mismatched_presentation.result_header_suffix, None);
+        assert!(mismatched_presentation.hook_rewritten);
 
         let mut unknown = background_report(BgTaskStatus::OutcomeUnknown);
         unknown.result = None;
@@ -812,6 +826,9 @@ mod tests {
         assert_eq!(unknown_presentation.summary, "outcome_unknown");
         assert_eq!(unknown_presentation.content, None);
         assert_eq!(unknown_presentation.result_markdown, None);
+        assert_eq!(unknown_presentation.result_max_lines, None);
+        assert_eq!(unknown_presentation.result_header_suffix, None);
+        assert!(unknown_presentation.hook_rewritten);
     }
 
     #[test]
@@ -881,9 +898,12 @@ mod tests {
             Some(registry.as_ref()),
         );
         assert_eq!(
-            results.get(&2).map(String::as_str),
+            results.get(&2).map(|display| display.markdown.as_str()),
             Some("rendered:done:extra")
         );
+        let report_display = results.get(&2).expect("report result display");
+        assert_eq!(report_display.max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(report_display.header_suffix.as_deref(), Some("2 lines"));
         assert!(!replay[1].extra.contains_key(BGTASK_KEY));
         assert!(!replay[2].extra.contains_key(BGTASK_REPORT_KEY));
         assert!(replay[2].extra.contains_key(TOOL_PRESENTATION_KEY));
@@ -897,6 +917,17 @@ mod tests {
         assert_eq!(replay_report.title, report.description);
         assert_eq!(replay_report.content, None);
         assert_eq!(replay_report.result_markdown, None);
+        assert_eq!(replay_report.result_max_lines, None);
+        assert_eq!(replay_report.result_header_suffix, None);
+        assert!(replay_report.hook_rewritten);
+        let replay_metadata = replay[2]
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("report replay metadata");
+        assert_eq!(
+            replay_metadata.get("hook_rewritten"),
+            Some(&serde_json::Value::Bool(true))
+        );
         let sanitized = serde_json::to_string(&replay[2].extra)
             .expect("sanitized report replay metadata");
         assert!(!sanitized.contains("bgtask_report"));

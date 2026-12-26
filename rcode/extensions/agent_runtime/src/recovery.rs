@@ -3055,6 +3055,7 @@ pub(crate) fn background_unknown_report(
         provider_extra: None,
         display_eligible: false,
         display_id: None,
+        hook_rewritten: false,
         duration_ms: None,
     };
     report.validate()?;
@@ -6281,6 +6282,7 @@ mod tests {
             provider_extra: None,
             display_eligible: false,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: None,
         };
         report.validate().unwrap();

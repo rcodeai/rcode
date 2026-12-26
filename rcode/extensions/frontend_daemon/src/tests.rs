@@ -52,6 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -8573,6 +8574,9 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
             kind: ToolPreviewKind::Thinking,
         });
         assert!(projected_presentation.result_markdown.is_none());
+        assert!(projected_presentation.result_max_lines.is_none());
+        assert!(projected_presentation.result_header_suffix.is_none());
+        assert!(!projected_presentation.hook_rewritten);
     }
     let mut view = api_subagent_view(summary.clone(), "inherited parent context");
     view.messages.push(projected);
@@ -8619,6 +8623,13 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
     assert!(messages[1]["presentation"]
         .get("result_markdown")
         .is_none());
+    assert!(messages[1]["presentation"]
+        .get("result_max_lines")
+        .is_none());
+    assert!(messages[1]["presentation"]
+        .get("result_header_suffix")
+        .is_none());
+    assert!(messages[1]["presentation"].get("hook_rewritten").is_none());
     assert!(messages[1]["presentation"].get("content").is_none());
     assert!(
         !view_response.to_string().contains(bridge_body),
@@ -8753,7 +8764,11 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     completed.mode = ToolPresentationMode::Collapsible;
     completed.content = Some("child tool output".to_string());
     completed.preview = None;
-    completed.result_markdown = Some("**callback result**".to_string());
+    completed.result_markdown =
+        Some("**callback result**\nrow-two\nrow-three".to_string());
+    completed.result_max_lines = NonZeroU16::new(2);
+    completed.result_header_suffix = Some("child suffix".to_string());
+    completed.hook_rewritten = true;
 
     let mut view = api_subagent_view(summary.clone(), "inherited parent context");
     view.messages.push(SubagentMessage {
@@ -8804,6 +8819,9 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
             .expect("presentation is an object");
         object.remove("preview");
         object.remove("result_markdown");
+        object.remove("result_max_lines");
+        object.remove("result_header_suffix");
+        object.remove("hook_rewritten");
     }
     let legacy_view: SubagentView = serde_json::from_value(json!({
         "summary": serde_json::to_value(&legacy_summary).expect("serialize legacy summary"),
@@ -8823,6 +8841,11 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         .expect("legacy tool presentation retained");
     assert!(legacy_message_presentation.preview.is_none());
     assert!(legacy_message_presentation.result_markdown.is_none());
+    assert!(legacy_message_presentation.result_max_lines.is_none());
+    assert!(legacy_message_presentation
+        .result_header_suffix
+        .is_none());
+    assert!(!legacy_message_presentation.hook_rewritten);
     controller.set_subagent_view(session_id, legacy_child_agent_id, Some(legacy_view.clone()));
 
     scope
@@ -8860,6 +8883,9 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         })
     );
     assert!(message_presentation.get("result_markdown").is_none());
+    assert!(message_presentation.get("result_max_lines").is_none());
+    assert!(message_presentation.get("result_header_suffix").is_none());
+    assert!(message_presentation.get("hook_rewritten").is_none());
     assert!(message_presentation.get("content").is_none());
     let settled_message_presentation =
         &view_response["result"]["messages"][2]["presentation"];
@@ -8874,8 +8900,14 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     );
     assert_eq!(
         settled_message_presentation["result_markdown"],
-        json!("**callback result**")
+        json!("**callback result**\nrow-two\nrow-three")
     );
+    assert_eq!(settled_message_presentation["result_max_lines"], json!(2));
+    assert_eq!(
+        settled_message_presentation["result_header_suffix"],
+        json!("child suffix")
+    );
+    assert_eq!(settled_message_presentation["hook_rewritten"], json!(true));
     let live_started = &view_response["result"]["live"][1]["data"]["presentation"];
     assert_eq!(
         live_started["preview"],
@@ -8890,8 +8922,14 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     assert!(live_completed.get("preview").is_none());
     assert_eq!(
         live_completed["result_markdown"],
-        json!("**callback result**")
+        json!("**callback result**\nrow-two\nrow-three")
     );
+    assert_eq!(live_completed["result_max_lines"], json!(2));
+    assert_eq!(
+        live_completed["result_header_suffix"],
+        json!("child suffix")
+    );
+    assert_eq!(live_completed["hook_rewritten"], json!(true));
     assert_eq!(live_completed["content"], json!("child tool output"));
 
     let legacy_id = client
@@ -8912,6 +8950,13 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
     let legacy_presentation_json = &legacy_response["result"]["messages"][0]["presentation"];
     assert!(legacy_presentation_json.get("preview").is_none());
     assert!(legacy_presentation_json.get("result_markdown").is_none());
+    assert!(legacy_presentation_json
+        .get("result_max_lines")
+        .is_none());
+    assert!(legacy_presentation_json
+        .get("result_header_suffix")
+        .is_none());
+    assert!(legacy_presentation_json.get("hook_rewritten").is_none());
     assert!(legacy_presentation_json.get("content").is_none());
     assert_eq!(
         legacy_response["result"]["summary"]["child_agent_id"],
@@ -17509,6 +17554,9 @@ fn api_tool_presentation(
         turn_interval: None,
         preview: None,
         result_markdown: None,
+        result_max_lines: None,
+        result_header_suffix: None,
+        hook_rewritten: false,
     }
 }
 
@@ -17629,7 +17677,11 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     completed.summary = "succeeded".to_string();
     completed.content = Some("final output".to_string());
     completed.preview = None;
-    completed.result_markdown = Some("**final output**".to_string());
+    completed.result_markdown =
+        Some("**final output**\nrow-two\nrow-three\nrow-four".to_string());
+    completed.result_max_lines = NonZeroU16::new(2);
+    completed.result_header_suffix = Some("rewrite notice".to_string());
+    completed.hook_rewritten = true;
     completed.duration_ms = Some(7);
     completed.turn_interval = Some(TurnInterval {
         record_id: "root-presentation-record".to_string(),
@@ -17842,6 +17894,15 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     assert!(by_method["tool.presentation.started"]
         .get("result_markdown")
         .is_none());
+    assert!(by_method["tool.presentation.started"]
+        .get("result_max_lines")
+        .is_none());
+    assert!(by_method["tool.presentation.started"]
+        .get("result_header_suffix")
+        .is_none());
+    assert!(by_method["tool.presentation.started"]
+        .get("hook_rewritten")
+        .is_none());
     assert_eq!(
         by_method["tool.presentation.updated"]["preview"],
         json!({
@@ -17854,12 +17915,33 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     assert!(by_method["tool.presentation.updated"]
         .get("result_markdown")
         .is_none());
+    assert!(by_method["tool.presentation.updated"]
+        .get("result_max_lines")
+        .is_none());
+    assert!(by_method["tool.presentation.updated"]
+        .get("result_header_suffix")
+        .is_none());
+    assert!(by_method["tool.presentation.updated"]
+        .get("hook_rewritten")
+        .is_none());
     assert!(by_method["tool.presentation.completed"]
         .get("preview")
         .is_none());
     assert_eq!(
         by_method["tool.presentation.completed"]["result_markdown"],
-        json!("**final output**")
+        json!("**final output**\nrow-two\nrow-three\nrow-four")
+    );
+    assert_eq!(
+        by_method["tool.presentation.completed"]["result_max_lines"],
+        json!(2)
+    );
+    assert_eq!(
+        by_method["tool.presentation.completed"]["result_header_suffix"],
+        json!("rewrite notice")
+    );
+    assert_eq!(
+        by_method["tool.presentation.completed"]["hook_rewritten"],
+        json!(true)
     );
     assert!(by_method["tool.presentation.started"]
         .get("turn_interval")
@@ -18226,7 +18308,10 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     finished_tool.summary = "succeeded".to_string();
     finished_tool.revision = 3;
     finished_tool.duration_ms = Some(25);
-    finished_tool.result_markdown = Some("**callback result**".to_string());
+    finished_tool.result_markdown = Some("**callback result**\nrow-two".to_string());
+    finished_tool.result_max_lines = NonZeroU16::new(1);
+    finished_tool.result_header_suffix = Some("done suffix".to_string());
+    finished_tool.hook_rewritten = true;
     controller.set_tool_presentations(
         session_id,
         Some(vec![live_tool.clone(), finished_tool.clone()]),
@@ -18268,9 +18353,12 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     );
     assert!(
         items[0].get("preview").is_none()
-            && items[0].get("result_markdown").is_none(),
+            && items[0].get("result_markdown").is_none()
+            && items[0].get("result_max_lines").is_none()
+            && items[0].get("result_header_suffix").is_none(),
         "list summaries omit display bodies"
     );
+    assert!(items[0].get("hook_rewritten").is_none());
     assert_eq!(
         items[0]["references"],
         json!([{ "kind": "subagent", "child_agent_id": "child-tool-agent" }])
@@ -18281,6 +18369,13 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
         items[1].get("content").is_none()
             && items[1].get("preview").is_none()
             && items[1].get("result_markdown").is_none()
+            && items[1].get("result_max_lines").is_none()
+            && items[1].get("result_header_suffix").is_none()
+    );
+    assert_eq!(
+        items[1].get("hook_rewritten"),
+        Some(&json!(true)),
+        "body-free summaries keep the rewrite flag"
     );
     assert_eq!(page["next_cursor"], Value::Null);
 
@@ -18363,6 +18458,9 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
         })
     );
     assert!(detail["presentation"].get("result_markdown").is_none());
+    assert!(detail["presentation"].get("result_max_lines").is_none());
+    assert!(detail["presentation"].get("result_header_suffix").is_none());
+    assert!(detail["presentation"].get("hook_rewritten").is_none());
     assert_eq!(detail["next_offset"], Value::Null);
 
     let slice_id = client
@@ -18409,7 +18507,13 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert_eq!(done_detail["execution_id"], json!("exec-done"));
     assert_eq!(done_detail["content"], json!("done"));
     assert!(done_detail.get("preview").is_none());
-    assert_eq!(done_detail["result_markdown"], json!("**callback result**"));
+    assert_eq!(
+        done_detail["result_markdown"],
+        json!("**callback result**\nrow-two")
+    );
+    assert_eq!(done_detail["result_max_lines"], json!(1));
+    assert_eq!(done_detail["result_header_suffix"], json!("done suffix"));
+    assert_eq!(done_detail["hook_rewritten"], json!(true));
     assert_eq!(done_view_response["result"]["next_offset"], Value::Null);
 
     let split_offset_id = client
@@ -18639,7 +18743,11 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
     report.revision = 1;
     report.summary = "succeeded".to_string();
     report.duration_ms = Some(12);
-    report.result_markdown = Some("**report frame**".to_string());
+    let intact_markdown = "**report frame**\nrow two\nrow three\nrow four\nrow five\nrow six\nrow seven\nrow eight\nrow nine\nrow ten";
+    report.result_markdown = Some(intact_markdown.to_string());
+    report.result_max_lines = NonZeroU16::new(8);
+    report.result_header_suffix = Some("rewritten report suffix".to_string());
+    report.hook_rewritten = true;
     controller.set_tool_presentations(session_id, Some(vec![report.clone()]));
 
     let child_agent_id = AgentId::new("child-report");
@@ -18705,6 +18813,16 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
     assert!(list_response["result"]["items"][0]
         .get("result_markdown")
         .is_none());
+    assert!(list_response["result"]["items"][0]
+        .get("result_max_lines")
+        .is_none());
+    assert!(list_response["result"]["items"][0]
+        .get("result_header_suffix")
+        .is_none());
+    assert_eq!(
+        list_response["result"]["items"][0]["hook_rewritten"],
+        json!(true)
+    );
     assert_no_private_presentation_extras(&list_response["result"]);
 
     let view_id = client
@@ -18730,7 +18848,19 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
     );
     assert_eq!(
         view_response["result"]["presentation"]["result_markdown"],
-        json!("**report frame**")
+        json!(intact_markdown)
+    );
+    assert_eq!(
+        view_response["result"]["presentation"]["result_max_lines"],
+        json!(8)
+    );
+    assert_eq!(
+        view_response["result"]["presentation"]["result_header_suffix"],
+        json!("rewritten report suffix")
+    );
+    assert_eq!(
+        view_response["result"]["presentation"]["hook_rewritten"],
+        json!(true)
     );
     assert_no_private_presentation_extras(&view_response["result"]);
 
@@ -18752,6 +18882,22 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
     assert_eq!(
         child_response["result"]["messages"][0]["presentation"]["execution_id"],
         json!("bgtask-report:task-1@exec-origin")
+    );
+    assert_eq!(
+        child_response["result"]["messages"][0]["presentation"]["result_markdown"],
+        json!(intact_markdown)
+    );
+    assert_eq!(
+        child_response["result"]["messages"][0]["presentation"]["result_max_lines"],
+        json!(8)
+    );
+    assert_eq!(
+        child_response["result"]["messages"][0]["presentation"]["result_header_suffix"],
+        json!("rewritten report suffix")
+    );
+    assert_eq!(
+        child_response["result"]["messages"][0]["presentation"]["hook_rewritten"],
+        json!(true)
     );
     assert_no_private_presentation_extras(&child_response["result"]);
 
@@ -18786,6 +18932,16 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
         notification["params"],
         serde_json::to_value(&report).expect("serialize expected live report")
     );
+    assert_eq!(
+        notification["params"]["result_markdown"],
+        json!(intact_markdown)
+    );
+    assert_eq!(notification["params"]["result_max_lines"], json!(8));
+    assert_eq!(
+        notification["params"]["result_header_suffix"],
+        json!("rewritten report suffix")
+    );
+    assert_eq!(notification["params"]["hook_rewritten"], json!(true));
     assert_no_private_presentation_extras(&notification["params"]);
 
     scope.request_shutdown();

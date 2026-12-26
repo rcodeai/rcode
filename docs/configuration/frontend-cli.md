@@ -15,6 +15,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows live provider previews and framed Markdown results for tool presentations, including a running child reference's preview and replayed results. Set it to `false` to keep concise tool headers and summaries while hiding inline previews and result frames; explicit `/tools` and `/subagent` inspection remains available. |
+| `tool_result_mode` | String; `"brief"` | TUI-only result-frame verbosity: `hidden` suppresses final result frames, `brief` keeps leading wrapped visual rows within the provider hint (default 8), and `full` shows all available rows. Hot-reloadable and reprojected across retained transcripts, parked sessions, and child inspectors. `show_tool_output` remains the master visibility switch. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `hidden_notifications` | Array of strings; `[]` | TUI-only exact, case-sensitive `operation.message.kind` IDs or a single trailing `*` prefix; bare `*` hides all kinds. Empty entries and embedded or repeated `*` are invalid. The supported IDs, including `vault.key_file_fallback`, `vault.key_migrated`, `config.extension.conflict`, and `config.extension.restart_rejected`, are listed in [operation-message notifications](/configuration/frontend#operation-message-notifications). Hot-reloadable; retained chat rows are reprojected rather than removed, and global messages never appear inside result overlays. Plain output is unchanged. |
@@ -60,6 +61,7 @@ history_file = "./.rcode-history"
 enable_syntax_highlighting = true
 show_subagent_tree = true
 show_tool_output = true
+tool_result_mode = "brief"
 enable_mouse_scroll = false
 show_thinking = false
 
@@ -188,17 +190,31 @@ Live previews honor `show_tool_output` and thinking visibility. `kind` classifie
 
 A running child reference's preview uses only one latest visible activity from the exact linked child's authoritative session and execution identity, never guessed history, arguments, or bridge text. It stays live-only and is retired when that execution completes or ownership is lost.
 
-Built-in `execute_command` calls use `stream`; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-in tools use the generic `collapsible` projection. `execute_command` pushes a bounded `tool` preview and renders canonical output as literal Markdown code through its callback.
+Built-in `execute_command` calls use `stream`, push a bounded `tool` preview, and render canonical output as literal Markdown code through the callback. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID.
+
+Other built-ins use exact display choices: `read_file` adds only a success file-information suffix that distinguishes partial counts from whole-file data and omits unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when hooks rewrote it. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; remaining built-ins use generic `collapsible`.
 
 ### Result Markdown frames
 
-A tool may implement the deterministic display-only callback `Tool::render_result(&self, call, result, extra) -> Option<String>`; its default is `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, with the original assistant call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
+A tool may implement the deterministic display-only callback `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`; its default is `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, with the original assistant call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
 
 Nonempty returned Markdown is rendered directly below its tool, inside a four-sided frame without horizontal padding. The tool header is embedded in the top edge with the frame corner replacing the status glyph, aligned with unframed headers; the state color and status information are preserved.
 
 Do not frame tools without a result. Apply terminal safety and visibility controls, sanitize Markdown and previews, and wrap content to the available width inside borders while preserving the transcript's outer inset. Frames are local paint only: they never alter identity, history, Plain output, or daemon events.
 
 Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary, identical for live and restored displays. Callback Markdown is never stored; replay resolves the visible provider and recomputes the frame from validated history and saved display metadata without re-executing the tool.
+
+### Result modes, suffixes, and `/toolresult`
+
+`frontend.cli.tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 8, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch; explicit `/tools` detail stays available.
+
+`brief` counts visual wrapped rows, not source lines or bytes; `result_max_lines` is advisory and never a server-side cut. Rendered Markdown keeps the 64 KiB byte cap including `[truncated]` at a UTF-8 boundary, identical live and restored. Mode changes reproject retained and live results across focused and parked sessions plus child inspectors, with no stale caches.
+
+In TUI builds, `/toolresult [hidden|brief|full]` selects a mode explicitly or cycles hidden → brief → full → hidden; completion and help describe each choice, and invalid arguments change nothing. The choice is temporary for this TUI instance until a newer effective configuration version and is never persisted; Plain CLI and daemon do not use it.
+
+A provider returns `ToolResultDisplay { markdown, max_lines, header_suffix }`; `ToolResultDisplay::markdown(text)` sets only Markdown. `result_max_lines` is an advisory visual-row hint preserved only with Markdown. `result_header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, kept at the very end of the header, and may stand alone with empty Markdown.
+
+Clients show a separate rewrite notice once when `hook_rewritten` is true, even when frames are hidden, without replacing failure reasons. Confirmed failures still show their bounded reason once in the terminal header, and `/tools` detail exposes the full stored error. `hook_rewritten` is retained in compact metadata and background report provenance for replay without extra payload copies.
 
 ### Provider display extra, identity, and replay
 
@@ -222,7 +238,7 @@ A child view renders its own tool presentations from typed child metadata and ke
 
 Plain prints at most one start and one terminal summary per execution; failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, with no replay of live previews.
 
-`show_tool_output = false` suppresses live previews and framed result Markdown in live and replayed transcripts while keeping concise tool headers and summaries and explicit `/tools` and `/subagent` inspection available.
+`show_tool_output = false` suppresses live previews and framed result Markdown in live and replayed transcripts while keeping concise tool headers and summaries and explicit `/tools` and `/subagent` inspection available. `tool_result_mode` controls result-frame verbosity only while `show_tool_output` is true.
 
 In the TUI, `/tools` opens a local scrollable result popup: in the list, `Tab`/`Shift+Tab` selects entries and `Enter` inspects the selected execution; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands.
 
@@ -491,7 +507,7 @@ Prompt and template literals are public for private inspection even when persona
 The frontend owner's public fields are:
 
 - the shared `frontend.top_status_bar`, `frontend.status_bar`, and `frontend.turn_footer` templates;
-- the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`;
+- the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `tool_result_mode`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`;
 - TUI keybindings when built with TUI.
 
 The same selector and protected policy apply with or without the Loader, and without the Loader only owner-attested source-independent built-in defaults can be shown.

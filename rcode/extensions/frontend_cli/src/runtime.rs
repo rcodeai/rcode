@@ -10,6 +10,8 @@ use crate::commands::{parse, Command};
 use crate::display::{llm_error_notice, turn_error_notice};
 #[cfg(all(test, feature = "tui"))]
 use crate::config::CliConfig;
+#[cfg(feature = "tui")]
+use crate::config::ToolResultMode;
 use crate::config::{read_section, CONFIG_NAMESPACE};
 use crate::history::History;
 #[cfg(feature = "tui")]
@@ -1172,6 +1174,9 @@ pub(crate) struct Ui {
     /// Temporary TUI-local `/thinking` choice; `None` follows the effective configuration.
     #[cfg(feature = "tui")]
     thinking_override: Option<bool>,
+    /// Temporary TUI-local `/toolresult` choice; `None` follows the effective configuration.
+    #[cfg(feature = "tui")]
+    tool_result_mode_override: Option<ToolResultMode>,
     interrupt_count: u64,
 }
 
@@ -1466,6 +1471,8 @@ impl Ui {
             tool_summaries: Vec::new(),
             #[cfg(feature = "tui")]
             thinking_override: None,
+            #[cfg(feature = "tui")]
+            tool_result_mode_override: None,
             interrupt_count: 0,
         }
     }
@@ -2228,6 +2235,8 @@ impl Ui {
         summary.content = None;
         summary.preview = None;
         summary.result_markdown = None;
+        summary.result_max_lines = None;
+        summary.result_header_suffix = None;
         if let Some(existing) = self
             .tool_summaries
             .iter_mut()
@@ -2614,10 +2623,11 @@ impl Ui {
             self.parsed_config_snapshot = Arc::clone(&snapshot);
             if self.config_version != previous_version {
                 // Each newer effective version, including an effective `Partial`, replaces the
-                // temporary `/thinking` choice; repeated observations of the same version,
-                // rejected reloads, `Unchanged`, and pending-only `Partial` do not
+                // temporary `/thinking` and `/toolresult` choices; repeated observations of the
+                // same version, rejected reloads, `Unchanged`, and pending-only `Partial` do not
                 // (`CLI-API-02`, `CLI-ACC-16`).
                 self.thinking_override = None;
+                self.tool_result_mode_override = None;
             }
         }
         lock(&self.state).config = config;
@@ -3073,6 +3083,10 @@ impl Ui {
             #[cfg(feature = "tui")]
             show_thinking: self.thinking_override.unwrap_or(state.config.cli.show_thinking),
             #[cfg(feature = "tui")]
+            tool_result_mode: self
+                .tool_result_mode_override
+                .unwrap_or(state.config.cli.tool_result_mode),
+            #[cfg(feature = "tui")]
             prompt_explicit: self
                 .parsed_config_snapshot
                 .raw_section(CONFIG_NAMESPACE)
@@ -3143,6 +3157,10 @@ impl Ui {
             focused: state.focused.as_ref(),
             #[cfg(feature = "tui")]
             show_thinking: self.thinking_override.unwrap_or(state.config.cli.show_thinking),
+            #[cfg(feature = "tui")]
+            tool_result_mode: self
+                .tool_result_mode_override
+                .unwrap_or(state.config.cli.tool_result_mode),
             #[cfg(feature = "tui")]
             prompt_explicit: self
                 .parsed_config_snapshot
@@ -3332,10 +3350,10 @@ impl Ui {
             let previous = std::mem::take(&mut replay.tool_results);
             replay.tool_results = previous
                 .into_iter()
-                .filter_map(|(old_index, markdown)| {
+                .filter_map(|(old_index, display)| {
                     index_map
                         .get(&old_index)
-                        .map(|new_index| (*new_index, markdown))
+                        .map(|new_index| (*new_index, display))
                 })
                 .collect();
         }
@@ -7015,7 +7033,7 @@ impl Ui {
                 None if invocation.arguments.is_empty() => CommandKind::Query,
                 None => CommandKind::Action,
             },
-            "/exit" | "/thinking" | "/new" | "/retry" => CommandKind::Action,
+            "/exit" | "/thinking" | "/toolresult" | "/new" | "/retry" => CommandKind::Action,
 
             _ => CommandKind::Query,
         }
@@ -8106,6 +8124,21 @@ impl Ui {
                 .await?;
                 Ok(())
             }
+            #[cfg(feature = "tui")]
+            "/toolresult" => {
+                let mode = command_argument(&invocation, "mode").map(str::to_string);
+                let operation = operation.expect("/toolresult is classified as an action");
+                self.set_tool_result_mode(mode).await?;
+                let session_id = lock(&self.state).focused.clone();
+                self.complete_cli_operation(
+                    operation,
+                    "ui.toolresult",
+                    ActivityStatus::Succeeded,
+                    session_id,
+                )
+                .await?;
+                Ok(())
+            }
             "/help" => {
                 let help = crate::commands::surface_help_syntax(self.command_view.specs());
                 self.notice_with_syntax(&help).await?;
@@ -9127,6 +9160,46 @@ impl Ui {
         self.finish_command().await
     }
 
+    /// TUI-local `/toolresult` mode; never mutates configuration (`CLI-API-06`, `CLI-API-10`).
+    #[cfg(feature = "tui")]
+    async fn set_tool_result_mode(&mut self, argument: Option<String>) -> CoreResult<()> {
+        // Apply an already committed effective version first: the temporary choice must be
+        // logically newer than that commit even if its watch notification is still pending.
+        self.apply_config()?;
+        if !self.surface.supports_status_bar() {
+            // `/toolresult` is a TUI-only local command, never a plain-mode command.
+            self.notice("unknown command: /toolresult (try /help)").await?;
+            self.finish_command().await?;
+            return Ok(());
+        }
+        let current = self
+            .tool_result_mode_override
+            .unwrap_or_else(|| lock(&self.state).config.cli.tool_result_mode);
+        let selected = match argument.as_deref() {
+            None => current.next(),
+            Some("hidden") => ToolResultMode::Hidden,
+            Some("brief") => ToolResultMode::Brief,
+            Some("full") => ToolResultMode::Full,
+            Some(_) => {
+                let usage = crate::commands::usage_for_input(
+                    "/toolresult",
+                    self.command_view.specs(),
+                )
+                .expect("the TUI command surface advertises /toolresult");
+                self.notice(&format!("usage: {usage}")).await?;
+                self.finish_command().await?;
+                return Ok(());
+            }
+        };
+        self.tool_result_mode_override = Some(selected);
+        self.notice(&format!(
+            "tool result display mode: {}",
+            selected.as_str()
+        ))
+        .await?;
+        self.finish_command().await
+    }
+
 
 
     /// Activates an available survivor through the same attach and history path as `/session sw`.
@@ -10044,6 +10117,9 @@ mod transcript_isolation_tests {
             content: Some(content.to_string()),
             preview: None,
             result_markdown: None,
+            result_max_lines: None,
+            result_header_suffix: None,
+            hook_rewritten: false,
             duration_ms: Some(1),
             turn_interval: None,
         }
@@ -12557,6 +12633,7 @@ mod thinking_tests {
         thinking: Vec<(SessionId, String)>,
         writes: Vec<(Option<SessionId>, String, bool)>,
         views: Vec<bool>,
+        tool_result_modes: Vec<ToolResultMode>,
         answer_writes: Vec<(AnswerOrigin, Option<SessionId>, String, bool)>,
         answer_blocks: HashMap<u64, String>,
         marked_replies: Vec<(AnswerOutputHandle, TurnDisplayAnchor)>,
@@ -12759,11 +12836,9 @@ mod thinking_tests {
         }
 
         fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
-            self.log
-                .lock()
-                .expect("thinking log lock")
-                .views
-                .push(view.show_thinking);
+            let mut log = self.log.lock().expect("thinking log lock");
+            log.views.push(view.show_thinking);
+            log.tool_result_modes.push(view.tool_result_mode);
             Ok(())
         }
     }
@@ -12832,6 +12907,11 @@ mod thinking_tests {
     fn display_show_thinking(ui: &Ui) -> bool {
         ui.thinking_override
             .unwrap_or_else(|| lock(&ui.state).config.cli.show_thinking)
+    }
+
+    fn display_tool_result_mode(ui: &Ui) -> ToolResultMode {
+        ui.tool_result_mode_override
+            .unwrap_or_else(|| lock(&ui.state).config.cli.tool_result_mode)
     }
 
     fn install_agent_context(
@@ -12942,6 +13022,104 @@ mod thinking_tests {
             .expect("invalid usage is handled");
         assert_eq!(ui.thinking_override, Some(false));
         assert!(!display_show_thinking(&ui));
+    }
+
+    #[tokio::test]
+    async fn tool_result_override_cycles_and_resets_on_the_next_effective_version() {
+        let (scope, authority) = scope_with_authority(true);
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        ui.apply_config().expect("initial config applies");
+        assert_eq!(display_tool_result_mode(&ui), ToolResultMode::Brief);
+
+        ui.handle_line("/toolresult full")
+            .await
+            .expect("explicit toolresult mode applies");
+        assert_eq!(
+            ui.tool_result_mode_override,
+            Some(ToolResultMode::Full)
+        );
+        assert_eq!(
+            lock(&ui.state).config.cli.tool_result_mode,
+            ToolResultMode::Brief,
+            "a local command must never mutate configuration"
+        );
+        assert_eq!(display_tool_result_mode(&ui), ToolResultMode::Full);
+        ui.sync().expect("sync observes the override");
+        assert_eq!(
+            log.lock().expect("thinking log lock").tool_result_modes.last(),
+            Some(&ToolResultMode::Full)
+        );
+
+        // Repeated observations of the same version never reset the temporary choice.
+        ui.apply_config().expect("same version applies");
+        ui.apply_config().expect("same version applies again");
+        assert_eq!(
+            ui.tool_result_mode_override,
+            Some(ToolResultMode::Full)
+        );
+
+        // A real committed version replaces the choice with the effective configured value,
+        // even though the commit leaves `tool_result_mode` unchanged.
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("config store freezes");
+        let reloaded = CliConfig {
+            prompt: "reloaded> ".to_string(),
+            ..CliConfig::default()
+        };
+        let mut document = ConfigDocument::new();
+        document.insert(
+            "frontend".to_string(),
+            frontend_config_value(&reloaded),
+        );
+        authority
+            .propose_reload(&scope, document)
+            .await
+            .expect("reload commits a new effective version");
+        ui.apply_config().expect("newer version applies");
+        assert_eq!(ui.tool_result_mode_override, None);
+        assert_eq!(display_tool_result_mode(&ui), ToolResultMode::Brief);
+        ui.sync().expect("sync observes the restored preference");
+        assert_eq!(
+            log.lock().expect("thinking log lock").tool_result_modes.last(),
+            Some(&ToolResultMode::Brief)
+        );
+
+        // A bare `/toolresult` cycles hidden -> brief -> full -> hidden from the effective mode.
+        ui.handle_line("/toolresult")
+            .await
+            .expect("bare toolresult cycles");
+        assert_eq!(
+            ui.tool_result_mode_override,
+            Some(ToolResultMode::Full)
+        );
+        ui.handle_line("/toolresult")
+            .await
+            .expect("bare toolresult cycles again");
+        assert_eq!(
+            ui.tool_result_mode_override,
+            Some(ToolResultMode::Hidden)
+        );
+        ui.handle_line("/toolresult")
+            .await
+            .expect("bare toolresult wraps around");
+        assert_eq!(
+            ui.tool_result_mode_override,
+            Some(ToolResultMode::Brief)
+        );
+
+        // Invalid usage reports usage without changing the preference.
+        ui.handle_line("/toolresult abbreviated")
+            .await
+            .expect("invalid usage is handled");
+        assert_eq!(
+            ui.tool_result_mode_override,
+            Some(ToolResultMode::Brief)
+        );
+        assert_eq!(display_tool_result_mode(&ui), ToolResultMode::Brief);
     }
 
     #[tokio::test]
@@ -15168,10 +15346,25 @@ mod thinking_tests {
                     3,
                     "local /thinking heading and both grammar forms appear only on the TUI surface: {help}"
                 );
+                assert!(
+                    help.contains(
+                        "  /toolresult — choose tool result detail: hidden hides, brief abbreviates, full shows all\n    /toolresult\n    /toolresult {hidden|brief|full}"
+                    ),
+                    "{help}"
+                );
+                assert_eq!(
+                    help.matches("/toolresult").count(),
+                    3,
+                    "local /toolresult heading and both grammar forms appear only on the TUI surface: {help}"
+                );
             } else {
                 assert!(
                     !help.contains("/thinking"),
                     "local /thinking must not appear on the plain surface: {help}"
+                );
+                assert!(
+                    !help.contains("/toolresult"),
+                    "local /toolresult must not appear on the plain surface: {help}"
                 );
             }
         }

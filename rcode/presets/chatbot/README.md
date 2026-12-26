@@ -85,6 +85,12 @@ The agent runtime provides session-owned background tool tasks. `[tool_runtime]`
 
 Transferred tasks survive ordinary turn completion and cancellation; explicit stop or session close cancels and drains them. Unresolved work after restart becomes `outcome_unknown` and is never re-run. Terminal reports render separately from `backgrounded` acknowledgements, including on replay.
 
+## TUI tool result modes
+
+`[frontend.cli].tool_result_mode` is TUI-only and hot-reloadable: `hidden`, `brief` (default), or `full`. `show_tool_output` remains the master visibility switch. In the TUI, `/toolresult [hidden|brief|full]` chooses a mode or cycles hidden → brief → full → hidden until a newer effective configuration version; the override is never persisted.
+
+See the [chatbot guide](../../../docs/presets/chatbot.md#tool-presentation-and-tools) and [CLI frontend configuration](../../../docs/configuration/frontend-cli.md#tool-presentation) for result suffixes, rewrite notices, and built-in choices.
+
 ## Interactive Configuration
 
 The chatbot's interactive CLI accepts these commands in both Plain and optional TUI mode:

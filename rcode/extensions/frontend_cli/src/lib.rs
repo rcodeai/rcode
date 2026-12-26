@@ -30,7 +30,7 @@ mod surface;
 #[cfg(feature = "tui")]
 mod tui;
 
-pub use config::{CliConfig, NotificationGrouping};
+pub use config::{CliConfig, NotificationGrouping, ToolResultMode};
 #[cfg(feature = "tui")]
 pub use config::TuiKeybindings;
 pub use io::CliIo;

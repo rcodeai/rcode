@@ -1607,6 +1607,9 @@ mod tests {
             turn_interval: None,
             preview: None,
             result_markdown: None,
+            result_max_lines: None,
+            result_header_suffix: None,
+            hook_rewritten: false,
         }
     }
 

@@ -6,7 +6,7 @@
 
 use crate::config::{
     parse_tui_color, CliConfig, NotificationGrouping, ResolvedFrontendConfig,
-    SharedFrontendTemplates, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
+    SharedFrontendTemplates, ToolResultMode, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
@@ -2657,6 +2657,10 @@ struct ToolLayoutKey {
     highlight: bool,
     show_tool_output: bool,
     show_thinking: bool,
+    tool_result_mode: ToolResultMode,
+    result_max_lines: Option<u16>,
+    settled: bool,
+    rewritten: bool,
     epoch: u64,
 }
 
@@ -2693,6 +2697,8 @@ fn strip_tool_display_payloads(presentation: &mut ToolPresentation) {
     presentation.content = None;
     presentation.preview = None;
     presentation.result_markdown = None;
+    presentation.result_max_lines = None;
+    presentation.result_header_suffix = None;
 }
 
 fn release_trimmed_tool_payloads(state: &mut ToolExecutionState) {
@@ -2709,7 +2715,7 @@ fn refresh_tool_result_cache(state: &mut ToolExecutionState, highlight: bool) ->
     let source = (state.presentation.mode != ToolPresentationMode::Reference)
         .then_some(state.presentation.result_markdown.as_deref())
         .flatten()
-        .filter(|source| !source.is_empty());
+        .filter(|source| !source.trim().is_empty());
     let Some(source) = source else {
         let changed = state.result.take().is_some();
         if changed {
@@ -2750,6 +2756,12 @@ fn refresh_streams_tool_highlight(streams: &mut TranscriptStreams, highlight: bo
         if !state.trimmed {
             refresh_tool_result_cache(state, highlight);
         }
+    }
+}
+
+fn invalidate_streams_tool_layouts(streams: &mut TranscriptStreams) {
+    for state in streams.tool_executions.values_mut() {
+        invalidate_tool_layout(state);
     }
 }
 
@@ -3526,6 +3538,10 @@ fn tool_header_styled(presentation: &ToolPresentation, frame: usize) -> StyledTe
     if presentation.truncated && presentation.mode != ToolPresentationMode::Reference {
         rendered.push(" · ", separator_style);
         rendered.push("truncated", subdued_style);
+    }
+    if let Some(suffix) = crate::display::tool_header_suffix(presentation) {
+        rendered.push(" · ", separator_style);
+        rendered.push(&suffix, Style::default());
     }
     rendered.width = str_display_width(&rendered.text);
     rendered
@@ -4427,7 +4443,7 @@ fn seed_transcript_history(
     messages: &[rcode_protocol::DialogMessage],
     root_retries: &[rcode_protocol::SessionReplayRootRetry],
     highlight: bool,
-    tool_results: &BTreeMap<usize, String>,
+    tool_results: &BTreeMap<usize, rcode_protocol::ToolResultDisplay>,
     templates: &[String],
 ) {
     seed_transcript_history_with_child_agent(
@@ -4455,7 +4471,7 @@ fn seed_transcript_history_with_child_agent(
     root_retries: &[rcode_protocol::SessionReplayRootRetry],
     highlight: bool,
     child_agent_id: Option<&AgentId>,
-    tool_results: &BTreeMap<usize, String>,
+    tool_results: &BTreeMap<usize, rcode_protocol::ToolResultDisplay>,
     templates: &[String],
 ) {
     if *history_seeded {
@@ -4482,8 +4498,8 @@ fn seed_transcript_history_with_child_agent(
             });
             let tool_presentation = tool_presentations.remove(&message_index).map(
                 |mut presentation| {
-                    if let Some(markdown) = tool_results.get(&message_index) {
-                        presentation.result_markdown = Some(markdown.clone());
+                    if let Some(display) = tool_results.get(&message_index) {
+                        presentation.set_result_display(Some(display.clone()));
                     }
                     presentation
                 },
@@ -4718,6 +4734,12 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
                 ),
                 Style::default(),
             )];
+            if presentation.hook_rewritten {
+                lines.push((
+                    crate::display::TOOL_REWRITE_NOTICE.to_string(),
+                    label_style,
+                ));
+            }
             if !*expanded {
                 lines.push((
                     "(collapsed; press Enter or Space to expand)".to_string(),
@@ -4814,6 +4836,8 @@ struct TuiModel {
     transcript_generation: u64,
     show_thinking: bool,
     show_tool_output: bool,
+    tool_result_mode: ToolResultMode,
+    config_tool_result_mode: ToolResultMode,
     input: String,
     cursor: usize,
     input_revision: u64,
@@ -4889,6 +4913,8 @@ impl TuiModel {
             transcript_generation: next_transcript_generation(),
             show_thinking: config.show_thinking,
             show_tool_output: config.show_tool_output,
+            tool_result_mode: config.tool_result_mode,
+            config_tool_result_mode: config.tool_result_mode,
             input: String::new(),
             cursor: 0,
             input_revision: 0,
@@ -4993,6 +5019,11 @@ impl TuiModel {
             self.refresh_tool_output_blocks();
             visual_changed |= !transcript_hidden_by_overlay;
         }
+        if self.config_tool_result_mode != config.tool_result_mode {
+            self.config_tool_result_mode = config.tool_result_mode;
+            self.set_tool_result_mode(config.tool_result_mode);
+            visual_changed |= !transcript_hidden_by_overlay;
+        }
         let top_status_bar_changed = self.top_status_bar != shared.top_status_bar;
         if top_status_bar_changed {
             self.top_status_bar.clone_from(&shared.top_status_bar);
@@ -5058,6 +5089,26 @@ impl TuiModel {
 
     fn refresh_tool_output_blocks(&mut self) {
         self.projection.invalidate();
+    }
+
+    /// Changes the delegated tool-result projection mode and reflows every retained
+    /// transcript (focused, parked, global and child inspector) in place
+    /// (`CLI-API-02`, `CLI-API-10`).
+    fn set_tool_result_mode(&mut self, mode: ToolResultMode) -> bool {
+        if self.tool_result_mode == mode {
+            return false;
+        }
+        self.tool_result_mode = mode;
+        invalidate_streams_tool_layouts(&mut self.streams);
+        invalidate_streams_tool_layouts(&mut self.global_transcript.streams);
+        for transcript in self.session_transcripts.values_mut() {
+            invalidate_streams_tool_layouts(&mut transcript.streams);
+        }
+        if let Some(inspection) = self.subagent_inspection.as_mut() {
+            inspection.transcript.set_tool_result_mode(mode);
+        }
+        self.projection.invalidate();
+        true
     }
 
     fn refresh_status_bars(&mut self) {
@@ -5170,6 +5221,10 @@ impl TuiModel {
         let (status_bars_changed, config_changed) =
             self.set_config(&view.config.cli, &view.config.shared, view.prompt_explicit);
         changed |= config_changed;
+        if self.tool_result_mode != view.tool_result_mode {
+            self.set_tool_result_mode(view.tool_result_mode);
+            changed = true;
+        }
         if status_items_changed || status_bars_changed {
             self.refresh_status_bars();
             changed = true;
@@ -5218,6 +5273,7 @@ impl TuiModel {
                 self.highlight,
                 self.show_thinking,
                 self.show_tool_output,
+                self.tool_result_mode,
                 self.notification_grouping,
                 &self.hidden_notifications,
                 &self.turn_footer,
@@ -5964,6 +6020,8 @@ impl TuiModel {
             summary.content = None;
             summary.preview = None;
             summary.result_markdown = None;
+            summary.result_max_lines = None;
+            summary.result_header_suffix = None;
             if let Some(existing) = rows
                 .iter_mut()
                 .find(|row| row.execution_id == summary.execution_id)
@@ -7863,6 +7921,13 @@ impl TuiModel {
                     highlight: self.highlight,
                     show_tool_output: self.show_tool_output,
                     show_thinking: self.show_thinking,
+                    tool_result_mode: self.tool_result_mode,
+                    result_max_lines: state
+                        .presentation
+                        .result_max_lines
+                        .map(|value| value.get()),
+                    settled: state.presentation.status != ToolPresentationStatus::Running,
+                    rewritten: state.presentation.hook_rewritten,
                     epoch: state.layout_epoch,
                 };
                 let cached_rows = {
@@ -7902,10 +7967,20 @@ impl TuiModel {
                                 .get()
                                 .saturating_add(1),
                         );
-                        let rows = tool_render::render_tool(
+                        let rows = tool_render::render_tool_with(
                             header,
                             preview,
-                            result,
+                            tool_render::ToolRenderProjection {
+                                result,
+                                result_mode: self.tool_result_mode,
+                                result_max_lines: state
+                                    .presentation
+                                    .result_max_lines
+                                    .map(|value| value.get()),
+                                settled: state.presentation.status
+                                    != ToolPresentationStatus::Running,
+                                rewritten: state.presentation.hook_rewritten,
+                            },
                             width,
                             self.highlight,
                         )
@@ -9965,6 +10040,9 @@ mod tests {
             content: content.map(str::to_string),
             preview: None,
             result_markdown: None,
+            result_max_lines: None,
+            result_header_suffix: None,
+            hook_rewritten: false,
             duration_ms: None,
             turn_interval: None,
         }
@@ -10128,6 +10206,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
     }
@@ -10163,6 +10242,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
     }
@@ -10219,6 +10299,7 @@ mod tests {
             status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
     }
@@ -10272,6 +10353,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
     }
@@ -13651,6 +13733,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         surface.sync(&view).unwrap();
         surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "<plain-text>literal\n", true)
@@ -13887,6 +13970,281 @@ mod tests {
         assert!(hidden_result.contains("⠋ Read file · read_file · running"));
         assert!(!hidden_result.contains("final result body"));
         assert!(!hidden_result.contains("raw tool output"));
+    }
+
+    fn long_code_result_markdown(lines: usize) -> String {
+        format!(
+            "```\n{}\n```",
+            (0..lines)
+                .map(|index| format!("line {index:02}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    }
+
+    #[test]
+    fn tool_result_modes_reflow_live_frames_and_honor_provider_hint() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-modes");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-modes",
+            "call-modes",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        presentation.result_markdown = Some(long_code_result_markdown(16));
+        presentation.result_max_lines = std::num::NonZeroU16::new(2);
+        presentation.result_header_suffix = Some("16 lines".to_string());
+        presentation.hook_rewritten = true;
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+
+        let text_at = |model: &TuiModel, width: usize| transcript_text(model, width).join("\n");
+        let notice = crate::display::TOOL_REWRITE_NOTICE;
+        let brief = text_at(&model, 80);
+        assert!(brief.contains("Read file"), "{brief}");
+        assert!(brief.contains("16 lines"), "{brief}");
+        assert!(brief.contains("line 00"), "{brief}");
+        assert!(brief.contains('…'), "{brief}");
+        assert!(!brief.contains("line 01"), "provider hint 2 omits overflow: {brief}");
+        assert_eq!(brief.matches(notice).count(), 1, "{brief}");
+        let first_render_count = model.streams.tool_layout_render_count.get();
+        assert_eq!(text_at(&model, 80), brief, "brief layout stays cached");
+        assert_eq!(model.streams.tool_layout_render_count.get(), first_render_count);
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Full));
+        let full = text_at(&model, 80);
+        assert!(full.contains("line 00") && full.contains("line 15"), "{full}");
+        assert!(!full.contains('…'), "{full}");
+        assert!(full.contains("16 lines"), "{full}");
+        assert_eq!(full.matches(notice).count(), 1, "{full}");
+        assert!(model.streams.tool_layout_render_count.get() > first_render_count);
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
+        let hidden = text_at(&model, 80);
+        assert!(hidden.contains("Read file"), "{hidden}");
+        assert!(hidden.contains("16 lines"), "{hidden}");
+        assert!(hidden.contains(notice), "{hidden}");
+        assert!(!hidden.contains("line 00"), "{hidden}");
+        assert!(!hidden.contains('┌'), "{hidden}");
+        assert!(!hidden.contains('…'), "{hidden}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Brief));
+        assert_eq!(text_at(&model, 80), brief, "returning to brief reflows stored result");
+
+        config.tool_result_mode = ToolResultMode::Full;
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
+        let full_at_narrow_width = text_at(&model, 30);
+        assert!(full_at_narrow_width.contains("line 15"), "{full_at_narrow_width}");
+        for row in transcript_text(&model, 30) {
+            assert!(str_display_width(&row) <= 30, "row exceeds width: {row:?}");
+        }
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Brief));
+        presentation.revision += 1;
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.result_max_lines = std::num::NonZeroU16::new(1);
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let narrow_rows = transcript_text(&model, 12);
+        for row in &narrow_rows {
+            assert!(str_display_width(row) <= 12, "row exceeds width: {row:?}");
+        }
+        let cap_one = narrow_rows.join("\n");
+        assert!(cap_one.contains('…'), "{cap_one}");
+        assert!(!cap_one.contains("line 00"), "cap 1 keeps only the marker: {cap_one}");
+        assert_eq!(
+            narrow_rows
+                .iter()
+                .filter(|row| row.contains("rewritten"))
+                .count(),
+            1,
+            "rewrite notice stays one clipped row: {narrow_rows:?}"
+        );
+        let cap_one_wide = text_at(&model, 80);
+        assert!(cap_one_wide.contains('…'), "{cap_one_wide}");
+        assert!(!cap_one_wide.contains("line 00"), "{cap_one_wide}");
+        assert!(cap_one_wide.contains("16 lines"), "{cap_one_wide}");
+    }
+
+    #[test]
+    fn hidden_mode_preserves_running_previews_and_never_leaks_settled_previews() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        config.tool_result_mode = ToolResultMode::Hidden;
+        let session = SessionId::new("tool-hidden-preview");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-hidden-preview",
+            "call-hidden-preview",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Working".to_string(),
+            message: "live preview body".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 2,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let running = transcript_text(&model, 80).join("\n");
+        assert!(running.contains("live preview body"), "{running}");
+
+        presentation.revision = 2;
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.result_markdown = Some("settled body".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let settled = transcript_text(&model, 80).join("\n");
+        assert!(!settled.contains("settled body"), "{settled}");
+        assert!(!settled.contains("live preview body"), "{settled}");
+        assert!(!settled.contains('┌'), "{settled}");
+    }
+
+    #[test]
+    fn tool_result_mode_reflows_parked_and_global_transcripts() {
+        let config = CliConfig::default();
+        let session_a = SessionId::new("mode-parked-a");
+        let session_b = SessionId::new("mode-parked-b");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_a));
+        let mut presentation = tool_presentation_snapshot(
+            &session_a,
+            "exec-parked",
+            "call-parked",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        presentation.result_markdown = Some(long_code_result_markdown(12));
+        assert!(model.write_tool_presentation(Some(&session_a), &presentation, true));
+        let brief = transcript_text(&model, 80).join("\n");
+        assert!(brief.contains("line 00"), "{brief}");
+        assert!(brief.contains('…'), "{brief}");
+        assert!(!brief.contains("line 11"), "{brief}");
+
+        model.focus_session(Some(&session_b));
+        model.set_tool_result_mode(ToolResultMode::Full);
+        model.focus_session(Some(&session_a));
+        let full = transcript_text(&model, 80).join("\n");
+        assert!(full.contains("line 11"), "{full}");
+        assert!(!full.contains('…'), "{full}");
+
+        model.focus_session(None);
+        model.set_tool_result_mode(ToolResultMode::Brief);
+        let mut global = tool_presentation_snapshot(
+            &session_a,
+            "exec-global",
+            "call-global",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        global.result_markdown = Some(long_code_result_markdown(12));
+        assert!(model.write_tool_presentation(None, &global, true));
+        let global_brief = transcript_text(&model, 80).join("\n");
+        assert!(global_brief.contains("line 00"), "{global_brief}");
+        assert!(global_brief.contains('…'), "{global_brief}");
+        assert!(!global_brief.contains("line 11"), "{global_brief}");
+
+        model.focus_session(Some(&session_b));
+        model.set_tool_result_mode(ToolResultMode::Full);
+        model.focus_session(None);
+        let global_full = transcript_text(&model, 80).join("\n");
+        assert!(global_full.contains("line 11"), "{global_full}");
+        assert!(!global_full.contains('…'), "{global_full}");
+
+        model.set_tool_result_mode(ToolResultMode::Brief);
+        let global_brief_again = transcript_text(&model, 80).join("\n");
+        assert!(global_brief_again.contains('…'), "{global_brief_again}");
+        assert!(!global_brief_again.contains("line 11"), "{global_brief_again}");
+    }
+
+    #[test]
+    fn replayed_tool_display_keeps_provider_hint_suffix_and_rewrite_notice_in_all_modes() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-replay-display");
+        let mut replayed = tool_presentation_snapshot(
+            &session,
+            "execution-replay-display",
+            "call-replay-display",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            Some("raw content hidden in transcript"),
+        );
+        replayed.hook_rewritten = true;
+        let mut tool_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "raw content hidden in transcript".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-replay-display".to_string()),
+            timestamp_ms: 2,
+            extra: serde_json::Map::new(),
+        };
+        replayed.write_metadata(&mut tool_message);
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(
+            2,
+            rcode_protocol::ToolResultDisplay {
+                markdown: long_code_result_markdown(16),
+                max_lines: std::num::NonZeroU16::new(2),
+                header_suffix: Some("16 lines".to_string()),
+            },
+        );
+        let root_input = root_anchor(
+            &session,
+            &AgentId::new("tool-agent"),
+            &TurnId::new("tool-turn"),
+            "tool-replay-display-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "prompt", Some(root_input)),
+                replay_message(rcode_protocol::Role::Assistant, "answer", None),
+                tool_message,
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results,
+        };
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.seed_session_replay(&session, replay);
+        let notice = crate::display::TOOL_REWRITE_NOTICE;
+        let brief = transcript_text(&model, 80).join("\n");
+        assert!(brief.contains("line 00"), "{brief}");
+        assert!(brief.contains('…'), "{brief}");
+        assert!(brief.contains("16 lines"), "{brief}");
+        assert_eq!(brief.matches(notice).count(), 1, "{brief}");
+        assert!(!brief.contains("raw content hidden"), "{brief}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Full));
+        let full = transcript_text(&model, 80).join("\n");
+        assert!(full.contains("line 15"), "{full}");
+        assert!(!full.contains('…'), "{full}");
+        assert!(full.contains("16 lines"), "{full}");
+        assert_eq!(full.matches(notice).count(), 1, "{full}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
+        let hidden = transcript_text(&model, 80).join("\n");
+        assert!(hidden.contains("Read file"), "{hidden}");
+        assert!(hidden.contains("16 lines"), "{hidden}");
+        assert_eq!(hidden.matches(notice).count(), 1, "{hidden}");
+        assert!(!hidden.contains("line 00"), "{hidden}");
+        assert!(!hidden.contains('┌'), "{hidden}");
+        assert!(!hidden.contains("raw content hidden"), "{hidden}");
     }
 
     #[test]
@@ -14476,7 +14834,10 @@ mod tests {
         };
         replayed.write_metadata(&mut tool_message);
         let mut tool_results = BTreeMap::new();
-        tool_results.insert(2, "**replayed** result body".to_string());
+        tool_results.insert(
+            2,
+            rcode_protocol::ToolResultDisplay::markdown("**replayed** result body".to_string()),
+        );
         let root_input = root_anchor(
             &session,
             &AgentId::new("tool-agent"),
@@ -14643,7 +15004,10 @@ mod tests {
         child_presentation.write_metadata(&mut child_message);
 
         let mut tool_results = BTreeMap::new();
-        tool_results.insert(0, "final live result".to_string());
+        tool_results.insert(
+            0,
+            rcode_protocol::ToolResultDisplay::markdown("final live result".to_string()),
+        );
         let mut model = TuiModel::new(&config);
         model.focus_session(Some(&session));
         model.seed_session_replay(
@@ -16060,7 +16424,10 @@ mod tests {
         };
         durable_shared.write_metadata(&mut durable_tool_message);
         let mut tool_results = BTreeMap::new();
-        tool_results.insert(2, "stale durable result".to_string());
+        tool_results.insert(
+            2,
+            rcode_protocol::ToolResultDisplay::markdown("stale durable result".to_string()),
+        );
         let replay = SessionReplay {
             root_messages: vec![
                 replay_message(
@@ -17680,6 +18047,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
         model.push(OutputKind::Content, "hello world", false);
@@ -17753,6 +18121,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
 
@@ -18430,6 +18799,7 @@ mod tests {
             status_items: &status_items,
             tool_summaries: &[],
             show_thinking: false,
+            tool_result_mode: resolved.cli.tool_result_mode,
         };
         model.apply_view(&view);
 
@@ -18563,6 +18933,7 @@ mod tests {
                 status_items: &status_items,
                 tool_summaries: &[],
                 show_thinking: false,
+                tool_result_mode: resolved.cli.tool_result_mode,
             };
             model.apply_view(&view);
         }
@@ -18623,6 +18994,7 @@ mod tests {
                 status_items: &status_items,
                 tool_summaries: &[],
                 show_thinking: false,
+                tool_result_mode: resolved.cli.tool_result_mode,
             };
             model.apply_view(&view);
         }

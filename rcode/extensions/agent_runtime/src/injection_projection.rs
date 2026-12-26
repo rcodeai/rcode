@@ -365,6 +365,7 @@ mod tests {
             provider_extra: None,
             display_eligible: false,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: Some(4),
         };
         crate::background_store::report_message(&report).expect("report message")

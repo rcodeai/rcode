@@ -4,8 +4,9 @@ use rcode_protocol::{
     keys, AgentId, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SessionId,
     SubagentActivity, SubagentMessage, ThinkingDisplay, ToolFeedback, ToolPresentation,
     ToolPresentationHandle, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
-    ToolPreviewKind, ToolReference, ToolRegistry, TurnDisplayAnchor, TurnDisplayAnchorKind,
-    TurnId, BGTASK_REPORT_EXECUTION_PREFIX, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
+    ToolPreviewKind, ToolReference, ToolRegistry, ToolResultDisplay, TurnDisplayAnchor,
+    TurnDisplayAnchorKind, TurnId, BGTASK_REPORT_EXECUTION_PREFIX, THINKING_DISPLAY_KEY,
+    TOOL_PRESENTATION_KEY,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,7 +37,7 @@ impl ChildDisplays {
         messages: &[DialogMessage],
         registry: Option<&ToolRegistry>,
     ) -> (Vec<SubagentMessage>, bool) {
-        let result_markdown = registry
+        let result_displays = registry
             .map(|registry| {
                 ToolPresentation::history_results_for_agent(
                     session_id, agent_id, messages, registry,
@@ -50,7 +51,7 @@ impl ChildDisplays {
             None,
             MAX_BASELINE_BYTES,
             MAX_BASELINE_ITEMS,
-            &result_markdown,
+            &result_displays,
         )
     }
 
@@ -253,7 +254,7 @@ impl ChildDisplayExecution {
             }
         }
         // Provider result callbacks run before any capture lock is held.
-        let result_markdown = registry
+        let result_displays = registry
             .map(|registry| {
                 ToolPresentation::history_results_for_agent(
                     &self.session_id,
@@ -267,7 +268,7 @@ impl ChildDisplayExecution {
         if !state.running || state.baseline_seeded {
             return;
         }
-        state.seed_history(messages, &result_markdown);
+        state.seed_history(messages, &result_displays);
     }
 
     fn bind_preview(&self, handle: ToolPresentationHandle) {
@@ -453,7 +454,7 @@ impl CaptureState {
         baseline_seeded: bool,
         registry: Option<&ToolRegistry>,
     ) -> Self {
-        let result_markdown = if baseline_seeded {
+        let result_displays = if baseline_seeded {
             registry
                 .map(|registry| {
                     ToolPresentation::history_results_for_agent(
@@ -526,7 +527,7 @@ impl CaptureState {
                 None,
                 byte_limit,
                 MAX_BASELINE_ITEMS,
-                &result_markdown,
+                &result_displays,
             );
             state.truncated |= truncated;
             for message in projected {
@@ -542,7 +543,7 @@ impl CaptureState {
     fn seed_history(
         &mut self,
         messages: &[DialogMessage],
-        result_markdown: &BTreeMap<usize, String>,
+        result_displays: &BTreeMap<usize, ToolResultDisplay>,
     ) {
         if !self.running || self.baseline_seeded {
             return;
@@ -556,7 +557,7 @@ impl CaptureState {
             Some(&self.turn_id),
             byte_limit,
             MAX_BASELINE_ITEMS,
-            result_markdown,
+            result_displays,
         );
         self.truncated |= truncated;
         for message in projected {
@@ -1465,6 +1466,8 @@ impl CaptureState {
                 }
                 snapshot.preview = None;
                 snapshot.result_markdown = None;
+                snapshot.result_max_lines = None;
+                snapshot.result_header_suffix = None;
                 if reference {
                     snapshot.mode = ToolPresentationMode::Reference;
                 }
@@ -1909,6 +1912,9 @@ fn clip_projected_markdown(message: &mut SubagentMessage, limit: usize) -> bool 
         markdown
     };
     if markdown.is_empty() {
+        if let Some(presentation) = message.presentation.as_mut() {
+            presentation.result_max_lines = None;
+        }
         return false;
     }
     let base = message_size(message);
@@ -1925,7 +1931,9 @@ fn clip_projected_markdown(message: &mut SubagentMessage, limit: usize) -> bool 
         if clipped {
             presentation.truncated = true;
         }
-        if !piece.is_empty() {
+        if piece.is_empty() {
+            presentation.result_max_lines = None;
+        } else {
             presentation.result_markdown = Some(piece.to_owned());
         }
     }
@@ -1939,7 +1947,7 @@ fn project_history_with_limits(
     current_turn: Option<&TurnId>,
     max_bytes: usize,
     max_items: usize,
-    result_markdown: &BTreeMap<usize, String>,
+    result_displays: &BTreeMap<usize, ToolResultDisplay>,
 ) -> (Vec<SubagentMessage>, bool) {
     let mut projected = Vec::with_capacity(messages.len().min(max_items));
     let mut retained_bytes = 0usize;
@@ -1968,9 +1976,9 @@ fn project_history_with_limits(
         let mut display_message =
             SubagentMessage::from_dialog_for(session_id, agent_id, message);
         if let Some(presentation) = display_message.presentation.as_mut() {
-            if let Some(markdown) = result_markdown.get(&index) {
-                if presentation.mode != ToolPresentationMode::Reference && !markdown.is_empty() {
-                    presentation.result_markdown = Some(markdown.clone());
+            if let Some(display) = result_displays.get(&index) {
+                if presentation.mode != ToolPresentationMode::Reference {
+                    presentation.set_result_display(Some(display.clone()));
                 }
             }
         }
@@ -2058,6 +2066,12 @@ fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
                 .parent_execution_id
                 .as_ref()
                 .map_or(0, String::len),
+        )
+        .saturating_add(
+            presentation
+                .result_header_suffix
+                .as_ref()
+                .map_or(0, String::len),
         );
     if let Some(preview) = presentation.preview.as_ref() {
         bytes = bytes.saturating_add(tool_preview_size(preview));
@@ -2115,6 +2129,17 @@ fn bounded_presentation(
         turn_interval: presentation.turn_interval.clone(),
         preview: presentation.preview.clone(),
         result_markdown: None,
+        result_max_lines: if reference {
+            None
+        } else {
+            presentation.result_max_lines
+        },
+        result_header_suffix: if reference {
+            None
+        } else {
+            presentation.result_header_suffix.clone()
+        },
+        hook_rewritten: presentation.hook_rewritten,
     };
     let base = tool_presentation_base_size(&copy);
     if base > max_bytes {
@@ -2145,10 +2170,16 @@ fn bounded_presentation(
                     copy.truncated = true;
                     clipped = true;
                 }
-                if !piece.is_empty() {
+                if piece.is_empty() {
+                    copy.result_max_lines = None;
+                } else {
                     copy.result_markdown = Some(piece.to_owned());
                 }
+            } else {
+                copy.result_max_lines = None;
             }
+        } else {
+            copy.result_max_lines = None;
         }
     }
     Some((copy, clipped))
@@ -3993,6 +4024,8 @@ mod tests {
         completed_snapshot.status = ToolPresentationStatus::Succeeded;
         completed_snapshot.revision = chunk_snapshot.revision.saturating_add(1);
         completed_snapshot.result_markdown = Some("early result".to_string());
+        completed_snapshot.result_max_lines = std::num::NonZeroU16::new(8);
+        completed_snapshot.result_header_suffix = Some("early suffix".to_string());
         record(
             &turn_scope,
             ChildDisplayEvent::ToolCompleted {
@@ -4027,6 +4060,8 @@ mod tests {
                 && presentation.revision == completed_snapshot.revision
                 && presentation.preview.is_none()
                 && presentation.result_markdown.is_none()
+                && presentation.result_max_lines.is_none()
+                && presentation.result_header_suffix.is_none()
         ));
 
         let mut sealed = owner.handle().snapshot();
@@ -4036,6 +4071,9 @@ mod tests {
         sealed.revision = completed_snapshot.revision;
         sealed.duration_ms = Some(42);
         sealed.result_markdown = Some("**sealed result**".to_string());
+        sealed.result_max_lines = std::num::NonZeroU16::new(8);
+        sealed.result_header_suffix = Some("sealed suffix".to_string());
+        sealed.hook_rewritten = true;
         sealed.preview = Some(ToolPreview {
             title: "Tool".to_string(),
             message: "stale sealed preview".to_string(),
@@ -4069,6 +4107,12 @@ mod tests {
                 presentation.result_markdown.as_deref(),
                 Some("**sealed result**")
             );
+            assert_eq!(presentation.result_max_lines, std::num::NonZeroU16::new(8));
+            assert_eq!(
+                presentation.result_header_suffix.as_deref(),
+                Some("sealed suffix")
+            );
+            assert!(presentation.hook_rewritten);
             assert!(presentation.preview.is_none());
         }
     }
@@ -4486,9 +4530,10 @@ mod tests {
             call: &ToolCallRequest,
             result: &ToolCallResult,
             _extra: Option<&serde_json::Map<String, Value>>,
-        ) -> Option<String> {
-            (!result.output.is_empty())
-                .then(|| format!("**{}**: {}", call.name, result.output))
+        ) -> Option<ToolResultDisplay> {
+            (!result.output.is_empty()).then(|| {
+                ToolResultDisplay::markdown(format!("**{}**: {}", call.name, result.output))
+            })
         }
     }
 
@@ -4697,6 +4742,7 @@ mod tests {
             provider_extra: None,
             display_eligible: true,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: Some(4),
         }
     }
@@ -4963,5 +5009,130 @@ mod tests {
         assert!(after.running);
         assert_eq!(after.live.len(), 1);
         drop(new_guard);
+    }
+
+    fn hinted_presentation() -> ToolPresentation {
+        let session_id = SessionId::new("session-budget".to_string());
+        let child = AgentId::new("child-budget".to_string());
+        let call = ToolCallRequest {
+            id: "call-budget".to_string(),
+            name: "render".to_string(),
+            arguments: Default::default(),
+        };
+        let mut presentation = ToolPresentation::running(
+            session_id,
+            child,
+            TurnId::new("turn-budget"),
+            "exec-budget".to_string(),
+            None,
+            false,
+            &call,
+        );
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.revision = 1;
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: "abcdefghij".to_string(),
+            max_lines: std::num::NonZeroU16::new(8),
+            header_suffix: Some("suffix".to_string()),
+        }));
+        presentation.hook_rewritten = true;
+        presentation
+    }
+
+    #[test]
+    fn bounded_child_presentation_keeps_suffix_and_clips_markdown_within_budget() {
+        let presentation = hinted_presentation();
+        let base = tool_presentation_base_size(&presentation);
+        assert_eq!(
+            tool_presentation_size(&presentation),
+            base.saturating_add(10)
+        );
+
+        let (clipped, changed) =
+            bounded_presentation(&presentation, false, base.saturating_add(4), None)
+                .expect("clipped presentation");
+        assert!(changed);
+        assert!(clipped.truncated);
+        assert_eq!(clipped.result_markdown.as_deref(), Some("abcd"));
+        assert_eq!(clipped.result_max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
+        assert!(clipped.hook_rewritten);
+
+        let (suffix_only, changed) = bounded_presentation(&presentation, false, base, None)
+            .expect("suffix-only presentation");
+        assert!(changed);
+        assert_eq!(suffix_only.result_markdown, None);
+        assert_eq!(suffix_only.result_max_lines, None);
+        assert_eq!(suffix_only.result_header_suffix.as_deref(), Some("suffix"));
+        assert!(suffix_only.hook_rewritten);
+
+        let (reference, _) =
+            bounded_presentation(&presentation, true, base.saturating_add(64), None)
+                .expect("reference presentation");
+        assert_eq!(reference.result_markdown, None);
+        assert_eq!(reference.result_max_lines, None);
+        assert_eq!(reference.result_header_suffix, None);
+        assert!(reference.hook_rewritten);
+    }
+
+    #[test]
+    fn projected_child_markdown_clip_preserves_suffix_and_drops_orphan_hint() {
+        let presentation = hinted_presentation();
+        let display = presentation;
+        let mut message = SubagentMessage {
+            role: Role::Tool,
+            content: String::new(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(display),
+        };
+        let markdown = message
+            .presentation
+            .as_mut()
+            .expect("presentation")
+            .result_markdown
+            .take()
+            .expect("result markdown");
+        let base = message_size(&message);
+        message
+            .presentation
+            .as_mut()
+            .expect("presentation")
+            .result_markdown = Some(markdown.clone());
+        assert!(clip_projected_markdown(
+            &mut message,
+            base.saturating_add(3)
+        ));
+        let clipped = message.presentation.as_ref().expect("presentation");
+        assert!(clipped.truncated);
+        assert_eq!(clipped.result_markdown.as_deref(), Some("abc"));
+        assert_eq!(clipped.result_max_lines, std::num::NonZeroU16::new(8));
+        assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
+
+        let mut suffix_only = SubagentMessage {
+            role: Role::Tool,
+            content: String::new(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(hinted_presentation()),
+        };
+        let base = {
+            let presentation = suffix_only.presentation.as_mut().expect("presentation");
+            presentation.result_markdown.take();
+            message_size(&suffix_only)
+        };
+        suffix_only
+            .presentation
+            .as_mut()
+            .expect("presentation")
+            .result_markdown = Some(markdown);
+        assert!(clip_projected_markdown(&mut suffix_only, base));
+        let clipped = suffix_only.presentation.as_ref().expect("presentation");
+        assert!(clipped.truncated);
+        assert_eq!(clipped.result_markdown, None);
+        assert_eq!(clipped.result_max_lines, None);
+        assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
     }
 }

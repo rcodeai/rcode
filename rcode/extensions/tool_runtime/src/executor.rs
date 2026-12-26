@@ -23,7 +23,7 @@ use rcode_protocol::{
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolErrorHookPayload,
     ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
     ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolPreview,
-    ToolRegistry, ToolResultHookPayload, TurnId, WorkspacePolicy,
+    ToolRegistry, ToolResultHookPayload, TurnId, WorkspacePolicy, BACKGROUND_TASK_ARGUMENT,
 };
 use serde_json::{Map, Value};
 use std::future::{poll_fn, Future};
@@ -49,23 +49,46 @@ async fn publish_presentation_start(scope: &Scope, presentation: &ToolPresentati
     .await;
 }
 
+/// Compares invocation arguments while ignoring the reserved framework background option.
+///
+/// Spec: TOOL-API-03
+fn hook_arguments_equal(input: &Map<String, Value>, output: &Map<String, Value>) -> bool {
+    let input_framework = usize::from(input.contains_key(BACKGROUND_TASK_ARGUMENT));
+    let output_framework = usize::from(output.contains_key(BACKGROUND_TASK_ARGUMENT));
+    input.len().saturating_sub(input_framework)
+        == output.len().saturating_sub(output_framework)
+        && input
+            .iter()
+            .filter(|(key, _)| key.as_str() != BACKGROUND_TASK_ARGUMENT)
+            .all(|(key, value)| output.get(key) == Some(value))
+}
+
+/// Whether a before-execute hook changed the invocation relative to its hook input.
+///
+/// Framework options are executor-owned; identity and real argument changes count as rewrites.
+///
+/// Spec: TOOL-API-03
+fn before_hook_rewrote_call(
+    input: &ToolCallRequest,
+    id: &str,
+    name: &str,
+    arguments: &Map<String, Value>,
+) -> bool {
+    input.id != id || input.name != name || !hook_arguments_equal(&input.arguments, arguments)
+}
+
 /// Records whether the post-hook result is the exact authoritative wait output.
 ///
 /// The decision is made before the post-hook output cap so a hook that rewrites or expands
 /// output cannot disguise the rewrite by being truncated back to the original bytes. Returns
 /// whether the receipt was accepted unmodified.
-fn settle_wait_receipt_after_hooks(
-    scope: &Scope,
-    execution_id: &str,
-    authoritative: &ToolCallResult,
-    after: &ToolCallResult,
-) -> bool {
-    if after == authoritative {
-        accept_bgtask_wait_receipt(scope, execution_id);
-        true
-    } else {
+fn settle_wait_receipt_after_hooks(scope: &Scope, execution_id: &str, rewritten: bool) -> bool {
+    if rewritten {
         release_bgtask_wait_receipt(scope, execution_id);
         false
+    } else {
+        accept_bgtask_wait_receipt(scope, execution_id);
+        true
     }
 }
 
@@ -798,6 +821,10 @@ impl ToolRuntimeExecutor {
         presentation.configure(hints);
         publish_presentation_start(scope, &presentation).await;
 
+        // Snapshot the hook input only when a handler actually exists; no-op tool calls never
+        // copy arguments for rewrite detection.
+        let has_before_hooks = scope.hooks().has_handlers(&hooks::TOOL_BEFORE_EXECUTE);
+        let before_hook_input = has_before_hooks.then(|| call.clone());
         let mut before = ToolExecuteHookPayload {
             session_id: caller.session_id.clone(),
             agent_id: caller.agent_id.clone(),
@@ -805,13 +832,23 @@ impl ToolRuntimeExecutor {
             call,
             short_circuit_result: None,
         };
-        match scope
+        let before_outcome = scope
             .hooks()
             .trigger(&hooks::TOOL_BEFORE_EXECUTE, scope, &mut before)
-            .await
-        {
+            .await;
+        let before_rewrote_raw = before_hook_input.as_ref().is_some_and(|input| {
+            before_hook_rewrote_call(
+                input,
+                &before.call.id,
+                &before.call.name,
+                &before.call.arguments,
+            )
+        });
+        match before_outcome {
             Ok(HookOutcome::Continue) => {}
             Ok(HookOutcome::ShortCircuit) => {
+                // Short-circuiting replaces execution with the hook's outcome.
+                presentation.mark_hook_rewritten();
                 let result = before.short_circuit_result.take().unwrap_or_else(|| {
                     ToolCallResult {
                         call_id: before.call.id.clone(),
@@ -843,6 +880,9 @@ impl ToolRuntimeExecutor {
                 return (result, status);
             }
             Err(error) => {
+                if before_rewrote_raw {
+                    presentation.mark_hook_rewritten();
+                }
                 return self
                     .reject_pre_capture(
                         scope,
@@ -858,11 +898,14 @@ impl ToolRuntimeExecutor {
             }
         }
         let ToolCallRequest { id, name, mut arguments } = before.call;
-        let arguments = if scope.hooks().has_handlers(&hooks::TOOL_BEFORE_EXECUTE) {
+        let arguments = if has_before_hooks {
             match executor_bgtask::extract_background_options(&mut arguments) {
                 Ok(Some(options)) => explicit_background = Some(options),
                 Ok(None) => {}
                 Err(reason) => {
+                    if before_rewrote_raw {
+                        presentation.mark_hook_rewritten();
+                    }
                     return self
                         .reject_pre_capture(
                             scope,
@@ -880,6 +923,9 @@ impl ToolRuntimeExecutor {
             match definition.normalize_arguments(arguments) {
                 Ok(arguments) => arguments,
                 Err(reason) => {
+                    if before_rewrote_raw {
+                        presentation.mark_hook_rewritten();
+                    }
                     return self
                         .reject_pre_capture(
                             scope,
@@ -898,6 +944,15 @@ impl ToolRuntimeExecutor {
             arguments
         };
         let call = ToolCallRequest { id, name, arguments };
+        // Compare the effective post-hook invocation against the hook input so injected
+        // defaults and framework-option extraction never count as rewrites.
+        if before_rewrote_raw
+            && before_hook_input
+                .as_ref()
+                .is_some_and(|input| input != &call)
+        {
+            presentation.mark_hook_rewritten();
+        }
 
         if resolved_owner.is_none() {
             if let Some(options) = explicit_background.as_ref() {
@@ -1344,11 +1399,17 @@ impl ToolRuntimeExecutor {
             turn_id: caller.turn_id.clone(),
             result,
         };
-        if let Err(error) = scope
+        let after_outcome = scope
             .hooks()
             .trigger(&hooks::TOOL_AFTER_EXECUTE, scope, &mut after)
-            .await
-        {
+            .await;
+        // Compare before the post-hook cap so an expanded rewrite that is bounded back to the
+        // original bytes still counts as an actual hook change.
+        let after_rewritten = after.result != authoritative_result;
+        if after_rewritten {
+            presentation.mark_hook_rewritten();
+        }
+        if let Err(error) = after_outcome {
             extra.discard();
             return self
                 .reject_post_capture(
@@ -1368,8 +1429,7 @@ impl ToolRuntimeExecutor {
         if settle_wait_receipt_after_hooks(
             scope,
             &presentation.snapshot().execution_id,
-            &authoritative_result,
-            &after.result,
+            after_rewritten,
         ) {
             wait_receipt_guard.disarm();
         }
@@ -1549,11 +1609,17 @@ impl ToolRuntimeExecutor {
                     turn_id: caller.turn_id.clone(),
                     result,
                 };
-                if let Err(error) = scope
+                let after_outcome = scope
                     .hooks()
                     .trigger(&hooks::TOOL_AFTER_EXECUTE, &scope, &mut after)
-                    .await
-                {
+                    .await;
+                // Compare before the post-hook cap so an expanded rewrite that is bounded back to
+                // the original bytes still counts as an actual hook change.
+                let after_rewritten = after.result != authoritative_result;
+                if after_rewritten {
+                    presentation.mark_hook_rewritten();
+                }
+                if let Err(error) = after_outcome {
                     release_bgtask_wait_receipt(&scope, &wait_execution_id);
                     extra.discard();
                     let message = format!("tool.after_execute hook failed: {error}");
@@ -1575,8 +1641,7 @@ impl ToolRuntimeExecutor {
                     if settle_wait_receipt_after_hooks(
                         &scope,
                         &wait_execution_id,
-                        &authoritative_result,
-                        &after.result,
+                        after_rewritten,
                     ) {
                         wait_receipt_guard.disarm();
                     }

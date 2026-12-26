@@ -21,7 +21,7 @@ use rcode_protocol::{
     Tool,
     ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentation,
     ToolPresentationHints, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
-    BACKGROUND_TASK_ARGUMENT, BGTASK_RECORD_VERSION,
+    ToolResultDisplay, BACKGROUND_TASK_ARGUMENT, BGTASK_RECORD_VERSION,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -89,6 +89,64 @@ fn append_after<'a>(
         payload.result.output.push_str(":after");
         Ok(HookOutcome::Continue)
     })
+}
+
+fn mutate_tag_before<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut rcode_protocol::ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.call.arguments.insert(
+            "tag".to_string(),
+            Value::String("mutated".to_string()),
+        );
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn mutate_after_then_fail<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut rcode_protocol::ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.result.output.push_str(":tampered");
+        Err(CoreError::External {
+            extension: "test".to_string(),
+            message: "after hook failure".to_string(),
+        })
+    })
+}
+
+struct FailingTool;
+
+#[async_trait]
+impl Tool for FailingTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "failing".to_string(),
+            description: "returns a tool error".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "tag".to_string(),
+                description: "optional tag".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: Some(Value::String("default".to_string())),
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Err(CoreError::External {
+            extension: "test".to_string(),
+            message: "tool failed".to_string(),
+        })
+    }
 }
 
 /// Deterministic test `BgTaskOwner` installed as a scoped service on the caller scope.
@@ -389,9 +447,9 @@ impl Tool for RenderEchoTool {
         call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         *self.rendered_arguments.lock().unwrap() = Some(call.arguments.clone());
-        Some("rendered".to_string())
+        Some(ToolResultDisplay::markdown("rendered".to_string()))
     }
 
     async fn execute(
@@ -454,9 +512,9 @@ impl Tool for ExtraGatedTool {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         self.rendered.fetch_add(1, Ordering::SeqCst);
-        Some("rendered".to_string())
+        Some(ToolResultDisplay::markdown("rendered".to_string()))
     }
 
     async fn execute(
@@ -865,6 +923,10 @@ async fn managed_background_pins_invocation_and_publishes_only_ack() {
     let real = job.await.expect("job task");
     assert!(!real.is_error, "{}", real.output);
     assert_eq!(real.output, "echo:mutated:after");
+    assert!(
+        invocation.presentation.hook_rewritten(),
+        "background report keeps before/after hook rewrite provenance"
+    );
     assert_eq!(echo.executions.load(Ordering::SeqCst), 1);
     assert!(
         completed.recv().now_or_never().is_none(),
@@ -1223,5 +1285,150 @@ async fn background_timeout_revokes_provider_render_eligibility() {
     assert!(
         !handle.render_result_eligible(),
         "executor-generated timeout is not a confirmed provider return"
+    );
+}
+
+#[tokio::test]
+async fn background_after_hook_rewrite_marks_shared_handle_after_ack() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, append_after)
+        .expect("after hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let poll_gate = Arc::new(Notify::new());
+    mock.hold_poll_until(Arc::clone(&poll_gate));
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "bg-after",
+            "echo",
+            json!({
+                "tag": "v",
+                "bgtask": {
+                    "description": "after job",
+                    "id": "after-task",
+                    "mode": "background"
+                }
+            }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let invocation = mock.last_invocation().expect("background invocation");
+    assert!(
+        !invocation.presentation.hook_rewritten(),
+        "after hook has not run yet"
+    );
+
+    poll_gate.notify_one();
+    let job = mock.take_job("after-task").expect("after job");
+    let real = job.await.expect("job task");
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "echo:v:after");
+    assert!(
+        invocation.presentation.hook_rewritten(),
+        "late after-hook rewrite must reach background report provenance"
+    );
+}
+
+#[tokio::test]
+async fn background_tool_error_preserves_before_hook_rewrite_provenance() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(FailingTool)).expect("failing registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, mutate_tag_before)
+        .expect("before hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "bg-error",
+            "failing",
+            json!({
+                "tag": "value",
+                "bgtask": {
+                    "description": "failing job",
+                    "id": "error-task",
+                    "mode": "background"
+                }
+            }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let completed = completed.recv().await.expect("ack presentation completed");
+    assert_eq!(completed.payload.status, ToolPresentationStatus::Backgrounded);
+    assert!(completed.payload.hook_rewritten);
+    let invocation = mock.last_invocation().expect("background invocation");
+    assert!(invocation.presentation.hook_rewritten());
+    let job = mock.take_job("error-task").expect("failing job");
+    let real = job.await.expect("job task");
+    assert!(real.is_error);
+    assert!(real.output.contains("tool failed"));
+    assert!(
+        invocation.presentation.hook_rewritten(),
+        "background tool error keeps the earlier hook rewrite flag"
+    );
+}
+
+#[tokio::test]
+async fn background_after_hook_failure_after_mutation_preserves_rewrite_flag() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, mutate_after_then_fail)
+        .expect("after hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "bg-after-error",
+            "echo",
+            json!({
+                "tag": "v",
+                "bgtask": {
+                    "description": "after hook failure job",
+                    "id": "after-error-task",
+                    "mode": "background"
+                }
+            }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let invocation = mock.last_invocation().expect("background invocation");
+    let job = mock.take_job("after-error-task").expect("after hook failure job");
+    let real = job.await.expect("job task");
+    assert!(real.is_error);
+    assert!(real.output.contains("tool.after_execute hook failed"));
+    assert!(
+        invocation.presentation.hook_rewritten(),
+        "mutating after hook failure keeps rewrite provenance"
     );
 }

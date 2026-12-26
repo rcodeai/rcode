@@ -6,8 +6,8 @@
 use crate::events::{self, Identity};
 use crate::policy;
 use crate::tools::{
-    optional_string_argument, parameter, raw_schema_from_parameters, string_argument,
-    string_array_argument,
+    fenced_literal_markdown, markdown_result, optional_string_argument, parameter,
+    raw_schema_from_parameters, string_argument, string_array_argument,
 };
 use async_trait::async_trait;
 use futures_util::future::{self, Either};
@@ -15,8 +15,8 @@ use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
-    ToolPresentationHints, ToolPresentationMode, ToolPreview, ToolPreviewKind, WorkspacePolicy,
-    TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+    ToolPresentationHints, ToolPresentationMode, ToolPreview, ToolPreviewKind, ToolResultDisplay,
+    WorkspacePolicy, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -100,8 +100,8 @@ impl Tool for ExecuteCommandTool {
         _call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
-        fenced_markdown(&result.output)
+    ) -> Option<ToolResultDisplay> {
+        fenced_literal_markdown(&result.output).map(markdown_result)
     }
 
     async fn execute(
@@ -592,38 +592,6 @@ fn append_preview_tail(tail: &mut String, text: &str) {
         }
         tail.drain(..cut);
     }
-}
-
-fn longest_backtick_run(text: &str) -> usize {
-    let mut longest = 0;
-    let mut run = 0;
-    for character in text.chars() {
-        if character == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    longest
-}
-
-/// Wraps canonical command output in a Markdown code fence that command output cannot close.
-fn fenced_markdown(output: &str) -> Option<String> {
-    if output.is_empty() {
-        return None;
-    }
-    let fence_length = longest_backtick_run(output).saturating_add(1).max(3);
-    let fence = "`".repeat(fence_length);
-    let mut markdown = String::with_capacity(output.len() + fence_length * 2 + 2);
-    markdown.push_str(&fence);
-    markdown.push('\n');
-    markdown.push_str(output);
-    if !output.ends_with('\n') {
-        markdown.push('\n');
-    }
-    markdown.push_str(&fence);
-    Some(markdown)
 }
 
 #[cfg(test)]

@@ -63,6 +63,7 @@ fn apply_tui_test_view(
         history: &[],
         focused: None,
         show_thinking,
+        tool_result_mode: resolved.cli.tool_result_mode,
         prompt_explicit: false,
         status_items: &status_items,
         tool_summaries: &[],
@@ -2603,6 +2604,9 @@ fn tool_presentation(
         turn_interval: None,
         preview: None,
         result_markdown: None,
+        result_max_lines: None,
+        result_header_suffix: None,
+        hook_rewritten: false,
     }
 }
 
@@ -3199,7 +3203,7 @@ async fn cli_api_10_background_report_live_and_replay_frames_match_once() {
         root_retries: Vec::new(),
         tool_results: std::collections::BTreeMap::from([(
             0,
-            "**report frame body**".to_string(),
+            rcode_protocol::ToolResultDisplay::markdown("**report frame body**".to_string()),
         )]),
     };
     let (mut replay_surface, _) = test_surface(&config, 100, 24);
@@ -3489,6 +3493,103 @@ async fn cli_api_10_tool_execution_completion_inserts_full_id() {
 
 
 
+
+#[tokio::test]
+async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 60);
+    let summary = subagent_summary("child-mode", true);
+    let session_id = rcode_protocol::SessionId::new("session-one");
+    let child_turn = rcode_protocol::TurnId::new("child-mode-turn");
+    let mut presentation = tool_presentation(
+        "exec-child-mode",
+        "Read child file",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "read a file",
+        Vec::new(),
+        None,
+    );
+    presentation.session_id = session_id;
+    presentation.agent_id = summary.child_agent_id.clone();
+    presentation.turn_id = child_turn;
+    presentation.name = "read_file".to_string();
+    presentation.is_root = false;
+    presentation.result_markdown = Some(format!(
+        "```\n{}\n```",
+        (0..16)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ));
+    presentation.result_max_lines = std::num::NonZeroU16::new(2);
+    presentation.result_header_suffix = Some("16 lines".to_string());
+    presentation.hook_rewritten = true;
+    let mut tool_message = subagent_message(rcode_protocol::Role::Tool, "RAW-CHILD-CONTENT");
+    tool_message.presentation = Some(presentation);
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![
+            subagent_message(rcode_protocol::Role::User, "child prompt"),
+            tool_message,
+        ],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+
+    let notice = crate::display::TOOL_REWRITE_NOTICE;
+    let brief = rendered(&draw_rows(&mut surface));
+    assert!(brief.contains("Read child file"), "{brief}");
+    assert!(brief.contains("line 00"), "{brief}");
+    assert!(brief.contains('…'), "{brief}");
+    assert!(brief.contains("16 lines"), "{brief}");
+    assert_eq!(brief.matches(notice).count(), 1, "{brief}");
+    assert!(!brief.contains("line 01"), "{brief}");
+    assert!(!brief.contains("RAW-CHILD-CONTENT"), "{brief}");
+
+    let mut full_config = config.clone();
+    full_config.tool_result_mode = ToolResultMode::Full;
+    apply_tui_test_view(&mut surface, &full_config, false);
+    let full = rendered(&draw_rows(&mut surface));
+    assert!(full.contains("line 15"), "{full}");
+    assert!(!full.contains('…'), "{full}");
+    assert!(full.contains("16 lines"), "{full}");
+    assert_eq!(full.matches(notice).count(), 1, "{full}");
+
+    let mut hidden_config = config.clone();
+    hidden_config.tool_result_mode = ToolResultMode::Hidden;
+    apply_tui_test_view(&mut surface, &hidden_config, false);
+    let hidden = rendered(&draw_rows(&mut surface));
+    assert!(hidden.contains("Read child file"), "{hidden}");
+    assert!(hidden.contains("16 lines"), "{hidden}");
+    assert_eq!(hidden.matches(notice).count(), 1, "{hidden}");
+    assert!(!hidden.contains("line 00"), "{hidden}");
+    assert!(!hidden.contains('┌'), "{hidden}");
+    assert!(!hidden.contains("RAW-CHILD-CONTENT"), "{hidden}");
+
+    apply_tui_test_view(&mut surface, &full_config, false);
+    let reused = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector remains mounted")
+        .transcript
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(reused.contains("line 15"), "{reused}");
+}
 
 #[tokio::test]
 async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent_state() {

@@ -90,6 +90,12 @@ The agent runtime provides session-owned background tool tasks over the daemon's
 
 Transferred tasks survive ordinary turn completion and cancellation; explicit stop or session close cancels and drains them. Unresolved work after restart becomes `outcome_unknown` and is never re-run. Daemon clients receive independent `tool.presentation.completed` snapshots for terminal reports and `backgrounded` acknowledgements without private provenance.
 
+## Tool presentation
+
+Daemon clients receive `ToolPresentation` snapshots with optional `result_max_lines` (advisory visual-row hint for `brief`), `result_header_suffix` (single-line plain text of at most 256 UTF-8 bytes at the header end), and `hook_rewritten`. Clients show one separate rewrite notice when `hook_rewritten` is true, even when frames are hidden, and apply the same framing rules as the CLI.
+
+List summaries omit body and callback display fields; `session.tools.view` exposes `result_markdown`, `result_max_lines`, and `result_header_suffix`; rendered Markdown is capped at 64 KiB bytes including `[truncated]`.
+
 ## Local encrypted vault
 
 The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows).

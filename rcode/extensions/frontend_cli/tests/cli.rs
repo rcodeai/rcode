@@ -13,7 +13,9 @@ use rcode_core::{
     QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION, HOOK_CONFIG_VALIDATE,
     HOOK_SIGNAL_INTERRUPT,
 };
-use rcode_frontend_cli::{create_extension, CliConfig, CliIo, FrontendCliExtension};
+use rcode_frontend_cli::{
+    create_extension, CliConfig, CliIo, FrontendCliExtension, ToolResultMode,
+};
 #[cfg(feature = "tui")]
 use rcode_frontend_cli::TuiKeybindings;
 use rcode_protocol::hooks;
@@ -2178,6 +2180,9 @@ fn tool_presentation_fixture(
         content: None,
         preview: None,
         result_markdown: None,
+        result_max_lines: None,
+        result_header_suffix: None,
+        hook_rewritten: false,
         duration_ms: None,
         turn_interval: None,
     }
@@ -2418,6 +2423,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(!output.contains("/switch"), "{output}");
     assert!(!output.contains("/close"), "{output}");
     assert!(!output.contains("/thinking"), "{output}");
+    assert!(!output.contains("/toolresult"), "{output}");
 
     assert!(scope.shutdown_signal().is_cancelled());
     assert!(controller.cancelled_calls().is_empty());
@@ -2870,6 +2876,7 @@ async fn registered_help_merges_local_commands_on_the_plain_surface() {
     assert!(!output.contains("/switch"), "{output}");
     assert!(!output.contains("/close"), "{output}");
     assert!(!output.contains("/thinking"), "{output}");
+    assert!(!output.contains("/toolresult"), "{output}");
 }
 
 
@@ -7018,6 +7025,32 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     assert_eq!(diagnostic.code(), "invalid_type");
     assert_eq!(diagnostic.guidance(), "use a string");
     assert_eq!(scope.config().version(), 2);
+
+    let mut invalid_mode = ConfigDocument::new();
+    invalid_mode.insert(
+        "frontend".to_string(),
+        serde_json::json!({ "cli": { "tool_result_mode": "abbreviated" } }),
+    );
+    let error = authority
+        .propose_reload(&scope, invalid_mode)
+        .await
+        .expect_err("unknown tool result mode is rejected");
+    let diagnostic = rejection(error);
+    assert_eq!(diagnostic.owner(), "frontend_cli");
+    assert_eq!(diagnostic.field(), "frontend.cli.tool_result_mode");
+    assert_eq!(diagnostic.code(), "invalid_type");
+    assert_eq!(diagnostic.guidance(), "use one of hidden, brief, or full");
+    assert_eq!(scope.config().version(), 2);
+
+    let mut valid_mode = CliConfig::default();
+    valid_mode.tool_result_mode = ToolResultMode::Full;
+    let outcome = authority
+        .propose_reload(&scope, config_document(&valid_mode))
+        .await
+        .expect("tool result mode is hot");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert!(outcome.pending_paths.is_empty());
+    assert_eq!(scope.config().version(), 3);
     let mut invalid_shared = ConfigDocument::new();
     invalid_shared.insert(
         "frontend".to_string(),
@@ -7031,7 +7064,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     assert_eq!(diagnostic.owner(), "frontend_shared");
     assert_eq!(diagnostic.field(), "frontend.top_status_bar");
     assert_eq!(diagnostic.code(), "invalid_type");
-    assert_eq!(scope.config().version(), 2);
+    assert_eq!(scope.config().version(), 3);
 
 
     extension.shutdown(&scope).await.expect("shutdown");

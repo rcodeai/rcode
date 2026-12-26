@@ -18,9 +18,10 @@ use rcode_protocol::{
     ParameterSpec, Role, SessionStore, SubagentResume, SubagentSpec, SubagentSpawner, Tool,
     ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentation,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationOwner,
-    ToolPresentationStatus, ToolReference, ToolRegistry, ToolReservation, ToolVisibility,
-    TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
+    ToolPresentationStatus, ToolReference, ToolRegistry, ToolReservation, ToolResultDisplay,
+    ToolVisibility, TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
 };
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1696,7 +1697,7 @@ impl Tool for ReplayProbeTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         let tag = call
             .arguments
             .get("tag")
@@ -1711,10 +1712,14 @@ impl Tool for ReplayProbeTool {
             .and_then(|extra| extra.get("label"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("none");
-        Some(format!(
-            "rendered[{tag}] {} => {} [{label}]",
-            call.id, result.output
-        ))
+        Some(ToolResultDisplay {
+            markdown: format!(
+                "rendered[{tag}] {} => {} [{label}]",
+                call.id, result.output
+            ),
+            max_lines: NonZeroU16::new(8),
+            header_suffix: Some(format!("{tag} suffix")),
+        })
     }
 }
 
@@ -1746,8 +1751,10 @@ impl Tool for MismatchDisplayTool {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Option<String> {
-        Some("mismatched provider display".to_string())
+    ) -> Option<ToolResultDisplay> {
+        Some(ToolResultDisplay::markdown(
+            "mismatched provider display".to_string(),
+        ))
     }
 }
 
@@ -1792,6 +1799,9 @@ impl ToolExecutor for ProviderBindingExecutor {
                 "second" => provider_extra("second-extra", "ROOT_EXTRA_SECRET_SECOND"),
                 _ => provider_extra(&format!("{tag}-extra"), "ROOT_EXTRA_SECRET_OTHER"),
             };
+            if tag == "first" {
+                presentation.mark_hook_rewritten();
+            }
             presentation
                 .submit_extra(extra.clone())
                 .expect("submit provider extra");
@@ -1928,6 +1938,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
         child_owner
             .handle()
             .bind_provider(child_tool, child_call.clone());
+        child_owner.handle().mark_hook_rewritten();
         child_owner
             .handle()
             .submit_extra(child_extra.clone())
@@ -2094,6 +2105,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             )),
         )));
         let mut presentation_event_count = 0usize;
+        let mut live_presentations = Vec::new();
         while let Some(Some(event)) = presentation_events.recv().now_or_never() {
             presentation_event_count += 1;
             let event_json =
@@ -2101,11 +2113,41 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             assert!(event_json.contains("\"execution_id\""));
             assert!(!event_json.contains("\"provider_extra\""));
             assert!(!event_json.contains("ROOT_EXTRA_SECRET_"));
+            live_presentations.push(event.payload);
         }
         assert!(
             presentation_event_count >= 2,
             "settlement must publish terminal presentation events"
         );
+        let live_terminals: Vec<_> = live_presentations
+            .iter()
+            .filter(|presentation| {
+                presentation.call_id == "call-repeat"
+                    && presentation.status == ToolPresentationStatus::Succeeded
+            })
+            .collect();
+        assert_eq!(live_terminals.len(), 2);
+        for presentation in &live_terminals {
+            let suffix = presentation
+                .result_header_suffix
+                .as_deref()
+                .expect("live terminal header suffix");
+            let tag = suffix
+                .strip_suffix(" suffix")
+                .expect("live terminal suffix tag");
+            let label = format!("{tag}-extra");
+            let expected = format!("rendered[{tag}] call-repeat => out:{tag} [{label}]");
+            assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
+            assert_eq!(
+                presentation.result_markdown.as_deref(),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                presentation.hook_rewritten,
+                tag == "first",
+                "live terminal keeps the exact hook rewrite flag"
+            );
+        }
         let seen_requests = seen_requests.lock().unwrap().clone();
         assert!(!seen_requests.is_empty());
         for request in &seen_requests {
@@ -2136,7 +2178,17 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 && item.content.is_none()
                 && item.preview.is_none()
                 && item.result_markdown.is_none()
+                && item.result_max_lines.is_none()
+                && item.result_header_suffix.is_none()
         }));
+        assert_eq!(
+            live_page
+                .items
+                .iter()
+                .map(|item| item.hook_rewritten)
+                .collect::<Vec<_>>(),
+            vec![true, false]
+        );
         let live_execution_ids: Vec<_> = live_page
             .items
             .iter()
@@ -2150,9 +2202,14 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .filter(|message| message.role == Role::Tool)
             .collect();
         assert_eq!(stored_tool_messages.len(), 2);
-        for (message, (label, secret, output)) in stored_tool_messages.iter().zip([
-            ("first-extra", "ROOT_EXTRA_SECRET_FIRST", "out:first"),
-            ("second-extra", "ROOT_EXTRA_SECRET_SECOND", "out:second"),
+        for (message, (tag, label, secret, output)) in stored_tool_messages.iter().zip([
+            ("first", "first-extra", "ROOT_EXTRA_SECRET_FIRST", "out:first"),
+            (
+                "second",
+                "second-extra",
+                "ROOT_EXTRA_SECRET_SECOND",
+                "out:second",
+            ),
         ]) {
             assert_eq!(message.content.as_str(), output);
             assert!(!message.content.contains(secret));
@@ -2160,6 +2217,16 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 .extra
                 .get(TOOL_PRESENTATION_KEY)
                 .expect("compact tool presentation metadata");
+            assert_eq!(
+                metadata
+                    .get("hook_rewritten")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                tag == "first",
+                "compact metadata retains the hook rewrite flag"
+            );
+            assert!(metadata.get("result_max_lines").is_none());
+            assert!(metadata.get("result_header_suffix").is_none());
             assert_eq!(
                 metadata.get("provider_extra"),
                 Some(&serde_json::Value::Object(provider_extra(label, secret)))
@@ -2201,20 +2268,26 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .filter_map(|(index, message)| (message.role == Role::Tool).then_some(index))
             .collect();
         assert_eq!(replay.tool_results.keys().copied().collect::<Vec<_>>(), tool_positions);
+        let first_replay = replay
+            .tool_results
+            .get(&tool_positions[0])
+            .expect("first replay display");
         assert_eq!(
-            replay
-                .tool_results
-                .get(&tool_positions[0])
-                .map(String::as_str),
-            Some("rendered[first] call-repeat => out:first [first-extra]")
+            first_replay.markdown,
+            "rendered[first] call-repeat => out:first [first-extra]"
         );
+        assert_eq!(first_replay.max_lines, NonZeroU16::new(8));
+        assert_eq!(first_replay.header_suffix.as_deref(), Some("first suffix"));
+        let second_replay = replay
+            .tool_results
+            .get(&tool_positions[1])
+            .expect("second replay display");
         assert_eq!(
-            replay
-                .tool_results
-                .get(&tool_positions[1])
-                .map(String::as_str),
-            Some("rendered[second] call-repeat => out:second [second-extra]")
+            second_replay.markdown,
+            "rendered[second] call-repeat => out:second [second-extra]"
         );
+        assert_eq!(second_replay.max_lines, NonZeroU16::new(8));
+        assert_eq!(second_replay.header_suffix.as_deref(), Some("second suffix"));
         let replay_results_json =
             serde_json::to_string(&replay.tool_results).expect("serialize replay results");
         assert!(!replay_results_json.contains("\"provider_extra\""));
@@ -2225,7 +2298,10 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .filter(|message| message.role == Role::Tool)
             .collect();
         assert_eq!(replay_root_tool_messages.len(), 2);
-        for message in &replay_root_tool_messages {
+        for (message, tag) in replay_root_tool_messages
+            .iter()
+            .zip(["first", "second"])
+        {
             let metadata = message
                 .extra
                 .get(TOOL_PRESENTATION_KEY)
@@ -2242,6 +2318,17 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 metadata.get("display_eligible").is_none(),
                 "frontend replay copy must redact private display eligibility"
             );
+            assert_eq!(
+                metadata
+                    .get("hook_rewritten")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                tag == "first",
+                "frontend replay copy retains the hook rewrite flag"
+            );
+            assert!(metadata.get("result_markdown").is_none());
+            assert!(metadata.get("result_max_lines").is_none());
+            assert!(metadata.get("result_header_suffix").is_none());
             assert!(metadata.get("execution_id").is_some());
             let message_json =
                 serde_json::to_string(message).expect("serialize replay tool message");
@@ -2290,6 +2377,11 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             );
         }
         let replay_observations = probe.observations.lock().unwrap().clone();
+        assert_eq!(
+            replay_observations.len(),
+            2,
+            "replay must invoke one callback per invocation"
+        );
         assert!(replay_observations.contains(&(
             "first:call-repeat".to_string(),
             "out:first".to_string(),
@@ -2331,7 +2423,17 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 && item.content.is_none()
                 && item.preview.is_none()
                 && item.result_markdown.is_none()
+                && item.result_max_lines.is_none()
+                && item.result_header_suffix.is_none()
         }));
+        assert_eq!(
+            restored_page
+                .items
+                .iter()
+                .map(|item| item.hook_rewritten)
+                .collect::<Vec<_>>(),
+            vec![true, false]
+        );
 
         let restored_page_json =
             serde_json::to_string(&restored_page).expect("serialize restored page");
@@ -2384,6 +2486,20 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 detail.presentation.result_markdown.as_deref(),
                 Some(expected.as_str())
             );
+            assert_eq!(
+                detail.presentation.result_max_lines,
+                NonZeroU16::new(8)
+            );
+            let expected_suffix = format!("{tag} suffix");
+            assert_eq!(
+                detail.presentation.result_header_suffix.as_deref(),
+                Some(expected_suffix.as_str())
+            );
+            assert_eq!(
+                detail.presentation.hook_rewritten,
+                tag == "first",
+                "detail retains the hook rewrite flag"
+            );
             let detail_json = serde_json::to_string(&detail).expect("serialize restored detail");
             assert!(!detail_json.contains("\"provider_extra\""));
             assert!(!detail_json.contains("ROOT_EXTRA_SECRET_"));
@@ -2420,13 +2536,20 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 message.role == Role::Tool && message.content == "out:child-first"
             })
             .expect("child tool message projection");
+        let child_presentation = child_tool
+            .presentation
+            .as_ref()
+            .expect("child tool presentation");
         assert_eq!(
-            child_tool
-                .presentation
-                .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            child_presentation.result_markdown.as_deref(),
             Some("rendered[child-first] child-repeat => out:child-first [child-extra]")
         );
+        assert_eq!(child_presentation.result_max_lines, NonZeroU16::new(8));
+        assert_eq!(
+            child_presentation.result_header_suffix.as_deref(),
+            Some("child-first suffix")
+        );
+        assert!(child_presentation.hook_rewritten);
         let mismatch_child_tool = child_view
             .messages
             .iter()
@@ -2434,14 +2557,14 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 message.role == Role::Tool && message.content == "out:child-mismatch"
             })
             .expect("mismatched child tool projection");
-        assert_eq!(
-            mismatch_child_tool
-                .presentation
-                .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
-            None,
-            "mismatched stable provider ID must omit its own frame"
-        );
+        let mismatch_presentation = mismatch_child_tool
+            .presentation
+            .as_ref()
+            .expect("mismatched child tool presentation");
+        assert_eq!(mismatch_presentation.result_markdown, None);
+        assert_eq!(mismatch_presentation.result_max_lines, None);
+        assert_eq!(mismatch_presentation.result_header_suffix, None);
+        assert!(!mismatch_presentation.hook_rewritten);
 
         let reservation = reservation_slot
             .lock()
@@ -2468,6 +2591,12 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             .expect("tool detail is supported");
         assert_eq!(fallback_detail.presentation.content.as_deref(), Some("out:first"));
         assert_eq!(fallback_detail.presentation.result_markdown, None);
+        assert_eq!(fallback_detail.presentation.result_max_lines, None);
+        assert_eq!(fallback_detail.presentation.result_header_suffix, None);
+        assert!(
+            fallback_detail.presentation.hook_rewritten,
+            "detail keeps the rewrite flag without a provider"
+        );
         let fallback_child = harness
             .controller
             .inspect_subagent(&session_id, &child_agent)
@@ -2481,12 +2610,16 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 message.role == Role::Tool && message.content == "out:child-first"
             })
             .expect("child tool message projection without visible provider");
-        assert_eq!(
-            fallback_child_tool
-                .presentation
-                .as_ref()
-                .and_then(|presentation| presentation.result_markdown.as_deref()),
-            None
+        let fallback_child_presentation = fallback_child_tool
+            .presentation
+            .as_ref()
+            .expect("child tool presentation without visible provider");
+        assert_eq!(fallback_child_presentation.result_markdown, None);
+        assert_eq!(fallback_child_presentation.result_max_lines, None);
+        assert_eq!(fallback_child_presentation.result_header_suffix, None);
+        assert!(
+            fallback_child_presentation.hook_rewritten,
+            "child inspection keeps the rewrite flag without a provider"
         );
         assert!(
             probe.observations.lock().unwrap().is_empty(),

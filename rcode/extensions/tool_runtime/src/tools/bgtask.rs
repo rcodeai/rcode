@@ -5,16 +5,16 @@
 
 use crate::policy;
 use crate::tools::{
-    optional_string_argument, optional_string_array_argument, parameter,
-    raw_schema_from_parameters, string_argument,
+    fenced_literal_markdown, markdown_result, optional_string_argument,
+    optional_string_array_argument, parameter, raw_schema_from_parameters, string_argument,
 };
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     BgTaskId, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
     BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest,
-    ParamType, Tool, ToolDefinition, ToolPresentationHandle, WorkspacePolicy,
-    register_bgtask_wait_receipt, take_bgtask_wait_receipt,
+    ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
+    ToolResultDisplay, WorkspacePolicy, register_bgtask_wait_receipt, take_bgtask_wait_receipt,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -23,9 +23,12 @@ pub(crate) const BGTASK_LIST_TOOL_NAME: &str = "bgtask_list";
 pub(crate) const BGTASK_GET_TOOL_NAME: &str = "bgtask_get";
 pub(crate) const BGTASK_STOP_TOOL_NAME: &str = "bgtask_stop";
 pub(crate) const BGTASK_WAIT_TOOL_NAME: &str = "bgtask_wait";
+const BGTASK_LIST_DISPLAY_ID: &str = "rcode.bgtask_list";
+const BGTASK_GET_DISPLAY_ID: &str = "rcode.bgtask_get";
 
 const ID_ARGUMENT: &str = "id";
 const IDS_ARGUMENT: &str = "ids";
+const GROUPS_ARGUMENT: &str = "groups";
 const MODE_ARGUMENT: &str = "mode";
 const TIMEOUT_MS_ARGUMENT: &str = "timeout_ms";
 const NONBLANK_PATTERN: &str = r"\S";
@@ -173,6 +176,22 @@ impl Tool for BgtaskListTool {
         }
         Ok(out)
     }
+
+    fn display_id(&self) -> Option<&str> {
+        Some(BGTASK_LIST_DISPLAY_ID)
+    }
+
+    /// Presents the canonical task-list output as literal fenced text.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+    ) -> Option<ToolResultDisplay> {
+        fenced_literal_markdown(&result.output).map(markdown_result)
+    }
 }
 
 /// Returns one caller-owned background task's status and available true result.
@@ -210,6 +229,22 @@ impl Tool for BgtaskGetTool {
             ))
         })?;
         Ok(format_snapshot(&snapshot))
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some(BGTASK_GET_DISPLAY_ID)
+    }
+
+    /// Presents the canonical task-snapshot output as literal fenced text.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+    ) -> Option<ToolResultDisplay> {
+        fenced_literal_markdown(&result.output).map(markdown_result)
     }
 }
 
@@ -265,15 +300,24 @@ impl BgtaskWaitTool {
         let ids = optional_string_array_argument(&arguments, IDS_ARGUMENT)?
             .map(|ids| ids.into_iter().map(BgTaskId::new).collect::<Vec<_>>());
         let single = optional_string_argument(&arguments, ID_ARGUMENT)?;
-        let ids = match (ids, single) {
-            (Some(_), Some(_)) => {
+        let groups = arguments.get(GROUPS_ARGUMENT).map(|value| {
+            let groups = value.as_array().ok_or_else(|| policy::tool_error("parameter 'groups' must be an array of ID arrays"))?;
+            groups.iter().map(|group| {
+                let ids = group.as_array().ok_or_else(|| policy::tool_error("each group must be an array of task IDs"))?;
+                ids.iter().map(|id| {
+                    id.as_str().map(BgTaskId::new).ok_or_else(|| policy::tool_error("each group member must be a task ID string"))
+                }).collect::<CoreResult<Vec<_>>>()
+            }).collect::<CoreResult<Vec<_>>>()
+        }).transpose()?;
+        let ids = match (ids, single, groups.is_some()) {
+            (Some(_), Some(_), _) | (Some(_), _, true) | (_, Some(_), true) => {
                 return Err(policy::tool_error(
-                    "provide either 'ids' or 'id' for bgtask_wait, not both",
+                    "provide at most one of 'id', 'ids', or 'groups' for bgtask_wait, not both",
                 ));
             }
-            (Some(ids), None) => Some(ids),
-            (None, Some(single)) => Some(vec![BgTaskId::new(single.to_string())]),
-            (None, None) => None,
+            (Some(ids), None, false) => Some(ids),
+            (None, Some(single), false) => Some(vec![BgTaskId::new(single.to_string())]),
+            (None, None, _) => None,
         };
         let mode = match optional_string_argument(&arguments, MODE_ARGUMENT)? {
             None => BgTaskWaitMode::Any,
@@ -293,7 +337,7 @@ impl BgtaskWaitTool {
                 ))
             })?),
         };
-        let request = BgTaskWaitRequest { ids, mode, timeout_ms };
+        let request = BgTaskWaitRequest { ids, groups, mode, timeout_ms };
         request
             .validate()
             .map_err(|error| policy::tool_error(error.to_string()))?;
@@ -313,21 +357,28 @@ impl Tool for BgtaskWaitTool {
         let parameters = vec![
             parameter(
                 IDS_ARGUMENT,
-                "Exact task IDs to wait for (one or more); omit both ids and id to wait for all current background tasks except the caller's own task",
+                "Exact task IDs to wait for; mutually exclusive with id and groups. Omit all selectors to wait for current tasks except the caller",
                 ParamType::Array,
                 false,
                 None,
             ),
             parameter(
                 ID_ARGUMENT,
-                "Single exact task ID to wait for (alternative to ids; do not supply both ids and id)",
+                "Single exact task ID; mutually exclusive with ids and groups",
                 ParamType::String,
                 false,
                 None,
             ),
             parameter(
+                GROUPS_ARGUMENT,
+                "Nonempty groups of exact task IDs; mutually exclusive with id and ids. Each group must be nonempty and contain unique IDs; IDs may repeat across groups. All IDs must belong to the caller and cannot identify the caller itself",
+                ParamType::Array,
+                false,
+                None,
+            ),
+            parameter(
                 MODE_ARGUMENT,
-                "Wait condition: 'any' returns when at least one selected task finishes; 'all' returns when every selected task finishes",
+                "Wait condition: for id or ids, 'any' waits for one terminal task and 'all' for every task; for groups, 'any' waits for one complete group and 'all' for every group. A group is complete when all its tasks are terminal, including failure, cancellation, or unknown outcome",
                 ParamType::String,
                 false,
                 Some(Value::String(MODE_ANY.to_string())),
@@ -348,12 +399,19 @@ impl Tool for BgtaskWaitTool {
         properties[IDS_ARGUMENT]["minItems"] = Value::from(1u64);
         properties[IDS_ARGUMENT]["uniqueItems"] = Value::Bool(true);
         properties[ID_ARGUMENT]["pattern"] = Value::String(NONBLANK_PATTERN.to_string());
+        properties[GROUPS_ARGUMENT]["items"] = serde_json::json!({
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": NONBLANK_PATTERN}
+        });
+        properties[GROUPS_ARGUMENT]["minItems"] = Value::from(1u64);
         properties[MODE_ARGUMENT]["enum"] =
             Value::Array(vec![Value::String(MODE_ANY.to_string()), Value::String(MODE_ALL.to_string())]);
         properties[TIMEOUT_MS_ARGUMENT]["minimum"] = Value::from(0u64);
         ToolDefinition {
             name: BGTASK_WAIT_TOOL_NAME.to_string(),
-            description: "Wait for one or more background tasks by ID, or for all current tasks when no ID is given, to finish. Choose 'any' to return when at least one selected task finishes or 'all' to return when every selected task finishes. A timeout only stops waiting and never cancels tasks.".to_string(),
+            description: "Wait for one or more background tasks using at most one of id, ids, or groups; omit all selectors for current tasks except the caller. For flat selections, any waits for one terminal task and all waits for every task. For groups, any waits for one complete group and all waits for every group; a group is complete when all its tasks are terminal, including failed, cancelled, or unknown outcomes. Returns all selected task snapshots, deduplicated in first-appearance order. A timeout only stops waiting and never cancels tasks.".to_string(),
             parameters,
             raw_json_schema: Some(raw_json_schema),
         }

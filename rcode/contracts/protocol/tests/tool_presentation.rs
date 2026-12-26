@@ -5,6 +5,7 @@
 use rcode_protocol::*;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use std::num::NonZeroU16;
 
 fn tool_call(id: &str, name: &str) -> ToolCallRequest {
     ToolCallRequest {
@@ -115,6 +116,9 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert!(initial_json.get("turn_interval").is_none());
     assert!(initial_json.get("preview").is_none());
     assert!(initial_json.get("result_markdown").is_none());
+    assert!(initial_json.get("result_max_lines").is_none());
+    assert!(initial_json.get("result_header_suffix").is_none());
+    assert!(initial_json.get("hook_rewritten").is_none());
 
     for (kind, wire) in [
         (ToolPreviewKind::Status, "status"),
@@ -154,6 +158,9 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
             kind: ToolPreviewKind::Thinking,
         }),
         result_markdown: Some("**done**".to_string()),
+        result_max_lines: NonZeroU16::new(8),
+        result_header_suffix: Some("12 lines".to_string()),
+        hook_rewritten: true,
     };
     let encoded = serde_json::to_string(&full).expect("serialize full presentation");
     let decoded: ToolPresentation =
@@ -174,6 +181,9 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         })
     );
     assert_eq!(encoded_value["result_markdown"], json!("**done**"));
+    assert_eq!(encoded_value["result_max_lines"], json!(8));
+    assert_eq!(encoded_value["result_header_suffix"], json!("12 lines"));
+    assert_eq!(encoded_value["hook_rewritten"], json!(true));
     let legacy_without_display_fields: ToolPresentation =
         serde_json::from_value({
             let mut value = encoded_value.clone();
@@ -182,11 +192,17 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
                 .expect("presentation JSON object");
             object.remove("preview");
             object.remove("result_markdown");
+            object.remove("result_max_lines");
+            object.remove("result_header_suffix");
+            object.remove("hook_rewritten");
             value
         })
         .expect("legacy presentation without display fields deserializes");
     assert_eq!(legacy_without_display_fields.preview, None);
     assert_eq!(legacy_without_display_fields.result_markdown, None);
+    assert_eq!(legacy_without_display_fields.result_max_lines, None);
+    assert_eq!(legacy_without_display_fields.result_header_suffix, None);
+    assert!(!legacy_without_display_fields.hook_rewritten);
 }
 
 #[test]
@@ -1527,4 +1543,124 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
         .chars()
         .any(|character| character.is_control()));
     assert!(huge_finished.summary.starts_with("xxxx"));
+}
+
+#[test]
+fn tool_result_display_serde_and_sanitation_contract() {
+    assert_eq!(
+        serde_json::to_value(ToolResultDisplay::default()).expect("serialize default display"),
+        json!({"markdown": ""})
+    );
+    let display = ToolResultDisplay {
+        markdown: "**md**".to_string(),
+        max_lines: NonZeroU16::new(8),
+        header_suffix: Some("8 lines".to_string()),
+    };
+    let encoded = serde_json::to_value(&display).expect("serialize display");
+    assert_eq!(
+        encoded,
+        json!({"markdown": "**md**", "max_lines": 8, "header_suffix": "8 lines"})
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolResultDisplay>(encoded).expect("decode display"),
+        display
+    );
+    let legacy: ToolResultDisplay =
+        serde_json::from_value(json!({"markdown": "legacy"})).expect("decode legacy display");
+    assert_eq!(legacy.max_lines, None);
+    assert_eq!(legacy.header_suffix, None);
+
+    let call = tool_call("call-display", "read_file");
+    let mut presentation = running_root(&call, "exec-display");
+    presentation.status = ToolPresentationStatus::Succeeded;
+    presentation.set_result_display(Some(ToolResultDisplay {
+        markdown: "  \n".to_string(),
+        max_lines: NonZeroU16::new(8),
+        header_suffix: Some("line\t1\nline 2".to_string()),
+    }));
+    assert_eq!(presentation.result_markdown, None);
+    assert_eq!(presentation.result_max_lines, None);
+    assert_eq!(
+        presentation.result_header_suffix.as_deref(),
+        Some("line 1 line 2")
+    );
+
+    let long_lines = (0..400)
+        .map(|index| format!("row-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    presentation.set_result_display(Some(ToolResultDisplay::markdown(long_lines.clone())));
+    assert_eq!(presentation.result_markdown.as_deref(), Some(long_lines.as_str()));
+    assert_eq!(presentation.result_max_lines, None);
+    assert_eq!(presentation.result_header_suffix, None);
+    assert_eq!(
+        presentation.result_markdown.as_deref().unwrap().lines().count(),
+        400,
+        "advisory hints never truncate server-side"
+    );
+
+    let huge = format!("{}TAIL-SENTINEL", "é".repeat(40_000));
+    presentation.set_result_display(Some(ToolResultDisplay {
+        markdown: huge,
+        max_lines: NonZeroU16::new(8),
+        header_suffix: Some(format!("{}TAIL", "é".repeat(200))),
+    }));
+    let markdown = presentation
+        .result_markdown
+        .as_deref()
+        .expect("bounded Markdown");
+    assert!(markdown.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES);
+    assert!(!markdown.contains("TAIL-SENTINEL"));
+    assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
+    let suffix = presentation
+        .result_header_suffix
+        .as_deref()
+        .expect("bounded header suffix");
+    assert!(suffix.len() <= 256);
+    assert!(!suffix.chars().any(char::is_control));
+    assert!(suffix.ends_with('…'));
+}
+
+#[test]
+fn handle_hook_rewritten_propagates_to_metadata_and_backgrounded_provenance() {
+    let call = tool_call("call-rewrite", "renderer");
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-rewrite"));
+    let handle = owner.handle();
+    assert!(!handle.hook_rewritten());
+    handle.mark_hook_rewritten();
+    assert!(handle.hook_rewritten());
+    assert!(handle.snapshot().hook_rewritten);
+
+    let result = result_for("call-rewrite", "renderer", "body", false, false);
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("seal");
+    assert!(finished.hook_rewritten);
+    let mut message = DialogMessage::tool_result(&result, 1);
+    owner.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("presentation metadata");
+    assert_eq!(metadata.get("hook_rewritten"), Some(&json!(true)));
+    let summaries = ToolPresentation::history_summaries(&session_id(), &[message]);
+    assert!(summaries[0].hook_rewritten);
+    assert_eq!(summaries[0].result_max_lines, None);
+    assert_eq!(summaries[0].result_header_suffix, None);
+
+    let bg_owner = ToolPresentationOwner::new(running_root(&call, "exec-bg-rewrite"));
+    let bg_handle = bg_owner.handle();
+    assert!(bg_owner.mark_backgrounded());
+    let ack = bg_owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("backgrounded ack");
+    assert_eq!(ack.status, ToolPresentationStatus::Backgrounded);
+    assert!(!ack.hook_rewritten);
+    bg_handle.mark_hook_rewritten();
+    assert!(bg_handle.hook_rewritten());
+    assert_eq!(
+        bg_handle.snapshot(),
+        ack,
+        "late mark leaves the published acknowledgement unchanged"
+    );
 }

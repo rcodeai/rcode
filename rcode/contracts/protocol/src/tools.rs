@@ -9,6 +9,7 @@ use crate::ToolCallRequest;
 use crate::ToolCallResult;
 use crate::ToolPresentationHandle;
 use crate::ToolPresentationHints;
+use crate::ToolResultDisplay;
 use crate::WorkspacePolicy;
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
@@ -261,13 +262,14 @@ pub trait Tool: Send + Sync {
     ) -> CoreResult<String> {
         self.execute(scope, workspace_policy, args).await
     }
-    /// Renders deterministic display-only Markdown from the original assistant call, the
+    /// Renders deterministic display-only result hints from the original assistant call, the
     /// validated canonical tool result after hooks and output limits, and the optional accepted
     /// provider display object.
     ///
     /// The default returns `None`, meaning no result frame is rendered. Implementations must be
     /// pure display projection: never re-execute the tool, never mutate execution state, and
-    /// never read bridge output as Markdown. Empty returns produce no frame.
+    /// never read bridge output as Markdown. Empty returns produce no frame; the shared protocol
+    /// projection bounds Markdown and sanitizes the advisory line hint and header suffix.
     ///
     /// Spec: PROTO-API-04, PROTO-API-13
     fn render_result(
@@ -275,7 +277,7 @@ pub trait Tool: Send + Sync {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         None
     }
 

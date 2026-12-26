@@ -19,9 +19,12 @@ use rcode_protocol::{
 };
 #[cfg(unix)]
 use rcode_protocol::{
-    keys, ChildDisplayEvent, ChildDisplaySink, ToolFeedback, ToolPresentationMode,
+    keys, ChildDisplayEvent, ChildDisplaySink, DialogMessage, ToolFeedback, ToolPresentation,
+    ToolPresentationMode, ToolPresentationStatus,
 };
 use serde_json::json;
+#[cfg(unix)]
+use std::num::NonZeroU16;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1485,4 +1488,65 @@ async fn execute_command_omitted_args_preserve_workspace_cwd_default() {
             .to_string_lossy()
             .into_owned()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_result_markdown_escapes_fences_and_preserves_blank_lines() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "allowed_commands": ["sh"], "max_output_bytes": 4_096 }),
+    ))
+    .await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let request = call(
+        "fence-blank",
+        "execute_command",
+        json!({
+            "program": "sh",
+            "args": ["-c", "printf 'first\\n\\n```\\nlast'"]
+        }),
+    );
+    let results = execute(&caller, vec![request.clone()]).await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "first\n\n```\nlast");
+
+    let completed: Vec<_> = completed
+        .drain_observer_snapshot()
+        .expect("observer subscription")
+        .into_iter()
+        .map(|envelope| (*envelope.payload).clone())
+        .collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(completed[0].result_header_suffix, None);
+    assert_eq!(completed[0].result_max_lines, NonZeroU16::new(8));
+    let markdown = completed[0]
+        .result_markdown
+        .as_deref()
+        .expect("command result markdown");
+    assert_eq!(markdown, "````\nfirst\n\n```\nlast\n````");
+
+    let messages = vec![
+        DialogMessage::assistant("running", vec![request], 1),
+        DialogMessage::tool_result(&results[0], 2),
+    ];
+    let registry = common::registry(&root);
+    let replay = ToolPresentation::history_results(
+        &completed[0].session_id,
+        &messages,
+        registry.as_ref(),
+    );
+    let display = replay.get(&1).expect("replayed command display");
+    assert_eq!(display.markdown, markdown);
+    assert_eq!(display.max_lines, NonZeroU16::new(8));
+    assert_eq!(display.header_suffix, None);
 }

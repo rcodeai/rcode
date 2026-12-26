@@ -13,17 +13,19 @@ use common::{
 };
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointParticipation, CoreError, CoreResult, EngineBuilder,
-    HookOutcome, InMemoryCheckpointBackend, Scope,
+    EventReceiver, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    hooks, AgentId, BgTaskAdmission, BgTaskAck, BgTaskDelay, BgTaskId, BgTaskInvocation,
+    hooks, topics, AgentId, BgTaskAdmission, BgTaskAck, BgTaskDelay, BgTaskId, BgTaskInvocation,
     BgTaskOrigin, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
     BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest,
-    BgTaskWork, SessionId, ToolCallResult, ToolRegistry, ToolResultHookPayload, TurnId,
-    publish_bgtask_wait_receipt,
+    BgTaskWork, DialogMessage, SessionId, ToolCallRequest, ToolCallResult, ToolPresentation,
+    ToolPresentationOwner, ToolPresentationStatus, ToolRegistry, ToolResultDisplay,
+    ToolResultHookPayload, TurnId, publish_bgtask_wait_receipt, tool_json_schema,
 };
 use serde_json::json;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -382,6 +384,16 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
     assert_eq!(wait_schema["properties"]["timeout_ms"]["minimum"], json!(0));
     assert_eq!(wait_schema["properties"]["ids"]["type"], json!("array"));
     assert_eq!(wait_schema["properties"]["id"]["type"], json!("string"));
+    assert_eq!(wait_schema["properties"]["groups"]["minItems"], json!(1));
+    assert_eq!(wait_schema["properties"]["groups"]["items"]["type"], json!("array"));
+    assert_eq!(wait_schema["properties"]["groups"]["items"]["minItems"], json!(1));
+    assert_eq!(wait_schema["properties"]["groups"]["items"]["uniqueItems"], json!(true));
+    assert_eq!(wait_schema["properties"]["groups"]["items"]["items"]["pattern"], json!("\\S"));
+    let projected = tool_json_schema(&wait);
+    assert_eq!(projected["properties"]["groups"], wait_schema["properties"]["groups"]);
+    assert!(projected["properties"]["bgtask"].is_object());
+    assert!(wait.description.contains("one complete group"));
+    assert!(wait_schema["properties"]["groups"]["description"].as_str().unwrap().contains("mutually exclusive"));
     assert!(wait_schema["properties"]["timeout_ms"]["description"]
         .as_str()
         .expect("timeout description")
@@ -582,6 +594,7 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
         mock.wait_requests().last().cloned().expect("all wait request"),
         BgTaskWaitRequest {
             ids: None,
+            groups: None,
             mode: BgTaskWaitMode::Any,
             timeout_ms: None,
         }
@@ -597,6 +610,7 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
         mock.wait_requests().last().cloned().expect("single wait request"),
         BgTaskWaitRequest {
             ids: Some(vec![BgTaskId::new("one")]),
+            groups: None,
             mode: BgTaskWaitMode::Any,
             timeout_ms: None,
         }
@@ -616,11 +630,48 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
         mock.wait_requests().last().cloned().expect("explicit wait request"),
         BgTaskWaitRequest {
             ids: Some(vec![BgTaskId::new("one"), BgTaskId::new("two")]),
+            groups: None,
             mode: BgTaskWaitMode::All,
             timeout_ms: Some(0),
         }
     );
     assert_eq!(mock.wait_requests().len(), 3);
+
+    let grouped = execute(
+        &caller,
+        vec![call("grouped", "bgtask_wait", json!({
+            "groups": [["one", "two"], ["two", "three"]],
+            "mode": "all",
+            "timeout_ms": 0
+        }))],
+    ).await;
+    assert!(!grouped[0].is_error, "{}", grouped[0].output);
+    assert_eq!(
+        mock.wait_requests().last().cloned().expect("grouped wait request"),
+        BgTaskWaitRequest {
+            ids: None,
+            groups: Some(vec![
+                vec![BgTaskId::new("one"), BgTaskId::new("two")],
+                vec![BgTaskId::new("two"), BgTaskId::new("three")],
+            ]),
+            mode: BgTaskWaitMode::All,
+            timeout_ms: Some(0),
+        }
+    );
+    let grouped_default = execute(
+        &caller,
+        vec![call("grouped-default", "bgtask_wait", json!({"groups": [["one"]]}))],
+    ).await;
+    assert!(!grouped_default[0].is_error, "{}", grouped_default[0].output);
+    assert_eq!(
+        mock.wait_requests().last().cloned().expect("default grouped request"),
+        BgTaskWaitRequest {
+            ids: None,
+            groups: Some(vec![vec![BgTaskId::new("one")]]),
+            mode: BgTaskWaitMode::Any,
+            timeout_ms: None,
+        }
+    );
 
     mock.set_wait_outcome(BgTaskWaitOutcome {
         matched: false,
@@ -653,6 +704,7 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
         mock.wait_requests().last().cloned().expect("timeout request"),
         BgTaskWaitRequest {
             ids: Some(vec![BgTaskId::new("one")]),
+            groups: None,
             mode: BgTaskWaitMode::Any,
             timeout_ms: Some(0),
         }
@@ -668,6 +720,13 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
             call("negative", "bgtask_wait", json!({"timeout_ms": -1})),
             call("empty", "bgtask_wait", json!({"ids": []})),
             call("duplicate", "bgtask_wait", json!({"ids": ["one", "one"]})),
+            call("groups-empty", "bgtask_wait", json!({"groups": []})),
+            call("group-empty", "bgtask_wait", json!({"groups": [[]]})),
+            call("group-duplicate", "bgtask_wait", json!({"groups": [["one", "one"]]})),
+            call("group-blank", "bgtask_wait", json!({"groups": [["  "]]})),
+            call("group-type", "bgtask_wait", json!({"groups": [["one", 2]]})),
+            call("group-id", "bgtask_wait", json!({"id": "one", "groups": [["two"]]})),
+            call("group-ids", "bgtask_wait", json!({"ids": ["one"], "groups": [["two"]]})),
             call("blank", "bgtask_wait", json!({"id": "   "})),
         ],
     )
@@ -881,4 +940,148 @@ async fn management_tools_are_registered_and_callable_in_an_engine_composition()
 
     root.request_shutdown();
     engine.run().await.expect("engine lifecycle");
+}
+
+fn drain<T: Clone + Send + Sync + 'static>(receiver: &mut EventReceiver<T>) -> Vec<T> {
+    receiver
+        .drain_observer_snapshot()
+        .expect("observer subscription")
+        .into_iter()
+        .map(|envelope| (*envelope.payload).clone())
+        .collect()
+}
+
+fn replay_result_display(
+    registry: &ToolRegistry,
+    request: &ToolCallRequest,
+    result: &ToolCallResult,
+) -> ToolResultDisplay {
+    let session_id = SessionId::new("session-1");
+    let owner = ToolPresentationOwner::new(ToolPresentation::running(
+        session_id.clone(),
+        AgentId::new("session-1.agent-0"),
+        TurnId::new("turn-1"),
+        format!("replay-{}", request.id),
+        None,
+        true,
+        request,
+    ));
+    let tool = registry.get(&request.name).expect("registered replay tool");
+    owner
+        .handle()
+        .bind_provider(Arc::clone(&tool), request.clone());
+    owner
+        .finish(ToolPresentationStatus::Succeeded, Some(result))
+        .expect("sealed replay snapshot");
+    let mut message = DialogMessage::tool_result(result, 2);
+    owner.write_metadata(&mut message);
+    let messages = vec![
+        DialogMessage::assistant("replay", vec![request.clone()], 1),
+        message,
+    ];
+    let mut replay = ToolPresentation::history_results(&session_id, &messages, registry);
+    replay.remove(&1).expect("replayed tool result display")
+}
+
+#[tokio::test]
+async fn management_get_and_list_render_literal_fenced_results_without_framing_wait_or_stop() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    let mock = Arc::new(ManagementOwner::new());
+    install_owner(&root, &mock);
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let result_output = "line one\n\n```fence\nline two";
+    mock.set_summaries(vec![summary(
+        "task-done",
+        "run ``` tests",
+        BgTaskPolicy::Never,
+        BgTaskStatus::Succeeded,
+        2_000,
+        Some(2_200),
+    )]);
+    let done_snapshot = snapshot(
+        "task-done",
+        "run ``` tests",
+        BgTaskPolicy::Never,
+        BgTaskStatus::Succeeded,
+        2_000,
+        Some(2_200),
+        Some((result_output, false, false)),
+    );
+    mock.insert_snapshot(done_snapshot.clone());
+    mock.set_wait_outcome(BgTaskWaitOutcome {
+        matched: true,
+        timed_out: false,
+        tasks: vec![done_snapshot],
+    });
+
+    let list_request = call("list", "bgtask_list", json!({}));
+    let get_request = call("get", "bgtask_get", json!({ "id": "task-done" }));
+    let results = execute(
+        &caller,
+        vec![
+            list_request.clone(),
+            get_request.clone(),
+            call("stop", "bgtask_stop", json!({ "id": "task-done" })),
+            call("wait", "bgtask_wait", json!({ "id": "task-done" })),
+        ],
+    )
+    .await;
+    for result in &results {
+        assert!(!result.is_error, "{}", result.output);
+    }
+
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 4);
+    for snapshot in &completed {
+        assert_eq!(snapshot.result_header_suffix, None);
+    }
+
+    let list = completed
+        .iter()
+        .find(|snapshot| snapshot.call_id == "list")
+        .expect("list presentation");
+    assert_eq!(list.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(list.result_max_lines, NonZeroU16::new(8));
+    let expected_list = format!("````\n{}\n````", results[0].output);
+    assert_eq!(list.result_markdown.as_deref(), Some(expected_list.as_str()));
+    assert!(results[0].output.contains("run ``` tests"));
+
+    let get = completed
+        .iter()
+        .find(|snapshot| snapshot.call_id == "get")
+        .expect("get presentation");
+    assert_eq!(get.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(get.result_max_lines, NonZeroU16::new(8));
+    let expected_get = format!("````\n{}\n````", results[1].output);
+    assert_eq!(get.result_markdown.as_deref(), Some(expected_get.as_str()));
+    assert!(results[1].output.contains(result_output));
+
+    for call_id in ["stop", "wait"] {
+        let snapshot = completed
+            .iter()
+            .find(|snapshot| snapshot.call_id == call_id)
+            .unwrap_or_else(|| panic!("missing presentation for {call_id}"));
+        assert_eq!(snapshot.status, ToolPresentationStatus::Succeeded, "{call_id}");
+        assert_eq!(snapshot.result_markdown, None, "{call_id}");
+        assert_eq!(snapshot.result_max_lines, None, "{call_id}");
+    }
+
+    // The live get/list results replay through persisted presentation metadata and history.
+    let registry = common::registry(&root);
+    let list_replay = replay_result_display(&registry, &list_request, &results[0]);
+    assert_eq!(list_replay.markdown, expected_list);
+    assert_eq!(list_replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(list_replay.header_suffix, None);
+    let get_replay = replay_result_display(&registry, &get_request, &results[1]);
+    assert_eq!(get_replay.markdown, expected_get);
+    assert_eq!(get_replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(get_replay.header_suffix, None);
 }

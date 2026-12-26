@@ -284,8 +284,42 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
                 )],
             ],
         ));
+        specs.push(tool_result_command_spec());
     }
     specs
+}
+
+fn tool_result_command_spec() -> CommandSpec {
+    command_spec(
+        "/toolresult",
+        &[],
+        "choose tool result detail: hidden hides, brief abbreviates, full shows all",
+        vec![
+            Vec::new(),
+            vec![argument(
+                "mode",
+                CommandArgKind::Choice {
+                    values: vec![
+                        CommandChoice {
+                            value: "hidden".to_string(),
+                            description: "hide final tool result frames in the TUI".to_string(),
+                        },
+                        CommandChoice {
+                            value: "brief".to_string(),
+                            description: "show a brief preview of each tool result in the TUI"
+                                .to_string(),
+                        },
+                        CommandChoice {
+                            value: "full".to_string(),
+                            description: "show every line of each tool result in the TUI"
+                                .to_string(),
+                        },
+                    ],
+                },
+                CommandArgCardinality::Required,
+            )],
+        ],
+    )
 }
 
 
@@ -668,21 +702,73 @@ mod tests {
         assert!(!fallback.contains("/switch"));
         assert!(!fallback.contains("/close"));
         assert!(!fallback.contains("/thinking"));
+        assert!(!fallback.contains("/toolresult"));
 
         let fallback_tui_view = command_view(None, true);
         let fallback_tui = surface_help_syntax(fallback_tui_view.specs()).text;
         let thinking_help = "  /thinking — expand or collapse provider thinking\n    /thinking\n    /thinking {on|off}";
         assert!(fallback_tui.contains(thinking_help));
+        let tool_result_help = "  /toolresult — choose tool result detail: hidden hides, brief abbreviates, full shows all\n    /toolresult\n    /toolresult {hidden|brief|full}";
+        assert!(fallback_tui.contains(tool_result_help));
 
         let registry = report_registry();
         let registered = surface_help_syntax(command_view(Some(&registry), true).specs()).text;
         assert!(!registered.contains("/config"));
         assert!(registered.contains("/report — show report"));
         assert!(registered.contains(thinking_help));
+        assert!(registered.contains(tool_result_help));
         assert!(!registered.contains("/new [title]"));
         assert!(!surface_help_syntax(command_view(Some(&registry), false).specs())
             .text
             .contains("/thinking"));
+        assert!(!surface_help_syntax(command_view(Some(&registry), false).specs())
+            .text
+            .contains("/toolresult"));
+    }
+
+    #[test]
+    fn toolresult_choices_describe_hidden_brief_and_full_only_in_tui_view() {
+        let tui_specs = completion_specs(None, true);
+        let spec = tui_specs
+            .iter()
+            .find(|spec| spec.name == "/toolresult")
+            .expect("TUI toolresult descriptor");
+        assert_eq!(spec.grammar.alternatives.len(), 2);
+        assert!(spec.grammar.alternatives[0].arguments.is_empty());
+        let mode = &spec.grammar.alternatives[1].arguments[0];
+        let CommandArgKind::Choice { values } = &mode.kind else {
+            panic!("toolresult mode must be a choice argument");
+        };
+        assert_eq!(
+            values
+                .iter()
+                .map(|choice| (choice.value.as_str(), choice.description.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("hidden", "hide final tool result frames in the TUI"),
+                (
+                    "brief",
+                    "show a brief preview of each tool result in the TUI"
+                ),
+                ("full", "show every line of each tool result in the TUI"),
+            ]
+        );
+        let parsed = invocation(parse("/toolresult full", &tui_specs).unwrap());
+        assert_eq!(parsed.arguments[0].name, "mode");
+        assert_eq!(parsed.arguments[0].value, "full");
+        assert!(parse("/toolresult", &tui_specs).is_ok());
+        assert!(parse("/toolresult abbreviated", &tui_specs).is_err());
+
+        let plain_specs = completion_specs(None, false);
+        assert!(!plain_specs
+            .iter()
+            .any(|spec| spec.name == "/toolresult"));
+        assert!(parse("/toolresult full", &plain_specs).is_err());
+        let usage = spec.usage();
+        assert_eq!(
+            usage_for_input("/toolresult maybe", &tui_specs).as_deref(),
+            Some(usage.as_str())
+        );
     }
 
     #[test]

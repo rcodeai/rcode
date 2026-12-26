@@ -881,6 +881,7 @@ mod tests {
             provider_extra: None,
             display_eligible: false,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: Some(12),
         };
         report.validate().expect("valid report");

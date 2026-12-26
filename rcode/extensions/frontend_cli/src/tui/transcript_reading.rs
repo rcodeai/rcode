@@ -45,6 +45,8 @@ pub(super) struct TranscriptProjection {
     capacity: usize,
     highlight: bool,
     show_thinking: bool,
+    show_tool_output: bool,
+    tool_result_mode: ToolResultMode,
     notification_grouping: NotificationGrouping,
     total: usize,
     start: usize,
@@ -65,6 +67,8 @@ impl TranscriptProjection {
             && self.capacity >= height
             && self.highlight == model.highlight
             && self.show_thinking == model.show_thinking
+            && self.show_tool_output == model.show_tool_output
+            && self.tool_result_mode == model.tool_result_mode
             && self.notification_grouping == model.notification_grouping
     }
 
@@ -74,6 +78,8 @@ impl TranscriptProjection {
         capacity: usize,
         highlight: bool,
         show_thinking: bool,
+        show_tool_output: bool,
+        tool_result_mode: ToolResultMode,
         notification_grouping: NotificationGrouping,
         total: usize,
         rows: Vec<ProjectedVisualRow>,
@@ -82,6 +88,8 @@ impl TranscriptProjection {
         self.capacity = capacity;
         self.highlight = highlight;
         self.show_thinking = show_thinking;
+        self.show_tool_output = show_tool_output;
+        self.tool_result_mode = tool_result_mode;
         self.notification_grouping = notification_grouping;
         self.total = total;
         self.start = rows.first().map_or(total, |row| row.index);
@@ -185,6 +193,8 @@ impl TuiModel {
                     capacity,
                     self.highlight,
                     self.show_thinking,
+                    self.show_tool_output,
+                    self.tool_result_mode,
                     self.notification_grouping,
                     total,
                     rows,
@@ -211,6 +221,8 @@ impl TuiModel {
                     capacity,
                     self.highlight,
                     self.show_thinking,
+                    self.show_tool_output,
+                    self.tool_result_mode,
                     self.notification_grouping,
                     total,
                     rows,
@@ -233,6 +245,8 @@ impl TuiModel {
             capacity,
             self.highlight,
             self.show_thinking,
+            self.show_tool_output,
+            self.tool_result_mode,
             self.notification_grouping,
             total,
             rows,
@@ -317,6 +331,8 @@ impl TuiModel {
             capacity,
             self.highlight,
             self.show_thinking,
+            self.show_tool_output,
+            self.tool_result_mode,
             self.notification_grouping,
             total,
             rows,

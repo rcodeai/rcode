@@ -66,6 +66,10 @@ fn is_blank(value: &str) -> bool {
     value.trim().is_empty()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn provider_extra_within_budget(extra: &Map<String, Value>) -> bool {
     serde_json::to_vec(extra)
         .map_or(false, |bytes| bytes.len() <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES)
@@ -596,6 +600,11 @@ pub struct BgTaskReport {
     /// Provider's optional stable display identity, bound to `provider_extra`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<String>,
+    /// Whether before/after hooks actually changed this invocation's arguments or outcome.
+    ///
+    /// Retained for replay rewrite notices; omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hook_rewritten: bool,
     /// Monotonic execution duration in milliseconds when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -821,15 +830,15 @@ impl From<&BgTaskSnapshot> for BgTaskSummary {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BgTaskWaitMode {
-    /// Return when any selected task is terminal.
+    /// Return when any selected task, or any complete group, is terminal.
     #[default]
     Any,
-    /// Return when every selected task is terminal.
+    /// Return when every selected task or group is terminal.
     All,
 }
 
-/// Management wait request. Absent `ids` snapshots all current caller tasks excluding the
-/// caller's own task; `timeout_ms` never cancels targets.
+/// Management wait request. Absent `ids` and `groups` snapshots all current caller tasks
+/// excluding the caller's own task; `timeout_ms` never cancels targets.
 ///
 /// Spec: PROTO-API-06, TOOL-API-04
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,6 +846,8 @@ pub enum BgTaskWaitMode {
 pub struct BgTaskWaitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<BgTaskId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<Vec<BgTaskId>>>,
     #[serde(default)]
     pub mode: BgTaskWaitMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,8 +855,11 @@ pub struct BgTaskWaitRequest {
 }
 
 impl BgTaskWaitRequest {
-    /// Validates explicit IDs: nonempty, nonblank, and unique.
+    /// Validates explicit selections and their IDs.
     pub fn validate(&self) -> CoreResult<()> {
+        if self.ids.is_some() && self.groups.is_some() {
+            return Err(bgtask_error("wait ids and groups are mutually exclusive"));
+        }
         if let Some(ids) = &self.ids {
             if ids.is_empty() {
                 return Err(bgtask_error("wait ids must not be empty when supplied"));
@@ -858,15 +872,33 @@ impl BgTaskWaitRequest {
                 }
             }
         }
+        if let Some(groups) = &self.groups {
+            if groups.is_empty() {
+                return Err(bgtask_error("wait groups must not be empty when supplied"));
+            }
+            for group in groups {
+                if group.is_empty() {
+                    return Err(bgtask_error("wait groups must not contain empty groups"));
+                }
+                let mut seen = HashSet::with_capacity(group.len());
+                for id in group {
+                    id.validate()?;
+                    if !seen.insert(id.as_str()) {
+                        return Err(bgtask_error("wait group ids must be unique"));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Whether explicit IDs select `task_id`. A snapshot selection (`None`) is excluded from this
-    /// check; the owner excludes the caller's current task from that snapshot.
+    /// Whether an explicit selection includes `task_id`. The owner excludes the caller's
+    /// current task from a snapshot selection.
     pub fn targets(&self, task_id: &BgTaskId) -> bool {
-        self.ids
-            .as_ref()
-            .is_some_and(|ids| ids.iter().any(|id| id == task_id))
+        self.ids.as_ref().is_some_and(|ids| ids.contains(task_id))
+            || self.groups.as_ref().is_some_and(|groups| {
+                groups.iter().any(|group| group.contains(task_id))
+            })
     }
 }
 
@@ -1755,9 +1787,15 @@ mod tests {
             provider_extra: Some(serde_json::json!({"kind": "mock"}).as_object().unwrap().clone()),
             display_eligible: true,
             display_id: Some("mock".to_string()),
+            hook_rewritten: true,
             duration_ms: Some(25),
         };
         report.validate().unwrap();
+        let encoded_report = serde_json::to_value(&report).unwrap();
+        assert_eq!(encoded_report["hook_rewritten"], serde_json::json!(true));
+        let decoded_report: BgTaskReport =
+            serde_json::from_value(encoded_report.clone()).unwrap();
+        assert_eq!(decoded_report, report);
         let report_id = report.presentation_execution_id();
         assert_ne!(report_id, report.origin.execution_id);
         assert!(report_id.contains("job-1"));
@@ -1777,6 +1815,7 @@ mod tests {
         report.display_eligible = false;
         report.display_id = None;
         report.provider_extra = None;
+        report.hook_rewritten = false;
         assert!(report.validate().is_ok());
     }
 
@@ -1800,9 +1839,14 @@ mod tests {
             provider_extra: None,
             display_eligible: false,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: None,
         };
         base.validate().unwrap();
+        let encoded_base = serde_json::to_value(&base).unwrap();
+        assert!(encoded_base.get("hook_rewritten").is_none());
+        let legacy_base: BgTaskReport = serde_json::from_value(encoded_base).unwrap();
+        assert!(!legacy_base.hook_rewritten);
 
         let mut wrong_version = base.clone();
         wrong_version.version = 2;
@@ -1850,6 +1894,7 @@ mod tests {
     fn bgtask_wait_request_validation_and_self_targeting() {
         let request = BgTaskWaitRequest {
             ids: Some(vec![BgTaskId::new("one"), BgTaskId::new("two")]),
+            groups: None,
             mode: BgTaskWaitMode::All,
             timeout_ms: Some(0),
         };
@@ -1879,6 +1924,47 @@ mod tests {
         ] {
             assert!(invalid.validate().is_err());
         }
+    }
+
+    #[test]
+    fn bgtask_wait_group_validation_and_self_targeting() {
+        let one = BgTaskId::new("one");
+        let two = BgTaskId::new("two");
+        let request = BgTaskWaitRequest {
+            groups: Some(vec![vec![one.clone(), two.clone()], vec![one.clone()]]),
+            ..BgTaskWaitRequest::default()
+        };
+        request.validate().unwrap();
+        assert!(request.targets(&one));
+        assert!(request.targets(&two));
+        assert!(!request.targets(&BgTaskId::new("three")));
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["groups"], serde_json::json!([["one", "two"], ["one"]]));
+        assert_eq!(serde_json::from_value::<BgTaskWaitRequest>(encoded).unwrap(), request);
+        let legacy: BgTaskWaitRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.groups, None);
+        assert!(serde_json::to_value(legacy).unwrap().get("groups").is_none());
+
+        for groups in [
+            vec![],
+            vec![vec![]],
+            vec![vec![BgTaskId::new(" ")]],
+            vec![vec![one.clone(), one.clone()]],
+        ] {
+            assert!(BgTaskWaitRequest {
+                groups: Some(groups),
+                ..BgTaskWaitRequest::default()
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(BgTaskWaitRequest {
+            ids: Some(vec![one.clone()]),
+            groups: Some(vec![vec![one]]),
+            ..BgTaskWaitRequest::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

@@ -17,7 +17,8 @@ use rcode_protocol::{
     SubagentSpec, TokenUsage, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolExecuteHookPayload, ToolExecutor, ToolPresentation, ToolPresentationHandle,
     ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
-    ToolPreviewKind, ToolReference, ToolResultHookPayload, TurnId, WorkspacePolicy,
+    ToolPreviewKind, ToolReference, ToolResultDisplay, ToolResultHookPayload, TurnId,
+    WorkspacePolicy, BACKGROUND_TASK_ARGUMENT,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -776,6 +777,255 @@ fn mark_result_error<'a>(
     })
 }
 
+fn noop_before_execute<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async { Ok(HookOutcome::Continue) })
+}
+
+fn noop_after_execute<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async { Ok(HookOutcome::Continue) })
+}
+
+fn framework_only_before_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.call.arguments.insert(
+            BACKGROUND_TASK_ARGUMENT.to_string(),
+            json!({"description": "foreground option", "mode": "foreground"}),
+        );
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn drop_defaulted_argument<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.call.arguments.remove("tag");
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn rewrite_argument_before_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.call.arguments.insert(
+            "tag".to_string(),
+            Value::String("mutated".to_string()),
+        );
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn invalid_argument_before_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.call.arguments.insert("tag".to_string(), json!(123));
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn append_after_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.result.output.push_str(":after");
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn noop_hooks_do_not_mark_hook_rewritten() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, noop_before_execute)
+        .expect("before hook registration");
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, noop_after_execute)
+        .expect("after hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call("noop", "echo", json!({ "tag": "value" }))],
+    )
+    .await;
+    assert_eq!(results[0].output, "echo:value");
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(!completed[0].hook_rewritten);
+}
+
+#[tokio::test]
+async fn before_hook_framework_option_does_not_mark_hook_rewritten() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(
+            &hooks::TOOL_BEFORE_EXECUTE,
+            0,
+            framework_only_before_execute,
+        )
+        .expect("before hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call("framework", "echo", json!({ "tag": "value" }))],
+    )
+    .await;
+    assert_eq!(results[0].output, "echo:value");
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(!completed[0].hook_rewritten);
+}
+
+#[tokio::test]
+async fn before_hook_normalization_restoration_does_not_mark_hook_rewritten() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, drop_defaulted_argument)
+        .expect("before hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(&caller, vec![call("normalized", "echo", json!({}))]).await;
+    assert_eq!(results[0].output, "echo:default");
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(!completed[0].hook_rewritten);
+}
+
+#[tokio::test]
+async fn before_hook_argument_rewrite_marks_hook_rewritten() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_argument_before_execute)
+        .expect("before hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call("rewritten", "echo", json!({ "tag": "value" }))],
+    )
+    .await;
+    assert_eq!(results[0].output, "echo:mutated");
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].hook_rewritten);
+}
+
+#[tokio::test]
+async fn before_hook_invalid_argument_rewrite_preserves_hook_rewritten_on_error() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, invalid_argument_before_execute)
+        .expect("before hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call("invalid", "echo", json!({ "tag": "value" }))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
+    assert!(completed[0].hook_rewritten);
+}
+
+#[tokio::test]
+async fn after_hook_rewrite_bounded_back_to_authoritative_result_marks_hook_rewritten() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "max_output_bytes": 256 }),
+    )));
+    register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, append_after_execute)
+        .expect("after hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let tag = "x".repeat(260);
+    let results = execute(
+        &caller,
+        vec![call("bounded", "echo", json!({ "tag": tag }))],
+    )
+    .await;
+    let expected = format!("echo:{}", "x".repeat(251));
+    assert_eq!(results[0].output, expected);
+    assert!(results[0].truncated);
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    assert!(completed[0].hook_rewritten);
+}
+
 #[tokio::test]
 async fn rejected_known_tool_keeps_generic_hints_without_raw_start() {
     let temp = TempDir::new().expect("temp dir");
@@ -1011,6 +1261,7 @@ async fn after_hook_error_override_seals_standalone_presentation_failed() {
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
     assert!(completed[0].duration_ms.is_some());
+    assert!(completed[0].hook_rewritten);
 }
 
 #[tokio::test]
@@ -1406,9 +1657,9 @@ impl Tool for PushPreviewTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         if result.call_id == call.id && !result.output.is_empty() {
-            Some(format!("**{}**", result.output))
+            Some(ToolResultDisplay::markdown(format!("**{}**", result.output)))
         } else {
             None
         }
@@ -1537,7 +1788,7 @@ async fn custom_provider_preview_push_flushes_final_update_and_renders_replay_pa
         registry.as_ref(),
     );
     assert_eq!(
-        replay.get(&1).map(String::as_str),
+        replay.get(&1).map(|display| display.markdown.as_str()),
         completed[0].result_markdown.as_deref()
     );
 }
@@ -1652,12 +1903,12 @@ impl Tool for ExtraProviderTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
         let extra = extra?;
         *self.seen_extra.lock().expect("seen extra lock") = Some(extra.clone());
         if result.call_id == call.id && extra.get("phase") == Some(&json!("done")) {
-            Some(format!("extra:{}", result.output))
+            Some(ToolResultDisplay::markdown(format!("extra:{}", result.output)))
         } else {
             None
         }
@@ -1998,9 +2249,9 @@ impl Tool for RejectRenderTool {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
-        Some("synthetic frame".to_string())
+        Some(ToolResultDisplay::markdown("synthetic frame".to_string()))
     }
 
     async fn execute(
@@ -2110,6 +2361,10 @@ async fn rejected_calls_and_short_circuit_do_not_render_provider_results() {
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
     assert!(completed[0].result_markdown.is_none());
+    assert!(
+        completed[0].hook_rewritten,
+        "short-circuiting changes the invocation outcome"
+    );
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 }
 
@@ -2189,5 +2444,8 @@ async fn command_result_markdown_escapes_fences_and_matches_history_replay() {
         &messages,
         registry.as_ref(),
     );
-    assert_eq!(replay.get(&1).map(String::as_str), Some(live_markdown));
+    assert_eq!(
+        replay.get(&1).map(|display| display.markdown.as_str()),
+        Some(live_markdown)
+    );
 }

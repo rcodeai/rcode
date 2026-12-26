@@ -319,9 +319,13 @@ A tool that needs live updates overrides `Tool::execute_presented` and uses the 
 
 `kind` is `status`, `thinking`, `answer`, or `tool`. Producers supply `max_lines` 1–32 (normalized) and keep the combined title prefix and message tail within 4096 UTF-8 bytes. Unchanged or sealed updates are suppressed, and terminal snapshots omit `preview`. Revisioned preview replacements are published for the invoking tool, including parent-agent tools, and are cleared on settlement, cancellation, or ownership loss.
 
-`Tool::render_result(&self, call, result, extra)` optionally returns deterministic display-only Markdown and defaults to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, and optional accepted provider extra. Panics or failures never alter execution or re-execute the tool; reference bridges are excluded.
+`Tool::render_result(&self, call: &ToolCallRequest, result: &ToolCallResult, extra: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<ToolResultDisplay>` is an optional deterministic display-only callback defaulting to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, and optional accepted provider extra. Reference bridges are excluded; panics or failures never alter execution or re-execute the tool.
 
-Nonempty Markdown is capped at 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render it as a framed Markdown result below the tool according to shared clipping and visibility rules.
+`ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, and `header_suffix: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 8), preserved only with Markdown and never a server-side cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header, and may stand alone with empty Markdown.
+
+Nonempty Markdown is capped at 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary. This byte cap is separate from the advisory visual-row line hint. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render framed Markdown below the tool according to shared clipping and visibility rules.
+
+When a before or after tool hook actually changes arguments or the outcome, the executor sets `hook_rewritten` (not on hook presence alone) by comparing with the hook input, excluding ordinary normalization, bounding, and framework options. Clients show a separate rewrite notice once even when result frames are hidden; never store extra raw data for this.
 
 `ToolPresentationHandle::submit_extra(Map<String, Value>)` accepts one provider display object per invocation, at most 16 KiB as compact JSON. Duplicate, late, or oversized submissions are rejected without replacing accepted data, and submission closes at execution return or cancellation. Only a confirmed result retains it; unobserved, malformed, rejected, or unknown outcomes discard it.
 
@@ -333,7 +337,9 @@ Missing or ambiguous provenance, unknown outcomes, unavailable providers, or emp
 
 Background task reports use the same verified result callback and display metadata rules with the original invocation's true result. A transferred call's acknowledgement row is `backgrounded` and never receives the final body or callback.
 
-Built-in `execute_command` declares `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown through a backtick fence longer than any run in the output. Subagent spawn and resume tools declare `reference` links to their child IDs; a running reference may show one latest visible child preview without exposing bridge bodies.
+Built-in display choices include `execute_command` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data.
+
+`write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut.
 
 See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
 

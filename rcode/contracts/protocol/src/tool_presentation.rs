@@ -13,6 +13,7 @@ use rcode_core::{CoreError, CoreResult, EventOwner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,8 +38,14 @@ pub const TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES: usize = 4_096;
 pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 byte length of one rendered result Markdown frame including its marker.
 pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length of one terminal-safe single-line result header suffix.
+pub const TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES: usize = 256;
 const TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
 const TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES: usize = TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// How a frontend should display the projected tool invocation.
 ///
@@ -126,6 +133,39 @@ pub struct ToolPreview {
     pub kind: ToolPreviewKind,
 }
 
+/// Typed display-only result hints returned by [`Tool::render_result`].
+///
+/// `markdown` is bounded to [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] including an
+/// explicit omission marker at a UTF-8 boundary. `max_lines` is an advisory client hint that is
+/// preserved only with nonempty Markdown and never triggers a server-side line cut.
+/// `header_suffix` is terminal-safe single-line plain text within
+/// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES`] UTF-8 bytes and may stand alone with
+/// empty Markdown.
+///
+/// Spec: PROTO-API-13
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultDisplay {
+    #[serde(default)]
+    pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<NonZeroU16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_suffix: Option<String>,
+}
+
+impl ToolResultDisplay {
+    /// Creates a Markdown-only display with no line hint or header suffix.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn markdown(markdown: String) -> Self {
+        Self {
+            markdown,
+            max_lines: None,
+            header_suffix: None,
+        }
+    }
+}
+
 /// Self-contained display snapshot for one tool invocation.
 ///
 /// Spec: PROTO-API-13
@@ -163,6 +203,15 @@ pub struct ToolPresentation {
     /// serialized into message metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_markdown: Option<String>,
+    /// Advisory client line hint returned alongside Markdown; never a server-side line cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_max_lines: Option<NonZeroU16>,
+    /// Terminal-safe single-line header suffix returned with or without Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_header_suffix: Option<String>,
+    /// Whether before/after hooks actually changed this invocation's arguments or outcome.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hook_rewritten: bool,
 }
 
 impl ToolPresentation {
@@ -200,6 +249,46 @@ impl ToolPresentation {
             turn_interval: None,
             preview: None,
             result_markdown: None,
+            result_max_lines: None,
+            result_header_suffix: None,
+            hook_rewritten: false,
+        }
+    }
+
+    /// Replaces this snapshot's callback-derived result display fields after shared sanitation.
+    ///
+    /// Markdown is capped at [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] with an explicit
+    /// omission marker at a UTF-8 boundary; empty or whitespace-only Markdown clears both
+    /// Markdown and the line hint; the line hint is preserved only alongside nonempty Markdown;
+    /// and the header suffix is reduced to terminal-safe single-line plain text within
+    /// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES`] UTF-8 bytes, standing alone when
+    /// Markdown is empty. Reference and backgrounded rows never retain callback display output.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn set_result_display(&mut self, display: Option<ToolResultDisplay>) {
+        self.result_markdown = None;
+        self.result_max_lines = None;
+        self.result_header_suffix = None;
+        if self.mode == ToolPresentationMode::Reference
+            || self.status == ToolPresentationStatus::Backgrounded
+        {
+            return;
+        }
+        let Some(ToolResultDisplay {
+            markdown,
+            max_lines,
+            header_suffix,
+        }) = display
+        else {
+            return;
+        };
+        let markdown = normalize_result_markdown(markdown);
+        self.result_header_suffix = header_suffix
+            .as_deref()
+            .and_then(sanitize_result_header_suffix);
+        if let Some(markdown) = markdown {
+            self.result_markdown = Some(markdown);
+            self.result_max_lines = max_lines;
         }
     }
 
@@ -252,6 +341,7 @@ impl ToolPresentation {
             references: &self.references,
             parent_execution_id: self.parent_execution_id.as_deref(),
             duration_ms: self.duration_ms,
+            hook_rewritten: self.hook_rewritten,
             display_eligible,
             display_id,
             provider_extra,
@@ -320,6 +410,7 @@ impl ToolPresentation {
             references: &self.references,
             parent_execution_id: self.parent_execution_id.as_deref(),
             duration_ms: self.duration_ms,
+            hook_rewritten: self.hook_rewritten,
             display_eligible: None,
             display_id: None,
             provider_extra: None,
@@ -396,7 +487,7 @@ impl ToolPresentation {
         project_history_for_agent(session_id, &agent_id, messages, false)
     }
 
-    /// Projects deterministic display-only Markdown results for ordered replay.
+    /// Projects deterministic display-only result displays for ordered replay.
     ///
     /// Each returned entry is keyed by the absolute zero-based tool or report message index in
     /// `messages`.
@@ -416,12 +507,12 @@ impl ToolPresentation {
         session_id: &SessionId,
         messages: &[DialogMessage],
         registry: &ToolRegistry,
-    ) -> BTreeMap<usize, String> {
+    ) -> BTreeMap<usize, ToolResultDisplay> {
         let agent_id = root_agent_id(session_id);
         Self::history_results_for_agent(session_id, &agent_id, messages, registry)
     }
 
-    /// Projects deterministic display-only Markdown results for one agent's ordered history.
+    /// Projects deterministic display-only result displays for one agent's ordered history.
     ///
     /// Report rows are validated against `session_id` and `agent_id`; ordinary tool batches keep
     /// their existing session/call/name batch validation.
@@ -432,7 +523,7 @@ impl ToolPresentation {
         agent_id: &AgentId,
         messages: &[DialogMessage],
         registry: &ToolRegistry,
-    ) -> BTreeMap<usize, String> {
+    ) -> BTreeMap<usize, ToolResultDisplay> {
         let mut results = BTreeMap::new();
         for (assistant_index, message) in messages.iter().enumerate() {
             if message.role != Role::Assistant || message.tool_calls.is_empty() {
@@ -451,10 +542,10 @@ impl ToolPresentation {
                 let Some(result_message) = messages.get(result_index) else {
                     continue;
                 };
-                if let Some(markdown) =
-                    history_result_markdown(session_id, call, result_message, registry)
+                if let Some(display) =
+                    history_result_display(session_id, call, result_message, registry)
                 {
-                    results.insert(result_index, markdown);
+                    results.insert(result_index, display);
                 }
             }
         }
@@ -478,8 +569,8 @@ impl ToolPresentation {
             let Some(provider) = registry.get(&report.request.name) else {
                 continue;
             };
-            if let Some(markdown) = report_result_markdown(&report, &*provider) {
-                results.insert(index, markdown);
+            if let Some(display) = report_result_display(&report, &*provider) {
+                results.insert(index, display);
             }
         }
         results
@@ -497,7 +588,7 @@ impl ToolPresentation {
         messages: &[DialogMessage],
         registry: &ToolRegistry,
         index: usize,
-    ) -> Option<String> {
+    ) -> Option<ToolResultDisplay> {
         let agent_id = root_agent_id(session_id);
         history_result_at_for_agent(session_id, &agent_id, messages, registry, index)
     }
@@ -611,6 +702,7 @@ struct HandleInner {
     sealed: bool,
     finishing: bool,
     backgrounded: bool,
+    hook_rewritten: bool,
     title_override: Option<String>,
     summary_override: Option<String>,
     provider: Option<BoundProvider>,
@@ -655,6 +747,7 @@ impl ToolPresentationHandle {
     /// Spec: PROTO-API-13
     pub fn new(initial: ToolPresentation) -> Self {
         let sealed = initial.status.is_terminal();
+        let hook_rewritten = initial.hook_rewritten;
         Self {
             inner: Arc::new(Mutex::new(HandleInner {
                 presentation: initial,
@@ -662,6 +755,7 @@ impl ToolPresentationHandle {
                 sealed,
                 finishing: false,
                 backgrounded: false,
+                hook_rewritten,
                 title_override: None,
                 summary_override: None,
                 provider: None,
@@ -843,6 +937,45 @@ impl ToolPresentationHandle {
     /// Spec: PROTO-API-13
     pub fn render_result_eligible(&self) -> bool {
         !self.lock().render_revoked
+    }
+
+    /// Records that before/after hooks actually changed this invocation's arguments or outcome.
+    ///
+    /// The flag reaches live snapshots, compact metadata, and background report provenance so a
+    /// separate rewrite notice is shown even when result display is hidden. The first mark on an
+    /// open invocation sets the snapshot flag and advances the live revision; duplicate marks
+    /// are no-ops. A backgrounded handoff acknowledgement stays immutable, so a late mark records
+    /// only the private provenance readable through [`Self::hook_rewritten`]. Marks after a
+    /// non-backgrounded terminal seal or while sealing are ignored.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn mark_hook_rewritten(&self) {
+        let mut inner = self.lock();
+        if inner.hook_rewritten {
+            return;
+        }
+        if inner.sealed {
+            if inner.backgrounded {
+                inner.hook_rewritten = true;
+            }
+            return;
+        }
+        if inner.finishing {
+            return;
+        }
+        inner.hook_rewritten = true;
+        inner.presentation.hook_rewritten = true;
+        inner.presentation.revision = inner.presentation.revision.saturating_add(1);
+    }
+
+    /// Whether before/after hooks actually changed this invocation's arguments or outcome.
+    ///
+    /// Remains readable after sealing and after a backgrounded acknowledgement accepts a late
+    /// rewrite mark for the terminal report.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn hook_rewritten(&self) -> bool {
+        self.lock().hook_rewritten
     }
 
     /// Captures the resolved provider and original assistant call for result rendering.
@@ -1168,7 +1301,8 @@ impl ToolPresentationOwner {
                 }
             }
             let had_preview = staged.preview.take().is_some();
-            staged.result_markdown = None;
+            staged.set_result_display(None);
+            staged.hook_rewritten = inner.hook_rewritten;
             staged.duration_ms = Some(elapsed_ms);
             staged.revision = staged.revision.saturating_add(1);
             (
@@ -1194,7 +1328,7 @@ impl ToolPresentationOwner {
                         rendered_mode,
                     );
                     (
-                        projection.markdown,
+                        projection.display,
                         !projection.reference,
                         display_id,
                     )
@@ -1210,7 +1344,7 @@ impl ToolPresentationOwner {
                 return None;
             }
             let mut finalized = staged;
-            finalized.result_markdown = if rendered_eligible { rendered } else { None };
+            finalized.set_result_display(if rendered_eligible { rendered } else { None });
             inner.presentation = finalized;
             inner.sealed = true;
             inner.finishing = false;
@@ -1420,6 +1554,8 @@ fn detail_from_summary(
 }
 
 fn without_body(row: &ToolPresentation) -> ToolPresentation {
+    let redact_result = row.mode == ToolPresentationMode::Reference
+        || row.status == ToolPresentationStatus::Backgrounded;
     ToolPresentation {
         session_id: row.session_id.clone(),
         agent_id: row.agent_id.clone(),
@@ -1444,13 +1580,22 @@ fn without_body(row: &ToolPresentation) -> ToolPresentation {
         } else {
             row.preview.clone()
         },
-        result_markdown: if row.mode == ToolPresentationMode::Reference
-            || row.status == ToolPresentationStatus::Backgrounded
-        {
+        result_markdown: if redact_result {
             None
         } else {
             row.result_markdown.clone()
         },
+        result_max_lines: if redact_result {
+            None
+        } else {
+            row.result_max_lines
+        },
+        result_header_suffix: if redact_result {
+            None
+        } else {
+            row.result_header_suffix.clone()
+        },
+        hook_rewritten: row.hook_rewritten,
     }
 }
 
@@ -1458,6 +1603,8 @@ fn summary_without_body(row: &ToolPresentation) -> ToolPresentation {
     let mut summary = without_body(row);
     summary.preview = None;
     summary.result_markdown = None;
+    summary.result_max_lines = None;
+    summary.result_header_suffix = None;
     summary
 }
 
@@ -1604,12 +1751,12 @@ fn assistant_batch_valid(
     true
 }
 
-fn history_result_markdown(
+fn history_result_display(
     session_id: &SessionId,
     call: &ToolCallRequest,
     message: &DialogMessage,
     registry: &ToolRegistry,
-) -> Option<String> {
+) -> Option<ToolResultDisplay> {
     if message.extra.contains_key(TOOL_RESULT_OUTCOME_KEY) {
         return None;
     }
@@ -1673,7 +1820,7 @@ fn history_result_markdown(
         is_error,
         truncated: presentation.is_some_and(|presentation| presentation.truncated),
     };
-    render_result_markdown(
+    project_render_result(
         tool.as_ref(),
         call,
         &result,
@@ -1681,10 +1828,11 @@ fn history_result_markdown(
         status,
         mode,
     )
+    .display
 }
 
 struct RenderProjection {
-    markdown: Option<String>,
+    display: Option<ToolResultDisplay>,
     reference: bool,
 }
 
@@ -1706,45 +1854,54 @@ fn project_render_result(
         || result.name != call.name
     {
         return RenderProjection {
-            markdown: None,
+            display: None,
             reference: mode == ToolPresentationMode::Reference,
         };
     }
     match catch_unwind(AssertUnwindSafe(|| {
         if tool.presentation(call).mode == ToolPresentationMode::Reference {
             return RenderProjection {
-                markdown: None,
+                display: None,
                 reference: true,
             };
         }
-        let markdown = tool
+        let display = tool
             .render_result(call, result, extra)
-            .and_then(cap_result_markdown);
+            .and_then(normalize_result_display);
         RenderProjection {
-            markdown,
+            display,
             reference: false,
         }
     })) {
         Ok(projection) => projection,
         Err(_) => RenderProjection {
-            markdown: None,
+            display: None,
             reference: false,
         },
     }
 }
 
-fn render_result_markdown(
-    tool: &dyn Tool,
-    call: &ToolCallRequest,
-    result: &ToolCallResult,
-    extra: Option<&Map<String, Value>>,
-    status: ToolPresentationStatus,
-    mode: ToolPresentationMode,
-) -> Option<String> {
-    project_render_result(tool, call, result, extra, status, mode).markdown
+fn normalize_result_display(display: ToolResultDisplay) -> Option<ToolResultDisplay> {
+    let ToolResultDisplay {
+        markdown,
+        max_lines,
+        header_suffix,
+    } = display;
+    let markdown = normalize_result_markdown(markdown);
+    let header_suffix = header_suffix
+        .as_deref()
+        .and_then(sanitize_result_header_suffix);
+    if markdown.is_none() && header_suffix.is_none() {
+        return None;
+    }
+    Some(ToolResultDisplay {
+        max_lines: if markdown.is_some() { max_lines } else { None },
+        markdown: markdown.unwrap_or_default(),
+        header_suffix,
+    })
 }
 
-fn cap_result_markdown(markdown: String) -> Option<String> {
+fn normalize_result_markdown(markdown: String) -> Option<String> {
     if markdown.trim().is_empty() {
         return None;
     }
@@ -1757,6 +1914,35 @@ fn cap_result_markdown(markdown: String) -> Option<String> {
     truncate_utf8_prefix(&mut truncated, budget);
     truncated.push_str(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER);
     Some(truncated)
+}
+
+fn sanitize_result_header_suffix(raw: &str) -> Option<String> {
+    let mut suffix = String::new();
+    let mut pending_space = false;
+    for character in raw.chars() {
+        if character.is_control() || character.is_whitespace() {
+            pending_space = !suffix.is_empty();
+        } else {
+            if pending_space {
+                suffix.push(' ');
+                pending_space = false;
+            }
+            suffix.push(character);
+        }
+    }
+    if suffix.is_empty() {
+        return None;
+    }
+    if suffix.len() > TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES {
+        let budget = TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES
+            .saturating_sub('…'.len_utf8());
+        truncate_utf8_prefix(&mut suffix, budget);
+        while suffix.ends_with(' ') {
+            suffix.pop();
+        }
+        suffix.push('…');
+    }
+    Some(suffix)
 }
 
 fn safe_display_id(tool: &dyn Tool) -> Option<String> {
@@ -1807,6 +1993,8 @@ struct ToolPresentationMetadataRef<'a> {
     parent_execution_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    hook_rewritten: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_eligible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1838,6 +2026,8 @@ struct ToolPresentationMetadata {
     parent_execution_id: Option<String>,
     #[serde(default)]
     duration_ms: Option<u64>,
+    #[serde(default)]
+    hook_rewritten: bool,
     // Private display fields are validated separately from the public presentation contract so
     // malformed private values never invalidate metadata decoding or reference redaction.
     #[serde(default, rename = "display_eligible")]
@@ -1993,13 +2183,14 @@ fn report_presentation_inner(
     presentation.revision = 1;
     presentation.truncated = report.result.as_ref().is_some_and(|result| result.truncated);
     presentation.duration_ms = report.duration_ms;
+    presentation.hook_rewritten = report.hook_rewritten;
     if include_body {
         if let Some(result) = report.result.as_ref() {
             presentation.content = Some(result.output.clone());
         }
     }
     if let Some(provider) = provider {
-        presentation.result_markdown = report_result_markdown(report, provider);
+        presentation.set_result_display(report_result_display(report, provider));
     }
     Some(presentation)
 }
@@ -2104,6 +2295,9 @@ fn system_report_metadata_presentation(
         turn_interval: None,
         preview: None,
         result_markdown: None,
+        result_max_lines: None,
+        result_header_suffix: None,
+        hook_rewritten: metadata.hook_rewritten,
     };
     presentation.is_valid_linkage().then_some(presentation)
 }
@@ -2192,7 +2386,7 @@ fn report_summary(report: &BgTaskReport, status: ToolPresentationStatus) -> Stri
     status.label().to_string()
 }
 
-fn report_result_markdown(report: &BgTaskReport, provider: &dyn Tool) -> Option<String> {
+fn report_result_display(report: &BgTaskReport, provider: &dyn Tool) -> Option<ToolResultDisplay> {
     if report.validate().is_err()
         || !report.display_eligible
         || report.status == BgTaskStatus::OutcomeUnknown
@@ -2218,7 +2412,7 @@ fn report_result_markdown(report: &BgTaskReport, provider: &dyn Tool) -> Option<
         report.presentation_status(),
         ToolPresentationMode::Collapsible,
     )
-    .markdown
+    .display
 }
 
 fn history_result_at_for_agent(
@@ -2227,7 +2421,7 @@ fn history_result_at_for_agent(
     messages: &[DialogMessage],
     registry: &ToolRegistry,
     index: usize,
-) -> Option<String> {
+) -> Option<ToolResultDisplay> {
     let message = messages.get(index)?;
     if message.role == Role::System {
         if !message.extra.contains_key(BGTASK_REPORT_KEY) {
@@ -2241,7 +2435,7 @@ fn history_result_at_for_agent(
             return None;
         }
         let provider = registry.get(&report.request.name)?;
-        return report_result_markdown(&report, &*provider);
+        return report_result_display(&report, &*provider);
     }
     let (assistant_index, call_index) = locate_ordered_result(messages, index)?;
     let assistant = messages.get(assistant_index)?;
@@ -2250,7 +2444,7 @@ fn history_result_at_for_agent(
     }
     let call = assistant.tool_calls.get(call_index)?;
     let result_message = messages.get(index)?;
-    history_result_markdown(session_id, call, result_message, registry)
+    history_result_display(session_id, call, result_message, registry)
 }
 
 fn history_detail_for_agent(
@@ -2391,6 +2585,9 @@ fn metadata_details(
         turn_interval: None,
         preview: None,
         result_markdown: None,
+        result_max_lines: None,
+        result_header_suffix: None,
+        hook_rewritten: metadata.hook_rewritten,
     };
     if !presentation.is_valid_linkage() {
         return None;
@@ -2476,6 +2673,9 @@ fn legacy_presentation(
         turn_interval: None,
         preview: None,
         result_markdown: None,
+        result_max_lines: None,
+        result_header_suffix: None,
+        hook_rewritten: false,
     }
 }
 
@@ -2566,11 +2766,18 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Barrier;
 
-    type RenderFn =
-        dyn Fn(&ToolCallRequest, &ToolCallResult, Option<&Map<String, Value>>) -> Option<String>
-            + Send
-            + Sync
-            + 'static;
+    type RenderFn = dyn Fn(
+            &ToolCallRequest,
+            &ToolCallResult,
+            Option<&Map<String, Value>>,
+        ) -> Option<ToolResultDisplay>
+        + Send
+        + Sync
+        + 'static;
+
+    fn markdown_display(markdown: impl Into<String>) -> ToolResultDisplay {
+        ToolResultDisplay::markdown(markdown.into())
+    }
 
     struct ProviderTool {
         name: String,
@@ -2598,7 +2805,11 @@ mod tests {
 
         fn with_render<F>(mut self, render: F) -> Self
         where
-            F: Fn(&ToolCallRequest, &ToolCallResult, Option<&Map<String, Value>>) -> Option<String>
+            F: Fn(
+                    &ToolCallRequest,
+                    &ToolCallResult,
+                    Option<&Map<String, Value>>,
+                ) -> Option<ToolResultDisplay>
                 + Send
                 + Sync
                 + 'static,
@@ -2650,7 +2861,7 @@ mod tests {
             call: &ToolCallRequest,
             result: &ToolCallResult,
             extra: Option<&Map<String, Value>>,
-        ) -> Option<String> {
+        ) -> Option<ToolResultDisplay> {
             self.render
                 .as_ref()
                 .and_then(|render| render(call, result, extra))
@@ -2862,7 +3073,7 @@ mod tests {
                 *seen_result_capture.lock().unwrap() = Some(result.clone());
                 *callback_status_capture.lock().unwrap() =
                     Some(callback_handle.snapshot().status);
-                Some(format!("```text\n{}\n```", result.output))
+                Some(markdown_display(format!("```text\n{}\n```", result.output)))
             },
         );
         handle.bind_provider(Arc::new(tool), request.clone());
@@ -2894,7 +3105,7 @@ mod tests {
         handle.bind_provider(
             Arc::new(
                 ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-                    .with_render(|_, _, _| Some("late".to_string())),
+                    .with_render(|_, _, _| Some(markdown_display("late"))),
             ),
             request,
         );
@@ -2948,7 +3159,7 @@ mod tests {
             let call_count = Arc::clone(&calls);
             let tool = ProviderTool::new("renderer", case.mode).with_render(move |_, _, _| {
                 call_count.fetch_add(1, Ordering::SeqCst);
-                Some("**must-not-render**".to_string())
+                Some(markdown_display("**must-not-render**"))
             });
             handle.bind_provider(Arc::new(tool), request);
             let finished = owner
@@ -2965,12 +3176,16 @@ mod tests {
             }
         }
 
-        for markdown in [Some(String::new()), Some("  \n".to_string()), None] {
+        for display in [
+            Some(markdown_display(String::new())),
+            Some(markdown_display("  \n")),
+            None,
+        ] {
             let request = call("call-empty", "renderer");
             let owner = ToolPresentationOwner::new(running(&request, "exec-empty"));
             let handle = owner.handle();
             let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-                .with_render(move |_, _, _| markdown.clone());
+                .with_render(move |_, _, _| display.clone());
             handle.bind_provider(Arc::new(tool), request.clone());
             let canonical = result_for("call-empty", "renderer", "body", false, false);
             let finished = owner
@@ -2988,7 +3203,7 @@ mod tests {
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_render(move |_, _, _| {
                 call_count.fetch_add(1, Ordering::SeqCst);
-                Some("**no**".to_string())
+                Some(markdown_display("**no**"))
             });
         handle.bind_provider(Arc::new(tool), call("wrong-id", "renderer"));
         let canonical = result_for("call-bind", "renderer", "body", false, false);
@@ -3031,11 +3246,20 @@ mod tests {
             kind: ToolPreviewKind::Answer,
         });
         row.result_markdown = Some("**rendered**".to_string());
+        row.result_max_lines = NonZeroU16::new(8);
+        row.result_header_suffix = Some("12 lines".to_string());
+        row.hook_rewritten = true;
 
         let detail = tool_presentation_detail(&row, 1, 2).expect("detail slice");
         assert_eq!(detail.presentation.content.as_deref(), Some("é"));
         assert_eq!(detail.presentation.preview, row.preview);
         assert_eq!(detail.presentation.result_markdown, row.result_markdown);
+        assert_eq!(detail.presentation.result_max_lines, row.result_max_lines);
+        assert_eq!(
+            detail.presentation.result_header_suffix,
+            row.result_header_suffix
+        );
+        assert!(detail.presentation.hook_rewritten);
         assert_eq!(detail.next_offset, Some(3));
 
         let page = tool_presentation_page(std::slice::from_ref(&row), None, 10)
@@ -3043,6 +3267,9 @@ mod tests {
         assert_eq!(page.items[0].content, None);
         assert_eq!(page.items[0].preview, None);
         assert_eq!(page.items[0].result_markdown, None);
+        assert_eq!(page.items[0].result_max_lines, None);
+        assert_eq!(page.items[0].result_header_suffix, None);
+        assert!(page.items[0].hook_rewritten, "lists keep the rewrite flag");
 
         let mut reference = row.clone();
         reference.mode = ToolPresentationMode::Reference;
@@ -3053,6 +3280,12 @@ mod tests {
         assert_eq!(reference_detail.presentation.content, None);
         assert_eq!(reference_detail.presentation.preview, reference.preview);
         assert_eq!(reference_detail.presentation.result_markdown, None);
+        assert_eq!(reference_detail.presentation.result_max_lines, None);
+        assert_eq!(reference_detail.presentation.result_header_suffix, None);
+        assert!(
+            reference_detail.presentation.hook_rewritten,
+            "rewrite notice survives reference result redaction"
+        );
 
         let mut message = DialogMessage::tool_result(
             &result_for("call-detail", "renderer", "aé😀z", false, true),
@@ -3065,17 +3298,26 @@ mod tests {
             .expect("metadata written");
         assert!(metadata.get("preview").is_none());
         assert!(metadata.get("result_markdown").is_none());
-        assert!(!serde_json::to_string(metadata)
-            .expect("serialize metadata")
-            .contains("rendered"));
+        assert!(metadata.get("result_max_lines").is_none());
+        assert!(metadata.get("result_header_suffix").is_none());
+        assert_eq!(metadata.get("hook_rewritten"), Some(&json!(true)));
+        let metadata_json = serde_json::to_string(metadata).expect("serialize metadata");
+        assert!(!metadata_json.contains("rendered"));
+        assert!(!metadata_json.contains("12 lines"));
 
         let messages = vec![message.clone()];
         let history = ToolPresentation::history(&session_id_for_tests(), &messages);
         let summaries = ToolPresentation::history_summaries(&session_id_for_tests(), &messages);
         assert_eq!(history[0].preview, None);
         assert_eq!(history[0].result_markdown, None);
+        assert_eq!(history[0].result_max_lines, None);
+        assert_eq!(history[0].result_header_suffix, None);
+        assert!(history[0].hook_rewritten);
         assert_eq!(summaries[0].preview, None);
         assert_eq!(summaries[0].result_markdown, None);
+        assert_eq!(summaries[0].result_max_lines, None);
+        assert_eq!(summaries[0].result_header_suffix, None);
+        assert!(summaries[0].hook_rewritten);
         let history_detail = ToolPresentation::history_detail(
             &session_id_for_tests(),
             &messages,
@@ -3087,6 +3329,9 @@ mod tests {
         .expect("row present");
         assert_eq!(history_detail.presentation.preview, None);
         assert_eq!(history_detail.presentation.result_markdown, None);
+        assert_eq!(history_detail.presentation.result_max_lines, None);
+        assert_eq!(history_detail.presentation.result_header_suffix, None);
+        assert!(history_detail.presentation.hook_rewritten);
         assert_eq!(
             history_detail.presentation.content.as_deref(),
             Some("aé😀z")
@@ -3110,6 +3355,248 @@ mod tests {
         assert!(fallback[0].execution_id.starts_with("legacy-"));
         assert_eq!(fallback[0].preview, None);
         assert_eq!(fallback[0].result_markdown, None);
+        assert_eq!(fallback[0].result_max_lines, None);
+        assert_eq!(fallback[0].result_header_suffix, None);
+        assert!(!fallback[0].hook_rewritten);
+    }
+
+    #[test]
+    fn set_result_display_sanitizes_hints_and_suffix_and_bounds_markdown() {
+        let request = call("call-display", "read_file");
+        let mut presentation = running(&request, "exec-display");
+        presentation.status = ToolPresentationStatus::Succeeded;
+
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: " \n\t ".to_string(),
+            max_lines: NonZeroU16::new(12),
+            header_suffix: Some("  line\t1\nline 2\u{1b}[31m  ".to_string()),
+        }));
+        assert_eq!(presentation.result_markdown, None);
+        assert_eq!(
+            presentation.result_max_lines, None,
+            "whitespace-only Markdown drops the line hint"
+        );
+        assert_eq!(
+            presentation.result_header_suffix.as_deref(),
+            Some("line 1 line 2 [31m")
+        );
+
+        let many_lines = (0..500)
+            .map(|line| format!("line-{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: many_lines.clone(),
+            max_lines: NonZeroU16::new(3),
+            header_suffix: Some("8 lines".to_string()),
+        }));
+        assert_eq!(presentation.result_markdown.as_deref(), Some(many_lines.as_str()));
+        assert_eq!(presentation.result_max_lines, NonZeroU16::new(3));
+        assert_eq!(presentation.result_header_suffix.as_deref(), Some("8 lines"));
+        assert_eq!(
+            presentation.result_markdown.as_deref().unwrap().lines().count(),
+            500,
+            "the line hint is advisory and never truncates server-side"
+        );
+
+        let long_suffix = format!("HEAD-{}\tTAIL", "é".repeat(300));
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: String::new(),
+            max_lines: NonZeroU16::new(8),
+            header_suffix: Some(long_suffix),
+        }));
+        assert_eq!(presentation.result_markdown, None);
+        assert_eq!(presentation.result_max_lines, None);
+        let suffix = presentation
+            .result_header_suffix
+            .as_deref()
+            .expect("suffix stands alone without Markdown");
+        assert!(suffix.len() <= TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES);
+        assert!(!suffix.chars().any(char::is_control));
+        assert!(suffix.starts_with("HEAD-"));
+        assert!(suffix.ends_with('…'));
+
+        let huge_markdown = format!("{}TAIL-SENTINEL", "é".repeat(40_000));
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: huge_markdown,
+            max_lines: NonZeroU16::new(8),
+            header_suffix: Some("kept".to_string()),
+        }));
+        let markdown = presentation
+            .result_markdown
+            .as_deref()
+            .expect("capped Markdown");
+        assert!(markdown.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES);
+        assert!(markdown.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
+        assert!(!markdown.contains("TAIL-SENTINEL"));
+        assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
+        assert_eq!(presentation.result_header_suffix.as_deref(), Some("kept"));
+
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: String::new(),
+            max_lines: None,
+            header_suffix: Some("lines 1-10 of 10".to_string()),
+        }));
+        assert_eq!(presentation.result_markdown, None);
+        assert_eq!(
+            presentation.result_header_suffix.as_deref(),
+            Some("lines 1-10 of 10")
+        );
+        presentation.set_result_display(None);
+        assert_eq!(presentation.result_markdown, None);
+        assert_eq!(presentation.result_max_lines, None);
+        assert_eq!(presentation.result_header_suffix, None);
+
+        presentation.mode = ToolPresentationMode::Reference;
+        presentation.set_result_display(Some(ToolResultDisplay {
+            markdown: "**bridge**".to_string(),
+            max_lines: NonZeroU16::new(8),
+            header_suffix: Some("bridge hint".to_string()),
+        }));
+        assert_eq!(presentation.result_markdown, None);
+        assert_eq!(presentation.result_max_lines, None);
+        assert_eq!(presentation.result_header_suffix, None);
+    }
+
+    #[test]
+    fn finish_keeps_result_display_identical_live_and_replayed_with_one_callback() {
+        let session = session_id_for_tests();
+        let request = call("call-live-display", "read_file");
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_capture = Arc::clone(&calls);
+        let tool = Arc::new(
+            ProviderTool::new("read_file", ToolPresentationMode::Stream)
+                .with_display_id("read_file-v1")
+                .with_render(move |_call, _result, _extra| {
+                    calls_capture.fetch_add(1, Ordering::SeqCst);
+                    Some(ToolResultDisplay {
+                        markdown: "**1-8 of 8**".to_string(),
+                        max_lines: NonZeroU16::new(8),
+                        header_suffix: Some("8 lines".to_string()),
+                    })
+                }),
+        );
+        let registered: Arc<dyn Tool> = tool.clone();
+        registry.register(registered).expect("register read_file");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-live-display"));
+        let handle = owner.handle();
+        handle.configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Stream,
+            title: Some("Read".to_string()),
+            summary: Some("reading".to_string()),
+        });
+        handle.bind_provider(tool, request.clone());
+        let result = result_for("call-live-display", "read_file", "content", false, false);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("live seal");
+        assert_eq!(finished.result_markdown.as_deref(), Some("**1-8 of 8**"));
+        assert_eq!(finished.result_max_lines, NonZeroU16::new(8));
+        assert_eq!(finished.result_header_suffix.as_deref(), Some("8 lines"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let mut message = DialogMessage::tool_result(&result, 1);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("metadata written");
+        assert!(metadata.get("result_markdown").is_none());
+        assert!(metadata.get("result_max_lines").is_none());
+        assert!(metadata.get("result_header_suffix").is_none());
+        let messages = vec![
+            DialogMessage::assistant("", vec![request.clone()], 0),
+            message,
+        ];
+        let replayed = ToolPresentation::history_results(&session, &messages, &registry);
+        assert_eq!(
+            replayed.get(&1),
+            Some(&ToolResultDisplay {
+                markdown: "**1-8 of 8**".to_string(),
+                max_lines: NonZeroU16::new(8),
+                header_suffix: Some("8 lines".to_string()),
+            })
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "live and replay each invoke once");
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 1),
+            replayed.get(&1).cloned()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "history_result_at invokes only its requested frame once"
+        );
+    }
+
+    #[test]
+    fn hook_rewritten_reaches_snapshots_metadata_and_backgrounded_provenance() {
+        let session = session_id_for_tests();
+        let request = call("call-rewrite", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-rewrite"));
+        let handle = owner.handle();
+        assert!(!handle.hook_rewritten());
+        let before = handle.snapshot();
+        handle.mark_hook_rewritten();
+        let marked = handle.snapshot();
+        assert!(marked.hook_rewritten);
+        assert!(handle.hook_rewritten());
+        assert_eq!(marked.revision, before.revision + 1);
+        handle.mark_hook_rewritten();
+        assert_eq!(
+            handle.snapshot().revision,
+            marked.revision,
+            "duplicate marks do not advance the revision"
+        );
+
+        let result = result_for("call-rewrite", "renderer", "body", false, false);
+        let sealed = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("seal");
+        assert!(sealed.hook_rewritten);
+        assert!(handle.hook_rewritten());
+        let mut message = DialogMessage::tool_result(&result, 1);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("metadata");
+        assert_eq!(metadata.get("hook_rewritten"), Some(&json!(true)));
+        let history = ToolPresentation::history(&session, &[message.clone()]);
+        assert!(history[0].hook_rewritten);
+        let summaries = ToolPresentation::history_summaries(&session, &[message]);
+        assert!(summaries[0].hook_rewritten);
+
+        let closed_owner = ToolPresentationOwner::new(running(&request, "exec-closed"));
+        let closed_handle = closed_owner.handle();
+        closed_owner
+            .finish(ToolPresentationStatus::Succeeded, None)
+            .expect("close");
+        closed_handle.mark_hook_rewritten();
+        assert!(!closed_handle.hook_rewritten());
+        assert!(!closed_handle.snapshot().hook_rewritten);
+
+        let bg_owner = ToolPresentationOwner::new(running(&request, "exec-bg-rewrite"));
+        let bg_handle = bg_owner.handle();
+        assert!(bg_owner.mark_backgrounded());
+        let ack = bg_owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("ack seal");
+        assert_eq!(ack.status, ToolPresentationStatus::Backgrounded);
+        assert!(!ack.hook_rewritten);
+        let published = bg_handle.snapshot();
+        bg_handle.mark_hook_rewritten();
+        assert!(
+            bg_handle.hook_rewritten(),
+            "late rewrite provenance reaches report construction"
+        );
+        assert_eq!(
+            bg_handle.snapshot(),
+            published,
+            "late marks never mutate the published acknowledgement"
+        );
+        assert!(!published.hook_rewritten);
     }
 
     fn session_id_for_tests() -> SessionId {
@@ -3136,7 +3623,7 @@ mod tests {
                             "provider callback must run without registry locks"
                         );
                         observed_calls_capture.lock().unwrap().push(call.clone());
-                        Some(format!(
+                        Some(markdown_display(format!(
                             "md:{}:{}:{}",
                             call.id,
                             call.arguments
@@ -3144,7 +3631,7 @@ mod tests {
                                 .and_then(Value::as_str)
                                 .unwrap_or(""),
                             result.output
-                        ))
+                        )))
                     },
                 ),
             ))
@@ -3176,7 +3663,10 @@ mod tests {
         ];
         let rendered = ToolPresentation::history_results(&session_id_for_tests(), &messages, &registry);
         assert_eq!(
-            rendered.into_iter().collect::<Vec<_>>(),
+            rendered
+                .into_iter()
+                .map(|(index, display)| (index, display.markdown))
+                .collect::<Vec<_>>(),
             vec![
                 (2usize, "md:call-1:A:first".to_string()),
                 (4usize, "md:call-1:B:second".to_string()),
@@ -3201,10 +3691,10 @@ mod tests {
                         assert!(registry_probe
                             .reserve(&format!("probe-{}:{}", call.id, result.output))
                             .is_ok());
-                        Some(format!(
+                        Some(markdown_display(format!(
                             "ok:{}:{}:{}",
                             call.id, result.is_error, result.truncated
-                        ))
+                        )))
                     },
                 ),
             ))
@@ -3215,7 +3705,7 @@ mod tests {
                 &hidden_reservation,
                 Arc::new(
                     ProviderTool::new("hidden", ToolPresentationMode::Collapsible)
-                        .with_render(|_, _, _| Some("hidden".to_string())),
+                        .with_render(|_, _, _| Some(markdown_display("hidden"))),
                 ),
                 ToolVisibility::Hidden,
             )
@@ -3225,20 +3715,20 @@ mod tests {
             .register(Arc::new(
                 ProviderTool::new("invalid", ToolPresentationMode::Collapsible)
                     .with_valid(Arc::clone(&invalid_flag))
-                    .with_render(|_, _, _| Some("invalid".to_string())),
+                    .with_render(|_, _, _| Some(markdown_display("invalid"))),
             ))
             .expect("register invalid");
         invalid_flag.store(false, Ordering::SeqCst);
         registry
             .register(Arc::new(
                 ProviderTool::new("bridge", ToolPresentationMode::Reference)
-                    .with_render(|_, _, _| Some("bridge".to_string())),
+                    .with_render(|_, _, _| Some(markdown_display("bridge"))),
             ))
             .expect("register bridge");
         registry
             .register(Arc::new(
                 ProviderTool::new("empty", ToolPresentationMode::Collapsible)
-                    .with_render(|_, _, _| Some(String::new())),
+                    .with_render(|_, _, _| Some(markdown_display(String::new()))),
             ))
             .expect("register empty");
         registry
@@ -3348,7 +3838,10 @@ mod tests {
         ];
         let rendered = ToolPresentation::history_results(&session_id_for_tests(), &messages, &registry);
         assert_eq!(
-            rendered.into_iter().collect::<Vec<_>>(),
+            rendered
+                .into_iter()
+                .map(|(index, display)| (index, display.markdown))
+                .collect::<Vec<_>>(),
             vec![
                 (3usize, "ok:call-ok:false:false".to_string()),
                 (24usize, "ok:call-meta:false:true".to_string()),
@@ -3442,7 +3935,7 @@ mod tests {
                     .unwrap()
                     .push((extra.cloned(), late_rejected, status));
                 assert_eq!(extra, Some(&expected_extra));
-                Some("**frozen**".to_string())
+                Some(markdown_display("**frozen**"))
             },
         );
         handle.bind_provider(Arc::new(tool), request.clone());
@@ -3538,7 +4031,7 @@ mod tests {
             let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
                 .with_render(move |_, _, extra| {
                     seen_capture.lock().unwrap().push(extra.cloned());
-                    Some("**must-not-render**".to_string())
+                    Some(markdown_display("**must-not-render**"))
                 });
             handle.bind_provider(Arc::new(tool), request.clone());
             let finished = owner
@@ -3570,7 +4063,7 @@ mod tests {
             .with_display_id("renderer-v1")
             .with_render(move |_, _, extra| {
                 seen_capture.lock().unwrap().push(extra.cloned());
-                Some("**rendered**".to_string())
+                Some(markdown_display("**rendered**"))
             });
         handle.bind_provider(Arc::new(tool), request.clone());
         let canonical = result_for("call-discard", "renderer", "observed", false, false);
@@ -3604,7 +4097,7 @@ mod tests {
                         .and_then(|extra| extra.get("tag"))
                         .and_then(Value::as_str)
                         .unwrap_or("none");
-                    Some(format!("md:{tag}"))
+                    Some(markdown_display(format!("md:{tag}")))
                 }),
         );
         let registered_tool: Arc<dyn Tool> = live_tool.clone();
@@ -3693,7 +4186,10 @@ mod tests {
         let session = session_id_for_tests();
         let rendered = ToolPresentation::history_results(&session, &messages, &registry);
         assert_eq!(
-            rendered.into_iter().collect::<Vec<_>>(),
+            rendered
+                .into_iter()
+                .map(|(index, display)| (index, display.markdown))
+                .collect::<Vec<_>>(),
             vec![
                 (1usize, "md:v1".to_string()),
                 (3usize, "md:none".to_string()),
@@ -3706,8 +4202,8 @@ mod tests {
         );
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 5)
-                .as_deref(),
-            Some("md:none")
+                .map(|display| display.markdown),
+            Some("md:none".to_string())
         );
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 7),
@@ -3787,7 +4283,7 @@ mod tests {
                 .with_display_id("renderer-v1")
                 .with_render(move |_, _, _| {
                     call_count.fetch_add(1, Ordering::SeqCst);
-                    Some("**must-not-render**".to_string())
+                    Some(markdown_display("**must-not-render**"))
                 }),
         );
         let registered: Arc<dyn Tool> = tool.clone();
@@ -3842,7 +4338,7 @@ mod tests {
                     .with_display_id("renderer-v1")
                     .with_render(move |_, _, _| {
                         second_call_count.fetch_add(1, Ordering::SeqCst);
-                        Some("**must-not-render**".to_string())
+                        Some(markdown_display("**must-not-render**"))
                     }),
             ),
             request.clone(),
@@ -3911,7 +4407,7 @@ mod tests {
                     .with_display_id("bridge-v1")
                     .with_render(move |_, _, _| {
                         call_count.fetch_add(1, Ordering::SeqCst);
-                        Some("**bridge**".to_string())
+                        Some(markdown_display("**bridge**"))
                     }),
             ))
             .expect("register bridge");
@@ -3939,7 +4435,7 @@ mod tests {
                     .with_display_id("render-v1")
                     .with_render(move |call, _, _| {
                         observed_capture.lock().unwrap().push(call.id.clone());
-                        Some(format!("md:{}", call.id))
+                        Some(markdown_display(format!("md:{}", call.id)))
                     }),
             ))
             .expect("register render");
@@ -3963,7 +4459,10 @@ mod tests {
         ];
         let rendered = ToolPresentation::history_results(&session, &batch, &registry);
         assert_eq!(
-            rendered.into_iter().collect::<Vec<_>>(),
+            rendered
+                .into_iter()
+                .map(|(index, display)| (index, display.markdown))
+                .collect::<Vec<_>>(),
             vec![(2usize, "md:call-ok".to_string())]
         );
         assert_eq!(*observed.lock().unwrap(), vec!["call-ok".to_string()]);
@@ -3975,8 +4474,9 @@ mod tests {
         );
         assert!(observed.lock().unwrap().is_empty());
         assert_eq!(
-            ToolPresentation::history_result_at(&session, &batch, &registry, 2).as_deref(),
-            Some("md:call-ok")
+            ToolPresentation::history_result_at(&session, &batch, &registry, 2)
+                .map(|display| display.markdown),
+            Some("md:call-ok".to_string())
         );
         assert_eq!(
             *observed.lock().unwrap(),
@@ -4080,7 +4580,7 @@ mod tests {
                 .with_display_id("render-v1")
                 .with_render(move |_call, _result, extra| {
                     seen_capture.lock().unwrap().push(extra.cloned());
-                    Some("md".to_string())
+                    Some(markdown_display("md"))
                 }),
         );
         let registered: Arc<dyn Tool> = live_tool.clone();
@@ -4109,7 +4609,10 @@ mod tests {
         let messages = vec![DialogMessage::assistant("", vec![request], 0), message.clone()];
         let rendered = ToolPresentation::history_results(&session, &messages, &registry);
         assert_eq!(
-            rendered.into_iter().collect::<Vec<_>>(),
+            rendered
+                .into_iter()
+                .map(|(index, display)| (index, display.markdown))
+                .collect::<Vec<_>>(),
             vec![(1usize, "md".to_string())]
         );
         assert_eq!(*seen.lock().unwrap(), vec![Some(extra.clone())]);
@@ -4124,7 +4627,7 @@ mod tests {
                     .with_display_id("render-v2")
                     .with_render(move |_call, _result, extra| {
                         mismatch_capture.lock().unwrap().push(extra.cloned());
-                        Some("md".to_string())
+                        Some(markdown_display("md"))
                     }),
             ))
             .expect("register mismatched render");
@@ -4187,7 +4690,7 @@ mod tests {
             ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
                 move |_call, _result, extra| {
                     no_id_capture.lock().unwrap().push(extra.cloned());
-                    Some("md:none".to_string())
+                    Some(markdown_display("md:none"))
                 },
             ),
         );
@@ -4246,7 +4749,10 @@ mod tests {
             &no_id_registry,
         );
         assert_eq!(
-            rendered.into_iter().collect::<Vec<_>>(),
+            rendered
+                .into_iter()
+                .map(|(index, display)| (index, display.markdown))
+                .collect::<Vec<_>>(),
             vec![(1usize, "md:none".to_string())]
         );
         assert_eq!(*no_id_seen.lock().unwrap(), vec![None]);
@@ -4261,7 +4767,9 @@ mod tests {
         let tool = Arc::new(
             ProviderTool::new("render", ToolPresentationMode::Collapsible)
                 .with_display_id("render-cap")
-                .with_render(move |_call, _result, _extra| Some(render_source.as_ref().clone())),
+                .with_render(move |_call, _result, _extra| {
+                    Some(markdown_display(render_source.as_ref().clone()))
+                }),
         );
         let registry = Arc::new(ToolRegistry::new());
         let registered: Arc<dyn Tool> = tool.clone();
@@ -4289,10 +4797,11 @@ mod tests {
         assert!(metadata.get("result_markdown").is_none());
         let messages = vec![DialogMessage::assistant("", vec![request], 0), message];
         let replay = ToolPresentation::history_results(&session, &messages, &registry);
-        assert_eq!(replay.get(&1), Some(&live));
+        assert_eq!(replay.get(&1), Some(&markdown_display(live.clone())));
         assert_eq!(
-            ToolPresentation::history_result_at(&session, &messages, &registry, 1).as_deref(),
-            Some(live.as_str())
+            ToolPresentation::history_result_at(&session, &messages, &registry, 1)
+                .map(|display| display.markdown),
+            Some(live)
         );
     }
 
@@ -4303,7 +4812,7 @@ mod tests {
         let handle = owner.handle();
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
-            .with_render(|_, _, _| Some("**rendered**".to_string()));
+            .with_render(|_, _, _| Some(markdown_display("**rendered**")));
         handle.bind_provider(Arc::new(tool), request);
         let wrong_name = result_for("call-raw", "other-tool", "foreign-body", false, true);
         let finished = owner
@@ -4325,7 +4834,7 @@ mod tests {
         let handle = owner.handle();
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
-            .with_render(|_, _, _| Some("**rendered**".to_string()));
+            .with_render(|_, _, _| Some(markdown_display("**rendered**")));
         handle.bind_provider(Arc::new(tool), request);
         let matching = result_for("call-raw-ok", "renderer", "canonical-body", false, true);
         let finished = owner
@@ -4372,7 +4881,7 @@ mod tests {
             .with_render(move |_call, result, extra| {
                 callback_count.fetch_add(1, Ordering::SeqCst);
                 assert!(extra.is_none(), "backgrounded ack never renders provider extra");
-                Some(format!("**{}**", result.output))
+                Some(markdown_display(format!("**{}**", result.output)))
             });
         handle.bind_provider(Arc::new(tool), request.clone());
 
@@ -4526,7 +5035,7 @@ mod tests {
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
             move |_call, _result, _extra| {
                 callback_count.fetch_add(1, Ordering::SeqCst);
-                Some("**backgrounded**".to_string())
+                Some(markdown_display("**backgrounded**"))
             },
         );
         handle.bind_provider(Arc::new(tool), request.clone());
@@ -4548,7 +5057,7 @@ mod tests {
             ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
                 move |_call, _result, _extra| {
                     direct_count.fetch_add(1, Ordering::SeqCst);
-                    Some("**must-not-render**".to_string())
+                    Some(markdown_display("**must-not-render**"))
                 },
             );
         direct_handle.bind_provider(Arc::new(direct_tool), request);
@@ -4610,6 +5119,7 @@ mod tests {
             provider_extra: Some(extra),
             display_eligible: true,
             display_id: Some("renderer-v1".to_string()),
+            hook_rewritten: true,
             duration_ms: Some(12),
         };
         report.validate().expect("valid report");
@@ -4627,14 +5137,14 @@ mod tests {
                     .with_display_id("renderer-v1")
                     .with_render(move |_call, result, extra| {
                         callback_count.fetch_add(1, Ordering::SeqCst);
-                        Some(format!(
+                        Some(markdown_display(format!(
                             "md:{}:{}",
                             result.output,
                             extra
                                 .and_then(|extra| extra.get("tag"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("none")
-                        ))
+                        )))
                     }),
             ))
             .expect("register renderer");
@@ -4669,8 +5179,10 @@ mod tests {
         assert_eq!(history[1].summary, "succeeded");
         assert_eq!(history[1].content.as_deref(), Some("real result"));
         assert_eq!(history[1].duration_ms, Some(12));
+        assert!(history[1].hook_rewritten);
         let summaries = ToolPresentation::history_summaries(&session, &messages);
         assert_eq!(summaries[1].content, None);
+        assert!(summaries[1].hook_rewritten);
         let indexed = ToolPresentation::history_indexed(&session, &messages);
         assert_eq!(indexed.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(
@@ -4689,16 +5201,17 @@ mod tests {
         .expect("report row");
         assert_eq!(detail.presentation.summary, "succeeded");
         assert_eq!(detail.presentation.content.as_deref(), Some("real result"));
+        assert!(detail.presentation.hook_rewritten);
 
         let rendered = ToolPresentation::history_results(&session, &messages, &registry);
         assert_eq!(
-            rendered.get(&2).map(String::as_str),
+            rendered.get(&2).map(|display| display.markdown.as_str()),
             Some("md:real result:v1")
         );
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 2)
-                .as_deref(),
-            Some("md:real result:v1")
+                .map(|display| display.markdown),
+            Some("md:real result:v1".to_string())
         );
         assert_eq!(callbacks.load(Ordering::SeqCst), 2);
 
@@ -4817,12 +5330,14 @@ mod tests {
         assert!(!encoded_metadata.contains("display_id"));
         assert!(!encoded_metadata.contains("display_eligible"));
         assert!(!encoded_metadata.contains("real result"));
+        assert!(encoded_metadata.contains("\"hook_rewritten\":true"));
         let replay_rows = ToolPresentation::history_indexed(&session, &[replay_copy]);
         assert_eq!(
             replay_rows[&0].execution_id,
             report.presentation_execution_id()
         );
         assert_eq!(replay_rows[&0].content, None);
+        assert!(replay_rows[&0].hook_rewritten);
         assert!(ToolPresentation::from_bg_task_report(
             &report,
             &session,
@@ -4846,6 +5361,7 @@ mod tests {
             report.presentation_execution_id()
         );
         assert_eq!(child_presentation.content.as_deref(), Some("real result"));
+        assert!(child_presentation.hook_rewritten);
         let child_encoded =
             serde_json::to_string(&child_message).expect("child message JSON");
         assert!(!child_encoded.contains("bgtask_report"));

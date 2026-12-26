@@ -5,8 +5,8 @@
 use crate::{
     child_history_prefix, AgentId, AgentRecovery, ContextMode, DialogMessage, ModelSpec, SessionId,
     SessionMeta, SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage,
-    ToolPresentationDetail, ToolPresentationPage, TurnCompletionStatus, TurnId, SubagentSummary,
-    SubagentView, TurnDisplayAnchor, WorkspacePolicy,
+    ToolPresentationDetail, ToolPresentationPage, ToolResultDisplay, TurnCompletionStatus, TurnId,
+    SubagentSummary, SubagentView, TurnDisplayAnchor, WorkspacePolicy,
 };
 use crate::{OperationContext, OperationResult, TurnCompletedEvent};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
@@ -1367,13 +1367,13 @@ pub struct SessionReplayRootRetry {
 }
 
 /// Optional additive replay of root history, validated registered child final answers, and
-/// separately projected tool-result Markdown.
+/// separately projected tool-result displays.
 ///
 /// Root messages are a sanitized frontend replay copy: private tool-presentation metadata
 /// (`provider_extra`, `display_id`, `display_eligible`) is stripped after result projection while
 /// stored history remains unchanged. Child replies are kept separate so they cannot enter model
 /// context as root-agent history. `tool_results` maps zero-based root tool message positions to
-/// display-only `PROTO-API-13` result Markdown.
+/// display-only `PROTO-API-13` result displays.
 ///
 /// Spec: PROTO-API-06, PROTO-API-13
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1381,7 +1381,7 @@ pub struct SessionReplay {
     pub root_messages: Vec<DialogMessage>,
     pub child_replies: Vec<SessionReplayChildReply>,
     pub root_retries: Vec<SessionReplayRootRetry>,
-    pub tool_results: BTreeMap<usize, String>,
+    pub tool_results: BTreeMap<usize, ToolResultDisplay>,
 }
 
 /// Requested configuration of one subagent run.

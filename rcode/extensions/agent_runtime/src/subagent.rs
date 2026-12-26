@@ -2860,6 +2860,7 @@ mod report_continuation_quota_tests {
             provider_extra: None,
             display_eligible: false,
             display_id: None,
+            hook_rewritten: false,
             duration_ms: Some(1),
         };
         report.validate().expect("valid report");

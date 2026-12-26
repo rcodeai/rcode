@@ -2805,6 +2805,9 @@ static SCOPE_STYLES: LazyLock<Vec<ScopeStyle>> = LazyLock::new(|| {
             Style::default().add_modifier(Modifier::ITALIC),
         ),
         ("invalid", Style::default().fg(Color::Red)),
+        ("markup.inserted", Style::default().fg(Color::Green)),
+        ("markup.deleted", Style::default().fg(Color::Red)),
+        ("markup.changed", Style::default().fg(Color::Yellow)),
     ];
     definitions
         .into_iter()
@@ -3104,6 +3107,35 @@ mod tests {
         span(&row, needle)
             .and_then(|span| span.highlighted)
             .unwrap_or_else(|| panic!("missing syntax style for {needle:?} in {language}"))
+    }
+
+    #[test]
+    fn diff_fence_highlights_added_and_removed_lines() {
+        let block = render_block(
+            &["```diff", "@@ -1 +1 @@", "-old line", "+new line", "```"],
+            Style::default(),
+            &Carry::default(),
+            true,
+        );
+        let rows = line_rows(&block);
+        let added = rows
+            .iter()
+            .find(|row| row.text.contains("new line"))
+            .expect("added diff row");
+        let removed = rows
+            .iter()
+            .find(|row| row.text.contains("old line"))
+            .expect("removed diff row");
+        let added_style = span(added, "new line")
+            .and_then(|span| span.highlighted)
+            .expect("added diff line style");
+        let removed_style = span(removed, "old line")
+            .and_then(|span| span.highlighted)
+            .expect("removed diff line style");
+        assert_eq!(added_style.fg, Some(Color::Green));
+        assert_eq!(removed_style.fg, Some(Color::Red));
+        assert!(added_style.bg.is_none());
+        assert!(removed_style.bg.is_none());
     }
 
     #[test]

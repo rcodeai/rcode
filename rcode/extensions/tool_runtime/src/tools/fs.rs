@@ -4,10 +4,15 @@
 //! Spec: TOOL-API-04, TOOL-ACC-03
 
 use crate::policy;
-use crate::tools::{bool_argument, parameter, string_argument};
+use crate::tools::{
+    additions_only_diff_markdown, bool_argument, markdown_result, parameter, string_argument,
+};
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{ParamType, Tool, ToolDefinition, WorkspacePolicy};
+use rcode_protocol::{
+    ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
+    ToolResultDisplay, WorkspacePolicy,
+};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,6 +22,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const PATH_ARGUMENT: &str = "path";
 const CONTENT_ARGUMENT: &str = "content";
 const CREATE_PARENTS_ARGUMENT: &str = "create_parents";
+const READ_FILE_DISPLAY_ID: &str = "rcode.read_file";
+const WRITE_FILE_DISPLAY_ID: &str = "rcode.write_file";
+const READ_FILE_LEN_EXTRA: &str = "file_len";
+const REQUESTED_ADDITIONS_LABEL: &str = "Requested additions";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -42,11 +51,64 @@ impl Tool for ReadFileTool {
         }
     }
 
+    fn display_id(&self) -> Option<&str> {
+        Some(READ_FILE_DISPLAY_ID)
+    }
+
+    /// Supplies only a file information header suffix; the read body itself is never framed.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        result: &ToolCallResult,
+        extra: Option<&Map<String, Value>>,
+    ) -> Option<ToolResultDisplay> {
+        if result.is_error {
+            return None;
+        }
+        let suffix = read_file_header_suffix(result, extra);
+        Some(ToolResultDisplay {
+            markdown: String::new(),
+            max_lines: None,
+            header_suffix: Some(suffix),
+        })
+    }
+
     async fn execute(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.execute_with_presentation(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_with_presentation(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+        )
+        .await
+    }
+}
+
+impl ReadFileTool {
+    async fn execute_with_presentation(
         &self,
         _scope: &Scope,
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<String> {
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
         let boundaries = policy::resolve_boundaries(workspace_policy).await?;
@@ -62,11 +124,10 @@ impl Tool for ReadFileTool {
             .map_err(|error| policy::io_error("read file", &canonical, error))?;
         let cap = workspace_policy.max_output_bytes;
         let read_limit = cap.saturating_add(4);
-        let capacity = file
-            .metadata()
-            .await
-            .map(|metadata| {
-                usize::try_from(metadata.len())
+        let observed_len = file.metadata().await.ok().map(|metadata| metadata.len());
+        let capacity = observed_len
+            .map(|len| {
+                usize::try_from(len)
                     .unwrap_or(usize::MAX)
                     .min(read_limit)
             })
@@ -78,8 +139,46 @@ impl Tool for ReadFileTool {
             .await
             .map_err(|error| policy::io_error("read file", &canonical, error))?;
 
-        decode_text(bytes, cap)
+        let output = decode_text(bytes, cap)?;
+        if let (Some(len), Some(presentation)) = (observed_len, presentation) {
+            let mut extra = Map::new();
+            extra.insert(READ_FILE_LEN_EXTRA.to_string(), Value::from(len));
+            // Display metadata is best-effort and never changes a successful read.
+            let _ = presentation.submit_extra(extra);
+        }
+        Ok(output)
     }
+}
+
+fn read_file_header_suffix(
+    result: &ToolCallResult,
+    extra: Option<&Map<String, Value>>,
+) -> String {
+    let lines = result.output.lines().count();
+    let line_label = if lines == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{lines} lines")
+    };
+    let observed_len = extra
+        .and_then(|extra| extra.get(READ_FILE_LEN_EXTRA))
+        .and_then(Value::as_u64);
+    let returned_len = u64::try_from(result.output.len()).unwrap_or(u64::MAX);
+    let mut suffix = if result.truncated {
+        format!("{line_label} shown (partial)")
+    } else {
+        line_label
+    };
+    if let Some(len) = observed_len {
+        if result.truncated {
+            suffix.push_str(&format!(", {len} B file"));
+        } else if len == returned_len {
+            suffix.push_str(&format!(", {len} B"));
+        }
+        // A non-truncated output whose byte length differs from the observed file length cannot
+        // be proven whole-file content (for example after a hook rewrite); omit the byte total.
+    }
+    suffix
 }
 
 /// Writes a UTF-8 text file atomically inside the effective workspace root.
@@ -118,6 +217,32 @@ impl Tool for WriteFileTool {
             ],
             raw_json_schema: None,
         }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some(WRITE_FILE_DISPLAY_ID)
+    }
+
+    /// Projects the original requested content as an additions-only fenced diff on confirmed
+    /// success without reading the old file. The unconditional label keeps the diff clearly the
+    /// requested content even when a hook rewrites the invocation or its outcome.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+    ) -> Option<ToolResultDisplay> {
+        if result.is_error {
+            return None;
+        }
+        let requested = call
+            .arguments
+            .get(CONTENT_ARGUMENT)
+            .and_then(Value::as_str)?;
+        let diff = additions_only_diff_markdown(requested)?;
+        Some(markdown_result(format!("{REQUESTED_ADDITIONS_LABEL}\n\n{diff}")))
     }
 
     async fn execute(

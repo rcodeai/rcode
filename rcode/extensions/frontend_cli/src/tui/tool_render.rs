@@ -6,6 +6,7 @@
 //! whose top-left corner replaces the status glyph. Markdown rows reuse the transcript
 //! projection so tables, code blocks and quotes keep their layout and styles.
 
+use crate::config::ToolResultMode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use rcode_protocol::{ToolPresentationStatus, ToolPreview};
@@ -27,33 +28,111 @@ pub(super) struct ToolVisualRow {
     pub(super) visual_row: usize,
 }
 
-pub(super) fn render_tool(
+/// Default number of leading wrapped result rows kept in brief mode when the
+/// provider supplies no line hint (`CLI-API-10`).
+const DEFAULT_BRIEF_RESULT_LINES: usize = 8;
+
+/// Client-side result projection for one tool invocation (`PROTO-API-13`, `CLI-API-10`).
+pub(super) struct ToolRenderProjection<'a> {
+    pub(super) result: Option<&'a RenderedBlock>,
+    pub(super) result_mode: ToolResultMode,
+    pub(super) result_max_lines: Option<u16>,
+    pub(super) settled: bool,
+    pub(super) rewritten: bool,
+}
+
+pub(super) fn render_tool_with(
     header: &StyledText,
     preview: Option<&ToolPreview>,
-    result: Option<&RenderedBlock>,
+    projection: ToolRenderProjection<'_>,
     width: usize,
     highlight: bool,
 ) -> Vec<ToolVisualRow> {
     if width == 0 {
         return Vec::new();
     }
+    let ToolRenderProjection {
+        result,
+        result_mode,
+        result_max_lines,
+        settled,
+        rewritten,
+    } = projection;
     let header_spans = sanitize_spans(owned_header_spans(header));
-    if let Some(result) = result {
-        return render_framed(&header_spans, result, width, highlight);
-    }
-    let mut rows = Vec::new();
-    for (visual_row, line) in header_lines(&header_spans, width).into_iter().enumerate() {
-        rows.push(ToolVisualRow {
-            line,
-            source_line: 0,
-            visual_row,
-        });
-    }
-    if let Some(preview) = preview {
-        let body = preview_lines(preview, width);
-        rows.extend(assign_body_anchors(body, 1));
-    }
+    let has_result = result.is_some() || settled;
+    let mut rows = if let Some(result) = result.filter(|_| result_mode != ToolResultMode::Hidden) {
+        let cap = match result_mode {
+            ToolResultMode::Brief => Some(usize::from(
+                result_max_lines
+                    .unwrap_or(DEFAULT_BRIEF_RESULT_LINES as u16)
+                    .max(1),
+            )),
+            ToolResultMode::Full | ToolResultMode::Hidden => None,
+        };
+        render_framed(&header_spans, result, width, highlight, cap)
+    } else {
+        let mut rows = Vec::new();
+        for (visual_row, line) in header_lines(&header_spans, width).into_iter().enumerate() {
+            rows.push(ToolVisualRow {
+                line,
+                source_line: 0,
+                visual_row,
+            });
+        }
+        // A hidden final frame must never fall back to a stale running preview.
+        if !has_result {
+            if let Some(preview) = preview {
+                let body = preview_lines(preview, width);
+                rows.extend(assign_body_anchors(body, 1));
+            }
+        }
+        rows
+    };
+    append_rewrite_notice(&mut rows, rewritten, width);
     rows
+}
+
+#[cfg(test)]
+fn render_tool(
+    header: &StyledText,
+    preview: Option<&ToolPreview>,
+    result: Option<&RenderedBlock>,
+    width: usize,
+    highlight: bool,
+) -> Vec<ToolVisualRow> {
+    render_tool_with(
+        header,
+        preview,
+        ToolRenderProjection {
+            result,
+            result_mode: ToolResultMode::Full,
+            result_max_lines: None,
+            settled: result.is_some(),
+            rewritten: false,
+        },
+        width,
+        highlight,
+    )
+}
+
+fn append_rewrite_notice(rows: &mut Vec<ToolVisualRow>, rewritten: bool, width: usize) {
+    if !rewritten || width == 0 {
+        return;
+    }
+    let source_line = rows
+        .last()
+        .map_or(0, |row| row.source_line.saturating_add(1));
+    let style = Style::default().fg(Color::Yellow);
+    let spans = vec![Span::styled(
+        crate::display::TOOL_REWRITE_NOTICE.to_string(),
+        style,
+    )];
+    let clipped = truncate_spans_end(&spans, width);
+    rows.push(ToolVisualRow {
+        line: Line::from(clipped),
+        source_line,
+        visual_row: 0,
+    });
 }
 
 /// Assigns body anchors in emitted order. Entries with the same group come from
@@ -467,6 +546,7 @@ fn render_framed(
     result: &RenderedBlock,
     width: usize,
     highlight: bool,
+    row_cap: Option<usize>,
 ) -> Vec<ToolVisualRow> {
     if width == 1 {
         return vec![
@@ -489,7 +569,11 @@ fn render_framed(
     }];
     let interior = width.saturating_sub(2);
     let body = if interior > 0 {
-        result_visual_rows(result, interior, highlight)
+        let visual = shorten_result_rows(
+            result_visual_rows(result, interior, highlight),
+            row_cap,
+        );
+        visual
             .into_iter()
             .map(|(spans, group)| (frame_body_line(spans, interior), group))
             .collect::<Vec<_>>()
@@ -507,6 +591,36 @@ fn render_framed(
         visual_row: 0,
     });
     rows
+}
+
+/// Keeps leading wrapped visual rows within `row_cap`, replacing overflow with
+/// one explicit omission row inside the cap (including `row_cap == 1`).
+fn shorten_result_rows(
+    rows: Vec<(Vec<Span<'static>>, usize)>,
+    row_cap: Option<usize>,
+) -> Vec<(Vec<Span<'static>>, usize)> {
+    let Some(cap) = row_cap else {
+        return rows;
+    };
+    if cap == 0 || rows.len() <= cap {
+        return rows;
+    }
+    let keep = cap.saturating_sub(1);
+    let mut shortened = Vec::with_capacity(cap);
+    shortened.extend(rows.into_iter().take(keep));
+    let next_group = shortened
+        .iter()
+        .map(|(_, group)| *group)
+        .max()
+        .map_or(0, |group| group.saturating_add(1));
+    shortened.push((
+        vec![Span::styled(
+            "…".to_string(),
+            Style::default().fg(Color::DarkGray),
+        )],
+        next_group,
+    ));
+    shortened
 }
 
 #[derive(Clone)]
@@ -1236,5 +1350,183 @@ mod tests {
         assert_eq!(texts[1], "12345678");
         assert!(body.iter().all(|row| line_width(&row.line) <= 8));
         assert_anchors(&rows);
+    }
+
+    #[test]
+    fn brief_mode_caps_visual_rows_with_ellipsis_within_cap_and_width() {
+        let header = sample_header();
+        let source = format!(
+            "```\n{}\n```",
+            (0..16).map(|index| format!("line {index:02}")).collect::<Vec<_>>().join("\n")
+        );
+        let result = markdown_result(&source);
+        let project = |mode: ToolResultMode, max_lines: Option<u16>, width: usize| {
+            render_tool_with(
+                &header,
+                None,
+                ToolRenderProjection {
+                    result: Some(&result),
+                    result_mode: mode,
+                    result_max_lines: max_lines,
+                    settled: true,
+                    rewritten: false,
+                },
+                width,
+                false,
+            )
+        };
+
+        let brief = project(ToolResultMode::Brief, None, 40);
+        let body = &brief[1..brief.len() - 1];
+        assert_eq!(body.len(), 8, "default brief hint is 8 body visual rows");
+        assert!(row_text(&body[0]).contains("line 00"));
+        assert!(!row_text(&body[6]).contains('…'));
+        assert!(row_text(&body[7]).contains('…'), "{:?}", row_text(&body[7]));
+        assert_anchors(&brief);
+
+        let single = project(ToolResultMode::Brief, Some(1), 40);
+        let body = &single[1..single.len() - 1];
+        assert_eq!(body.len(), 1, "cap 1 still fits the omission marker");
+        assert!(row_text(&body[0]).contains('…'));
+        assert_anchors(&single);
+
+        let cap_three = project(ToolResultMode::Brief, Some(3), 40);
+        let body = &cap_three[1..cap_three.len() - 1];
+        assert_eq!(body.len(), 3);
+        assert!(row_text(&body[2]).contains('…'));
+        assert_anchors(&cap_three);
+
+        let full = project(ToolResultMode::Full, Some(1), 40);
+        let body = &full[1..full.len() - 1];
+        assert_eq!(body.len(), 16);
+        assert!(body.iter().all(|row| !row_text(row).contains('…')));
+        assert_anchors(&full);
+
+        for width in [8usize, 12, 24, 40] {
+            for max_lines in [None, Some(1), Some(4)] {
+                let rows = project(ToolResultMode::Brief, max_lines, width);
+                let body = &rows[1..rows.len() - 1];
+                let cap = usize::from(max_lines.unwrap_or(8));
+                assert!(body.len() <= cap, "width {width}: capped body rows");
+                assert!(body.len() >= 1);
+                assert!(rows.iter().all(|row| line_width(&row.line) <= width));
+                assert_anchors(&rows);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_frames_suppress_results_and_stale_previews_while_rewrite_notice_stays_separate() {
+        let header = sample_header();
+        let stale_preview = preview("Working", "preview body", 2);
+        let result = markdown_result("final body");
+        let hidden = render_tool_with(
+            &header,
+            Some(&stale_preview),
+            ToolRenderProjection {
+                result: Some(&result),
+                result_mode: ToolResultMode::Hidden,
+                result_max_lines: Some(2),
+                settled: true,
+                rewritten: true,
+            },
+            40,
+            false,
+        );
+        let joined = hidden.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("Read file"), "{joined}");
+        assert!(!joined.contains("final body"), "{joined}");
+        assert!(!joined.contains("preview body"), "{joined}");
+        assert!(!joined.contains('┌'), "{joined}");
+        assert_eq!(
+            hidden
+                .iter()
+                .filter(|row| row_text(row).contains("rewritten by hook"))
+                .count(),
+            1,
+            "{joined}"
+        );
+        assert_anchors(&hidden);
+
+        let running = render_tool_with(
+            &header,
+            Some(&stale_preview),
+            ToolRenderProjection {
+                result: None,
+                result_mode: ToolResultMode::Hidden,
+                result_max_lines: None,
+                settled: false,
+                rewritten: false,
+            },
+            40,
+            false,
+        );
+        let joined = running.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("Working: preview body"), "{joined}");
+        assert_anchors(&running);
+
+        let suffix_only = render_tool_with(
+            &header,
+            Some(&stale_preview),
+            ToolRenderProjection {
+                result: None,
+                result_mode: ToolResultMode::Hidden,
+                result_max_lines: None,
+                settled: true,
+                rewritten: false,
+            },
+            40,
+            false,
+        );
+        let joined = suffix_only
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Read file"), "{joined}");
+        assert!(!joined.contains("preview body"), "{joined}");
+
+        let framed = render_tool_with(
+            &header,
+            None,
+            ToolRenderProjection {
+                result: Some(&result),
+                result_mode: ToolResultMode::Full,
+                result_max_lines: None,
+                settled: true,
+                rewritten: true,
+            },
+            24,
+            false,
+        );
+        let bottom = framed.len().saturating_sub(2);
+        assert!(row_text(&framed[bottom]).starts_with('└'));
+        assert!(row_text(&framed[bottom + 1]).contains("rewritten by hook"));
+        assert_anchors(&framed);
+
+        let narrow = render_tool_with(
+            &header,
+            None,
+            ToolRenderProjection {
+                result: Some(&result),
+                result_mode: ToolResultMode::Hidden,
+                result_max_lines: None,
+                settled: true,
+                rewritten: true,
+            },
+            6,
+            false,
+        );
+        assert!(narrow.iter().all(|row| line_width(&row.line) <= 6));
+        let notice_rows = narrow
+            .iter()
+            .filter(|row| row_text(row).contains("rewri"))
+            .collect::<Vec<_>>();
+        assert_eq!(notice_rows.len(), 1, "rewrite notice stays one clipped row");
+        let notice_text = row_text(notice_rows[0]);
+        assert!(notice_text.starts_with("rewri"), "{notice_text:?}");
+        assert!(notice_text.ends_with('…'), "{notice_text:?}");
+        assert!(!notice_text.contains("hook"), "{notice_text:?}");
+        assert_anchors(&narrow);
     }
 }

@@ -90,6 +90,16 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
 - The tool is visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled. The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and a child launched by `spawn_custom_subagent` requires `enable_custom_subagent`.
 - Both switches are sampled together when a resume is admitted; enabling only the other switch rejects the resume, and a later switch change does not change a child's original launch kind. Children launched directly through the runtime service, not through either tool bridge, are not resumable by this tool.
 
+## Tool result presentation
+
+Tools may return display-only results through `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`, called once after hooks, limits, and batch validation; the default is `None`. `ToolResultDisplay` carries `markdown`, an optional `max_lines` visual-row hint, and an optional `header_suffix`; `ToolResultDisplay::markdown(text)` sets only Markdown.
+
+`max_lines` is advisory for `brief` mode (default 8 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 64 KiB including `[truncated]` at a UTF-8 boundary.
+
+Exact built-in choices: `execute_command` renders canonical output as literal Markdown code; `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use reference links; other built-ins use generic `collapsible`.
+
+When a before or after tool hook actually changes arguments or the outcome, clients show a separate rewrite notice once, even when result frames are hidden; this uses the `hook_rewritten` flag and never replaces a confirmed failure reason.
+
 ## Background tool calls
 
 Every exposed tool accepts the optional reserved `bgtask` object: built-ins, background management tools, subagent bridges, and user extensions share the same control surface. The framework removes `bgtask` before original argument validation, hooks, or execution, so it is never an ordinary tool argument or a model-visible payload.
@@ -124,11 +134,17 @@ Policy gates only automatic continuation wakes; the terminal report is persisted
 | `bgtask_list` | — | — | Lists caller-owned background tasks in deterministic order, without result bodies. |
 | `bgtask_get` | `id: string` | — | Returns one task's status and available confirmed result by exact control ID. |
 | `bgtask_stop` | `id: string` | — | Requests termination of one task by exact control ID and reports its status. |
-| `bgtask_wait` | — | `ids: array of strings` or `id: string`, `mode: "any" or "all"` (default `"any"`), `timeout_ms: unsigned integer` | Waits until selected tasks reach a terminal state (`"any"`) or all do (`"all"`). Omit both ID forms to snapshot all current caller tasks except the caller's own task. |
+| `bgtask_wait` | — | `ids: array of strings`, `id: string`, or `groups: array of arrays of strings`; `mode: "any" or "all"` (default `"any"`); `timeout_ms: unsigned integer` | Waits for selected tasks or groups to reach a terminal state. Omit all three selection fields to snapshot all current caller tasks except the caller's own task. |
 
-`bgtask_wait` IDs must be nonempty and unique; lookup is limited to caller-owned tasks, and explicit self-waits are rejected. Omitting `timeout_ms` waits until the condition is met; `timeout_ms` bounds only the wait and never cancels targets, and a timeout returns current task states. Waiting observes completion, not report persistence or delivery, and never acquires a competing session lease.
+Supply at most one of `id`, `ids`, and `groups`. IDs must be nonempty and refer to caller-owned tasks; explicit self-waits are rejected. Flat `ids` must be unique. A grouped selection must contain at least one nonempty group; IDs cannot repeat within a group but may appear in multiple groups (`PROTO-API-06`, `TOOL-API-04`).
 
-A terminal result consumed by `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, but never its durable report. Management reads omit other contexts and private report display provenance. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for report and continuation rules.
+For flat selections, `any` waits for one terminal task and `all` waits for every selected task. For groups, a group is complete when all its members are terminal; `any` waits for one complete group and `all` waits for every group. Terminal includes failure, cancellation, and unknown outcome, not just success.
+
+For example, `{"groups":[["a","b"],["b","c"]],"mode":"any","timeout_ms":5000}` returns when both `a` and `b`, or both `b` and `c`, are terminal. The shared `b` is allowed. On a match or timeout, the response includes one snapshot for each selected task in first-appearance order: `a`, `b`, then `c`, even if a group is incomplete.
+
+Omitting `timeout_ms` waits until the condition is met; a timeout bounds only the wait, never cancels targets, and returns current task states. Waiting observes completion, not report persistence or delivery, and never acquires a competing session lease. The tool call remains subject to the executor's separate call-wide timeout.
+
+A terminal result consumed from any returned snapshot by `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, including on a timed-out wait, but never its durable report. Management reads omit other contexts and private report display provenance. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for report and continuation rules.
 
 ### Strict schema projection
 
