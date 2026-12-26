@@ -94,9 +94,11 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
 
 Tools may return display-only results through `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`, called once after hooks, limits, and batch validation; the default is `None`. `ToolResultDisplay` carries `markdown`, an optional `max_lines` visual-row hint, and an optional `header_suffix`; `ToolResultDisplay::markdown(text)` sets only Markdown.
 
-`max_lines` is advisory for `brief` mode (default 8 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 64 KiB including `[truncated]` at a UTF-8 boundary.
+`max_lines` is advisory for `brief` mode (default 4 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 64 KiB including `[truncated]` at a UTF-8 boundary.
 
 Exact built-in choices: `execute_command` renders canonical output as literal Markdown code; `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use reference links; other built-ins use generic `collapsible`.
+
+Only `write_file` and `execute_command` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the final row budget to the client. Running previews have independent limits.
 
 When a before or after tool hook actually changes arguments or the outcome, clients show a separate rewrite notice once, even when result frames are hidden; this uses the `hook_rewritten` flag and never replaces a confirmed failure reason.
 

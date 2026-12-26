@@ -25,7 +25,6 @@ use rcode_protocol::{
 };
 use serde_json::json;
 use std::collections::HashMap;
-use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1049,7 +1048,7 @@ async fn management_get_and_list_render_literal_fenced_results_without_framing_w
         .find(|snapshot| snapshot.call_id == "list")
         .expect("list presentation");
     assert_eq!(list.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(list.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(list.result_max_lines, None);
     let expected_list = format!("````\n{}\n````", results[0].output);
     assert_eq!(list.result_markdown.as_deref(), Some(expected_list.as_str()));
     assert!(results[0].output.contains("run ``` tests"));
@@ -1059,7 +1058,7 @@ async fn management_get_and_list_render_literal_fenced_results_without_framing_w
         .find(|snapshot| snapshot.call_id == "get")
         .expect("get presentation");
     assert_eq!(get.status, ToolPresentationStatus::Succeeded);
-    assert_eq!(get.result_max_lines, NonZeroU16::new(8));
+    assert_eq!(get.result_max_lines, None);
     let expected_get = format!("````\n{}\n````", results[1].output);
     assert_eq!(get.result_markdown.as_deref(), Some(expected_get.as_str()));
     assert!(results[1].output.contains(result_output));
@@ -1078,10 +1077,10 @@ async fn management_get_and_list_render_literal_fenced_results_without_framing_w
     let registry = common::registry(&root);
     let list_replay = replay_result_display(&registry, &list_request, &results[0]);
     assert_eq!(list_replay.markdown, expected_list);
-    assert_eq!(list_replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(list_replay.max_lines, None);
     assert_eq!(list_replay.header_suffix, None);
     let get_replay = replay_result_display(&registry, &get_request, &results[1]);
     assert_eq!(get_replay.markdown, expected_get);
-    assert_eq!(get_replay.max_lines, NonZeroU16::new(8));
+    assert_eq!(get_replay.max_lines, None);
     assert_eq!(get_replay.header_suffix, None);
 }

@@ -6,8 +6,8 @@
 use crate::events::{self, Identity};
 use crate::policy;
 use crate::tools::{
-    fenced_literal_markdown, markdown_result, optional_string_argument, parameter,
-    raw_schema_from_parameters, string_argument, string_array_argument,
+    fenced_literal_markdown, optional_string_argument, parameter, raw_schema_from_parameters,
+    string_argument, string_array_argument,
 };
 use async_trait::async_trait;
 use futures_util::future::{self, Either};
@@ -20,6 +20,7 @@ use rcode_protocol::{
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -101,7 +102,11 @@ impl Tool for ExecuteCommandTool {
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
     ) -> Option<ToolResultDisplay> {
-        fenced_literal_markdown(&result.output).map(markdown_result)
+        fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
+            markdown,
+            max_lines: NonZeroU16::new(8),
+            header_suffix: None,
+        })
     }
 
     async fn execute(

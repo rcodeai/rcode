@@ -15,7 +15,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows live provider previews and framed Markdown results for tool presentations, including a running child reference's preview and replayed results. Set it to `false` to keep concise tool headers and summaries while hiding inline previews and result frames; explicit `/tools` and `/subagent` inspection remains available. |
-| `tool_result_mode` | String; `"brief"` | TUI-only result-frame verbosity: `hidden` suppresses final result frames, `brief` keeps leading wrapped visual rows within the provider hint (default 8), and `full` shows all available rows. Hot-reloadable and reprojected across retained transcripts, parked sessions, and child inspectors. `show_tool_output` remains the master visibility switch. |
+| `tool_result_mode` | String; `"brief"` | TUI-only result-frame verbosity: `hidden` suppresses final result frames, `brief` keeps leading wrapped visual rows within the provider hint (default 4), and `full` shows all available rows. Hot-reloadable and reprojected across retained transcripts, parked sessions, and child inspectors. `show_tool_output` remains the master visibility switch. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `hidden_notifications` | Array of strings; `[]` | TUI-only exact, case-sensitive `operation.message.kind` IDs or a single trailing `*` prefix; bare `*` hides all kinds. Empty entries and embedded or repeated `*` are invalid. The supported IDs, including `vault.key_file_fallback`, `vault.key_migrated`, `config.extension.conflict`, and `config.extension.restart_rejected`, are listed in [operation-message notifications](/configuration/frontend#operation-message-notifications). Hot-reloadable; retained chat rows are reprojected rather than removed, and global messages never appear inside result overlays. Plain output is unchanged. |
@@ -194,19 +194,21 @@ Built-in `execute_command` calls use `stream`, push a bounded `tool` preview, an
 
 Other built-ins use exact display choices: `read_file` adds only a success file-information suffix that distinguishes partial counts from whole-file data and omits unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when hooks rewrote it. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; remaining built-ins use generic `collapsible`.
 
+Only `write_file` and `execute_command` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the row budget to the client. Running previews keep separate limits.
+
 ### Result Markdown frames
 
 A tool may implement the deterministic display-only callback `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`; its default is `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, with the original assistant call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
 
-Nonempty returned Markdown is rendered directly below its tool, inside a four-sided frame without horizontal padding. The tool header is embedded in the top edge with the frame corner replacing the status glyph, aligned with unframed headers; the state color and status information are preserved.
+Nonempty returned Markdown renders directly below its tool inside a four-sided frame spanning the transcript width, with one space inside each vertical border where space permits. The header sits in the top edge: the corner replaces the status glyph, the title aligns with unframed titles after their glyph and space, and one space separates header text from each horizontal rule where width permits. Status colors apply to text only; corners and rules use the neutral frame color.
 
-Do not frame tools without a result. Apply terminal safety and visibility controls, sanitize Markdown and previews, and wrap content to the available width inside borders while preserving the transcript's outer inset. Frames are local paint only: they never alter identity, history, Plain output, or daemon events.
+Do not frame tools without a result. Apply terminal safety and visibility controls, sanitize Markdown and previews, and wrap result bodies within the inset inside the frame (`PROTO-API-13`). Unframed transcript rows preserve the transcript's outer inset. Frames are local paint only: they never alter identity, history, Plain output, or daemon events.
 
 Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary, identical for live and restored displays. Callback Markdown is never stored; replay resolves the visible provider and recomputes the frame from validated history and saved display metadata without re-executing the tool.
 
 ### Result modes, suffixes, and `/toolresult`
 
-`frontend.cli.tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 8, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch; explicit `/tools` detail stays available.
+`frontend.cli.tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 4, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch; explicit `/tools` detail stays available.
 
 `brief` counts visual wrapped rows, not source lines or bytes; `result_max_lines` is advisory and never a server-side cut. Rendered Markdown keeps the 64 KiB byte cap including `[truncated]` at a UTF-8 boundary, identical live and restored. Mode changes reproject retained and live results across focused and parked sessions plus child inspectors, with no stale caches.
 
@@ -254,7 +256,7 @@ Tool presentation titles, summaries, previews, references, and bodies are inert 
 
 ## TUI layout
 
-TUI content—including bars, the editor, transcript, and private result popups—is inset by one cell on each side. The inset is applied once, and the remaining width is used for wrapping, scrolling, and cursor placement; padding is reduced when necessary on narrow screens. Divider rules and all prompt-attached menus floating above the input—including command and argument completions, hints, and history—span the full surface width without side margins.
+TUI content—including bars, the editor, transcript, and private result popups—is inset by one cell on each side. The inset is applied once, and the remaining width is used for wrapping, scrolling, and cursor placement; padding is reduced when necessary on narrow screens. Tool result frames (`CLI-API-10`), divider rules, and all prompt-attached menus floating above the input—including command and argument completions, hints, and history—span the full surface width without side margins.
 
 In live output, replay, and the subagent inspector, ordinary user messages render without a prompt on a full-width dark background that includes the side gutters and one extra empty row of that background above and below the message. Those rows belong to the message and are separate from inter-block spacing; Markdown foregrounds and modifiers are preserved. Command echoes retain their prompt and ordinary spacing. Plain output is unchanged.
 

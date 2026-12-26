@@ -16,9 +16,7 @@ pub(crate) use command::{
     ExecuteCommandTool, CALL_ID_ARGUMENT, EXECUTE_COMMAND_TOOL_NAME,
 };
 pub(crate) use fs::{ReadFileTool, WriteFileTool};
-pub(crate) use render::{
-    additions_only_diff_markdown, fenced_literal_markdown, markdown_result,
-};
+pub(crate) use render::{additions_only_diff_markdown, fenced_literal_markdown};
 pub(crate) use subagent::{
     ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
 };

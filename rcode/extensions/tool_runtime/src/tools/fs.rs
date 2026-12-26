@@ -4,9 +4,7 @@
 //! Spec: TOOL-API-04, TOOL-ACC-03
 
 use crate::policy;
-use crate::tools::{
-    additions_only_diff_markdown, bool_argument, markdown_result, parameter, string_argument,
-};
+use crate::tools::{additions_only_diff_markdown, bool_argument, parameter, string_argument};
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
@@ -15,6 +13,7 @@ use rcode_protocol::{
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -242,7 +241,11 @@ impl Tool for WriteFileTool {
             .get(CONTENT_ARGUMENT)
             .and_then(Value::as_str)?;
         let diff = additions_only_diff_markdown(requested)?;
-        Some(markdown_result(format!("{REQUESTED_ADDITIONS_LABEL}\n\n{diff}")))
+        Some(ToolResultDisplay {
+            markdown: format!("{REQUESTED_ADDITIONS_LABEL}\n\n{diff}"),
+            max_lines: NonZeroU16::new(8),
+            header_suffix: None,
+        })
     }
 
     async fn execute(

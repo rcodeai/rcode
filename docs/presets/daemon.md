@@ -388,7 +388,7 @@ A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `c
 
 `result_markdown` is the final display-only Markdown returned by a provider callback. It is absent while running, when no callback returns content, for `reference` mode, and for suppressed outcomes. It is limited to 64 KiB including its explicit `[truncated]` omission marker and is identical for live events, restored sessions, and detail reads; it is never stored in history metadata.
 
-`result_max_lines` is an advisory visual-row hint for `brief` clients (default 8) preserved only with `result_markdown`; it is never a server-side line cut. `result_header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, kept at the very end of the header and allowed with empty Markdown. `hook_rewritten` is retained for replay and background reports; clients show one separate rewrite notice when true, even if frames are hidden.
+`result_max_lines` is an advisory visual-row hint for `brief` clients (default 4) preserved only with `result_markdown`; it is never a server-side line cut. `result_header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, kept at the very end of the header and allowed with empty Markdown. `hook_rewritten` is retained for replay and background reports; clients show one separate rewrite notice when true, even if frames are hidden.
 
 Revisions increase within one execution; merge by session and execution identity, ignore stale or duplicate revisions, never concatenate replacement snapshots, and treat a terminal snapshot as sealed.
 
@@ -441,13 +441,15 @@ Insert `: ` only between a visible title and actual visible message text. If no 
 
 Clients sanitize previews and Markdown, clip only at UTF-8 code-point and display-width boundaries, and never emit or interpret terminal escape sequences. Honor local tool-output and thinking visibility: `show_tool_output = false` hides live previews and framed results, and `thinking` previews follow the client's thinking-visibility choice. The daemon does not apply these local display preferences.
 
-Clients locally choose result-frame verbosity: `hidden` suppresses final frames, `brief` keeps leading wrapped visual rows within `result_max_lines` (default 8, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count; the line hint is advisory visual rows, while rendered Markdown keeps the 64 KiB byte cap including `[truncated]`.
+Clients locally choose result-frame verbosity: `hidden` suppresses final frames, `brief` keeps leading wrapped visual rows within `result_max_lines` (default 4, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count; the line hint is advisory visual rows, while rendered Markdown keeps the 64 KiB byte cap including `[truncated]`.
 
-A nonempty `result_markdown` renders as Markdown directly below its tool inside a four-sided frame without horizontal padding. Embed the tool header in the top edge with the frame corner replacing the status glyph, aligned with unframed headers, preserving status information and its state color. `result_header_suffix` is appended at the very end of the header as single-line plain text of at most 256 UTF-8 bytes and may appear with empty Markdown.
+A nonempty `result_markdown` renders as Markdown directly below its tool inside a four-sided frame spanning the transcript width, with one space inside each vertical border where space permits. Embed the header in the top edge: the corner replaces the status glyph, the title aligns with unframed titles after their glyph and space, and one space separates header text from each horizontal rule where width permits. Status colors apply to text only; corners and rules use the neutral frame color.
+
+`result_header_suffix` is appended at the very end of the header as single-line plain text of at most 256 UTF-8 bytes and may appear with empty Markdown.
 
 When `hook_rewritten` is true, clients show a separate rewrite notice once even when frames are hidden, without replacing the confirmed failure reason. Confirmed failures still show their bounded reason once in the terminal header.
 
-Do not frame a tool without a result. Wrap content to the available width inside the borders while preserving the outer transcript inset. Frames are local paint only and never change execution identity, stored history, Plain output, or daemon events.
+Do not frame a tool without a result. Wrap result bodies within the inset inside the frame (`PROTO-API-13`), and preserve the outer transcript inset for unframed rows. Frames are local paint only and never change execution identity, stored history, Plain output, or daemon events.
 
 List summaries omit `content`, `preview`, and callback display fields (`result_markdown`, `result_max_lines`, `result_header_suffix`); `hook_rewritten` remains when true. Use the presentation events for live updates and `session.tools.view` or authorized `session.subagents.view` for details, previews, and final display results. Preview data is never replayed; recover after reconnect or dropped updates by reading the current state.
 

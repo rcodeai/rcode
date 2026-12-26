@@ -1664,6 +1664,7 @@ fn own_visual_line(line: Line<'_>) -> Line<'static> {
 struct ProjectedVisualRow {
     index: usize,
     anchor: Option<transcript_reading::TranscriptAnchor>,
+    full_width: bool,
     line: Line<'static>,
 }
 
@@ -1705,6 +1706,7 @@ impl VisualBuffer {
     fn push<'a>(
         &mut self,
         anchor: Option<transcript_reading::TranscriptAnchor>,
+        full_width: bool,
         build: impl FnOnce() -> Line<'a>,
     ) {
         let index = self.total;
@@ -1740,6 +1742,7 @@ impl VisualBuffer {
             self.rows.push_back(ProjectedVisualRow {
                 index,
                 anchor,
+                full_width,
                 line: own_visual_line(build()),
             });
             return;
@@ -1768,6 +1771,7 @@ impl VisualBuffer {
             self.rows.push_back(ProjectedVisualRow {
                 index,
                 anchor,
+                full_width,
                 line: own_visual_line(build()),
             });
         }
@@ -1789,6 +1793,7 @@ impl VisualBuffer {
                 source_line,
                 visual_row,
             }),
+            false,
             build,
         );
     }
@@ -1799,7 +1804,7 @@ impl VisualBuffer {
                 anchor.visual_row = anchor.visual_row.saturating_add(1);
                 anchor
             });
-            self.push(anchor, || Line::raw(""));
+            self.push(anchor, false, || Line::raw(""));
             *last_is_layout = true;
         }
     }
@@ -2653,7 +2658,8 @@ struct ToolResultCache {
 
 #[derive(Clone, PartialEq, Eq)]
 struct ToolLayoutKey {
-    width: usize,
+    content_width: usize,
+    frame_width: usize,
     highlight: bool,
     show_tool_output: bool,
     show_thinking: bool,
@@ -2669,6 +2675,7 @@ struct CachedToolVisualRow {
     line: Line<'static>,
     source_line: usize,
     visual_row: usize,
+    full_width: bool,
 }
 
 struct ToolLayoutCache {
@@ -6216,8 +6223,10 @@ impl TuiModel {
             && self.transcript_viewport_width > 0
             && self.viewport_height > 0
         {
-            let start = self
-                .ensure_transcript_projection(self.transcript_viewport_width, self.viewport_height);
+            let layout = transcript_reading::TranscriptLayout::from_surface_width(
+                self.transcript_viewport_width,
+            );
+            let start = self.ensure_transcript_projection(layout, self.viewport_height);
             let anchor = self
                 .projection
                 .row_anchor(start)
@@ -7782,7 +7791,7 @@ impl TuiModel {
 
     fn transcript_visual_projection(
         &self,
-        width: usize,
+        layout: impl Into<transcript_reading::TranscriptLayout>,
         limit: Option<usize>,
         target: Option<transcript_reading::TranscriptAnchor>,
         window_start: Option<usize>,
@@ -7793,9 +7802,14 @@ impl TuiModel {
         Option<usize>,
         Option<usize>,
     ) {
-        if width == 0 {
+        let layout = layout.into();
+        if layout.frame_width == 0 {
             return (0, 0, Vec::new(), None, None);
         }
+        let transcript_reading::TranscriptLayout {
+            content_width,
+            frame_width,
+        } = layout;
         let mut visual_lines = VisualBuffer::for_projection(limit, target, window_start);
         let mut hinted_turns: HashSet<&str> = HashSet::new();
         let mut block_prompts: HashMap<u64, Option<&StyledText>> = HashMap::new();
@@ -7845,7 +7859,7 @@ impl TuiModel {
                             footer,
                             tool_block,
                             source_line,
-                            width,
+                            content_width,
                             &mut last_is_layout,
                         );
                     }
@@ -7875,7 +7889,7 @@ impl TuiModel {
                     }
                     active_notification_block = None;
                     has_visible_content = true;
-                    for text in wrap_str_words(THINKING_HINT, width) {
+                    for text in wrap_str_words(THINKING_HINT, content_width) {
                         visual_lines.push_source(block, line.source_line, || thinking_hint_line(text));
                     }
                     last_is_layout = false;
@@ -7917,7 +7931,8 @@ impl TuiModel {
             let emitted = block_emitted.entry(block).or_insert(0);
             if let Some(state) = tool_blocks.get(&block) {
                 let key = ToolLayoutKey {
-                    width,
+                    content_width,
+                    frame_width,
                     highlight: self.highlight,
                     show_tool_output: self.show_tool_output,
                     show_thinking: self.show_thinking,
@@ -7967,7 +7982,7 @@ impl TuiModel {
                                 .get()
                                 .saturating_add(1),
                         );
-                        let rows = tool_render::render_tool_with(
+                        let rows = tool_render::render_tool_layout(
                             header,
                             preview,
                             tool_render::ToolRenderProjection {
@@ -7981,7 +7996,7 @@ impl TuiModel {
                                     != ToolPresentationStatus::Running,
                                 rewritten: state.presentation.hook_rewritten,
                             },
-                            width,
+                            layout,
                             self.highlight,
                         )
                         .into_iter()
@@ -7989,6 +8004,7 @@ impl TuiModel {
                             line: row.line,
                             source_line: row.source_line,
                             visual_row: row.visual_row,
+                            full_width: row.full_width,
                         })
                         .collect::<Vec<_>>();
                         *state.layout.borrow_mut() = Some(ToolLayoutCache {
@@ -8003,6 +8019,7 @@ impl TuiModel {
                     line,
                     source_line,
                     visual_row,
+                    full_width,
                 } in rows
                 {
                     last_source_line = source_line;
@@ -8012,7 +8029,7 @@ impl TuiModel {
                         source_line,
                         visual_row,
                     };
-                    visual_lines.push(Some(anchor), || line);
+                    visual_lines.push(Some(anchor), full_width, || line);
                 }
                 last_is_layout = false;
                 if tool_footers.contains_key(&block) {
@@ -8029,7 +8046,7 @@ impl TuiModel {
                 for item in items {
                     match item {
                         markdown::Item::Line(row) => {
-                            for spans in wrap_row_visual_lines(row, width, self.highlight) {
+                            for spans in wrap_row_visual_lines(row, content_width, self.highlight) {
                                 if spans.iter().any(|span| {
                                     span.content.chars().any(|ch| !ch.is_whitespace())
                                 }) {
@@ -8053,15 +8070,15 @@ impl TuiModel {
                         markdown::Item::Table(table) => {
                             let prefix_width = prompt.map_or(0, StyledText::display_width);
                             let prefix_fits = prompt.is_some()
-                                && width.saturating_sub(prefix_width) >= 2;
+                                && content_width.saturating_sub(prefix_width) >= 2;
                             let table_width = if prefix_fits {
-                                width - prefix_width
+                                content_width - prefix_width
                             } else {
-                                width
+                                content_width
                             };
                             if *emitted == 0 && prompt.is_some() && !prefix_fits {
                                 let prompt = prompt.expect("table prompt exists");
-                                for text in wrap_str_words(&prompt.text, width) {
+                                for text in wrap_str_words(&prompt.text, content_width) {
                                     if !text.trim().is_empty() {
                                         visible_text = true;
                                     }
@@ -8127,7 +8144,7 @@ impl TuiModel {
             } else if let (Some(formatted), Some(formatted_range)) =
                 (&line.formatted, &line.formatted_range)
             {
-                for text in wrap_str_words(line.text.as_str(), width) {
+                for text in wrap_str_words(line.text.as_str(), content_width) {
                     if !text.trim().is_empty() {
                         visible_text = true;
                     }
@@ -8146,7 +8163,7 @@ impl TuiModel {
                     *emitted += 1;
                 }
             } else {
-                let wrapped = wrap_str_words(line.text.as_str(), width);
+                let wrapped = wrap_str_words(line.text.as_str(), content_width);
                 for text in wrapped {
                     if !text.trim().is_empty() {
                         visible_text = true;
@@ -8172,7 +8189,7 @@ impl TuiModel {
                     &self.streams,
                     block,
                     line.source_line,
-                    width,
+                    content_width,
                     &mut last_is_layout,
                 );
             }
@@ -8191,7 +8208,7 @@ impl TuiModel {
                     footer,
                     tool_block,
                     source_line,
-                    width,
+                    content_width,
                     &mut last_is_layout,
                 );
             }
@@ -8208,8 +8225,9 @@ impl TuiModel {
         width: usize,
         limit: Option<usize>,
     ) -> (usize, Vec<Line<'_>>) {
+        let layout = transcript_reading::TranscriptLayout::uniform(width);
         let (total, _, rows, _, _) =
-            self.transcript_visual_projection(width, limit, None, None);
+            self.transcript_visual_projection(layout, limit, None, None);
         (total, rows.into_iter().map(|row| row.line).collect())
     }
     fn private_feedback_hint(
@@ -14010,7 +14028,7 @@ mod tests {
         assert!(brief.contains("Read file"), "{brief}");
         assert!(brief.contains("16 lines"), "{brief}");
         assert!(brief.contains("line 00"), "{brief}");
-        assert!(brief.contains('…'), "{brief}");
+        assert!(brief.contains("..."), "{brief}");
         assert!(!brief.contains("line 01"), "provider hint 2 omits overflow: {brief}");
         assert_eq!(brief.matches(notice).count(), 1, "{brief}");
         let first_render_count = model.streams.tool_layout_render_count.get();
@@ -14020,7 +14038,7 @@ mod tests {
         assert!(model.set_tool_result_mode(ToolResultMode::Full));
         let full = text_at(&model, 80);
         assert!(full.contains("line 00") && full.contains("line 15"), "{full}");
-        assert!(!full.contains('…'), "{full}");
+        assert!(!full.contains("..."), "{full}");
         assert!(full.contains("16 lines"), "{full}");
         assert_eq!(full.matches(notice).count(), 1, "{full}");
         assert!(model.streams.tool_layout_render_count.get() > first_render_count);
@@ -14032,7 +14050,7 @@ mod tests {
         assert!(hidden.contains(notice), "{hidden}");
         assert!(!hidden.contains("line 00"), "{hidden}");
         assert!(!hidden.contains('┌'), "{hidden}");
-        assert!(!hidden.contains('…'), "{hidden}");
+        assert!(!hidden.contains("..."), "{hidden}");
 
         assert!(model.set_tool_result_mode(ToolResultMode::Brief));
         assert_eq!(text_at(&model, 80), brief, "returning to brief reflows stored result");
@@ -14055,7 +14073,7 @@ mod tests {
             assert!(str_display_width(row) <= 12, "row exceeds width: {row:?}");
         }
         let cap_one = narrow_rows.join("\n");
-        assert!(cap_one.contains('…'), "{cap_one}");
+        assert!(cap_one.contains("..."), "{cap_one}");
         assert!(!cap_one.contains("line 00"), "cap 1 keeps only the marker: {cap_one}");
         assert_eq!(
             narrow_rows
@@ -14066,7 +14084,7 @@ mod tests {
             "rewrite notice stays one clipped row: {narrow_rows:?}"
         );
         let cap_one_wide = text_at(&model, 80);
-        assert!(cap_one_wide.contains('…'), "{cap_one_wide}");
+        assert!(cap_one_wide.contains("..."), "{cap_one_wide}");
         assert!(!cap_one_wide.contains("line 00"), "{cap_one_wide}");
         assert!(cap_one_wide.contains("16 lines"), "{cap_one_wide}");
     }
@@ -14128,7 +14146,7 @@ mod tests {
         assert!(model.write_tool_presentation(Some(&session_a), &presentation, true));
         let brief = transcript_text(&model, 80).join("\n");
         assert!(brief.contains("line 00"), "{brief}");
-        assert!(brief.contains('…'), "{brief}");
+        assert!(brief.contains("..."), "{brief}");
         assert!(!brief.contains("line 11"), "{brief}");
 
         model.focus_session(Some(&session_b));
@@ -14136,7 +14154,7 @@ mod tests {
         model.focus_session(Some(&session_a));
         let full = transcript_text(&model, 80).join("\n");
         assert!(full.contains("line 11"), "{full}");
-        assert!(!full.contains('…'), "{full}");
+        assert!(!full.contains("..."), "{full}");
 
         model.focus_session(None);
         model.set_tool_result_mode(ToolResultMode::Brief);
@@ -14153,7 +14171,7 @@ mod tests {
         assert!(model.write_tool_presentation(None, &global, true));
         let global_brief = transcript_text(&model, 80).join("\n");
         assert!(global_brief.contains("line 00"), "{global_brief}");
-        assert!(global_brief.contains('…'), "{global_brief}");
+        assert!(global_brief.contains("..."), "{global_brief}");
         assert!(!global_brief.contains("line 11"), "{global_brief}");
 
         model.focus_session(Some(&session_b));
@@ -14161,11 +14179,11 @@ mod tests {
         model.focus_session(None);
         let global_full = transcript_text(&model, 80).join("\n");
         assert!(global_full.contains("line 11"), "{global_full}");
-        assert!(!global_full.contains('…'), "{global_full}");
+        assert!(!global_full.contains("..."), "{global_full}");
 
         model.set_tool_result_mode(ToolResultMode::Brief);
         let global_brief_again = transcript_text(&model, 80).join("\n");
-        assert!(global_brief_again.contains('…'), "{global_brief_again}");
+        assert!(global_brief_again.contains("..."), "{global_brief_again}");
         assert!(!global_brief_again.contains("line 11"), "{global_brief_again}");
     }
 
@@ -14225,7 +14243,7 @@ mod tests {
         let notice = crate::display::TOOL_REWRITE_NOTICE;
         let brief = transcript_text(&model, 80).join("\n");
         assert!(brief.contains("line 00"), "{brief}");
-        assert!(brief.contains('…'), "{brief}");
+        assert!(brief.contains("..."), "{brief}");
         assert!(brief.contains("16 lines"), "{brief}");
         assert_eq!(brief.matches(notice).count(), 1, "{brief}");
         assert!(!brief.contains("raw content hidden"), "{brief}");
@@ -14233,7 +14251,7 @@ mod tests {
         assert!(model.set_tool_result_mode(ToolResultMode::Full));
         let full = transcript_text(&model, 80).join("\n");
         assert!(full.contains("line 15"), "{full}");
-        assert!(!full.contains('…'), "{full}");
+        assert!(!full.contains("..."), "{full}");
         assert!(full.contains("16 lines"), "{full}");
         assert_eq!(full.matches(notice).count(), 1, "{full}");
 
@@ -14454,7 +14472,8 @@ mod tests {
             .get("exec-anchor")
             .expect("first tool block")
             .block;
-        let (_, _, rows, _, _) = model.transcript_visual_projection(80, None, None, None);
+        let layout_80 = transcript_reading::TranscriptLayout::from_surface_width(80);
+        let (_, _, rows, _, _) = model.transcript_visual_projection(layout_80, None, None, None);
         let target = rows
             .iter()
             .filter_map(|row| row.anchor)
@@ -14465,12 +14484,13 @@ mod tests {
         running.result_markdown = Some("updated framing result".to_string());
         assert!(model.write_tool_presentation(Some(&session), &running, true));
         let (_, _, window, matched, _) =
-            model.transcript_visual_projection(80, None, Some(target), None);
+            model.transcript_visual_projection(layout_80, None, Some(target), None);
         assert!(matched.is_some());
         assert!(window.iter().any(|row| row.anchor == Some(target)));
 
+        let layout_30 = transcript_reading::TranscriptLayout::from_surface_width(30);
         let (_, _, window, matched, _) =
-            model.transcript_visual_projection(30, None, Some(target), None);
+            model.transcript_visual_projection(layout_30, None, Some(target), None);
         assert!(matched.is_some());
         assert!(window.iter().any(|row| row.anchor == Some(target)));
         let projected_at_30 = transcript_text(&model, 30);
@@ -14484,7 +14504,7 @@ mod tests {
         assert!(joined.contains("out 17"));
         assert!(position("updated framing result") < position("out 17"));
         assert!(position("out 17") < position("later tool result"));
-        let (_, _, rows, _, _) = model.transcript_visual_projection(30, None, None, None);
+        let (_, _, rows, _, _) = model.transcript_visual_projection(layout_30, None, None, None);
         assert!(rows.iter().any(|row| {
             row.anchor.is_some_and(|anchor| anchor.block == first_block)
                 && row
@@ -14533,7 +14553,8 @@ mod tests {
             .get("exec-clear-first")
             .expect("first tool state")
             .block;
-        let (_, _, rows, _, _) = model.transcript_visual_projection(80, None, None, None);
+        let layout_80 = transcript_reading::TranscriptLayout::from_surface_width(80);
+        let (_, _, rows, _, _) = model.transcript_visual_projection(layout_80, None, None, None);
         let body_anchor = rows
             .iter()
             .filter_map(|row| row.anchor)
@@ -14808,6 +14829,37 @@ mod tests {
         assert!(header.contains("failed"), "{header}");
         assert!(str_display_width(header) <= 48, "{header:?}");
         assert!(projected.iter().any(|line| line.contains("failure body")));
+
+        let buffer = render_transcript_buffer(&mut model, 48, 12);
+        let header_y = (0..buffer.area.height)
+            .find(|&y| buffer_row_text(&buffer, y).contains('┌'))
+            .expect("framed failure header in surface buffer");
+        let header_row = buffer_row_text(&buffer, header_y);
+        assert!(header_row.contains("failed"), "{header_row:?}");
+        assert_eq!(buffer.cell((0, header_y)).unwrap().symbol(), "┌");
+        assert_eq!(buffer.cell((1, header_y)).unwrap().symbol(), "─");
+        assert_eq!(buffer.cell((2, header_y)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((3, header_y)).unwrap().symbol(), "A");
+        assert_eq!(buffer.cell((47, header_y)).unwrap().symbol(), "┐");
+        for x in [0u16, 1, 47] {
+            assert_eq!(
+                buffer.cell((x, header_y)).unwrap().fg,
+                Color::DarkGray,
+                "frame cell {x}"
+            );
+        }
+        assert_eq!(buffer.cell((3, header_y)).unwrap().fg, Color::Red);
+        assert!(buffer.cell((3, header_y)).unwrap().modifier.contains(Modifier::BOLD));
+        let failed_column = str_display_width(
+            &header_row[..header_row.find("failed").expect("explicit failure status")],
+        ) as u16;
+        assert!(failed_column < 47);
+        assert_eq!(buffer.cell((failed_column, header_y)).unwrap().fg, Color::Red);
+        assert!(buffer
+            .cell((failed_column, header_y))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
     }
 
     #[test]

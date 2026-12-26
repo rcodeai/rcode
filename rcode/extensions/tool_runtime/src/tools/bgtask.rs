@@ -5,8 +5,8 @@
 
 use crate::policy;
 use crate::tools::{
-    fenced_literal_markdown, markdown_result, optional_string_argument,
-    optional_string_array_argument, parameter, raw_schema_from_parameters, string_argument,
+    fenced_literal_markdown, optional_string_argument, optional_string_array_argument, parameter,
+    raw_schema_from_parameters, string_argument,
 };
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
@@ -190,7 +190,11 @@ impl Tool for BgtaskListTool {
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
     ) -> Option<ToolResultDisplay> {
-        fenced_literal_markdown(&result.output).map(markdown_result)
+        fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
+            markdown,
+            max_lines: None,
+            header_suffix: None,
+        })
     }
 }
 
@@ -244,7 +248,11 @@ impl Tool for BgtaskGetTool {
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
     ) -> Option<ToolResultDisplay> {
-        fenced_literal_markdown(&result.output).map(markdown_result)
+        fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
+            markdown,
+            max_lines: None,
+            header_suffix: None,
+        })
     }
 }
 

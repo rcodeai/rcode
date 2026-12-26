@@ -2,9 +2,14 @@
 //!
 //! A tool projects to a normal (unframed) header row, optionally followed by a
 //! bounded provider preview. When a provider result Markdown block is present, the
-//! result renders inside a four-sided frame whose top edge embeds the header and
-//! whose top-left corner replaces the status glyph. Markdown rows reuse the transcript
-//! projection so tables, code blocks and quotes keep their layout and styles.
+//! result renders inside a four-sided frame spanning the full transcript surface,
+//! whose top edge embeds the header after replacing the status glyph with the
+//! aligned `┌─ ` prefix (`┌─ title · status ──┐`). Every corner and rule uses the
+//! neutral frame color without inheriting tool styles, while header text keeps its
+//! own styles. Frame bodies reserve one space inside each vertical border where
+//! width permits, while unframed headers, previews and rewrite notices keep the
+//! ordinary transcript inset. Markdown rows reuse the transcript projection so
+//! tables, code blocks and quotes keep their layout and styles.
 
 use crate::config::ToolResultMode;
 use ratatui::style::{Color, Modifier, Style};
@@ -12,6 +17,7 @@ use ratatui::text::{Line, Span};
 use rcode_protocol::{ToolPresentationStatus, ToolPreview};
 
 use super::markdown::{Item, RenderedBlock};
+use super::transcript_reading::TranscriptLayout;
 use super::{
     owned_row_spans, str_display_width, wrap_row_visual_lines, wrap_str_verbatim, wrap_str_words,
     StyledText,
@@ -26,11 +32,14 @@ pub(super) struct ToolVisualRow {
     pub(super) line: Line<'static>,
     pub(super) source_line: usize,
     pub(super) visual_row: usize,
+    /// True for four-sided frame rows, which paint edge-to-edge across the
+    /// transcript surface instead of inside the ordinary content inset.
+    pub(super) full_width: bool,
 }
 
 /// Default number of leading wrapped result rows kept in brief mode when the
 /// provider supplies no line hint (`CLI-API-10`).
-const DEFAULT_BRIEF_RESULT_LINES: usize = 8;
+const DEFAULT_BRIEF_RESULT_LINES: usize = 4;
 
 /// Client-side result projection for one tool invocation (`PROTO-API-13`, `CLI-API-10`).
 pub(super) struct ToolRenderProjection<'a> {
@@ -41,16 +50,20 @@ pub(super) struct ToolRenderProjection<'a> {
     pub(super) rewritten: bool,
 }
 
-pub(super) fn render_tool_with(
+pub(super) fn render_tool_layout(
     header: &StyledText,
     preview: Option<&ToolPreview>,
     projection: ToolRenderProjection<'_>,
-    width: usize,
+    layout: TranscriptLayout,
     highlight: bool,
 ) -> Vec<ToolVisualRow> {
-    if width == 0 {
+    if layout.frame_width == 0 && layout.content_width == 0 {
         return Vec::new();
     }
+    let TranscriptLayout {
+        content_width,
+        frame_width,
+    } = layout;
     let ToolRenderProjection {
         result,
         result_mode,
@@ -69,27 +82,48 @@ pub(super) fn render_tool_with(
             )),
             ToolResultMode::Full | ToolResultMode::Hidden => None,
         };
-        render_framed(&header_spans, result, width, highlight, cap)
+        render_framed(&header_spans, result, frame_width, highlight, cap)
     } else {
         let mut rows = Vec::new();
-        for (visual_row, line) in header_lines(&header_spans, width).into_iter().enumerate() {
+        for (visual_row, line) in header_lines(&header_spans, content_width)
+            .into_iter()
+            .enumerate()
+        {
             rows.push(ToolVisualRow {
                 line,
                 source_line: 0,
                 visual_row,
+                full_width: false,
             });
         }
         // A hidden final frame must never fall back to a stale running preview.
         if !has_result {
             if let Some(preview) = preview {
-                let body = preview_lines(preview, width);
-                rows.extend(assign_body_anchors(body, 1));
+                let body = preview_lines(preview, content_width);
+                rows.extend(assign_body_anchors(body, 1, false));
             }
         }
         rows
     };
-    append_rewrite_notice(&mut rows, rewritten, width);
+    append_rewrite_notice(&mut rows, rewritten, content_width);
     rows
+}
+
+#[cfg(test)]
+pub(super) fn render_tool_with(
+    header: &StyledText,
+    preview: Option<&ToolPreview>,
+    projection: ToolRenderProjection<'_>,
+    width: usize,
+    highlight: bool,
+) -> Vec<ToolVisualRow> {
+    render_tool_layout(
+        header,
+        preview,
+        projection,
+        TranscriptLayout::uniform(width),
+        highlight,
+    )
 }
 
 #[cfg(test)]
@@ -132,6 +166,7 @@ fn append_rewrite_notice(rows: &mut Vec<ToolVisualRow>, rewritten: bool, width: 
         line: Line::from(clipped),
         source_line,
         visual_row: 0,
+        full_width: false,
     });
 }
 
@@ -140,6 +175,7 @@ fn append_rewrite_notice(rows: &mut Vec<ToolVisualRow>, rewritten: bool, width: 
 fn assign_body_anchors(
     entries: Vec<(Line<'static>, usize)>,
     start_source_line: usize,
+    full_width: bool,
 ) -> Vec<ToolVisualRow> {
     let mut rows = Vec::with_capacity(entries.len());
     let mut source_line = start_source_line;
@@ -159,6 +195,7 @@ fn assign_body_anchors(
             line,
             source_line,
             visual_row,
+            full_width,
         });
     }
     rows
@@ -303,23 +340,41 @@ fn first_grapheme(spans: &[Span<'static>]) -> Option<(String, Style)> {
     None
 }
 
-fn replace_first_grapheme_with_corner(spans: &[Span<'static>]) -> Vec<Span<'static>> {
+/// Removes the leading status glyph and the single space that follows it so the
+/// aligned frame prefix (`┌─ `) can place the title at surface column 3.
+fn frame_header_text(spans: &[Span<'static>]) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    let mut replaced = false;
+    let mut glyph_removed = false;
+    let mut space_removed = false;
     for span in spans {
-        if !replaced {
-            let content = span.content.as_ref();
-            let line = Line::raw(content);
-            let mut graphemes = line.styled_graphemes(Style::default());
-            if let Some(first) = graphemes.next() {
-                let symbol_len = first.symbol.len();
-                replaced = true;
-                push_span(&mut out, "┌", span.style);
-                push_span(&mut out, &content[symbol_len..], span.style);
+        let content = span.content.as_ref();
+        if content.is_empty() {
+            continue;
+        }
+        let mut remaining = content;
+        if !glyph_removed {
+            let symbol_len = {
+                let line = Line::raw(remaining);
+                let Some(first) = line.styled_graphemes(Style::default()).next() else {
+                    continue;
+                };
+                first.symbol.len()
+            };
+            remaining = &remaining[symbol_len..];
+            glyph_removed = true;
+        }
+        if !space_removed {
+            if remaining.is_empty() {
                 continue;
             }
+            if let Some(rest) = remaining.strip_prefix(' ') {
+                remaining = rest;
+            }
+            space_removed = true;
         }
-        push_span(&mut out, span.content.as_ref(), span.style);
+        if !remaining.is_empty() {
+            push_span(&mut out, remaining, span.style);
+        }
     }
     out
 }
@@ -444,27 +499,31 @@ fn truncate_framed_header(spans: &[Span<'static>], max_width: usize) -> Vec<Span
 
 fn frame_top_line(header: &[Span<'static>], width: usize) -> Line<'static> {
     let border = border_style();
-    let max_header = width.saturating_sub(1);
+    let content = frame_header_text(header);
     let mut spans = Vec::new();
-    let replaced = if header.is_empty() {
-        Vec::new()
-    } else {
-        replace_first_grapheme_with_corner(header)
-    };
-    if replaced.is_empty() {
+    // `┌─ ` aligns the title with an unframed header's title at surface column 3;
+    // the trailing blank and corner need two further cells.
+    if content.is_empty() || width < 6 {
         push_span(&mut spans, "┌", border);
         let fill = width.saturating_sub(2);
         if fill > 0 {
             push_span(&mut spans, &"─".repeat(fill), border);
         }
-    } else {
-        let truncated = truncate_framed_header(&replaced, max_header);
-        let used = spans_width(&truncated);
-        spans.extend(truncated);
-        let fill = max_header.saturating_sub(used);
-        if fill > 0 {
-            push_span(&mut spans, &"─".repeat(fill), border);
-        }
+        push_span(&mut spans, "┐", border);
+        return Line::from(spans);
+    }
+    let content_budget = width - 5;
+    let truncated = truncate_framed_header(&content, content_budget);
+    let used = spans_width(&truncated);
+    push_span(&mut spans, "┌─", border);
+    push_span(&mut spans, " ", Style::default());
+    for span in truncated {
+        push_span(&mut spans, span.content.as_ref(), span.style);
+    }
+    push_span(&mut spans, " ", Style::default());
+    let fill = content_budget.saturating_sub(used);
+    if fill > 0 {
+        push_span(&mut spans, &"─".repeat(fill), border);
     }
     push_span(&mut spans, "┐", border);
     Line::from(spans)
@@ -481,21 +540,28 @@ fn frame_bottom_line(width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn frame_body_line(spans: Vec<Span<'static>>, interior: usize) -> Line<'static> {
+fn frame_body_line(
+    spans: Vec<Span<'static>>,
+    interior: usize,
+    inner_padding: usize,
+) -> Line<'static> {
     let border = border_style();
     let mut content = spans;
     if spans_width(&content) > interior {
         content = truncate_spans_end(&content, interior);
     }
     let content_width = spans_width(&content);
-    let mut line = Vec::with_capacity(content.len() + 3);
+    let mut line = Vec::with_capacity(content.len() + 4);
     push_span(&mut line, "│", border);
+    if inner_padding > 0 {
+        push_span(&mut line, &" ".repeat(inner_padding), Style::default());
+    }
     for span in content {
         push_span(&mut line, span.content.as_ref(), span.style);
     }
-    let padding = interior.saturating_sub(content_width);
-    if padding > 0 {
-        push_span(&mut line, &" ".repeat(padding), Style::default());
+    let trailing = interior.saturating_sub(content_width) + inner_padding;
+    if trailing > 0 {
+        push_span(&mut line, &" ".repeat(trailing), Style::default());
     }
     push_span(&mut line, "│", border);
     Line::from(line)
@@ -548,17 +614,22 @@ fn render_framed(
     highlight: bool,
     row_cap: Option<usize>,
 ) -> Vec<ToolVisualRow> {
+    if width == 0 {
+        return Vec::new();
+    }
     if width == 1 {
         return vec![
             ToolVisualRow {
                 line: Line::from(Span::styled("┌", border_style())),
                 source_line: 0,
                 visual_row: 0,
+                full_width: true,
             },
             ToolVisualRow {
                 line: Line::from(Span::styled("└", border_style())),
                 source_line: 1,
                 visual_row: 0,
+                full_width: true,
             },
         ];
     }
@@ -566,8 +637,14 @@ fn render_framed(
         line: frame_top_line(header, width),
         source_line: 0,
         visual_row: 0,
+        full_width: true,
     }];
-    let interior = width.saturating_sub(2);
+    // One space inside each vertical border where content still fits;
+    // narrower frames shed the padding to keep the body usable.
+    let inner_padding = usize::from(width >= 5);
+    let interior = width
+        .saturating_sub(2)
+        .saturating_sub(inner_padding.saturating_mul(2));
     let body = if interior > 0 {
         let visual = shorten_result_rows(
             result_visual_rows(result, interior, highlight),
@@ -575,12 +652,12 @@ fn render_framed(
         );
         visual
             .into_iter()
-            .map(|(spans, group)| (frame_body_line(spans, interior), group))
+            .map(|(spans, group)| (frame_body_line(spans, interior, inner_padding), group))
             .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
-    let body_rows = assign_body_anchors(body, 1);
+    let body_rows = assign_body_anchors(body, 1, true);
     let bottom_source_line = body_rows
         .last()
         .map_or(1, |row| row.source_line.saturating_add(1));
@@ -589,6 +666,7 @@ fn render_framed(
         line: frame_bottom_line(width),
         source_line: bottom_source_line,
         visual_row: 0,
+        full_width: true,
     });
     rows
 }
@@ -615,7 +693,7 @@ fn shorten_result_rows(
         .map_or(0, |group| group.saturating_add(1));
     shortened.push((
         vec![Span::styled(
-            "…".to_string(),
+            "... (enter `/toolresult full` to show more)".to_string(),
             Style::default().fg(Color::DarkGray),
         )],
         next_group,
@@ -1031,32 +1109,88 @@ mod tests {
     #[test]
     fn framed_result_embeds_header_preserves_styles_and_contiguous_borders() {
         let header = sample_header();
-        let unframed = render_tool(&header, None, None, 40, false);
+        let surface_width = 40;
+        let layout = TranscriptLayout::from_surface_width(surface_width);
+        let project = |result: Option<&RenderedBlock>| {
+            render_tool_layout(
+                &header,
+                None,
+                ToolRenderProjection {
+                    result,
+                    result_mode: ToolResultMode::Full,
+                    result_max_lines: None,
+                    settled: result.is_some(),
+                    rewritten: false,
+                },
+                layout,
+                false,
+            )
+        };
+
+        let unframed = project(None);
         assert_eq!(unframed.len(), 1);
+        assert!(!unframed[0].full_width);
         let unframed_text = row_text(&unframed[0]);
         assert!(unframed_text.starts_with("✓ Read file · read_file · succeeded"));
-        let title_start = unframed_text.find("Read file").expect("unframed title");
-        assert_eq!(str_display_width(&unframed_text[..title_start]), 2);
+        let title_offset = str_display_width(
+            &unframed_text[..unframed_text.find("Read file").expect("unframed title")],
+        );
+        assert_eq!(title_offset, 2);
+        // Ordinary rows start one cell inside the surface, so the unframed title
+        // begins at surface column 3.
+        assert_eq!(title_offset + 1, 3);
         let first = &unframed[0].line.spans[0];
         assert!(first.content.starts_with('✓'));
         assert_eq!(first.style.fg, Some(Color::Green));
 
         let result = markdown_result("first body line\n\nsecond paragraph");
-        let rows = render_tool(&header, None, Some(&result), 40, false);
+        let rows = project(Some(&result));
         assert!(rows.len() >= 4);
         assert_anchors(&rows);
         for row in &rows {
-            assert_eq!(line_width(&row.line), 40, "{}", row_text(row));
+            assert_eq!(line_width(&row.line), surface_width, "{}", row_text(row));
         }
+        assert!(rows.iter().all(|row| row.full_width));
         let top = row_text(&rows[0]);
-        assert!(top.starts_with('┌'), "{top:?}");
-        assert!(top.ends_with('┐'), "{top:?}");
-        assert!(top.contains("Read file · read_file · succeeded"), "{top:?}");
-        let framed_title = top.find("Read file").expect("framed title");
-        assert_eq!(str_display_width(&top[..framed_title]), 2);
-        let corner = &rows[0].line.spans[0];
-        assert!(corner.content.starts_with('┌'));
-        assert_eq!(corner.style.fg, Some(Color::Green));
+        assert_eq!(top, "┌─ Read file · read_file · succeeded ──┐");
+        let framed_title_bytes = top.find("Read file").expect("framed title");
+        let framed_title = str_display_width(&top[..framed_title_bytes]);
+        assert_eq!(framed_title, 3);
+        assert_eq!(framed_title, title_offset + 1);
+        assert!(
+            top[..framed_title_bytes].ends_with("┌─ "),
+            "one blank before the framed title: {top:?}"
+        );
+        assert!(top.ends_with(" ──┐"), "one blank before the trailing rule: {top:?}");
+        let leading = &rows[0].line.spans[0];
+        assert!(leading.content.starts_with("┌─"));
+        assert_eq!(leading.style, border_style());
+        let trailing = rows[0].line.spans.last().expect("trailing frame span");
+        assert!(trailing.content.ends_with('┐'));
+        assert_eq!(trailing.style, border_style());
+        let title_span = rows[0]
+            .line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "Read file")
+            .expect("title span");
+        assert_eq!(title_span.style.fg, Some(Color::Green));
+        assert!(title_span.style.add_modifier.contains(Modifier::BOLD));
+        let status_span = rows[0]
+            .line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "succeeded")
+            .expect("status span");
+        assert_eq!(status_span.style.fg, Some(Color::Green));
+        assert!(status_span.style.add_modifier.contains(Modifier::BOLD));
+        let separator_span = rows[0]
+            .line
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == " · ")
+            .expect("separator span");
+        assert_eq!(separator_span.style.fg, Some(Color::DarkGray));
 
         let bottom = row_text(rows.last().expect("bottom row"));
         assert!(bottom.starts_with('└') && bottom.ends_with('┘'), "{bottom:?}");
@@ -1064,13 +1198,50 @@ mod tests {
         for row in &rows[1..rows.len() - 1] {
             let text = row_text(row);
             assert!(text.starts_with('│') && text.ends_with('│'), "{text:?}");
-            assert_eq!(line_width(&row.line), 40);
+            assert_eq!(line_width(&row.line), surface_width);
         }
         let first_body = row_text(&rows[1]);
-        assert!(first_body.starts_with("│first body line"), "{first_body:?}");
+        assert!(first_body.starts_with("│ first body line"), "{first_body:?}");
+        assert!(first_body.ends_with(" │"), "{first_body:?}");
         assert_eq!((rows[0].source_line, rows[0].visual_row), (0, 0));
         assert_eq!(rows[1].source_line, 1);
         assert_eq!(rows[1].visual_row, 0);
+    }
+
+    #[test]
+    fn frame_inner_padding_is_shed_only_when_width_permits() {
+        let header = sample_header();
+        let result = markdown_result("b");
+        let rows_at = |width: usize| render_tool(&header, None, Some(&result), width, false);
+
+        let rows = rows_at(6);
+        assert_eq!(row_text(&rows[0]), "┌─ R ┐");
+        assert_eq!(line_width(&rows[0].line), 6);
+
+        let rows = rows_at(5);
+        assert_eq!(row_text(&rows[0]), "┌───┐");
+        assert_eq!(row_text(&rows[1]), "│ b │");
+        assert_eq!(line_width(&rows[1].line), 5);
+        assert!(rows.iter().all(|row| row.full_width));
+
+        let rows = rows_at(4);
+        assert_eq!(row_text(&rows[0]), "┌──┐");
+        assert_eq!(row_text(&rows[1]), "│b │");
+        assert_eq!(line_width(&rows[1].line), 4);
+
+        let rows = rows_at(3);
+        assert_eq!(row_text(&rows[0]), "┌─┐");
+        assert_eq!(row_text(&rows[1]), "│b│");
+        assert_eq!(line_width(&rows[1].line), 3);
+
+        let rows = rows_at(2);
+        assert_eq!(rows.len(), 2, "no body fits at width 2");
+        assert_eq!(row_text(&rows[0]), "┌┐");
+        assert_eq!(row_text(&rows[1]), "└┘");
+
+        let rows = rows_at(1);
+        assert_eq!(row_text(&rows[0]), "┌");
+        assert_eq!(row_text(&rows[1]), "└");
     }
 
     #[test]
@@ -1326,10 +1497,32 @@ mod tests {
             ]);
             let rows = render_tool(&header, None, Some(&result), 28, false);
             let top = row_text(&rows[0]);
-            assert!(top.starts_with('┌') && top.ends_with('┐'), "{top:?}");
+            assert!(top.starts_with("┌─ "), "{top:?}");
+            assert!(top.ends_with(" ┐"), "{top:?}");
             assert!(top.contains(label), "status {label:?} clipped: {top:?}");
-            assert!(line_width(&rows[0].line) <= 28);
-            assert_eq!(rows[0].line.spans[0].style.fg, Some(color));
+            assert_eq!(line_width(&rows[0].line), 28);
+            let leading = &rows[0].line.spans[0];
+            assert_eq!(leading.content.as_ref(), "┌─");
+            assert_eq!(leading.style, border_style());
+            let trailing = rows[0].line.spans.last().expect("trailing frame span");
+            assert!(trailing.content.ends_with('┐'));
+            assert_eq!(trailing.style, border_style());
+            let status_span = rows[0]
+                .line
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == label)
+                .expect("explicit status span");
+            assert_eq!(status_span.style.fg, Some(color));
+            assert!(status_span.style.add_modifier.contains(Modifier::BOLD));
+            let title_span = rows[0]
+                .line
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref().starts_with("Long"))
+                .expect("title span");
+            assert_eq!(title_span.style.fg, Some(color));
+            assert!(title_span.style.add_modifier.contains(Modifier::BOLD));
             assert_anchors(&rows);
         }
     }
@@ -1378,11 +1571,31 @@ mod tests {
 
         let brief = project(ToolResultMode::Brief, None, 40);
         let body = &brief[1..brief.len() - 1];
-        assert_eq!(body.len(), 8, "default brief hint is 8 body visual rows");
+        assert_eq!(body.len(), 4, "default brief cap is 4 body visual rows");
         assert!(row_text(&body[0]).contains("line 00"));
-        assert!(!row_text(&body[6]).contains('…'));
-        assert!(row_text(&body[7]).contains('…'), "{:?}", row_text(&body[7]));
+        assert!(!row_text(&body[2]).contains('…'));
+        assert!(row_text(&body[3]).contains('…'), "{:?}", row_text(&body[3]));
         assert_anchors(&brief);
+
+        let wide = project(ToolResultMode::Brief, None, 64);
+        let body = &wide[1..wide.len() - 1];
+        assert_eq!(body.len(), 4, "default brief cap is 4 body visual rows");
+        assert!(!row_text(&body[2]).contains('…'));
+        assert!(
+            row_text(&body[3]).contains("... (enter `/toolresult full` to show more)"),
+            "complete omission marker: {:?}",
+            row_text(&body[3])
+        );
+        assert!(wide.iter().all(|row| line_width(&row.line) <= 64));
+        assert_anchors(&wide);
+
+        let explicit_six = project(ToolResultMode::Brief, Some(6), 40);
+        let body = &explicit_six[1..explicit_six.len() - 1];
+        assert_eq!(body.len(), 6, "explicit provider hint is preserved");
+        assert!(row_text(&body[0]).contains("line 00"));
+        assert!(!row_text(&body[4]).contains('…'));
+        assert!(row_text(&body[5]).contains('…'), "{:?}", row_text(&body[5]));
+        assert_anchors(&explicit_six);
 
         let single = project(ToolResultMode::Brief, Some(1), 40);
         let body = &single[1..single.len() - 1];
@@ -1406,7 +1619,7 @@ mod tests {
             for max_lines in [None, Some(1), Some(4)] {
                 let rows = project(ToolResultMode::Brief, max_lines, width);
                 let body = &rows[1..rows.len() - 1];
-                let cap = usize::from(max_lines.unwrap_or(8));
+                let cap = usize::from(max_lines.unwrap_or(4));
                 assert!(body.len() <= cap, "width {width}: capped body rows");
                 assert!(body.len() >= 1);
                 assert!(rows.iter().all(|row| line_width(&row.line) <= width));

@@ -2355,10 +2355,11 @@ async fn notification_grouping_reprojection_preserves_manual_transcript_anchor()
         source_line: anchor_line.source_line,
         visual_row: 0,
     };
+    let layout_80 = transcript_reading::TranscriptLayout::from_surface_width(80);
     let (_, _, _, target_index, _) =
         surface
             .model
-            .transcript_visual_projection(80, None, Some(anchor), None);
+            .transcript_visual_projection(layout_80, None, Some(anchor), None);
     let target_index = target_index.expect("anchor appears in the transcript projection");
     assert!(surface.model.scroll_transcript(ScrollMotion::First));
     for _ in 0..target_index {
@@ -2433,8 +2434,9 @@ async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
         source_line: notice.source_line,
         visual_row: 0,
     };
+    let layout_80 = transcript_reading::TranscriptLayout::from_surface_width(80);
     let (_, _, _, target_index, _) = surface.model.transcript_visual_projection(
-        80,
+        layout_80,
         None,
         Some(requested),
         None,
@@ -3545,7 +3547,7 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     let brief = rendered(&draw_rows(&mut surface));
     assert!(brief.contains("Read child file"), "{brief}");
     assert!(brief.contains("line 00"), "{brief}");
-    assert!(brief.contains('…'), "{brief}");
+    assert!(brief.contains("..."), "{brief}");
     assert!(brief.contains("16 lines"), "{brief}");
     assert_eq!(brief.matches(notice).count(), 1, "{brief}");
     assert!(!brief.contains("line 01"), "{brief}");
@@ -3556,7 +3558,7 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     apply_tui_test_view(&mut surface, &full_config, false);
     let full = rendered(&draw_rows(&mut surface));
     assert!(full.contains("line 15"), "{full}");
-    assert!(!full.contains('…'), "{full}");
+    assert!(!full.contains("..."), "{full}");
     assert!(full.contains("16 lines"), "{full}");
     assert_eq!(full.matches(notice).count(), 1, "{full}");
 
@@ -5899,6 +5901,202 @@ async fn content_is_inset_once_while_dividers_and_user_gutters_fill_full_width()
     assert_eq!(buffer.cell((0, user_y)).unwrap().symbol(), " ");
     assert_eq!(buffer.cell((1, user_y)).unwrap().symbol(), "U");
     assert_eq!(buffer.cell((last_x, user_y)).unwrap().symbol(), " ");
+}
+
+#[tokio::test]
+async fn tool_result_frames_span_full_surface_with_inner_padding_and_inset_neighbors() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 40, 24);
+    let session = rcode_protocol::SessionId::new("frame-surface-main");
+    surface.model.focus_session(Some(&session));
+
+    surface
+        .write(OutputKind::Content, "NEIGHBOR-INSET", false)
+        .await
+        .expect("writes ordinary transcript content");
+
+    let mut running = tool_presentation(
+        "exec-frame-preview",
+        "Running tool",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Running,
+        "running",
+        Vec::new(),
+        None,
+    );
+    running.session_id = session.clone();
+    running.preview = Some(tool_preview(
+        "Working",
+        "PREVIEW-INSET",
+        1,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    surface
+        .write_tool_presentation(Some(&session), &running, true)
+        .await
+        .expect("writes running preview");
+
+    let mut settled = tool_presentation(
+        "exec-frame-result",
+        "Frame tool",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        None,
+    );
+    settled.session_id = session.clone();
+    settled.revision = 1;
+    settled.result_markdown = Some("FRAME-BODY".to_string());
+    settled.hook_rewritten = true;
+    surface
+        .write_tool_presentation(Some(&session), &settled, true)
+        .await
+        .expect("writes framed result");
+
+    let rows = draw_rows(&mut surface);
+    let buffer = surface.terminal.backend().buffer();
+    let width = buffer.area.width;
+    let find = |needle: &str| -> u16 {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?}: {rows:#?}")) as u16
+    };
+    let top = rows
+        .iter()
+        .position(|row| row.contains('┌'))
+        .expect("framed result top edge") as u16;
+    let bottom = rows
+        .iter()
+        .position(|row| row.contains('└'))
+        .expect("framed result bottom edge") as u16;
+    let body = find("FRAME-BODY");
+    assert_eq!(body, top + 1);
+    assert_eq!(buffer.cell((0, top)).unwrap().symbol(), "┌");
+    assert_eq!(buffer.cell((width - 1, top)).unwrap().symbol(), "┐");
+    let top_text = raw_buffer_rows(buffer)[usize::from(top)].clone();
+    let expected_top = format!(
+        "┌─ Frame tool · tool · succeeded {}┐",
+        "─".repeat(usize::from(width) - 34)
+    );
+    assert_eq!(top_text, expected_top);
+    assert_eq!(buffer.cell((1, top)).unwrap().symbol(), "─");
+    assert_eq!(buffer.cell((2, top)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((3, top)).unwrap().symbol(), "F");
+    assert_eq!(buffer.cell((0, top)).unwrap().fg, Color::DarkGray);
+    assert_eq!(buffer.cell((1, top)).unwrap().fg, Color::DarkGray);
+    assert_eq!(buffer.cell((width - 1, top)).unwrap().fg, Color::DarkGray);
+    assert_eq!(buffer.cell((3, top)).unwrap().fg, Color::Green);
+    assert!(buffer.cell((3, top)).unwrap().modifier.contains(Modifier::BOLD));
+    assert_eq!(buffer.cell((0, body)).unwrap().symbol(), "│");
+    assert_eq!(buffer.cell((1, body)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((2, body)).unwrap().symbol(), "F");
+    assert_eq!(buffer.cell((width - 2, body)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((width - 1, body)).unwrap().symbol(), "│");
+    assert_eq!(buffer.cell((0, bottom)).unwrap().symbol(), "└");
+    assert_eq!(buffer.cell((width - 1, bottom)).unwrap().symbol(), "┘");
+
+    let neighbor = find("NEIGHBOR-INSET");
+    assert_eq!(buffer.cell((0, neighbor)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, neighbor)).unwrap().symbol(), "N");
+    assert_eq!(buffer.cell((width - 1, neighbor)).unwrap().symbol(), " ");
+
+    let preview = find("PREVIEW-INSET");
+    assert_eq!(buffer.cell((0, preview)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, preview)).unwrap().symbol(), "W");
+    assert_eq!(buffer.cell((width - 1, preview)).unwrap().symbol(), " ");
+
+    // An unframed tool header sits at the transcript inset with its glyph and space,
+    // so its title shares surface column 3 with the framed title.
+    let running_header = find("Running tool");
+    assert_eq!(buffer.cell((0, running_header)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((2, running_header)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((3, running_header)).unwrap().symbol(), "R");
+
+    let notice = find("rewritten by hook");
+    assert_eq!(buffer.cell((0, notice)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, notice)).unwrap().symbol(), "r");
+    assert_eq!(buffer.cell((width - 1, notice)).unwrap().symbol(), " ");
+}
+
+#[tokio::test]
+async fn child_inspector_frames_span_full_surface_with_inner_padding_and_inset_neighbors() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 44, 30);
+    let summary = subagent_summary("child-frame-edges", true);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("child-frame-session");
+    let mut presentation = tool_presentation(
+        "exec-child-frame-edge",
+        "Read child frame",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        None,
+    );
+    presentation.session_id = session_id.clone();
+    presentation.agent_id = child_id.clone();
+    presentation.turn_id = rcode_protocol::TurnId::new("child-frame-turn");
+    presentation.name = "read_file".to_string();
+    presentation.is_root = false;
+    presentation.result_markdown = Some("CHILD-FRAME-BODY".to_string());
+    let mut tool_message = subagent_message(rcode_protocol::Role::Tool, "RAW-CHILD-BODY");
+    tool_message.presentation = Some(presentation);
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![
+            subagent_message(rcode_protocol::Role::Assistant, "CHILD-NEIGHBOR-INSET"),
+            tool_message,
+        ],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+
+    let rows = draw_rows(&mut surface);
+    let buffer = surface.terminal.backend().buffer();
+    let width = buffer.area.width;
+    let find = |needle: &str| -> u16 {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?}: {rows:#?}")) as u16
+    };
+    let top = rows
+        .iter()
+        .position(|row| row.contains('┌'))
+        .expect("child framed result top edge") as u16;
+    let bottom = rows
+        .iter()
+        .position(|row| row.contains('└'))
+        .expect("child framed result bottom edge") as u16;
+    let body = find("CHILD-FRAME-BODY");
+    assert_eq!(body, top + 1);
+    assert_eq!(buffer.cell((0, top)).unwrap().symbol(), "┌");
+    assert_eq!(buffer.cell((width - 1, top)).unwrap().symbol(), "┐");
+    assert_eq!(buffer.cell((1, top)).unwrap().symbol(), "─");
+    assert_eq!(buffer.cell((2, top)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((3, top)).unwrap().symbol(), "R");
+    assert_eq!(buffer.cell((0, top)).unwrap().fg, Color::DarkGray);
+    assert_eq!(buffer.cell((1, top)).unwrap().fg, Color::DarkGray);
+    assert_eq!(buffer.cell((width - 1, top)).unwrap().fg, Color::DarkGray);
+    assert_eq!(buffer.cell((3, top)).unwrap().fg, Color::Green);
+    assert!(buffer.cell((3, top)).unwrap().modifier.contains(Modifier::BOLD));
+    assert_eq!(buffer.cell((0, body)).unwrap().symbol(), "│");
+    assert_eq!(buffer.cell((1, body)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((2, body)).unwrap().symbol(), "C");
+    assert_eq!(buffer.cell((width - 2, body)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((width - 1, body)).unwrap().symbol(), "│");
+    assert_eq!(buffer.cell((0, bottom)).unwrap().symbol(), "└");
+    assert_eq!(buffer.cell((width - 1, bottom)).unwrap().symbol(), "┘");
+
+    let neighbor = find("CHILD-NEIGHBOR-INSET");
+    assert_eq!(buffer.cell((0, neighbor)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, neighbor)).unwrap().symbol(), "C");
+    assert_eq!(buffer.cell((width - 1, neighbor)).unwrap().symbol(), " ");
 }
 
 #[tokio::test]

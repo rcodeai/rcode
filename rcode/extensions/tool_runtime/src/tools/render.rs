@@ -2,22 +2,7 @@
 //!
 //! Spec: TOOL-API-04, PROTO-API-13
 
-use rcode_protocol::ToolResultDisplay;
-use std::num::NonZeroU16;
-
-/// Default advisory visual-row hint for built-in tool result Markdown.
-const DEFAULT_RESULT_MAX_LINES: u16 = 8;
-
 const DIFF_LANGUAGE: &str = "diff";
-
-/// Builds a Markdown result with the default advisory line hint and no header suffix.
-pub(crate) fn markdown_result(markdown: String) -> ToolResultDisplay {
-    ToolResultDisplay {
-        markdown,
-        max_lines: NonZeroU16::new(DEFAULT_RESULT_MAX_LINES),
-        header_suffix: None,
-    }
-}
 
 /// Wraps literal text in a backtick fence longer than any backtick run in the body, so the
 /// body can never close or inject the fence. Empty text has no fenced display.

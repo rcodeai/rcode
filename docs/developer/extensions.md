@@ -321,7 +321,7 @@ A tool that needs live updates overrides `Tool::execute_presented` and uses the 
 
 `Tool::render_result(&self, call: &ToolCallRequest, result: &ToolCallResult, extra: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<ToolResultDisplay>` is an optional deterministic display-only callback defaulting to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, and optional accepted provider extra. Reference bridges are excluded; panics or failures never alter execution or re-execute the tool.
 
-`ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, and `header_suffix: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 8), preserved only with Markdown and never a server-side cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header, and may stand alone with empty Markdown.
+`ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, and `header_suffix: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 4), preserved only with Markdown and never a server-side cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header, and may stand alone with empty Markdown.
 
 Nonempty Markdown is capped at 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary. This byte cap is separate from the advisory visual-row line hint. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render framed Markdown below the tool according to shared clipping and visibility rules.
 
@@ -339,7 +339,7 @@ Background task reports use the same verified result callback and display metada
 
 Built-in display choices include `execute_command` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data.
 
-`write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut.
+`write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut. Only `write_file` and `execute_command` supply an explicit 8-row result hint; other built-ins leave the row budget to the client, and running previews keep independent limits.
 
 See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
 

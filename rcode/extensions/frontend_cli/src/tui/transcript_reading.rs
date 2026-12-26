@@ -3,14 +3,63 @@ use super::*;
 const TRANSCRIPT_CACHE_MARGIN: usize = 1_024;
 
 /// CLI-API-07: reserve one content cell on each side, shedding it on narrow surfaces.
+fn horizontal_inset(width: usize) -> usize {
+    usize::from(width >= 3)
+}
+
+pub(super) fn horizontal_content_width(width: usize) -> usize {
+    width.saturating_sub(horizontal_inset(width).saturating_mul(2))
+}
+
 pub(super) fn horizontal_content_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
-    let inset: u16 = if area.width >= 3 { 1 } else { 0 };
+    let width = usize::from(area.width);
+    let inset = horizontal_inset(width) as u16;
     ratatui::layout::Rect::new(
         area.x.saturating_add(inset),
         area.y,
-        area.width.saturating_sub(inset.saturating_mul(2)),
+        horizontal_content_width(width) as u16,
         area.height,
     )
+}
+
+/// Row widths derived from one transcript surface width.
+///
+/// Ordinary rows wrap within the inset content width, while four-sided tool
+/// result frames span the full surface width (`CLI-API-07`, `CLI-API-10`).
+/// Keeping both widths in the projection and layout-cache identity prevents
+/// narrow surfaces with the same content width but different insets from
+/// reusing an incorrect frame layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct TranscriptLayout {
+    pub(super) content_width: usize,
+    pub(super) frame_width: usize,
+}
+
+impl TranscriptLayout {
+    pub(super) fn from_surface_width(width: usize) -> Self {
+        Self {
+            content_width: horizontal_content_width(width),
+            frame_width: width,
+        }
+    }
+
+    pub(super) fn from_area(area: ratatui::layout::Rect) -> Self {
+        Self::from_surface_width(usize::from(area.width))
+    }
+
+    /// A single width for both ordinary rows and frames.
+    pub(super) fn uniform(width: usize) -> Self {
+        Self {
+            content_width: width,
+            frame_width: width,
+        }
+    }
+}
+
+impl From<usize> for TranscriptLayout {
+    fn from(width: usize) -> Self {
+        Self::uniform(width)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,13 +84,14 @@ impl Default for TranscriptReading {
 struct CachedVisualRow {
     index: usize,
     anchor: Option<TranscriptAnchor>,
+    full_width: bool,
     line: Line<'static>,
 }
 
 #[derive(Default)]
 pub(super) struct TranscriptProjection {
     valid: bool,
-    width: usize,
+    layout: TranscriptLayout,
     capacity: usize,
     highlight: bool,
     show_thinking: bool,
@@ -61,9 +111,9 @@ impl TranscriptProjection {
         self.valid = false;
     }
 
-    fn matches(&self, model: &TuiModel, width: usize, height: usize) -> bool {
+    fn matches(&self, model: &TuiModel, layout: TranscriptLayout, height: usize) -> bool {
         self.valid
-            && self.width == width
+            && self.layout == layout
             && self.capacity >= height
             && self.highlight == model.highlight
             && self.show_thinking == model.show_thinking
@@ -74,7 +124,7 @@ impl TranscriptProjection {
 
     fn install(
         &mut self,
-        width: usize,
+        layout: TranscriptLayout,
         capacity: usize,
         highlight: bool,
         show_thinking: bool,
@@ -84,7 +134,7 @@ impl TranscriptProjection {
         total: usize,
         rows: Vec<ProjectedVisualRow>,
     ) {
-        self.width = width;
+        self.layout = layout;
         self.capacity = capacity;
         self.highlight = highlight;
         self.show_thinking = show_thinking;
@@ -104,6 +154,7 @@ impl TranscriptProjection {
         self.rows.extend(rows.into_iter().map(|row| CachedVisualRow {
             index: row.index,
             anchor: row.anchor,
+            full_width: row.full_width,
             line: row.line,
         }));
         self.deferred_anchor = None;
@@ -150,14 +201,14 @@ impl TuiModel {
 
     fn build_transcript_projection(
         &mut self,
-        width: usize,
+        layout: TranscriptLayout,
         height: usize,
         anchor: Option<TranscriptAnchor>,
         window_start: Option<usize>,
     ) -> Option<usize> {
         let capacity = Self::projection_capacity(height);
         let (total, start, rows, matched_anchor, fallback_index) =
-            self.transcript_visual_projection(width, Some(capacity), anchor, window_start);
+            self.transcript_visual_projection(layout, Some(capacity), anchor, window_start);
         let anchor_is_filtered = anchor.is_some_and(|anchor| {
             self.lines.iter().any(|line| {
                 line.block == Some(anchor.block)
@@ -179,7 +230,7 @@ impl TuiModel {
                 let fallback_index = clamp_visual_scroll(fallback_index, total, height);
                 let window_start = fallback_index.saturating_sub(capacity / 2);
                 let (total, _, rows, _, _) = self.transcript_visual_projection(
-                    width,
+                    layout,
                     Some(capacity),
                     None,
                     Some(window_start),
@@ -189,7 +240,7 @@ impl TuiModel {
                     .find(|row| row.index == fallback_index)
                     .and_then(|row| row.anchor);
                 self.projection.install(
-                    width,
+                    layout,
                     capacity,
                     self.highlight,
                     self.show_thinking,
@@ -217,7 +268,7 @@ impl TuiModel {
                 anchor.filter(|_| anchor_is_filtered || (filter_anchor && anchor_is_retained))
             {
                 self.projection.install(
-                    width,
+                    layout,
                     capacity,
                     self.highlight,
                     self.show_thinking,
@@ -241,7 +292,7 @@ impl TuiModel {
             })
         });
         self.projection.install(
-            width,
+            layout,
             capacity,
             self.highlight,
             self.show_thinking,
@@ -273,14 +324,19 @@ impl TuiModel {
         }
     }
 
-    pub(super) fn ensure_transcript_projection(&mut self, width: usize, height: usize) -> usize {
-        if !self.projection.matches(self, width, height) {
+    pub(super) fn ensure_transcript_projection(
+        &mut self,
+        layout: impl Into<TranscriptLayout>,
+        height: usize,
+    ) -> usize {
+        let layout = layout.into();
+        if !self.projection.matches(self, layout, height) {
             let anchor = match self.reading {
                 TranscriptReading::FollowTail => None,
                 TranscriptReading::Manual(anchor) => Some(anchor),
             };
             return self
-                .build_transcript_projection(width, height, anchor, None)
+                .build_transcript_projection(layout, height, anchor, None)
                 .unwrap_or_else(|| visual_scroll_max(self.projection.total, height));
         }
         match self.reading {
@@ -316,18 +372,23 @@ impl TuiModel {
         }
     }
 
-    fn refill_transcript_window(&mut self, width: usize, height: usize, start: usize) {
+    fn refill_transcript_window(
+        &mut self,
+        layout: TranscriptLayout,
+        height: usize,
+        start: usize,
+    ) {
         let capacity = Self::projection_capacity(height);
         let window_start = start.saturating_sub(TRANSCRIPT_CACHE_MARGIN);
         let deferred_anchor = self.projection.deferred_anchor();
         let (total, _, rows, _, _) = self.transcript_visual_projection(
-            width,
+            layout,
             Some(capacity),
             None,
             Some(window_start),
         );
         self.projection.install(
-            width,
+            layout,
             capacity,
             self.highlight,
             self.show_thinking,
@@ -344,12 +405,18 @@ impl TuiModel {
     }
 
     pub(super) fn scroll_transcript(&mut self, motion: ScrollMotion) -> bool {
-        if self.viewport_width == 0 || self.viewport_height == 0 {
+        if self.viewport_height == 0 {
             return false;
         }
-        let width = self.viewport_width.max(1);
+        let layout = if self.transcript_viewport_width > 0 {
+            TranscriptLayout::from_surface_width(self.transcript_viewport_width)
+        } else if self.viewport_width > 0 {
+            TranscriptLayout::uniform(self.viewport_width)
+        } else {
+            return false;
+        };
         let height = self.viewport_height;
-        let start = self.ensure_transcript_projection(width, height);
+        let start = self.ensure_transcript_projection(layout, height);
         let total = self.projection.total;
         let max_start = visual_scroll_max(total, height);
         let start = clamp_visual_scroll(start, total, height);
@@ -382,7 +449,7 @@ impl TuiModel {
             .projection
             .row_anchor(target)
             .or_else(|| {
-                self.refill_transcript_window(width, height, target);
+                self.refill_transcript_window(layout, height, target);
                 self.projection.row_anchor(target)
             });
         if let Some(anchor) = anchor {
@@ -397,9 +464,10 @@ impl TuiModel {
 
     pub(super) fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
         let content = horizontal_content_area(area);
-        let width = usize::from(content.width);
+        let layout = TranscriptLayout::from_area(area);
+        let width = layout.frame_width;
         let height = usize::from(area.height);
-        self.viewport_width = width;
+        self.viewport_width = usize::from(content.width);
         let previous_width = self.transcript_viewport_width;
         let viewport_changed = previous_width > 0
             && self.viewport_height > 0
@@ -407,7 +475,8 @@ impl TuiModel {
         if viewport_changed
             && (self.filter_anchor.is_some() || self.projection.deferred_anchor().is_some())
         {
-            let start = self.ensure_transcript_projection(previous_width, self.viewport_height);
+            let previous_layout = TranscriptLayout::from_surface_width(previous_width);
+            let start = self.ensure_transcript_projection(previous_layout, self.viewport_height);
             let anchor = self
                 .projection
                 .row_anchor(start)
@@ -424,11 +493,11 @@ impl TuiModel {
             return;
         }
 
-        let start = self.ensure_transcript_projection(width, height);
+        let start = self.ensure_transcript_projection(layout, height);
         let start = clamp_visual_scroll(start, self.projection.total, height);
         let cached_end = self.projection.start.saturating_add(self.projection.rows.len());
         if start < self.projection.start || start.saturating_add(height) > cached_end {
-            self.refill_transcript_window(width, height, start);
+            self.refill_transcript_window(layout, height, start);
         }
         if let TranscriptReading::Manual(anchor) = self.reading {
             if self.projection.row_index(anchor) != Some(start)
@@ -437,7 +506,7 @@ impl TuiModel {
                 if let Some(anchor) = self.projection.row_anchor(start) {
                     self.reading = TranscriptReading::Manual(anchor);
                 } else {
-                    self.refill_transcript_window(width, height, start);
+                    self.refill_transcript_window(layout, height, start);
                     if let Some(anchor) = self.projection.row_anchor(start) {
                         self.reading = TranscriptReading::Manual(anchor);
                     } else {
@@ -471,29 +540,36 @@ impl TuiModel {
         let spinner_frame =
             TOOL_SPINNER_FRAMES[self.tool_spinner_frame % TOOL_SPINNER_FRAMES.len()];
         let mut spinner_visible = false;
-        let visible = self.projection.rows[local_start..local_end]
+        for (offset, row) in self.projection.rows[local_start..local_end]
             .iter()
-            .map(|row| {
-                let mut line = row.line.clone();
-                if live_running {
-                    if let Some(anchor) = row.anchor {
-                        if anchor.source_line == 0
-                            && anchor.visual_row == 0
-                            && live_running_blocks.contains(&anchor.block)
-                            && paint_live_tool_spinner(&mut line, spinner_frame)
-                        {
-                            spinner_visible = true;
-                        }
+            .enumerate()
+        {
+            let mut line = row.line.clone();
+            if live_running {
+                if let Some(anchor) = row.anchor {
+                    if anchor.source_line == 0
+                        && anchor.visual_row == 0
+                        && live_running_blocks.contains(&anchor.block)
+                        && paint_live_tool_spinner(&mut line, spinner_frame)
+                    {
+                        spinner_visible = true;
                     }
                 }
-                line
-            })
-            .collect::<Vec<_>>();
+            }
+            let y = content.y.saturating_add(offset as u16);
+            let row_area = if row.full_width {
+                ratatui::layout::Rect::new(area.x, y, area.width, 1)
+            } else {
+                ratatui::layout::Rect::new(content.x, y, content.width, 1)
+            };
+            if row_area.width > 0 {
+                frame.render_widget(Paragraph::new(line), row_area);
+            }
+        }
         self.tool_spinner_visible = spinner_visible;
         if !spinner_visible {
             self.tool_spinner_frame = 0;
         }
-        frame.render_widget(Paragraph::new(visible), content);
         let buffer = frame.buffer_mut();
         for (offset, row) in self.projection.rows[local_start..local_end]
             .iter()
