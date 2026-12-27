@@ -4,7 +4,8 @@
 
 use rcode_core::CoreError;
 use rcode_protocol::{
-    ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule, WorkspacePolicy,
+    FileAction, FileOperation, FilePolicy, FileRule, ShellAction, ShellMatch, ShellOperationKind,
+    ShellPolicy, ShellRule, WorkspacePolicy,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ fn policy_with_ancestry_and_shell(
         default_timeout_ms,
         max_output_bytes,
         shell,
+        files: FilePolicy::default(),
     }
 }
 
@@ -133,6 +135,47 @@ fn narrow_retains_parent_shell_policy_snapshot() {
 }
 
 #[test]
+fn narrow_retains_parent_file_policy_snapshot() {
+    let parent_files = FilePolicy {
+        rules: vec![FileRule {
+            path: PathBuf::from("notes"),
+            operation: Some(FileOperation::Write),
+            recursive: true,
+            action: FileAction::Deny,
+        }],
+    };
+    let requested_files = FilePolicy {
+        rules: vec![FileRule {
+            path: PathBuf::from("notes"),
+            operation: None,
+            recursive: true,
+            action: FileAction::Allow,
+        }],
+    };
+    let mut parent = policy("/workspace", 1_000, 1_000);
+    parent.files = parent_files.clone();
+    let mut requested = policy("/workspace/project", 1_000, 1_000);
+    requested.files = requested_files;
+
+    let narrowed = parent
+        .narrow(&requested)
+        .expect("a descendant root must be allowed");
+
+    assert_eq!(
+        narrowed.files, parent_files,
+        "child narrowing must retain the parent's captured file policy"
+    );
+
+    let equal = parent
+        .narrow(&policy("/workspace", 1_000, 1_000))
+        .expect("equal root is allowed");
+    assert_eq!(
+        equal.files, parent_files,
+        "equal-root narrowing must retain the parent's captured file policy"
+    );
+}
+
+#[test]
 fn narrow_rejects_roots_outside_the_parent() {
     let parent = policy("/workspace/project", 1_000, 1_000);
 
@@ -199,12 +242,39 @@ fn narrow_treats_a_dot_root_as_the_relative_current_directory() {
         .expect("relative children of `.` are inside the root");
     assert_eq!(inside.workspace_root, PathBuf::from("nested/work"));
 
-    for escape in ["/etc", "../outside", ".", ""] {
+    for escape in ["/etc", "../outside", "nested/../../outside"] {
         let error = parent.narrow(&policy(escape, 1_000, 1_000));
         assert!(
             matches!(error, Err(CoreError::Config(_))),
             "relative root '{escape}' escapes `.`, got {error:?}"
         );
+    }
+}
+
+#[test]
+fn narrow_accepts_equal_dot_and_empty_roots_without_changing_the_chain() {
+    for (parent_root, child_root) in [
+        (".", "."),
+        (".", "./"),
+        (".", ""),
+        ("", ""),
+        ("", "."),
+        ("./", "./"),
+    ] {
+        let parent = policy(parent_root, 1_000, 1_000);
+        let narrowed = parent
+            .narrow(&policy(child_root, 1_000, 1_000))
+            .expect("equal current-directory roots are allowed");
+        assert!(
+            chain(&narrowed).is_empty(),
+            "equal roots must keep the chain unchanged ({parent_root:?} -> {child_root:?})"
+        );
+        assert!(narrowed.workspace_root.as_os_str().is_empty());
+
+        let nested = narrowed
+            .narrow(&policy("nested/work", 1_000, 1_000))
+            .expect("a relative child under an equal dot root is allowed");
+        assert_eq!(chain(&nested), vec![PathBuf::from(".")]);
     }
 }
 
@@ -288,21 +358,38 @@ fn narrow_ignores_requested_ancestry_and_base_directory() {
 }
 
 #[test]
-fn narrow_preserves_repeated_equal_root_ancestors() {
+fn narrow_equal_roots_keep_the_ancestor_chain_unchanged() {
     let root = policy("/workspace", 1_000, 1_000);
-
-    let first = root
+    let equal = root
         .narrow(&policy("/workspace", 1_000, 1_000))
         .expect("equal root is allowed");
-    assert_eq!(chain(&first), vec![PathBuf::from("/workspace")]);
+    assert!(chain(&equal).is_empty(), "equal root must not append a boundary");
 
-    let second = first
-        .narrow(&policy("/workspace", 1_000, 1_000))
+    let child = root
+        .narrow(&policy("/workspace/project", 1_000, 1_000))
+        .expect("strict child is allowed");
+    assert_eq!(chain(&child), vec![PathBuf::from("/workspace")]);
+
+    let repeated = child
+        .narrow(&policy("/workspace/project", 1_000, 1_000))
         .expect("equal root is allowed");
     assert_eq!(
-        chain(&second),
-        vec![PathBuf::from("/workspace"), PathBuf::from("/workspace")],
-        "repeated narrowing with an equal root records each boundary"
+        chain(&repeated),
+        vec![PathBuf::from("/workspace")],
+        "repeated narrowing with an equal root must not append duplicate boundaries"
+    );
+
+    let normalized_equal = child
+        .narrow(&policy("/workspace/./project/../project", 1_000, 1_000))
+        .expect("lexically equal root is allowed");
+    assert_eq!(
+        chain(&normalized_equal),
+        vec![PathBuf::from("/workspace")],
+        "lexically equal roots must keep the chain unchanged"
+    );
+    assert_eq!(
+        normalized_equal.workspace_root,
+        PathBuf::from("/workspace/project")
     );
 }
 

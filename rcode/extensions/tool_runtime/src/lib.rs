@@ -33,7 +33,7 @@ use rcode_core::{
     QuiescePhase, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
-    keys, ShellApprovalBroker, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation,
+    keys, ApprovalBroker, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation,
     ToolVisibility,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -258,7 +258,7 @@ impl Extension for ToolRuntimeExtension {
 
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
-        scope.register_service::<ShellApprovalBroker>(Arc::new(ShellApprovalBroker::default()))?;
+        scope.register_service::<ApprovalBroker>(Arc::new(ApprovalBroker::default()))?;
 
         // Reserve every built-in name unconditionally for the registry lifetime, even when the
         // tool is disabled or the spawner turns out to be unavailable at `post_init`.
@@ -629,7 +629,7 @@ mod tests {
         assert!(!registry.is_registered("read_file"));
         assert!(!registry.is_registered("shell"));
         assert!(scope.service::<dyn ToolExecutor>().is_some());
-        assert!(scope.service::<ShellApprovalBroker>().is_some());
+        assert!(scope.service::<ApprovalBroker>().is_some());
         assert!(scope
             .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
             .expect("policy state")

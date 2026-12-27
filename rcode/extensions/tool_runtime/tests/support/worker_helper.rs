@@ -5,9 +5,9 @@ mod common;
 
 use rcode_core::{ConfigDocument, QuiescePhase, Scope, ScopeFilter};
 use rcode_protocol::{
-    keys, topics, AgentContextState, AgentId, ContextMode, SessionId, ShellApprovalBroker,
-    ShellOperationKind, Tool, ToolPresentationMode, ToolPresentationStatus, ToolExecutor, TurnId,
-    TurnState,
+    keys, topics, AgentContextState, AgentId, ApprovalBroker, ApprovalOperation, ApprovalRequest,
+    ContextMode, SessionId, ShellOperationKind, Tool, ToolPresentationMode, ToolPresentationStatus,
+    ToolExecutor, TurnId, TurnState,
 };
 use serde_json::json;
 use std::io::Write;
@@ -45,6 +45,25 @@ async fn fixture(workspace: &Path, action: &str, cap: usize) -> (Scope, std::syn
 }
 
 const SHELL_DESCRIPTION: &str = "Run shell test";
+
+fn shell_parts(
+    request: &ApprovalRequest,
+) -> (ShellOperationKind, &str, &[String], &str, &str) {
+    match &request.operation {
+        ApprovalOperation::Shell {
+            kind,
+            target,
+            args,
+            command,
+            shell_type,
+            ..
+        } => (*kind, target, args, command, shell_type),
+        other => panic!(
+            "expected shell approval operation for {:?}: {other:?}",
+            request.request_id
+        ),
+    }
+}
 
 async fn run(caller: &Scope, command: String) -> rcode_protocol::ToolCallResult {
     run_with_description(caller, command, Some(SHELL_DESCRIPTION)).await
@@ -125,7 +144,7 @@ async fn denial() {
     std::fs::write(&target, "original").expect("fixture");
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = format!("  echo captured;\n echo overwrite > {}  \n", quote(&target));
     let original = command.clone();
@@ -133,10 +152,11 @@ async fn denial() {
     tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0)).await.expect("approval request");
     let requests = owner.snapshot();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].kind, ShellOperationKind::Redirect);
-    assert_eq!(requests[0].command, original);
-    assert_eq!(requests[0].shell_type, "bash");
     assert_eq!(requests[0].description, SHELL_DESCRIPTION);
+    let (kind, _, _, command, shell_type) = shell_parts(&requests[0]);
+    assert_eq!(kind, ShellOperationKind::Redirect);
+    assert_eq!(command, original.as_str());
+    assert_eq!(shell_type, "bash");
     owner.respond(&requests[0].request_id, false, Some("Use a safer path".to_string())).expect("deny");
     let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("denied result").expect("task");
     assert!(result.is_error, "{:?}", result);
@@ -161,7 +181,7 @@ async fn refusal_provenance() {
     // Explicit responder denial without advice.
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = redirect();
     let task = tokio::spawn({
@@ -225,7 +245,7 @@ async fn refusal_provenance() {
     // Owner disconnect (drop) is distinct from an explicit choice.
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = redirect();
     let task = tokio::spawn({
@@ -253,7 +273,7 @@ async fn refusal_provenance() {
     // Explicit unsubscribe.
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = redirect();
     let task = tokio::spawn({
@@ -282,7 +302,7 @@ async fn refusal_provenance() {
     // Session close resolves pending requests with its own cause.
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker
         .subscribe_session(SessionId::new("session-1"))
         .expect("session approval owner");
@@ -309,7 +329,7 @@ async fn refusal_provenance() {
     // Delivery loss is automatic, not a responder decision.
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = redirect();
     let task = tokio::spawn({
@@ -421,7 +441,7 @@ async fn denied_effects() {
     assert_eq!(std::fs::read_to_string(&existing).expect("existing file"), "original");
     let (ask_root, _) = fixture(&workspace.0, "ask", 4096).await;
     let ask_caller = common::caller(&ask_root);
-    let broker = ask_root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = ask_root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = format!("PATH={}:$PATH; source source-fixture", quote(&workspace.0));
     let original = command.clone();
@@ -429,11 +449,12 @@ async fn denied_effects() {
     tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0)).await.expect("source approval");
     let requests = owner.snapshot();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].kind, ShellOperationKind::Source);
-    assert_eq!(requests[0].command, original);
-    assert_eq!(requests[0].shell_type, "bash");
     assert_eq!(requests[0].description, SHELL_DESCRIPTION);
-    assert_eq!(Path::new(&requests[0].target).canonicalize().expect("resolved source"), source.canonicalize().expect("fixture source"));
+    let (kind, target, _, command, shell_type) = shell_parts(&requests[0]);
+    assert_eq!(kind, ShellOperationKind::Source);
+    assert_eq!(command, original.as_str());
+    assert_eq!(shell_type, "bash");
+    assert_eq!(Path::new(target).canonicalize().expect("resolved source"), source.canonicalize().expect("fixture source"));
     owner.respond(&requests[0].request_id, false, None).expect("deny source");
     let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("source result").expect("task");
     assert!(result.is_error, "{:?}", result);
@@ -448,7 +469,7 @@ async fn redirect_operators() {
     std::fs::write(&target, "original\n").expect("fixture");
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
 
     for (operator, text, before, expected) in [
@@ -465,12 +486,13 @@ async fn redirect_operators() {
             .await.expect("approval request");
         let requests = owner.snapshot();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].kind, ShellOperationKind::Redirect);
-        assert_eq!(requests[0].args.first().map(String::as_str), Some(operator));
-        assert_eq!(requests[0].command, original);
-        assert_eq!(requests[0].shell_type, "bash");
         assert_eq!(requests[0].description, SHELL_DESCRIPTION);
-        assert_ne!(requests[0].command, requests[0].target);
+        let (kind, operation_target, args, command, shell_type) = shell_parts(&requests[0]);
+        assert_eq!(kind, ShellOperationKind::Redirect);
+        assert_eq!(args.first().map(String::as_str), Some(operator));
+        assert_eq!(command, original.as_str());
+        assert_eq!(shell_type, "bash");
+        assert_ne!(command, operation_target);
         assert_eq!(std::fs::read_to_string(&target).expect("before approval"), before);
         owner.respond(&requests[0].request_id, true, None).expect("allow redirect");
         let result = tokio::time::timeout(Duration::from_secs(5), task)
@@ -601,7 +623,7 @@ async fn keep_pipe_refusal() {
         }
     }))).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = format!(
         "{} spawn-holder {} {}; {} ask-target {}",
@@ -620,11 +642,15 @@ async fn keep_pipe_refusal() {
     let advice = "Use a workspace-safe command instead";
     let mut revision = owner.revision();
     let request = loop {
-        if let Some(request) = owner
-            .snapshot()
-            .into_iter()
-            .find(|request| request.kind == ShellOperationKind::External)
-        {
+        if let Some(request) = owner.snapshot().into_iter().find(|request| {
+            matches!(
+                &request.operation,
+                ApprovalOperation::Shell {
+                    kind: ShellOperationKind::External,
+                    ..
+                }
+            )
+        }) {
             break request;
         }
         revision = tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(revision))
@@ -632,14 +658,15 @@ async fn keep_pipe_refusal() {
             .expect("approval request")
             .expect("approval owner active");
     };
+    let (_, _, args, command, shell_type) = shell_parts(&request);
     assert!(
-        request.args.iter().any(|argument| argument == "ask-target"),
+        args.iter().any(|argument| argument == "ask-target"),
         "unexpected approval request: {request:?}"
     );
-    assert_eq!(request.command, original, "unexpected approval request: {request:?}");
-    assert_eq!(request.shell_type, "bash", "unexpected approval request: {request:?}");
+    assert_eq!(command, original.as_str(), "unexpected approval request: {request:?}");
+    assert_eq!(shell_type, "bash", "unexpected approval request: {request:?}");
     assert_eq!(request.description, SHELL_DESCRIPTION, "unexpected approval request: {request:?}");
-    assert_ne!(request.command, request.args.join(" "));
+    assert_ne!(command, args.join(" ").as_str());
     owner
         .respond(&request.request_id, false, Some(advice.to_string()))
         .expect("deny with advice");
@@ -928,7 +955,7 @@ async fn managed_job_denial() {
     let target = workspace.0.join("denied");
     let (root, _) = fixture(&workspace.0, "ask", 4096).await;
     let caller = common::caller(&root);
-    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let broker = root.require_service::<ApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = format!(
         "  {{\n    {{ echo forbidden > {}; }} & wait;\n  }} & wait  \n",
@@ -940,16 +967,17 @@ async fn managed_job_denial() {
         let mut revision = owner.revision();
         loop {
             for request in owner.snapshot() {
-                assert_eq!(request.command, original, "{request:?}");
-                assert_eq!(request.shell_type, "bash", "{request:?}");
+                let (kind, operation_target, _, command, shell_type) = shell_parts(&request);
+                assert_eq!(command, original.as_str(), "{request:?}");
+                assert_eq!(shell_type, "bash", "{request:?}");
                 assert_eq!(request.description, SHELL_DESCRIPTION, "{request:?}");
-                if request.kind == ShellOperationKind::Redirect {
-                    assert_eq!(Path::new(&request.target), target);
+                if kind == ShellOperationKind::Redirect {
+                    assert_eq!(Path::new(operation_target), target);
                     owner.respond(&request.request_id, false, Some("Use another destination".to_string())).expect("deny");
                     return;
                 }
-                assert_eq!(request.kind, ShellOperationKind::Builtin, "{request:?}");
-                assert_eq!(request.target, "wait", "{request:?}");
+                assert_eq!(kind, ShellOperationKind::Builtin, "{request:?}");
+                assert_eq!(operation_target, "wait", "{request:?}");
                 owner.respond(&request.request_id, true, None).expect("allow wait");
             }
             revision = owner.wait_for_change(revision).await.expect("approval owner active");
@@ -1117,7 +1145,7 @@ async fn description_validity() {
     let (ask_root, _) = fixture(&workspace.0, "ask", 4096).await;
     let ask_caller = common::caller(&ask_root);
     let broker = ask_root
-        .require_service::<ShellApprovalBroker>()
+        .require_service::<ApprovalBroker>()
         .expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let ask_description = "Create marker file";

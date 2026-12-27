@@ -1,11 +1,11 @@
-//! `PROTO-API-04` / `CTR-API-02`: in-memory shell approval rendezvous guarantees.
+//! `PROTO-API-04` / `CTR-API-02`: in-memory shell and file approval rendezvous guarantees.
 //!
 //! CTR-INV-07: these tests use only in-memory broker state; they touch no filesystem paths.
 
 use rcode_core::CoreError;
 use rcode_protocol::{
-    AgentId, SessionId, ShellApprovalBroker, ShellApprovalDecision, ShellApprovalOwner,
-    ShellApprovalRequest, ShellApprovalUnavailable, ShellOperation, ShellOperationKind, TurnId,
+    AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner, ApprovalRequest,
+    ApprovalUnavailable, FileOperation, SessionId, ShellOperationKind, TurnId,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ fn poll_once<F: Future>(future: &mut Pin<Box<F>>, waker: &Waker) -> Poll<F::Outp
     future.as_mut().poll(&mut context)
 }
 
-fn expect_pending<F: Future<Output = ShellApprovalDecision>>(
+fn expect_pending<F: Future<Output = ApprovalDecision>>(
     future: &mut Pin<Box<F>>,
     waker: &Waker,
 ) {
@@ -71,10 +71,10 @@ fn expect_pending<F: Future<Output = ShellApprovalDecision>>(
     );
 }
 
-fn expect_decision<F: Future<Output = ShellApprovalDecision>>(
+fn expect_decision<F: Future<Output = ApprovalDecision>>(
     future: &mut Pin<Box<F>>,
     waker: &Waker,
-    expected: ShellApprovalDecision,
+    expected: ApprovalDecision,
 ) {
     match poll_once(future, waker) {
         Poll::Ready(actual) => assert_eq!(actual, expected, "unexpected approval decision"),
@@ -82,12 +82,12 @@ fn expect_decision<F: Future<Output = ShellApprovalDecision>>(
     }
 }
 
-fn deny_with(advice: &str) -> ShellApprovalDecision {
-    ShellApprovalDecision::Deny(Some(advice.to_string()))
+fn deny_with(advice: &str) -> ApprovalDecision {
+    ApprovalDecision::Deny(Some(advice.to_string()))
 }
 
-fn unavailable(cause: ShellApprovalUnavailable) -> ShellApprovalDecision {
-    ShellApprovalDecision::Unavailable(cause)
+fn unavailable(cause: ApprovalUnavailable) -> ApprovalDecision {
+    ApprovalDecision::Unavailable(cause)
 }
 
 fn expect_ready_revision<F: Future<Output = Option<u64>>>(
@@ -105,12 +105,14 @@ fn operation(
     target: &str,
     args: &[&str],
     cwd: &str,
-) -> ShellOperation {
-    ShellOperation {
+) -> ApprovalOperation {
+    ApprovalOperation::Shell {
         kind,
         target: target.to_string(),
         args: args.iter().map(|arg| (*arg).to_string()).collect(),
         cwd: PathBuf::from(cwd),
+        command: ORIGINAL_COMMAND.to_string(),
+        shell_type: SHELL_TYPE.to_string(),
     }
 }
 
@@ -119,26 +121,24 @@ const SHELL_TYPE: &str = "bash";
 const DESCRIPTION: &str = "echo original";
 
 fn enqueue(
-    broker: &ShellApprovalBroker,
+    broker: &ApprovalBroker,
     session: &str,
     agent: &str,
     turn: &str,
     call: &str,
-    operation: &ShellOperation,
-) -> impl Future<Output = ShellApprovalDecision> + Send + 'static {
+    operation: &ApprovalOperation,
+) -> impl Future<Output = ApprovalDecision> + Send + 'static {
     broker.request(
         SessionId::new(session),
         AgentId::new(agent),
         TurnId::new(turn),
         call.to_string(),
-        operation,
-        ORIGINAL_COMMAND,
-        SHELL_TYPE,
         DESCRIPTION,
+        operation.clone(),
     )
 }
 
-fn only_request(owner: &ShellApprovalOwner) -> ShellApprovalRequest {
+fn only_request(owner: &ApprovalOwner) -> ApprovalRequest {
     let mut snapshot = owner.snapshot();
     assert_eq!(snapshot.len(), 1, "expected exactly one pending request");
     snapshot.remove(0)
@@ -146,7 +146,7 @@ fn only_request(owner: &ShellApprovalOwner) -> ShellApprovalRequest {
 
 #[test]
 fn no_responder_is_unavailable_immediately_without_pending_state() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let op = operation(
         ShellOperationKind::External,
         "/bin/echo",
@@ -162,28 +162,26 @@ fn no_responder_is_unavailable_immediately_without_pending_state() {
             "call-1",
             &op,
         )),
-        unavailable(ShellApprovalUnavailable::NoResponder)
+        unavailable(ApprovalUnavailable::NoResponder)
     );
 
-    let empty_default = ShellApprovalBroker::default();
+    let empty_default = ApprovalBroker::default();
     assert_eq!(
         block_on(empty_default.request(
             SessionId::new("session-b"),
             AgentId::new("session-b.agent-0"),
             TurnId::new("turn-2"),
             "call-2".to_string(),
-            &op,
-            ORIGINAL_COMMAND,
-            SHELL_TYPE,
             DESCRIPTION,
+            op.clone(),
         )),
-        unavailable(ShellApprovalUnavailable::NoResponder)
+        unavailable(ApprovalUnavailable::NoResponder)
     );
 }
 
 #[test]
 fn session_owner_grants_or_denies_one_request_once() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session opt-in");
@@ -211,17 +209,25 @@ fn session_owner_grants_or_denies_one_request_once() {
     assert_eq!(request.agent_id, AgentId::new("session-a.agent-1"));
     assert_eq!(request.turn_id, TurnId::new("turn-1"));
     assert_eq!(request.call_id, "call-allow");
-    assert_eq!(request.kind, ShellOperationKind::External);
-    assert_eq!(request.target, "/usr/bin/printf");
-    assert_eq!(
-        request.args,
-        vec!["%s".to_string(), "hi".to_string()]
-    );
-    assert_eq!(request.cwd, PathBuf::from("/workspace/project"));
-    assert_eq!(request.command, ORIGINAL_COMMAND);
-    assert_eq!(request.shell_type, SHELL_TYPE);
     assert_eq!(request.description, DESCRIPTION);
-    assert_eq!(request.operation(), op);
+    let ApprovalOperation::Shell {
+        kind,
+        target,
+        args,
+        cwd,
+        command,
+        shell_type,
+    } = &request.operation
+    else {
+        panic!("expected a shell approval operation");
+    };
+    assert_eq!(*kind, ShellOperationKind::External);
+    assert_eq!(target, "/usr/bin/printf");
+    assert_eq!(*args, vec!["%s".to_string(), "hi".to_string()]);
+    assert_eq!(cwd, &PathBuf::from("/workspace/project"));
+    assert_eq!(command, ORIGINAL_COMMAND);
+    assert_eq!(shell_type, SHELL_TYPE);
+    assert_eq!(request.operation, op);
     let request_id = request.request_id.clone();
 
     expect_pending(&mut allowed, &waker);
@@ -231,7 +237,7 @@ fn session_owner_grants_or_denies_one_request_once() {
         .expect("first allow response");
     assert_eq!(waker_counter.count(), 1);
     assert!(owner.snapshot().is_empty());
-    expect_decision(&mut allowed, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut allowed, &waker, ApprovalDecision::Allow);
     assert!(
         owner.respond(&request_id, true, None).is_err(),
         "duplicate response is stale"
@@ -260,13 +266,13 @@ fn session_owner_grants_or_denies_one_request_once() {
     owner
         .respond(&denied_request.request_id, false, None)
         .expect("deny response");
-    expect_decision(&mut denied, &waker, ShellApprovalDecision::Deny(None));
+    expect_decision(&mut denied, &waker, ApprovalDecision::Deny(None));
     assert!(owner.snapshot().is_empty());
 }
 
 #[test]
 fn general_owner_receives_other_sessions_and_child_agents() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker.subscribe_general().expect("general opt-in");
 
     let first_op = operation(ShellOperationKind::Builtin, "pwd", &[], "/workspace");
@@ -312,14 +318,14 @@ fn general_owner_receives_other_sessions_and_child_agents() {
     owner
         .respond(&first_id, true, None)
         .expect("allow root request");
-    expect_decision(&mut first, &waker, ShellApprovalDecision::Allow);
-    expect_decision(&mut second, &waker, ShellApprovalDecision::Deny(None));
+    expect_decision(&mut first, &waker, ApprovalDecision::Allow);
+    expect_decision(&mut second, &waker, ApprovalDecision::Deny(None));
     assert!(owner.snapshot().is_empty());
 }
 
 #[test]
 fn session_owner_takes_precedence_and_foreign_responses_are_rejected() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let general = broker.subscribe_general().expect("general owner");
     let session = broker
         .subscribe_session(SessionId::new("session-a"))
@@ -381,15 +387,15 @@ fn session_owner_takes_precedence_and_foreign_responses_are_rejected() {
     general
         .respond(&general_id, false, None)
         .expect("general owner response");
-    expect_decision(&mut session_request, &waker, ShellApprovalDecision::Allow);
-    expect_decision(&mut general_request, &waker, ShellApprovalDecision::Deny(None));
+    expect_decision(&mut session_request, &waker, ApprovalDecision::Allow);
+    expect_decision(&mut general_request, &waker, ApprovalDecision::Deny(None));
     assert!(session.snapshot().is_empty());
     assert!(general.snapshot().is_empty());
 }
 
 #[test]
 fn duplicate_owners_are_rejected_without_disturbing_the_live_owner() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let general = broker.subscribe_general().expect("first general owner");
     let error = broker
         .subscribe_general()
@@ -422,12 +428,12 @@ fn duplicate_owners_are_rejected_without_disturbing_the_live_owner() {
     session
         .respond(&request_id, true, None)
         .expect("original owner still works");
-    expect_decision(&mut pending, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut pending, &waker, ApprovalDecision::Allow);
 }
 
 #[test]
 fn unknown_and_stale_responses_are_rejected() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -460,12 +466,12 @@ fn unknown_and_stale_responses_are_rejected() {
         0,
         "stale responses do not re-add pending state"
     );
-    expect_decision(&mut pending, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut pending, &waker, ApprovalDecision::Allow);
 }
 
 #[test]
 fn deny_carries_nonblank_feedback_verbatim_and_allow_carries_none() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -514,7 +520,7 @@ fn deny_carries_nonblank_feedback_verbatim_and_allow_carries_none() {
     owner
         .respond(&plain_id, false, None)
         .expect("deny without advice");
-    expect_decision(&mut plain_deny, &waker, ShellApprovalDecision::Deny(None));
+    expect_decision(&mut plain_deny, &waker, ApprovalDecision::Deny(None));
 
     let mut allowed = Box::pin(enqueue(
         &broker,
@@ -529,13 +535,13 @@ fn deny_carries_nonblank_feedback_verbatim_and_allow_carries_none() {
     owner
         .respond(&allow_id, true, None)
         .expect("allow without advice");
-    expect_decision(&mut allowed, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut allowed, &waker, ApprovalDecision::Allow);
     assert!(owner.snapshot().is_empty());
 }
 
 #[test]
 fn respond_rejects_invalid_feedback_without_consuming_request() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -591,7 +597,7 @@ fn respond_rejects_invalid_feedback_without_consuming_request() {
 
 #[test]
 fn dropping_owner_disconnects_pending_and_releases_ownership() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -617,7 +623,7 @@ fn dropping_owner_disconnects_pending_and_releases_ownership() {
     expect_decision(
         &mut pending,
         &waker,
-        unavailable(ShellApprovalUnavailable::Disconnected),
+        unavailable(ApprovalUnavailable::Disconnected),
     );
 
     let replacement = broker
@@ -642,12 +648,12 @@ fn dropping_owner_disconnects_pending_and_releases_ownership() {
     replacement
         .respond(&second_id, true, None)
         .expect("new owner answers new request");
-    expect_decision(&mut second, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut second, &waker, ApprovalDecision::Allow);
 }
 
 #[test]
 fn dropping_general_owner_disconnects_all_its_pending_requests() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker.subscribe_general().expect("general owner");
     let op = operation(ShellOperationKind::Builtin, "true", &[], "/workspace");
     let mut first = Box::pin(enqueue(
@@ -675,12 +681,12 @@ fn dropping_general_owner_disconnects_all_its_pending_requests() {
     expect_decision(
         &mut first,
         &waker,
-        unavailable(ShellApprovalUnavailable::Disconnected),
+        unavailable(ApprovalUnavailable::Disconnected),
     );
     expect_decision(
         &mut second,
         &waker,
-        unavailable(ShellApprovalUnavailable::Disconnected),
+        unavailable(ApprovalUnavailable::Disconnected),
     );
 
     assert_eq!(
@@ -692,7 +698,7 @@ fn dropping_general_owner_disconnects_all_its_pending_requests() {
             "call-3",
             &op,
         )),
-        unavailable(ShellApprovalUnavailable::NoResponder)
+        unavailable(ApprovalUnavailable::NoResponder)
     );
     let _replacement = broker
         .subscribe_general()
@@ -701,7 +707,7 @@ fn dropping_general_owner_disconnects_all_its_pending_requests() {
 
 #[test]
 fn dropping_request_future_retires_pending_state_and_rejects_late_response() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker.subscribe_general().expect("general owner");
     let op = operation(
         ShellOperationKind::External,
@@ -743,7 +749,7 @@ fn dropping_request_future_retires_pending_state_and_rejects_late_response() {
 
 #[test]
 fn owner_unsubscribe_is_idempotent_and_releases_membership_while_held() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -776,7 +782,7 @@ fn owner_unsubscribe_is_idempotent_and_releases_membership_while_held() {
     expect_decision(
         &mut pending,
         &poll_waker,
-        unavailable(ShellApprovalUnavailable::Unsubscribed),
+        unavailable(ApprovalUnavailable::Unsubscribed),
     );
     assert_eq!(change_counter.count(), 1);
     assert_eq!(
@@ -809,7 +815,7 @@ fn owner_unsubscribe_is_idempotent_and_releases_membership_while_held() {
             "call-no-owner",
             &op,
         )),
-        unavailable(ShellApprovalUnavailable::NoResponder),
+        unavailable(ApprovalUnavailable::NoResponder),
         "unsubscribed membership is not routed even while the handle is held"
     );
 
@@ -839,7 +845,7 @@ fn owner_unsubscribe_is_idempotent_and_releases_membership_while_held() {
     replacement
         .respond(&second_id, true, None)
         .expect("replacement owner answers");
-    expect_decision(&mut second, &second_waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut second, &second_waker, ApprovalDecision::Allow);
     assert!(owner.snapshot().is_empty());
     drop(owner);
     assert!(replacement.snapshot().is_empty());
@@ -847,7 +853,7 @@ fn owner_unsubscribe_is_idempotent_and_releases_membership_while_held() {
 
 #[test]
 fn unsubscribing_general_owner_releases_general_membership_while_held() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let general = broker.subscribe_general().expect("general owner");
     let op = operation(ShellOperationKind::Builtin, "pwd", &[], "/workspace");
     let mut first = Box::pin(enqueue(
@@ -876,12 +882,12 @@ fn unsubscribing_general_owner_releases_general_membership_while_held() {
     expect_decision(
         &mut first,
         &pending_waker,
-        unavailable(ShellApprovalUnavailable::Unsubscribed),
+        unavailable(ApprovalUnavailable::Unsubscribed),
     );
     expect_decision(
         &mut second,
         &pending_waker,
-        unavailable(ShellApprovalUnavailable::Unsubscribed),
+        unavailable(ApprovalUnavailable::Unsubscribed),
     );
     assert!(general.snapshot().is_empty());
 
@@ -908,12 +914,12 @@ fn unsubscribing_general_owner_releases_general_membership_while_held() {
     replacement
         .respond(&third_id, true, None)
         .expect("replacement general owner answers");
-    expect_decision(&mut third, &third_waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut third, &third_waker, ApprovalDecision::Allow);
 }
 
 #[test]
 fn close_session_closes_dedicated_owner_without_affecting_other_sessions() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let session_a = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session-a owner");
@@ -970,12 +976,12 @@ fn close_session_closes_dedicated_owner_without_affecting_other_sessions() {
     expect_decision(
         &mut a_one,
         &waker,
-        unavailable(ShellApprovalUnavailable::SessionClosed),
+        unavailable(ApprovalUnavailable::SessionClosed),
     );
     expect_decision(
         &mut a_two,
         &waker,
-        unavailable(ShellApprovalUnavailable::SessionClosed),
+        unavailable(ApprovalUnavailable::SessionClosed),
     );
     assert_eq!(change_counter.count(), 1);
     assert_eq!(
@@ -993,7 +999,7 @@ fn close_session_closes_dedicated_owner_without_affecting_other_sessions() {
     session_b
         .respond(&b_id, true, None)
         .expect("session-b owner is unaffected");
-    expect_decision(&mut b_one, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut b_one, &waker, ApprovalDecision::Allow);
 
     broker.close_session(&SessionId::new("session-a"));
     assert!(session_a.snapshot().is_empty());
@@ -1019,12 +1025,12 @@ fn close_session_closes_dedicated_owner_without_affecting_other_sessions() {
     replacement
         .respond(&new_id, true, None)
         .expect("replacement session owner answers");
-    expect_decision(&mut new_a, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut new_a, &waker, ApprovalDecision::Allow);
 }
 
 #[test]
 fn close_session_fails_only_matching_pending_requests_owned_by_general_owner() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let general = broker.subscribe_general().expect("general owner");
     let op = operation(ShellOperationKind::Builtin, "echo", &["ok"], "/workspace");
 
@@ -1080,12 +1086,12 @@ fn close_session_fails_only_matching_pending_requests_owned_by_general_owner() {
     expect_decision(
         &mut general_a,
         &waker,
-        unavailable(ShellApprovalUnavailable::SessionClosed),
+        unavailable(ApprovalUnavailable::SessionClosed),
     );
     expect_decision(
         &mut dedicated_a,
         &waker,
-        unavailable(ShellApprovalUnavailable::SessionClosed),
+        unavailable(ApprovalUnavailable::SessionClosed),
     );
     assert_eq!(general_change_counter.count(), 1);
     assert_eq!(session_change_counter.count(), 1);
@@ -1113,7 +1119,7 @@ fn close_session_fails_only_matching_pending_requests_owned_by_general_owner() {
     general
         .respond(&b_id, true, None)
         .expect("general owner remains active for session-b");
-    expect_decision(&mut general_b, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut general_b, &waker, ApprovalDecision::Allow);
 
     let mut next_a = Box::pin(enqueue(
         &broker,
@@ -1139,7 +1145,7 @@ fn close_session_fails_only_matching_pending_requests_owned_by_general_owner() {
     expect_decision(
         &mut next_a,
         &waker,
-        unavailable(ShellApprovalUnavailable::SessionClosed),
+        unavailable(ApprovalUnavailable::SessionClosed),
     );
     let remaining = general.snapshot();
     assert_eq!(remaining.len(), 1);
@@ -1148,12 +1154,12 @@ fn close_session_fails_only_matching_pending_requests_owned_by_general_owner() {
     general
         .respond(&c_id, true, None)
         .expect("general owner remains active for session-c");
-    expect_decision(&mut next_c, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut next_c, &waker, ApprovalDecision::Allow);
 }
 
 #[test]
 fn owner_change_notification_wakes_on_every_transition_and_shutdown() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -1207,7 +1213,7 @@ fn owner_change_notification_wakes_on_every_transition_and_shutdown() {
         Some(owner.revision())
     );
     drop(respond_change);
-    expect_decision(&mut pending, &respond_waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut pending, &respond_waker, ApprovalDecision::Allow);
 
     let (cancel_counter, cancel_waker) = counting_waker();
     let mut cancelled = Box::pin(enqueue(
@@ -1263,13 +1269,13 @@ fn owner_change_notification_wakes_on_every_transition_and_shutdown() {
     expect_decision(
         &mut shutdown_pending,
         &shutdown_request_waker,
-        unavailable(ShellApprovalUnavailable::Shutdown),
+        unavailable(ApprovalUnavailable::Shutdown),
     );
 }
 
 #[test]
 fn delivery_failed_resolves_only_the_owned_request_and_rejects_late_or_foreign_replies() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner_a = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session-a owner");
@@ -1340,7 +1346,7 @@ fn delivery_failed_resolves_only_the_owned_request_and_rejects_late_or_foreign_r
     expect_decision(
         &mut first,
         &waker,
-        unavailable(ShellApprovalUnavailable::DeliveryFailed),
+        unavailable(ApprovalUnavailable::DeliveryFailed),
     );
     assert_eq!(change_counter.count(), 1);
     assert_eq!(
@@ -1365,13 +1371,13 @@ fn delivery_failed_resolves_only_the_owned_request_and_rejects_late_or_foreign_r
     owner_a
         .respond(&second_id, true, None)
         .expect("other pending request remains answerable");
-    expect_decision(&mut second, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut second, &waker, ApprovalDecision::Allow);
     assert!(owner_a.snapshot().is_empty());
 }
 
 #[test]
 fn explicit_decision_is_not_overwritten_by_later_lifecycle_or_delivery_events() {
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -1406,9 +1412,9 @@ fn explicit_decision_is_not_overwritten_by_later_lifecycle_or_delivery_events() 
     broker.close_session(&SessionId::new("session-a"));
     owner.unsubscribe();
     drop(owner);
-    expect_decision(&mut allowed, &waker, ShellApprovalDecision::Allow);
+    expect_decision(&mut allowed, &waker, ApprovalDecision::Allow);
 
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker.subscribe_general().expect("general owner");
     let mut denied = Box::pin(enqueue(
         &broker,
@@ -1436,7 +1442,7 @@ fn explicit_decision_is_not_overwritten_by_later_lifecycle_or_delivery_events() 
 fn first_terminal_cause_is_preserved_across_cleanup() {
     let op = operation(ShellOperationKind::Builtin, "echo", &["ok"], "/workspace");
 
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_session(SessionId::new("session-a"))
         .expect("session owner");
@@ -1456,10 +1462,10 @@ fn first_terminal_cause_is_preserved_across_cleanup() {
     expect_decision(
         &mut pending,
         &waker,
-        unavailable(ShellApprovalUnavailable::SessionClosed),
+        unavailable(ApprovalUnavailable::SessionClosed),
     );
 
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker.subscribe_general().expect("general owner");
     let mut pending = Box::pin(enqueue(
         &broker,
@@ -1475,10 +1481,10 @@ fn first_terminal_cause_is_preserved_across_cleanup() {
     expect_decision(
         &mut pending,
         &waker,
-        unavailable(ShellApprovalUnavailable::Unsubscribed),
+        unavailable(ApprovalUnavailable::Unsubscribed),
     );
 
-    let broker = ShellApprovalBroker::new();
+    let broker = ApprovalBroker::new();
     let owner = broker
         .subscribe_general()
         .expect("general owner for shutdown");
@@ -1501,44 +1507,56 @@ fn first_terminal_cause_is_preserved_across_cleanup() {
     expect_decision(
         &mut pending,
         &waker,
-        unavailable(ShellApprovalUnavailable::Shutdown),
+        unavailable(ApprovalUnavailable::Shutdown),
     );
 }
 
 #[test]
-fn approval_request_roundtrips_json_and_reconstructs_operation() {
-    let broker = ShellApprovalBroker::new();
+fn approval_request_roundtrips_json_with_nested_shell_operation() {
+    let broker = ApprovalBroker::new();
     let _owner = broker
         .subscribe_session(SessionId::new("session-json"))
         .expect("session owner");
-    let op = operation(
-        ShellOperationKind::External,
-        "/bin/ls",
-        &["-la"],
-        "/workspace",
-    );
     let mut command = String::from("  /bin/ls   -la\n");
     let expected_command = command.clone();
     let mut description = String::from("list workspace");
     let expected_description = description.clone();
+    let operation = ApprovalOperation::Shell {
+        kind: ShellOperationKind::External,
+        target: "/bin/ls".to_string(),
+        args: vec!["-la".to_string()],
+        cwd: PathBuf::from("/workspace"),
+        command: command.clone(),
+        shell_type: "bash".to_string(),
+    };
     let pending = broker.request(
         SessionId::new("session-json"),
         AgentId::new("session-json.agent-0"),
         TurnId::new("turn-9"),
         "call-9".to_string(),
-        &op,
-        &command,
-        "bash",
         &description,
+        operation.clone(),
     );
     command.push_str("mutated after admission");
     description.push_str(" mutated after admission");
     let request = only_request(&_owner);
     assert_eq!(
-        request.command, expected_command,
+        request.operation, operation,
+        "admission stores an owned copy of the original operation"
+    );
+    let ApprovalOperation::Shell {
+        command: stored_command,
+        shell_type,
+        ..
+    } = &request.operation
+    else {
+        panic!("expected a shell approval operation");
+    };
+    assert_eq!(
+        stored_command, &expected_command,
         "admission stores an owned copy of the original command"
     );
-    assert_eq!(request.shell_type, "bash");
+    assert_eq!(shell_type, "bash");
     assert_eq!(
         request.description, expected_description,
         "admission stores an owned copy of the description"
@@ -1549,18 +1567,327 @@ fn approval_request_roundtrips_json_and_reconstructs_operation() {
     assert_eq!(json["agent_id"], "session-json.agent-0");
     assert_eq!(json["turn_id"], "turn-9");
     assert_eq!(json["call_id"], "call-9");
-    assert_eq!(json["kind"], "external");
-    assert_eq!(json["target"], "/bin/ls");
-    assert_eq!(json["args"], serde_json::json!(["-la"]));
-    assert_eq!(json["cwd"], "/workspace");
-    assert_eq!(json["command"], expected_command);
-    assert_eq!(json["shell_type"], "bash");
     assert_eq!(json["description"], expected_description);
+    assert!(json.get("kind").is_none(), "request carries nested operation only");
+    assert_eq!(json["operation"]["type"], "shell");
+    assert_eq!(json["operation"]["kind"], "external");
+    assert_eq!(json["operation"]["target"], "/bin/ls");
+    assert_eq!(json["operation"]["args"], serde_json::json!(["-la"]));
+    assert_eq!(json["operation"]["cwd"], "/workspace");
+    assert_eq!(json["operation"]["command"], expected_command);
+    assert_eq!(json["operation"]["shell_type"], "bash");
 
-    let decoded: ShellApprovalRequest =
+    let decoded: ApprovalRequest =
         serde_json::from_value(json).expect("deserialize request");
     assert_eq!(decoded, request);
-    assert_eq!(decoded.operation(), op);
-    assert_ne!(decoded.command, decoded.args.join(" "));
+    match &decoded.operation {
+        ApprovalOperation::Shell { command, args, .. } => {
+            assert_ne!(command, &args.join(" "));
+        }
+        _ => panic!("expected a shell approval operation"),
+    }
     drop(pending);
+}
+
+#[test]
+fn file_approval_wire_is_tagged_and_omits_absent_destinations() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-file"))
+        .expect("session owner");
+    let read_operation = ApprovalOperation::File {
+        action: FileOperation::Read,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("missing.txt"),
+        resolved_path: PathBuf::from("/workspace/missing.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+    let pending_read = broker.request(
+        SessionId::new("session-file"),
+        AgentId::new("session-file.agent-0"),
+        TurnId::new("turn-1"),
+        "call-read".to_string(),
+        "Read a missing file",
+        read_operation.clone(),
+    );
+    let request = only_request(&owner);
+    assert_eq!(request.operation, read_operation);
+    assert_eq!(request.description, "Read a missing file");
+    let json = serde_json::to_value(&request).expect("serialize read request");
+    assert_eq!(json["operation"]["type"], "file");
+    assert_eq!(json["operation"]["action"], "read");
+    assert_eq!(json["operation"]["workspace_root"], "/workspace");
+    assert_eq!(json["operation"]["path"], "missing.txt");
+    assert_eq!(json["operation"]["resolved_path"], "/workspace/missing.txt");
+    assert!(json["operation"].get("destination").is_none());
+    assert!(json["operation"].get("resolved_destination").is_none());
+    let decoded: ApprovalRequest =
+        serde_json::from_value(json).expect("deserialize read request");
+    assert_eq!(decoded, request);
+    owner
+        .respond(&request.request_id, true, None)
+        .expect("allow read");
+    assert_eq!(
+        block_on(pending_read),
+        ApprovalDecision::Allow
+    );
+
+    let edit_operation = ApprovalOperation::File {
+        action: FileOperation::Edit,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("source.txt"),
+        resolved_path: PathBuf::from("/workspace/source.txt"),
+        destination: Some(PathBuf::from("target.txt")),
+        resolved_destination: Some(PathBuf::from("/workspace/target.txt")),
+    };
+    let pending_edit = broker.request(
+        SessionId::new("session-file"),
+        AgentId::new("session-file.agent-0"),
+        TurnId::new("turn-2"),
+        "call-edit".to_string(),
+        "Move a file",
+        edit_operation.clone(),
+    );
+    let request = only_request(&owner);
+    let json = serde_json::to_value(&request).expect("serialize edit request");
+    assert_eq!(json["operation"]["type"], "file");
+    assert_eq!(json["operation"]["action"], "edit");
+    assert_eq!(json["operation"]["destination"], "target.txt");
+    assert_eq!(
+        json["operation"]["resolved_destination"],
+        "/workspace/target.txt"
+    );
+    let decoded: ApprovalRequest =
+        serde_json::from_value(json).expect("deserialize edit request");
+    assert_eq!(decoded.operation, edit_operation);
+    owner
+        .respond(&request.request_id, false, Some("Use another target".to_string()))
+        .expect("deny edit");
+    assert_eq!(
+        block_on(pending_edit),
+        deny_with("Use another target")
+    );
+    assert!(owner.snapshot().is_empty());
+}
+
+#[test]
+fn mixed_shell_and_file_requests_keep_independent_operations_and_cancel_cleanly() {
+    let broker = ApprovalBroker::new();
+    let owner = broker.subscribe_general().expect("general owner");
+    let shell_operation = operation(
+        ShellOperationKind::Builtin,
+        "pwd",
+        &[],
+        "/workspace",
+    );
+    let file_operation = ApprovalOperation::File {
+        action: FileOperation::Write,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("out.txt"),
+        resolved_path: PathBuf::from("/workspace/out.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+    let mut shell_pending = Box::pin(enqueue(
+        &broker,
+        "session-a",
+        "session-a.agent-0",
+        "turn-1",
+        "call-shell",
+        &shell_operation,
+    ));
+    let mut file_pending = Box::pin(enqueue(
+        &broker,
+        "session-b",
+        "session-b.agent-0",
+        "turn-2",
+        "call-file",
+        &file_operation,
+    ));
+    let (_, waker) = counting_waker();
+    expect_pending(&mut shell_pending, &waker);
+    expect_pending(&mut file_pending, &waker);
+    let snapshot = owner.snapshot();
+    assert_eq!(snapshot.len(), 2);
+    let shell_request = snapshot
+        .iter()
+        .find(|request| matches!(&request.operation, ApprovalOperation::Shell { .. }))
+        .expect("shell request");
+    let file_request = snapshot
+        .iter()
+        .find(|request| matches!(&request.operation, ApprovalOperation::File { .. }))
+        .expect("file request");
+    assert_eq!(shell_request.operation, shell_operation);
+    assert_eq!(file_request.operation, file_operation);
+
+    owner
+        .respond(&file_request.request_id, true, None)
+        .expect("allow file");
+    expect_decision(&mut file_pending, &waker, ApprovalDecision::Allow);
+    assert!(matches!(
+        poll_once(&mut shell_pending, &waker),
+        Poll::Pending
+    ));
+    drop(shell_pending);
+    assert!(owner.snapshot().is_empty());
+    let error = owner
+        .respond(&shell_request.request_id, true, None)
+        .expect_err("cancelled shell request is stale");
+    assert!(matches!(error, CoreError::External { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_file_operation_fails_delivery_without_disturbing_the_queue() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn non_utf8_path(prefix: &str) -> PathBuf {
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.push(0xFF);
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+
+    fn file_operation(
+        workspace_root: PathBuf,
+        path: PathBuf,
+        resolved_path: PathBuf,
+        destination: Option<PathBuf>,
+        resolved_destination: Option<PathBuf>,
+    ) -> ApprovalOperation {
+        ApprovalOperation::File {
+            action: FileOperation::Read,
+            workspace_root,
+            path,
+            resolved_path,
+            destination,
+            resolved_destination,
+        }
+    }
+
+    let broker = ApprovalBroker::new();
+    let owner = broker.subscribe_general().expect("general owner");
+    let valid_shell = operation(ShellOperationKind::Builtin, "pwd", &[], "/workspace");
+    let mut pending = Box::pin(enqueue(
+        &broker,
+        "session-a",
+        "session-a.agent-0",
+        "turn-1",
+        "call-valid",
+        &valid_shell,
+    ));
+    let (_, waker) = counting_waker();
+    expect_pending(&mut pending, &waker);
+    let before = owner.snapshot();
+    assert_eq!(before.len(), 1);
+    let before_revision = owner.revision();
+
+    let cases = [
+        (
+            "workspace_root",
+            file_operation(
+                non_utf8_path("/workspace"),
+                PathBuf::from("file"),
+                PathBuf::from("/workspace/file"),
+                None,
+                None,
+            ),
+        ),
+        (
+            "path",
+            file_operation(
+                PathBuf::from("/workspace"),
+                non_utf8_path("file"),
+                PathBuf::from("/workspace/file"),
+                None,
+                None,
+            ),
+        ),
+        (
+            "resolved_path",
+            file_operation(
+                PathBuf::from("/workspace"),
+                PathBuf::from("file"),
+                non_utf8_path("/workspace/file"),
+                None,
+                None,
+            ),
+        ),
+        (
+            "destination",
+            file_operation(
+                PathBuf::from("/workspace"),
+                PathBuf::from("file"),
+                PathBuf::from("/workspace/file"),
+                Some(non_utf8_path("move")),
+                Some(PathBuf::from("/workspace/move")),
+            ),
+        ),
+        (
+            "resolved_destination",
+            file_operation(
+                PathBuf::from("/workspace"),
+                PathBuf::from("file"),
+                PathBuf::from("/workspace/file"),
+                Some(PathBuf::from("move")),
+                Some(non_utf8_path("/workspace/move")),
+            ),
+        ),
+    ];
+    for (field, operation) in cases {
+        let decision = block_on(broker.request(
+            SessionId::new("session-a"),
+            AgentId::new("session-a.agent-0"),
+            TurnId::new("turn-bad"),
+            format!("call-{field}"),
+            "Invalid file operation",
+            operation,
+        ));
+        assert_eq!(
+            decision,
+            unavailable(ApprovalUnavailable::DeliveryFailed),
+            "non-UTF-8 {field} must fail delivery"
+        );
+        let snapshot = owner.snapshot();
+        assert_eq!(
+            snapshot.len(),
+            1,
+            "rejected {field} request must not disturb the queue"
+        );
+        assert_eq!(snapshot[0], before[0]);
+        assert_eq!(
+            owner.revision(),
+            before_revision,
+            "rejected {field} request must not mutate owner state"
+        );
+    }
+
+    let request_id = before[0].request_id.clone();
+    owner
+        .respond(&request_id, true, None)
+        .expect("allow original request");
+    expect_decision(&mut pending, &waker, ApprovalDecision::Allow);
+    assert!(owner.snapshot().is_empty());
+
+    let next = broker.request(
+        SessionId::new("session-a"),
+        AgentId::new("session-a.agent-0"),
+        TurnId::new("turn-2"),
+        "call-next".to_string(),
+        "Read a file",
+        file_operation(
+            PathBuf::from("/workspace"),
+            PathBuf::from("file"),
+            PathBuf::from("/workspace/file"),
+            None,
+            None,
+        ),
+    );
+    let snapshot = owner.snapshot();
+    assert_eq!(snapshot.len(), 1, "valid file request still queues");
+    owner
+        .respond(&snapshot[0].request_id, true, None)
+        .expect("allow next request");
+    assert_eq!(block_on(next), ApprovalDecision::Allow);
 }

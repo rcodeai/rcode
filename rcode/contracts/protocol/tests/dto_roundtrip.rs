@@ -788,6 +788,22 @@ fn session_agent_and_turn_state_roundtrip() {
                 action: ShellAction::Allow,
             }],
         },
+        files: FilePolicy {
+            rules: vec![
+                FileRule {
+                    path: PathBuf::from("notes"),
+                    operation: Some(FileOperation::Read),
+                    recursive: true,
+                    action: FileAction::Allow,
+                },
+                FileRule {
+                    path: PathBuf::from("/etc"),
+                    operation: None,
+                    recursive: false,
+                    action: FileAction::Deny,
+                },
+            ],
+        },
     });
 }
 
@@ -838,6 +854,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
         shell: ShellPolicy::default(),
+        files: FilePolicy::default(),
     };
 
     let encoded = serde_json::to_value(&policy).expect("WorkspacePolicy must serialize");
@@ -847,6 +864,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
     assert_eq!(encoded["shell"]["load_profile"], json!(true));
     assert_eq!(encoded["shell"]["load_bashrc"], json!(true));
     assert_eq!(encoded["shell"]["execute_policy"], json!([]));
+    assert_eq!(encoded["files"]["rules"], json!([]));
 
     let decoded: WorkspacePolicy =
         serde_json::from_value(encoded).expect("WorkspacePolicy must deserialize");
@@ -859,6 +877,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
         shell: ShellPolicy::default(),
+        files: FilePolicy::default(),
     };
     let root_json = serde_json::to_value(&root_policy).expect("root policy serializes");
     assert_eq!(root_json["ancestor_roots"], json!([]));
@@ -878,6 +897,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
         shell: ShellPolicy::default(),
+        files: FilePolicy::default(),
     };
     let dot_json = serde_json::to_value(&dot_policy).expect("dot-root policy serializes");
     assert_eq!(
@@ -899,6 +919,81 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         serde_json::from_value::<WorkspacePolicy>(missing).is_err(),
         "ancestor_roots is required; missing ancestry must not silently default"
     );
+}
+
+#[test]
+fn file_policy_rules_use_snake_case_defaults_and_reject_unknown_fields() {
+    assert_eq!(FilePolicy::default(), FilePolicy { rules: Vec::new() });
+    assert_eq!(
+        serde_json::from_value::<FilePolicy>(json!({})).expect("missing rules default to empty"),
+        FilePolicy::default()
+    );
+    assert!(
+        serde_json::from_value::<FilePolicy>(json!({"rules": [], "extra": true})).is_err(),
+        "unknown FilePolicy fields are rejected"
+    );
+
+    let defaulted: FileRule = serde_json::from_value(json!({
+        "path": "notes",
+        "action": "deny"
+    }))
+    .expect("optional operation and recursive default");
+    assert_eq!(defaulted.operation, None);
+    assert!(!defaulted.recursive);
+    assert_eq!(defaulted.action, FileAction::Deny);
+    let encoded = serde_json::to_value(&defaulted).expect("FileRule serializes");
+    assert_eq!(
+        encoded,
+        json!({"path": "notes", "recursive": false, "action": "deny"}),
+        "an absent operation is omitted and recursive stays explicit"
+    );
+
+    for (operation, text) in [
+        (FileOperation::Read, "read"),
+        (FileOperation::Write, "write"),
+        (FileOperation::Edit, "edit"),
+    ] {
+        let rule: FileRule = serde_json::from_value(json!({
+            "path": "notes",
+            "operation": text,
+            "recursive": true,
+            "action": "ask"
+        }))
+        .expect("snake_case file operation");
+        assert_eq!(rule.operation, Some(operation));
+        assert_eq!(rule.action, FileAction::Ask);
+        assert_roundtrip(rule);
+    }
+    for (action, text) in [
+        (FileAction::Allow, "allow"),
+        (FileAction::Deny, "deny"),
+        (FileAction::Ask, "ask"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(action).expect("action serializes"),
+            json!(text)
+        );
+    }
+    assert!(
+        serde_json::from_value::<FileRule>(json!({
+            "path": "notes",
+            "action": "allow",
+            "unknown": 1
+        }))
+        .is_err(),
+        "unknown FileRule fields are rejected"
+    );
+
+    let legacy_policy = json!({
+        "ancestor_roots": [],
+        "workspace_root": ".",
+        "default_timeout_ms": 1_000,
+        "max_output_bytes": 4_096,
+        "shell": {}
+    });
+    let decoded: WorkspacePolicy =
+        serde_json::from_value(legacy_policy).expect("legacy policy without files decodes");
+    assert_eq!(decoded.files, FilePolicy::default());
 }
 
 #[test]

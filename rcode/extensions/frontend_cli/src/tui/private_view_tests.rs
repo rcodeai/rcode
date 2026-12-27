@@ -3547,7 +3547,7 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     presentation.session_id = session_id;
     presentation.agent_id = summary.child_agent_id.clone();
     presentation.turn_id = child_turn;
-    presentation.name = "read_file".to_string();
+    presentation.name = "read".to_string();
     presentation.is_root = false;
     presentation.result_markdown = Some(format!(
         "```\n{}\n```",
@@ -6074,7 +6074,7 @@ async fn child_inspector_frames_span_full_surface_with_inner_padding_and_inset_n
     presentation.session_id = session_id.clone();
     presentation.agent_id = child_id.clone();
     presentation.turn_id = rcode_protocol::TurnId::new("child-frame-turn");
-    presentation.name = "read_file".to_string();
+    presentation.name = "read".to_string();
     presentation.is_root = false;
     presentation.result_markdown = Some("CHILD-FRAME-BODY".to_string());
     let mut tool_message = subagent_message(rcode_protocol::Role::Tool, "RAW-CHILD-BODY");

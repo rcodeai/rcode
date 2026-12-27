@@ -278,6 +278,14 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
                 action: ShellAction::Allow,
             }],
         },
+        files: FilePolicy {
+            rules: vec![FileRule {
+                path: PathBuf::from("notes"),
+                operation: Some(FileOperation::Write),
+                recursive: true,
+                action: FileAction::Allow,
+            }],
+        },
     };
     let captured = WorkspaceCeiling::from(&live);
     assert_eq!(captured.ancestor_roots, live.ancestor_roots);
@@ -304,6 +312,10 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
         "captured ceilings serialize the legacy fields without shell state"
     );
     assert!(captured_json.get("shell").is_none());
+    assert!(
+        captured_json.get("files").is_none(),
+        "captured ceilings never persist file rules"
+    );
     assert_eq!(
         serde_json::from_value::<WorkspaceCeiling>(captured_json).expect("ceiling round-trip"),
         captured

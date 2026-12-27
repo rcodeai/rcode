@@ -4483,7 +4483,7 @@ mod tests {
             streaming_timeout_ms: 25_000,
             max_retries: 1,
             tool_batch_timeout_ms: 20_000,
-            allowed_tools: Some(vec!["read_file".to_string()]),
+            allowed_tools: Some(vec!["read".to_string()]),
             max_iterations: 3,
             timeout_ms: Some(500),
             workspace_policy: None,
@@ -4526,7 +4526,7 @@ mod tests {
         );
         assert_eq!(
             loaded.params.allowed_tools,
-            Some(vec!["read_file".to_string()])
+            Some(vec!["read".to_string()])
         );
     }
 

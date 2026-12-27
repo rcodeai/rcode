@@ -54,8 +54,7 @@ use rcode_core::{
     HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::{
-    OperationContext, OperationIdIssuer, SessionController, ShellApprovalBroker,
-    ShellApprovalOwner,
+    ApprovalBroker, ApprovalOwner, OperationContext, OperationIdIssuer, SessionController,
 };
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,7 +82,7 @@ pub struct FrontendCliExtension {
     resolution: Arc<ConfigResolutionContext>,
     io: Arc<Mutex<Option<CliIo>>>,
     events: Mutex<Option<EventStreams>>,
-    approval_owner: Mutex<Option<Arc<ShellApprovalOwner>>>,
+    approval_owner: Mutex<Option<Arc<ApprovalOwner>>>,
     initialized: AtomicBool,
 }
 
@@ -203,7 +202,7 @@ impl Extension for FrontendCliExtension {
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
         {
-            if let Some(broker) = scope.service::<ShellApprovalBroker>() {
+            if let Some(broker) = scope.service::<ApprovalBroker>() {
                 *lock(&self.approval_owner) = Some(Arc::new(broker.subscribe_general()?));
             }
         }

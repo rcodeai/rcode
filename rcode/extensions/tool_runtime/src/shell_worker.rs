@@ -2,7 +2,10 @@
 
 use crate::{events::Identity, policy};
 use rcode_core::{CoreResult, Scope};
-use rcode_protocol::{ShellAction, ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable, ShellOperation, ShellOperationKind, WorkspacePolicy};
+use rcode_protocol::{
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, ShellAction,
+    ShellOperation, ShellOperationKind, WorkspacePolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -36,7 +39,7 @@ enum Refusal {
     WorkspaceOutside { directory: PathBuf, root: PathBuf },
     WorkspaceUnresolved { directory: String, error: String },
     ApprovalContextMissing,
-    ApprovalUnavailable(ShellApprovalUnavailable),
+    ApprovalUnavailable(ApprovalUnavailable),
 }
 
 impl Refusal {
@@ -64,22 +67,22 @@ impl Refusal {
                 "Shell approval unavailable: missing approval context.".to_string()
             }
             Self::ApprovalUnavailable(reason) => match reason {
-                ShellApprovalUnavailable::NoResponder => {
+                ApprovalUnavailable::NoResponder => {
                     "Shell approval unavailable: no approval responder.".to_string()
                 }
-                ShellApprovalUnavailable::Disconnected => {
+                ApprovalUnavailable::Disconnected => {
                     "Shell approval unavailable: approval responder disconnected.".to_string()
                 }
-                ShellApprovalUnavailable::Unsubscribed => {
+                ApprovalUnavailable::Unsubscribed => {
                     "Shell approval unavailable: approval responder unsubscribed.".to_string()
                 }
-                ShellApprovalUnavailable::SessionClosed => {
+                ApprovalUnavailable::SessionClosed => {
                     "Shell approval unavailable: session closed.".to_string()
                 }
-                ShellApprovalUnavailable::Shutdown => {
+                ApprovalUnavailable::Shutdown => {
                     "Shell approval unavailable: approval broker shut down.".to_string()
                 }
-                ShellApprovalUnavailable::DeliveryFailed => {
+                ApprovalUnavailable::DeliveryFailed => {
                     "Shell approval unavailable: approval delivery failed.".to_string()
                 }
             },
@@ -655,9 +658,23 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                                     record_denial(&denial, &tree, &control, refusal);
                                 }
                                 OperationDecision::Ask => {
-                                    let refusal = match (scope.service::<ShellApprovalBroker>(), Identity::from_scope(&scope)) {
+                                    let refusal = match (scope.service::<ApprovalBroker>(), Identity::from_scope(&scope)) {
                                         (Some(broker), Ok(identity)) => {
-                                            let request = broker.request(identity.session_id, identity.agent_id, identity.turn_id, call_id, &operation, &execution.command, SHELL_TYPE, &description);
+                                            let request = broker.request(
+                                                identity.session_id,
+                                                identity.agent_id,
+                                                identity.turn_id,
+                                                call_id,
+                                                &description,
+                                                ApprovalOperation::Shell {
+                                                    kind: operation.kind,
+                                                    target: operation.target,
+                                                    args: operation.args,
+                                                    cwd: operation.cwd,
+                                                    command: execution.command,
+                                                    shell_type: SHELL_TYPE.to_string(),
+                                                },
+                                            );
                                             let mut unexpected = [0u8; 1];
                                             let approval = tokio::select! {
                                                 decision = request => decision,
@@ -667,7 +684,7 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                                                 }
                                             };
                                             match approval {
-                                                ShellApprovalDecision::Allow => {
+                                                ApprovalDecision::Allow => {
                                                     let allowed = matches!(*control.borrow(), ControlState::Ready)
                                                         && denial.lock().unwrap_or_else(|error| error.into_inner()).is_none();
                                                     let sent = match frame(&allowed) {
@@ -677,11 +694,11 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                                                     if !sent { fail_control(&tree, &control); }
                                                     return;
                                                 }
-                                                ShellApprovalDecision::Deny(advice) => match advice {
+                                                ApprovalDecision::Deny(advice) => match advice {
                                                     Some(advice) => Refusal::UserDeniedWithAdvice(advice),
                                                     None => Refusal::UserDenied,
                                                 },
-                                                ShellApprovalDecision::Unavailable(reason) => Refusal::ApprovalUnavailable(reason),
+                                                ApprovalDecision::Unavailable(reason) => Refusal::ApprovalUnavailable(reason),
                                             }
                                         }
                                         _ => Refusal::ApprovalContextMissing,
@@ -756,7 +773,7 @@ impl Drop for ProcessTree {
 #[cfg(test)]
 mod tests {
     use super::Refusal;
-    use rcode_protocol::ShellApprovalUnavailable;
+    use rcode_protocol::ApprovalUnavailable;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -799,12 +816,12 @@ mod tests {
     #[test]
     fn approval_unavailable_messages_name_each_cause_and_never_claim_user_rejection() {
         let cases = [
-            (ShellApprovalUnavailable::NoResponder, "Shell approval unavailable: no approval responder."),
-            (ShellApprovalUnavailable::Disconnected, "Shell approval unavailable: approval responder disconnected."),
-            (ShellApprovalUnavailable::Unsubscribed, "Shell approval unavailable: approval responder unsubscribed."),
-            (ShellApprovalUnavailable::SessionClosed, "Shell approval unavailable: session closed."),
-            (ShellApprovalUnavailable::Shutdown, "Shell approval unavailable: approval broker shut down."),
-            (ShellApprovalUnavailable::DeliveryFailed, "Shell approval unavailable: approval delivery failed."),
+            (ApprovalUnavailable::NoResponder, "Shell approval unavailable: no approval responder."),
+            (ApprovalUnavailable::Disconnected, "Shell approval unavailable: approval responder disconnected."),
+            (ApprovalUnavailable::Unsubscribed, "Shell approval unavailable: approval responder unsubscribed."),
+            (ApprovalUnavailable::SessionClosed, "Shell approval unavailable: session closed."),
+            (ApprovalUnavailable::Shutdown, "Shell approval unavailable: approval broker shut down."),
+            (ApprovalUnavailable::DeliveryFailed, "Shell approval unavailable: approval delivery failed."),
         ];
         let mut seen = BTreeSet::new();
         for (cause, expected) in cases {
@@ -833,12 +850,12 @@ mod tests {
                 error: "not found".to_string(),
             },
             Refusal::ApprovalContextMissing,
-            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::NoResponder),
-            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::Disconnected),
-            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::Unsubscribed),
-            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::SessionClosed),
-            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::Shutdown),
-            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::DeliveryFailed),
+            Refusal::ApprovalUnavailable(ApprovalUnavailable::NoResponder),
+            Refusal::ApprovalUnavailable(ApprovalUnavailable::Disconnected),
+            Refusal::ApprovalUnavailable(ApprovalUnavailable::Unsubscribed),
+            Refusal::ApprovalUnavailable(ApprovalUnavailable::SessionClosed),
+            Refusal::ApprovalUnavailable(ApprovalUnavailable::Shutdown),
+            Refusal::ApprovalUnavailable(ApprovalUnavailable::DeliveryFailed),
         ];
         for other in &others {
             assert!(advice.outranks(other), "advice should outrank {other:?}");

@@ -145,8 +145,8 @@ pub(crate) enum InputEvent {
         line: String,
         preview_generation: Option<u64>,
     },
-    /// A decision bound to the exact privately displayed shell request.
-    ShellApproval {
+    /// A decision bound to the exact privately displayed approval request.
+    Approval {
         request_id: String,
         allow: bool,
         advice: Option<String>,
@@ -225,15 +225,15 @@ pub(crate) trait Surface: Send {
     fn interactive_approvals(&self) -> bool {
         false
     }
-    /// Replaces the private shell approval view with pending requests in arrival order.
-    async fn set_shell_approvals(
+    /// Replaces the private approval view with pending shell and file requests in arrival order.
+    async fn set_approvals(
         &mut self,
-        _requests: &[rcode_protocol::ShellApprovalRequest],
+        _requests: &[rcode_protocol::ApprovalRequest],
     ) -> CoreResult<()> {
         Ok(())
     }
     /// Request identity currently presented as actionable by this surface.
-    fn active_shell_approval_id(&self) -> Option<&str> {
+    fn active_approval_id(&self) -> Option<&str> {
         None
     }
     /// Whether output and stream state are isolated into per-session transcripts.

@@ -48,6 +48,7 @@ fn workspace_policy() -> WorkspacePolicy {
         default_timeout_ms: 30_000,
         max_output_bytes: 65_536,
         shell: ShellPolicy::default(),
+        files: FilePolicy::default(),
     }
 }
 

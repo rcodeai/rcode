@@ -4040,7 +4040,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
         &turn_id,
         "execution-failed-write",
         "failed-write-call",
-        "write_file",
+        "write",
     );
     failed_tool.mode = ToolPresentationMode::Inline;
     failed_tool.revision = 1;
@@ -4135,7 +4135,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
         assert!(!output.contains(leaked), "{leaked} leaked into: {output}");
     }
     assert!(
-        output.contains("[tool] write file error · write rejected"),
+        output.contains("[tool] write error · write rejected"),
         "failed tool presentations retain their concise failure notice: {output}"
     );
 }
@@ -4167,7 +4167,7 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
         &TurnId::new("tool-turn"),
         "execution-inspect",
         "call-inspect",
-        "read_file",
+        "read",
     );
     presentation.title = "Read file".to_string();
     presentation.summary = "result captured".to_string();
@@ -4362,7 +4362,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
         &turn_id,
         "execution-failed-collapsible",
         "call-failed-collapsible",
-        "write_file",
+        "write",
     );
     failed_collapsible.mode = ToolPresentationMode::Collapsible;
     failed_collapsible.revision = 1;
@@ -4416,7 +4416,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
         terminal.output
     );
     assert!(
-        terminal.output.contains("[tool] write file error · write rejected"),
+        terminal.output.contains("[tool] write error · write rejected"),
         "failed collapsible keeps its concise failure notice: {}",
         terminal.output
     );

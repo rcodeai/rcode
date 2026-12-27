@@ -28,7 +28,7 @@ use rcode_protocol::{
     OperationResult, OperationSource, ProviderModelInfo, ProviderRegistry,
     RegisteredCommand, AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent,
     SessionId, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
-    ShellApprovalBroker, ShellApprovalOwner,
+    ApprovalBroker, ApprovalOwner,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, is_root_tool_presentation, ToolPresentation, TurnCompletedEvent, TurnId,
     SystemInjectionCommittedEvent, TurnInjectionUpdatedEvent, TurnStartedEvent,
@@ -73,10 +73,15 @@ pub(crate) struct ConnectionState {
     approvals: Mutex<ApprovalState>,
 }
 
+struct ApprovalOwnership {
+    scope_id: ScopeId,
+    owner: ApprovalOwner,
+}
+
 #[derive(Default)]
 struct ApprovalState {
     disconnected: bool,
-    owners: HashMap<SessionId, ShellApprovalOwner>,
+    owners: HashMap<SessionId, ApprovalOwnership>,
 }
 
 #[derive(Default)]
@@ -473,8 +478,19 @@ impl ConnectionState {
         Self { outbound, controls, caller, source, approvals: Mutex::new(ApprovalState::default()) }
     }
 
-    fn close_approval(&self, session_id: &SessionId) {
-        let owner = lock_or_recover(&self.approvals).owners.remove(session_id);
+    fn close_approval_for_scope(&self, session_id: &SessionId, scope_id: ScopeId) {
+        let owner = {
+            let mut approvals = lock_or_recover(&self.approvals);
+            if approvals
+                .owners
+                .get(session_id)
+                .is_some_and(|entry| entry.scope_id == scope_id)
+            {
+                approvals.owners.remove(session_id)
+            } else {
+                None
+            }
+        };
         drop(owner);
     }
 
@@ -485,11 +501,8 @@ impl ConnectionState {
     }
 }
 
-fn close_session_approval(state: &ConnectionState, scope: &Scope, session_id: &SessionId) {
-    if let Some(broker) = scope.service::<ShellApprovalBroker>() {
-        broker.close_session(session_id);
-    }
-    state.close_approval(session_id);
+fn close_session_approval(state: &ConnectionState, session_id: &SessionId, scope_id: ScopeId) {
+    state.close_approval_for_scope(session_id, scope_id);
 }
 
 #[cfg(test)]
@@ -1434,70 +1447,112 @@ async fn dispatch(
     if id.is_none() && matches!(method.as_str(),
         "events.subscribe" | "events.unsubscribe" |
         "status.top.watch" | "status.bottom.watch" | "status.top.unwatch" | "status.bottom.unwatch" |
-        "command.list" | "command.complete" | "shell.approval.subscribe" | "shell.approval.unsubscribe") {
+        "command.list" | "command.complete" | "approval.subscribe" | "approval.unsubscribe") {
         return Ok(Value::Null);
     }
 
     match method.as_str() {
-        "shell.approval.subscribe" => {
+        "approval.subscribe" => {
             let SessionParams { session_id } = fixed_params(params)?;
             let controller = session_controller(scope)?;
-            if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
-                return Err(fixed_value_error());
-            }
-            let broker = scope.service::<ShellApprovalBroker>().ok_or_else(fixed_value_error)?;
+            let initial = controller
+                .read_live_session_status(&session_id, false)
+                .await
+                .map_err(|_| fixed_value_error())?
+                .ok_or_else(fixed_value_error)?;
+            let live_scope = initial.scope_id;
+            let broker = scope.service::<ApprovalBroker>().ok_or_else(fixed_value_error)?;
             {
                 let mut approvals = lock_or_recover(&state.approvals);
-                if approvals.disconnected || approvals.owners.contains_key(&session_id) {
+                if approvals.disconnected
+                    || approvals
+                        .owners
+                        .get(&session_id)
+                        .is_some_and(|entry| entry.scope_id == live_scope)
+                {
                     return Err(fixed_value_error());
                 }
+                let stale = approvals.owners.remove(&session_id);
+                drop(stale);
                 let owner = broker.subscribe_session(session_id.clone()).map_err(|_| fixed_value_error())?;
-                approvals.owners.insert(session_id.clone(), owner);
+                approvals.owners.insert(
+                    session_id.clone(),
+                    ApprovalOwnership { scope_id: live_scope, owner },
+                );
             }
             let live = controller.read_live_session_status(&session_id, false).await;
-            if !matches!(live, Ok(Some(_))) {
-                close_session_approval(state, scope, &session_id);
+            if !matches!(live, Ok(Some(status)) if status.scope_id == live_scope) {
+                close_session_approval(state, &session_id, live_scope);
                 return Err(fixed_value_error());
             }
-            if !lock_or_recover(&state.approvals).owners.contains_key(&session_id) {
+            if !lock_or_recover(&state.approvals)
+                .owners
+                .get(&session_id)
+                .is_some_and(|entry| entry.scope_id == live_scope)
+            {
                 return Err(fixed_value_error());
             }
             Ok(json!({}))
         }
-        "shell.approval.list" => {
+        "approval.list" => {
             let SessionParams { session_id } = fixed_params(params)?;
+            let local_scope = lock_or_recover(&state.approvals)
+                .owners
+                .get(&session_id)
+                .map(|entry| entry.scope_id);
             let controller = session_controller(scope)?;
-            if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
-                close_session_approval(state, scope, &session_id);
+            let Some(status) = controller
+                .read_live_session_status(&session_id, false)
+                .await
+                .map_err(|_| fixed_value_error())?
+            else {
+                if let Some(scope_id) = local_scope {
+                    close_session_approval(state, &session_id, scope_id);
+                }
+                return Err(fixed_value_error());
+            };
+            let approvals = lock_or_recover(&state.approvals);
+            let entry = approvals.owners.get(&session_id).ok_or_else(fixed_value_error)?;
+            if entry.scope_id != status.scope_id {
                 return Err(fixed_value_error());
             }
-            let approvals = lock_or_recover(&state.approvals);
-            let owner = approvals.owners.get(&session_id).ok_or_else(fixed_value_error)?;
-            serde_json::to_value(owner.snapshot()).map_err(|_| RpcError::internal())
+            serde_json::to_value(entry.owner.snapshot()).map_err(|_| RpcError::internal())
         }
-        "shell.approval.respond" => {
+        "approval.respond" => {
             let ApprovalResponseParams { request_id, allow, what_to_do_instead } = fixed_params(params)?;
-            let session_id = {
+            let (session_id, owner_scope) = {
                 let approvals = lock_or_recover(&state.approvals);
                 approvals.owners.iter()
-                    .find(|(_, owner)| owner.snapshot().iter().any(|request| request.request_id == request_id))
-                    .map(|(session_id, _)| session_id.clone())
+                    .find(|(_, entry)| entry.owner.snapshot().iter().any(|request| request.request_id == request_id))
+                    .map(|(session_id, entry)| (session_id.clone(), entry.scope_id))
                     .ok_or_else(fixed_value_error)?
             };
             let controller = session_controller(scope)?;
-            if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
-                close_session_approval(state, scope, &session_id);
-                return Err(fixed_value_error());
+            match controller
+                .read_live_session_status(&session_id, false)
+                .await
+                .map_err(|_| fixed_value_error())?
+            {
+                Some(status) if status.scope_id == owner_scope => {}
+                Some(_) => return Err(fixed_value_error()),
+                None => {
+                    close_session_approval(state, &session_id, owner_scope);
+                    return Err(fixed_value_error());
+                }
             }
             let approvals = lock_or_recover(&state.approvals);
-            let owner = approvals.owners.get(&session_id).ok_or_else(fixed_value_error)?;
-            owner.respond(&request_id, allow, what_to_do_instead).map_err(|_| fixed_value_error())?;
+            let entry = approvals
+                .owners
+                .get(&session_id)
+                .filter(|entry| entry.scope_id == owner_scope)
+                .ok_or_else(fixed_value_error)?;
+            entry.owner.respond(&request_id, allow, what_to_do_instead).map_err(|_| fixed_value_error())?;
             Ok(json!({}))
         }
-        "shell.approval.unsubscribe" => {
+        "approval.unsubscribe" => {
             let SessionParams { session_id } = fixed_params(params)?;
-            let owner = lock_or_recover(&state.approvals).owners.remove(&session_id).ok_or_else(fixed_value_error)?;
-            owner.unsubscribe();
+            let ownership = lock_or_recover(&state.approvals).owners.remove(&session_id).ok_or_else(fixed_value_error)?;
+            ownership.owner.unsubscribe();
             Ok(json!({}))
         }
         "health" => {
@@ -1562,10 +1617,18 @@ async fn dispatch(
             let CloseParams { session_id, reason } = fixed_params(params)?;
             let controller = session_controller(scope)?;
             let (operation_id, operation) = operation_context(scope, state.source)?;
+            let closing_scope = controller
+                .read_live_session_status(&session_id, false)
+                .await
+                .ok()
+                .flatten()
+                .map(|status| status.scope_id);
             match controller.close_session(operation, &session_id, reason.unwrap_or_default()).await {
                 Ok(result) => {
                     if result.outcome.closed {
-                        close_session_approval(state, scope, &session_id);
+                        if let Some(scope_id) = closing_scope {
+                            close_session_approval(state, &session_id, scope_id);
+                        }
                     }
                     operation_result_value(&result)
                 }
@@ -2399,7 +2462,7 @@ async fn handle_ordered_bus_event(
     seen_order: &mut VecDeque<u64>,
 ) {
     if let BusEvent::Closed(closed) = &event {
-        close_session_approval(state, scope, &closed.payload.session_id);
+        close_session_approval(state, &closed.payload.session_id, closed.scope_id);
     }
     if let BusEvent::OperationMessage(message) = &event {
         if message.payload.kind == rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH {

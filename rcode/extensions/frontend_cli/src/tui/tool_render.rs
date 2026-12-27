@@ -1154,7 +1154,7 @@ mod tests {
             (" ", Style::default()),
             ("Read file", state.add_modifier(Modifier::BOLD)),
             (" · ", Style::default().fg(Color::DarkGray)),
-            ("read_file", state.add_modifier(Modifier::BOLD)),
+            ("read", state.add_modifier(Modifier::BOLD)),
             (" · ", Style::default().fg(Color::DarkGray)),
             ("succeeded", state.add_modifier(Modifier::BOLD)),
         ])
@@ -1234,7 +1234,7 @@ mod tests {
         assert_eq!(unframed.len(), 1);
         assert!(!unframed[0].full_width);
         let unframed_text = row_text(&unframed[0]);
-        assert!(unframed_text.starts_with("✓ Read file · read_file · succeeded"));
+        assert!(unframed_text.starts_with("✓ Read file · read · succeeded"));
         let title_offset = str_display_width(
             &unframed_text[..unframed_text.find("Read file").expect("unframed title")],
         );
@@ -1255,7 +1255,7 @@ mod tests {
         }
         assert!(rows.iter().all(|row| row.full_width));
         let top = row_text(&rows[0]);
-        assert_eq!(top, "┌─ Read file · read_file · succeeded ──┐");
+        assert_eq!(top, "┌─ Read file · read · succeeded ───────┐");
         let framed_title_bytes = top.find("Read file").expect("framed title");
         let framed_title = str_display_width(&top[..framed_title_bytes]);
         assert_eq!(framed_title, 3);
@@ -1264,7 +1264,7 @@ mod tests {
             top[..framed_title_bytes].ends_with("┌─ "),
             "one blank before the framed title: {top:?}"
         );
-        assert!(top.ends_with(" ──┐"), "one blank before the trailing rule: {top:?}");
+        assert!(top.ends_with(" ───────┐"), "one blank before the trailing rule: {top:?}");
         let leading = &rows[0].line.spans[0];
         assert!(leading.content.starts_with("┌─"));
         assert_eq!(leading.style, border_style());

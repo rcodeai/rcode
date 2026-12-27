@@ -1211,7 +1211,10 @@ impl RuntimeCore {
             return TurnOutcome::failed(error);
         }
         let mut effective_agent = agent.clone();
-        effective_agent.allowed_tools = record.ceiling.allowed_tools.clone();
+        effective_agent.allowed_tools = crate::subagent::intersect_tool_allowlists(
+            agent.allowed_tools.as_deref(),
+            record.ceiling.allowed_tools.as_deref(),
+        );
         if let Some(ceiling) = record.ceiling.workspace_policy.as_ref() {
             match turn_scope.get_inherited(&keys::WORKSPACE_POLICY) {
                 Ok(Some(current_policy)) => match crate::subagent::resume_child_workspace_policy(

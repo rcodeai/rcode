@@ -17,8 +17,8 @@ use rcode_core::{
 use rcode_protocol::{
     keys, session_metadata_keys, topics, ActivityStatus, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
     Role, SessionController, SessionDeleteStatus, SessionId, SessionMeta, SessionModelPatch,
-    SessionStore, ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable,
-    ShellOperation, ShellOperationKind,
+    SessionStore, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable,
+    ShellOperationKind,
     StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry,
     TurnCompletionStatus, TurnId,
     OperationSource,
@@ -1954,22 +1954,24 @@ async fn update_session_metadata_patches_mixed_keys_and_resets_model_from_curren
     .await;
 }
 
-fn shell_approval_operation() -> ShellOperation {
-    ShellOperation {
+fn shell_approval_operation() -> ApprovalOperation {
+    ApprovalOperation::Shell {
         kind: ShellOperationKind::External,
         target: "git".to_string(),
         args: vec!["status".to_string()],
         cwd: std::path::PathBuf::from("/tmp"),
+        command: "git status".to_string(),
+        shell_type: "bash".to_string(),
     }
 }
 
 #[tokio::test]
 async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_fresh() {
     within(async {
-        let broker = Arc::new(ShellApprovalBroker::new());
+        let broker = Arc::new(ApprovalBroker::new());
         let setup_broker = Arc::clone(&broker);
         let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
-            root.register_service::<ShellApprovalBroker>(setup_broker)
+            root.register_service::<ApprovalBroker>(setup_broker)
                 .expect("register shell approval broker");
         })
         .await;
@@ -1985,10 +1987,8 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
             agent_id.clone(),
             TurnId::new("approval-close"),
             "call-close".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let pending_id = owner
             .snapshot()
@@ -2006,7 +2006,7 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
         assert!(closed.closed);
         assert_eq!(
             pending.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
         assert!(
             owner.snapshot().is_empty(),
@@ -2038,10 +2038,8 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
             agent_id,
             TurnId::new("approval-delete"),
             "call-delete".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let delete_pending_id = fresh_owner
             .snapshot()
@@ -2058,7 +2056,7 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
         assert!(deleted.was_live);
         assert_eq!(
             delete_pending.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
         assert!(fresh_owner.snapshot().is_empty());
         assert!(fresh_owner.respond(&delete_pending_id, true, None).is_err());
@@ -2070,10 +2068,10 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
 #[tokio::test]
 async fn session_close_denies_only_that_sessions_pending_approvals() {
     within(async {
-        let broker = Arc::new(ShellApprovalBroker::new());
+        let broker = Arc::new(ApprovalBroker::new());
         let setup_broker = Arc::clone(&broker);
         let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
-            root.register_service::<ShellApprovalBroker>(setup_broker)
+            root.register_service::<ApprovalBroker>(setup_broker)
                 .expect("register shell approval broker");
         })
         .await;
@@ -2089,20 +2087,16 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             AgentId::new("first-agent"),
             TurnId::new("first-turn"),
             "first-call".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let second_pending = broker.request(
             second.session_id.clone(),
             AgentId::new("second-agent"),
             TurnId::new("second-turn"),
             "second-call".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let first_pending_id = first_owner
             .snapshot()
@@ -2120,7 +2114,7 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             .outcome;
         assert_eq!(
             first_pending.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
         assert!(first_owner.snapshot().is_empty());
         assert!(first_owner.respond(&first_pending_id, true, None).is_err());
@@ -2153,7 +2147,7 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             .outcome;
         assert_eq!(
             second_pending.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
         assert!(general_owner.snapshot().is_empty());
         assert!(general_owner.respond(&second_pending_id, true, None).is_err());
@@ -2163,10 +2157,8 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             AgentId::new("probe-agent"),
             TurnId::new("probe-turn"),
             "probe-call".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let probe_id = general_owner
             .snapshot()
@@ -2176,7 +2168,7 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
         general_owner
             .respond(&probe_id, false, None)
             .expect("general owner can deny a later request");
-        assert_eq!(probe.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(probe.await, ApprovalDecision::Deny(None));
         harness.stop().await;
     })
     .await;
@@ -2185,10 +2177,10 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
 #[tokio::test]
 async fn noop_session_close_does_not_retire_shell_approval_ownership() {
     within(async {
-        let broker = Arc::new(ShellApprovalBroker::new());
+        let broker = Arc::new(ApprovalBroker::new());
         let setup_broker = Arc::clone(&broker);
         let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
-            root.register_service::<ShellApprovalBroker>(setup_broker)
+            root.register_service::<ApprovalBroker>(setup_broker)
                 .expect("register shell approval broker");
         })
         .await;
@@ -2201,10 +2193,8 @@ async fn noop_session_close_does_not_retire_shell_approval_ownership() {
             AgentId::new("ghost-agent"),
             TurnId::new("ghost-turn"),
             "ghost-call".to_string(),
-            &shell_approval_operation(),
-            "git status",
-            "bash",
             "check status",
+            shell_approval_operation(),
         );
         let pending_id = owner
             .snapshot()
@@ -2227,7 +2217,7 @@ async fn noop_session_close_does_not_retire_shell_approval_ownership() {
         owner
             .respond(&pending_id, false, None)
             .expect("owner remains active after no-op close");
-        assert_eq!(pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(pending.await, ApprovalDecision::Deny(None));
         harness.stop().await;
     })
     .await;
@@ -2236,10 +2226,10 @@ async fn noop_session_close_does_not_retire_shell_approval_ownership() {
 #[tokio::test]
 async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
     within(async {
-        let broker = Arc::new(ShellApprovalBroker::new());
+        let broker = Arc::new(ApprovalBroker::new());
         let setup_broker = Arc::clone(&broker);
         let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
-            root.register_service::<ShellApprovalBroker>(setup_broker)
+            root.register_service::<ApprovalBroker>(setup_broker)
                 .expect("register shell approval broker");
         })
         .await;
@@ -2255,20 +2245,16 @@ async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
             AgentId::new("first-agent"),
             TurnId::new("first-turn"),
             "first-call".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let second_pending = broker.request(
             second.session_id.clone(),
             AgentId::new("second-agent"),
             TurnId::new("second-turn"),
             "second-call".to_string(),
-            &operation,
-            "git status",
-            "bash",
             "check status",
+            operation.clone(),
         );
         let first_pending_id = first_owner
             .snapshot()
@@ -2280,11 +2266,11 @@ async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
         harness.stop().await;
         assert_eq!(
             first_pending.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
         assert_eq!(
             second_pending.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
         assert!(first_owner.snapshot().is_empty());
         assert!(first_owner.respond(&first_pending_id, true, None).is_err());

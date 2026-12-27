@@ -22,7 +22,7 @@ use rcode_protocol::{
     ToolDefinition, ToolExecutor, ToolReservation, ToolVisibility, TurnCompleteHookPayload,
     TurnCompletionStatus, TurnDisplayAnchorKind, TurnId,
     TurnInputHookPayload, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
-    ShellPolicy, BGTASK_KEY, BGTASK_REPORT_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    FilePolicy, ShellPolicy, BGTASK_KEY, BGTASK_REPORT_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
     TOOL_PRESENTATION_KEY, TURN_DISPLAY_ANCHOR_KEY,
 };
 use sha2::{Digest, Sha256};
@@ -939,8 +939,8 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
                         let mut response = common::tool_response(
                             "working",
                             vec![
-                                common::tool_call("c1", "read_file", &[]),
-                                common::tool_call("c2", "write_file", &[]),
+                                common::tool_call("c1", "read", &[]),
+                                common::tool_call("c2", "write", &[]),
                             ],
                         );
                         response.extra.insert(
@@ -985,6 +985,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             default_timeout_ms: 5_000,
             max_output_bytes: 4_096,
             shell: ShellPolicy::default(),
+            files: FilePolicy::default(),
         };
         let policy_for_setup = policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {
@@ -1074,9 +1075,9 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
                 .all(|message| message.extra.get("thinking").is_none())
         );
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
-        assert_eq!(messages[2].content, "out:read_file");
+        assert_eq!(messages[2].content, "out:read");
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("c2"));
-        assert_eq!(messages[3].content, "out:write_file");
+        assert_eq!(messages[3].content, "out:write");
 
         let first_response = response_events
             .recv()

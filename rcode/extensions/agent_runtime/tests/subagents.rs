@@ -22,7 +22,8 @@ use rcode_protocol::{
     Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentation,
     ToolPresentationHandle, ToolPresentationStatus, TurnCompletionStatus, TurnMetricsRecord,
     TurnMetricsSummary, OperationSource, TurnSubmittedEvent,
-    TurnDisplayAnchorKind, TurnId, WorkspacePolicy, ShellAction, ShellMatch,
+    TurnDisplayAnchorKind, TurnId, WorkspacePolicy, FileAction, FileOperation, FilePolicy,
+    FileRule, ShellAction, ShellMatch,
     ShellOperationKind, ShellPolicy, ShellRule, TURN_DISPLAY_ANCHOR_KEY,
     run_bgtask_factory,
 };
@@ -163,6 +164,7 @@ fn policy(ancestor: &str, root: &str, shell: ShellPolicy) -> WorkspacePolicy {
         default_timeout_ms: 5_000,
         max_output_bytes: 4_096,
         shell,
+        files: FilePolicy::default(),
     }
 }
 
@@ -1025,6 +1027,14 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             ContextMode::SharedWorkspace,
             None,
         );
+        let files_policy = FilePolicy {
+            rules: vec![FileRule {
+                path: PathBuf::from("secrets"),
+                operation: Some(FileOperation::Read),
+                recursive: true,
+                action: FileAction::Deny,
+            }],
+        };
         let base_policy = WorkspacePolicy {
             ancestor_roots: Arc::from(vec![PathBuf::from("outer-boundary")]),
             base_directory: Some(std::env::temp_dir().join("session-base")),
@@ -1032,6 +1042,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             default_timeout_ms: 5_000,
             max_output_bytes: 4_096,
             shell: shell_policy("ls"),
+            files: files_policy.clone(),
         };
         let policy_for_setup = base_policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {
@@ -1091,22 +1102,17 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
         assert_eq!(child_policy.workspace_root, parent_policy.workspace_root);
         assert_eq!(child_policy.base_directory, parent_policy.base_directory);
         assert_eq!(
-            child_policy.ancestor_roots.len(),
-            parent_policy.ancestor_roots.len() + 1
+            child_policy.ancestor_roots, parent_policy.ancestor_roots,
+            "equal-root narrowing keeps the inherited ancestor chain unchanged"
         );
-        assert_eq!(
-            child_policy.ancestor_roots.last(),
-            Some(&parent_policy.workspace_root)
-        );
-        let parent_chain: &[PathBuf] = parent_policy.ancestor_roots.as_ref();
-        let child_chain: &[PathBuf] = child_policy.ancestor_roots.as_ref();
-        assert_eq!(&child_chain[..parent_chain.len()], parent_chain);
         assert_eq!(
             child_policy.default_timeout_ms,
             parent_policy.default_timeout_ms
         );
         assert_eq!(child_policy.max_output_bytes, parent_policy.max_output_bytes);
         assert_eq!(child_policy.shell, parent_policy.shell);
+        assert_eq!(child_policy.files, files_policy);
+        assert_eq!(child_policy.files, parent_policy.files);
         assert_eq!(
             harness
                 .root
@@ -1148,11 +1154,19 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
         );
         let provider = FakeProvider::new("fake", responder);
         let live_policy = policy("live-outer", "live-outer/project", shell_policy("ls"));
-        let captured_policy = policy(
+        let mut captured_policy = policy(
             "snapshot-outer",
             "snapshot-outer/project",
             shell_policy("cat"),
         );
+        captured_policy.files = FilePolicy {
+            rules: vec![FileRule {
+                path: PathBuf::from("snapshot-notes"),
+                operation: Some(FileOperation::Write),
+                recursive: true,
+                action: FileAction::Allow,
+            }],
+        };
         let live_for_setup = live_policy.clone();
         let captured_for_executor = captured_policy.clone();
         let executor = FakeExecutor::new(Arc::new(
@@ -1213,11 +1227,13 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
         );
         assert_ne!(child_policy.workspace_root, live_policy.workspace_root);
         assert_eq!(
-            child_policy.ancestor_roots.last(),
-            Some(&captured_policy.workspace_root)
+            child_policy.ancestor_roots, captured_policy.ancestor_roots,
+            "equal-root narrowing keeps the captured ancestor chain unchanged"
         );
         assert_eq!(child_policy.shell, captured_policy.shell);
         assert_ne!(child_policy.shell, live_policy.shell);
+        assert_eq!(child_policy.files, captured_policy.files);
+        assert_ne!(child_policy.files, live_policy.files);
         assert_eq!(child_policy.default_timeout_ms, captured_policy.default_timeout_ms);
         assert_eq!(child_policy.max_output_bytes, captured_policy.max_output_bytes);
         harness.stop().await;
@@ -1301,10 +1317,11 @@ async fn none_captured_policy_falls_back_to_the_inherited_scope_policy() {
             .expect("fallback-derived child policy");
         assert_eq!(child_policy.workspace_root, inherited_policy.workspace_root);
         assert_eq!(
-            child_policy.ancestor_roots.last(),
-            Some(&inherited_policy.workspace_root)
+            child_policy.ancestor_roots, inherited_policy.ancestor_roots,
+            "equal-root narrowing keeps the inherited ancestor chain unchanged"
         );
         assert_eq!(child_policy.shell, inherited_policy.shell);
+        assert_eq!(child_policy.files, inherited_policy.files);
         harness.stop().await;
     })
     .await;
@@ -1344,9 +1361,10 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             default_timeout_ms: 7_000,
             max_output_bytes: 8_192,
             shell: shell_policy("cat"),
+            files: FilePolicy::default(),
         };
-        // A current-directory snapshot cannot be narrowed in place; it must be preserved verbatim
-        // and installed explicitly, thereby overriding the different live inherited policy.
+        // A current-directory snapshot is an equal lexical root: it must be narrowed in place
+        // (normalizing the root) and installed explicitly, overriding the different live policy.
         let captured_dot = WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
             base_directory: Some(std::env::temp_dir().join("captured-session-base")),
@@ -1354,6 +1372,14 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             default_timeout_ms: 3_000,
             max_output_bytes: 2_048,
             shell: shell_policy("ls"),
+            files: FilePolicy {
+                rules: vec![FileRule {
+                    path: PathBuf::from("captured-secret"),
+                    operation: None,
+                    recursive: false,
+                    action: FileAction::Deny,
+                }],
+            },
         };
         let live_for_setup = live_policy.clone();
         let captured_for_executor = captured_dot.clone();
@@ -1408,11 +1434,18 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             .get_inherited(&keys::WORKSPACE_POLICY)
             .unwrap()
             .expect("dot snapshot must be installed explicitly on the child scope");
-        assert_eq!(child_policy, captured_dot);
-        assert_eq!(child_policy.workspace_root, PathBuf::from("."));
+        let mut expected_child = captured_dot.clone();
+        expected_child.workspace_root = PathBuf::new();
+        assert_eq!(
+            child_policy, expected_child,
+            "equal dot narrowing normalizes the root while retaining every policy field"
+        );
+        assert!(child_policy.workspace_root.as_os_str().is_empty());
         assert_ne!(child_policy.workspace_root, live_policy.workspace_root);
         assert_eq!(child_policy.shell, captured_dot.shell);
         assert_ne!(child_policy.shell, live_policy.shell);
+        assert_eq!(child_policy.files, captured_dot.files);
+        assert_ne!(child_policy.files, live_policy.files);
         assert_eq!(child_policy.default_timeout_ms, 3_000);
         assert_eq!(child_policy.max_output_bytes, 2_048);
         assert_eq!(
@@ -1420,7 +1453,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
                 .get_inherited(&keys::WORKSPACE_POLICY)
                 .unwrap()
                 .expect("child effective policy"),
-            captured_dot,
+            expected_child,
             "the explicit child policy must shadow the different live inherited policy"
         );
         harness.stop().await;
@@ -1462,6 +1495,14 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             default_timeout_ms: 4_500,
             max_output_bytes: 3_072,
             shell: shell_policy("pwd"),
+            files: FilePolicy {
+                rules: vec![FileRule {
+                    path: PathBuf::from("inherited-secret"),
+                    operation: Some(FileOperation::Edit),
+                    recursive: false,
+                    action: FileAction::Ask,
+                }],
+            },
         };
         let inherited_for_setup = inherited_dot.clone();
         let executor = FakeExecutor::new(Arc::new(
@@ -1509,12 +1550,15 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             inherited_dot
         );
         let child_scope = provider.scope(1);
+        let mut expected_inherited = inherited_dot.clone();
+        expected_inherited.workspace_root = PathBuf::new();
         assert_eq!(
             child_scope
                 .get_inherited(&keys::WORKSPACE_POLICY)
                 .unwrap()
                 .expect("child effective policy"),
-            inherited_dot
+            expected_inherited,
+            "the inherited dot policy is narrowed explicitly with its fields retained"
         );
         // Replacing the root slot proves the child carries an explicit frozen copy rather than
         // resolving the live inherited slot lazily.
@@ -1525,6 +1569,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             default_timeout_ms: 9_000,
             max_output_bytes: 16_384,
             shell: shell_policy("rm"),
+            files: FilePolicy::default(),
         };
         harness
             .root
@@ -1534,7 +1579,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
                 .get_inherited(&keys::WORKSPACE_POLICY)
                 .unwrap()
                 .expect("child explicit policy"),
-            inherited_dot,
+            expected_inherited,
             "a `None` capture must preserve the inherited dot policy explicitly, never widen it"
         );
         assert_eq!(
@@ -1677,6 +1722,14 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
             default_timeout_ms: 7_000,
             max_output_bytes: 3_000,
             shell: shell_policy("ls"),
+            files: FilePolicy {
+                rules: vec![FileRule {
+                    path: PathBuf::from("original-secret"),
+                    operation: Some(FileOperation::Read),
+                    recursive: true,
+                    action: FileAction::Deny,
+                }],
+            },
         };
         let current_policy = WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
@@ -1685,8 +1738,17 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
             default_timeout_ms: 9_000,
             max_output_bytes: 2_000,
             shell: shell_policy("cat"),
+            files: FilePolicy {
+                rules: vec![FileRule {
+                    path: PathBuf::from("current-secret"),
+                    operation: Some(FileOperation::Write),
+                    recursive: false,
+                    action: FileAction::Ask,
+                }],
+            },
         };
         assert_ne!(current_policy.shell, original_policy.shell);
+        assert_ne!(current_policy.files, original_policy.files);
         let original_for_executor = original_policy.clone();
         let current_for_executor = current_policy.clone();
         let executor = FakeExecutor::new(Arc::new(
@@ -1799,15 +1861,19 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
         );
         assert_eq!(
             resumed_policy.ancestor_roots.as_ref(),
-            &[
-                PathBuf::from("."),
-                PathBuf::from("/workspace/project/narrow")
-            ]
+            &[PathBuf::from(".")],
+            "the current parent and stored ceiling boundaries never repeat the workspace root"
         );
+        assert!(!resumed_policy.ancestor_roots.contains(&resumed_policy.workspace_root));
         assert_eq!(resumed_policy.default_timeout_ms, 7_000);
         assert_eq!(resumed_policy.max_output_bytes, 2_000);
         assert_eq!(resumed_policy.shell, current_policy.shell);
         assert_ne!(resumed_policy.shell, original_policy.shell);
+        assert_eq!(
+            resumed_policy.files, current_policy.files,
+            "the current trusted parent supplies file authorization"
+        );
+        assert_ne!(resumed_policy.files, original_policy.files);
 
         let bare_initial_id = bare_initial_id.expect("bare initial child scope");
         let stored_bare = store

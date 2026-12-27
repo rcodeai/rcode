@@ -52,7 +52,7 @@ use rcode_protocol::{
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::{CommandFeedback, OperationSource};
-use rcode_protocol::ShellApprovalOwner;
+use rcode_protocol::ApprovalOwner;
 use rcode_protocol::operation_message_kinds;
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
@@ -1082,7 +1082,7 @@ pub(crate) struct Ui {
     resolution: Arc<ConfigResolutionContext>,
     command_registry: Arc<CommandRegistry>,
     surface: Box<dyn Surface>,
-    approval_owner: Option<Arc<ShellApprovalOwner>>,
+    approval_owner: Option<Arc<ApprovalOwner>>,
     approval_revision: u64,
     events: EventStreams,
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
@@ -1538,7 +1538,7 @@ impl Ui {
         }
     }
 
-    pub(crate) fn set_approval_owner(&mut self, owner: Option<Arc<ShellApprovalOwner>>) {
+    pub(crate) fn set_approval_owner(&mut self, owner: Option<Arc<ApprovalOwner>>) {
         if self.surface.interactive_approvals() {
             self.approval_owner = owner;
         } else {
@@ -1546,14 +1546,14 @@ impl Ui {
         }
     }
 
-    async fn wait_approval_change(owner: Option<Arc<ShellApprovalOwner>>, revision: u64) -> Option<u64> {
+    async fn wait_approval_change(owner: Option<Arc<ApprovalOwner>>, revision: u64) -> Option<u64> {
         match owner {
             Some(owner) => owner.wait_for_change(revision).await,
             None => std::future::pending().await,
         }
     }
 
-    async fn refresh_shell_approval(&mut self) -> CoreResult<()> {
+    async fn refresh_approvals(&mut self) -> CoreResult<()> {
         let current = self
             .approval_owner
             .as_ref()
@@ -1565,7 +1565,7 @@ impl Ui {
             }
             None => Vec::new(),
         };
-        if let Err(error) = self.surface.set_shell_approvals(&requests).await {
+        if let Err(error) = self.surface.set_approvals(&requests).await {
             if let Some(owner) = self.approval_owner.as_ref() {
                 for request in &requests {
                     let _ = owner.delivery_failed(&request.request_id);
@@ -1580,45 +1580,45 @@ impl Ui {
         if revision.is_none() {
             self.approval_owner = None;
         }
-        self.refresh_shell_approval().await
+        self.refresh_approvals().await
     }
 
-    async fn disconnect_shell_approvals(&mut self) -> CoreResult<()> {
+    async fn disconnect_approvals(&mut self) -> CoreResult<()> {
         self.approval_owner = None;
-        self.refresh_shell_approval().await
+        self.refresh_approvals().await
     }
 
-    async fn respond_shell_approval(
+    async fn respond_approval(
         &mut self,
         request_id: String,
         allow: bool,
         advice: Option<String>,
     ) -> CoreResult<()> {
-        let active = self.surface.active_shell_approval_id() == Some(request_id.as_str());
+        let active = self.surface.active_approval_id() == Some(request_id.as_str());
         if active {
             if let Some(owner) = self.approval_owner.as_ref() {
                 let _ = owner.respond(&request_id, allow, advice);
             }
         }
-        self.refresh_shell_approval().await
+        self.refresh_approvals().await
     }
 
     async fn handle_approval_wait_input(&mut self, input: CoreResult<Option<InputEvent>>) -> CoreResult<()> {
         match input? {
-            Some(InputEvent::ShellApproval { request_id, allow, advice }) => {
-                self.respond_shell_approval(request_id, allow, advice).await?;
+            Some(InputEvent::Approval { request_id, allow, advice }) => {
+                self.respond_approval(request_id, allow, advice).await?;
             }
             Some(InputEvent::Interrupt) => {
                 if let Some(request_id) = self
                     .surface
-                    .active_shell_approval_id()
+                    .active_approval_id()
                     .map(str::to_owned)
                 {
-                    self.respond_shell_approval(request_id, false, None).await?;
+                    self.respond_approval(request_id, false, None).await?;
                 }
             }
             Some(InputEvent::Quit) | None => {
-                self.disconnect_shell_approvals().await?;
+                self.disconnect_approvals().await?;
                 self.scope.request_shutdown();
             }
             _ => {}
@@ -1698,7 +1698,7 @@ impl Ui {
         self.sync()?;
         self.refresh_injection_view_if_needed().await?;
         self.show_prompt().await?;
-        self.refresh_shell_approval().await?;
+        self.refresh_approvals().await?;
         let mut ingress_open = !self.control.is_latched();
 
         loop {
@@ -1822,7 +1822,7 @@ impl Ui {
                     // Checkpoint preparation sealed external input; the loop keeps rendering
                     // admitted events until the root cancellation arrives (`CLI-API-05`).
                     ingress_open = false;
-                    self.disconnect_shell_approvals().await?;
+                    self.disconnect_approvals().await?;
                 }
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
@@ -5662,7 +5662,7 @@ impl Ui {
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
-                self.refresh_shell_approval().await?;
+                self.refresh_approvals().await?;
                 self.record_live_close_watermark(&session_id, event_id);
                 #[cfg(feature = "tui")]
                 if let Some(scope_id) = self
@@ -5726,7 +5726,7 @@ impl Ui {
             }
             BusEvent::SessionDeleted(payload) => {
                 let session_id = payload.session_id.clone();
-                self.refresh_shell_approval().await?;
+                self.refresh_approvals().await?;
                 let known = self.live_session_scopes.contains_key(&session_id)
                     || self.stored_only_sessions.contains(&session_id)
                     || {
@@ -6649,8 +6649,8 @@ impl Ui {
 
     async fn handle_input(&mut self, input: InputEvent) -> CoreResult<LineOutcome> {
         let outcome = match input {
-            InputEvent::ShellApproval { request_id, allow, advice } => {
-                self.respond_shell_approval(request_id, allow, advice).await?;
+            InputEvent::Approval { request_id, allow, advice } => {
+                self.respond_approval(request_id, allow, advice).await?;
                 return Ok(LineOutcome::Continue);
             }
             InputEvent::InputChanged(input) => {
@@ -7540,7 +7540,7 @@ impl Ui {
                 let terminal_enabled = terminal_rx.is_some() && terminal.is_none();
                 let approval_owner = self.approval_owner.clone();
                 let approval_revision = self.approval_revision;
-                let approval_active = self.surface.active_shell_approval_id().is_some();
+                let approval_active = self.surface.active_approval_id().is_some();
                 let approval_open = approval_owner.is_some();
                 let step = tokio::select! {
                     execution_result = &mut execution, if output.is_none() => {
@@ -7567,7 +7567,7 @@ impl Ui {
                 };
                 match step {
                     WaitStep::ApprovalShutdown => {
-                        if let Err(error) = self.disconnect_shell_approvals().await {
+                        if let Err(error) = self.disconnect_approvals().await {
                             service_error.get_or_insert(error);
                         }
                     }
@@ -8953,16 +8953,16 @@ impl Ui {
             let tool_animation_tick = std::future::pending::<()>();
             let approval_owner = self.approval_owner.clone();
             let approval_revision = self.approval_revision;
-            let approval_active = self.surface.active_shell_approval_id().is_some();
+            let approval_active = self.surface.active_approval_id().is_some();
             let approval_open = approval_owner.is_some();
             tokio::select! {
                 biased;
                 result = &mut future => break result,
                 _ = self.scope.cancellation().cancelled(), if approval_open => {
-                    self.disconnect_shell_approvals().await?;
+                    self.disconnect_approvals().await?;
                 }
                 _ = self.control.wait_latched(), if approval_open => {
-                    self.disconnect_shell_approvals().await?;
+                    self.disconnect_approvals().await?;
                 }
                 changed = Self::wait_approval_change(approval_owner, approval_revision) => {
                     self.approval_changed(changed).await?;
@@ -9015,15 +9015,15 @@ impl Ui {
             let tool_animation_tick = std::future::pending::<()>();
             let approval_owner = self.approval_owner.clone();
             let approval_revision = self.approval_revision;
-            let approval_active = self.surface.active_shell_approval_id().is_some();
+            let approval_active = self.surface.active_approval_id().is_some();
             let approval_open = approval_owner.is_some();
             tokio::select! {
                 biased;
                 _ = self.scope.cancellation().cancelled(), if approval_open => {
-                    self.disconnect_shell_approvals().await?;
+                    self.disconnect_approvals().await?;
                 }
                 _ = self.control.wait_latched(), if approval_open => {
-                    self.disconnect_shell_approvals().await?;
+                    self.disconnect_approvals().await?;
                 }
                 changed = Self::wait_approval_change(approval_owner, approval_revision) => {
                     self.approval_changed(changed).await?;
@@ -16089,13 +16089,13 @@ mod approval_tests {
     use super::*;
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
-        ShellApprovalBroker, ShellApprovalDecision, ShellApprovalRequest,
-        ShellApprovalUnavailable, ShellOperation, ShellOperationKind,
+        ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalRequest,
+        ApprovalUnavailable, ShellOperationKind,
     };
     use tokio::sync::mpsc;
 
     struct ApprovalSurface {
-        shown: mpsc::UnboundedSender<Vec<ShellApprovalRequest>>,
+        shown: mpsc::UnboundedSender<Vec<ApprovalRequest>>,
         input: mpsc::UnboundedReceiver<InputEvent>,
         fail_approval: bool,
         active: Option<String>,
@@ -16105,10 +16105,10 @@ mod approval_tests {
     impl Surface for ApprovalSurface {
         fn accepts_input_while_busy(&self) -> bool { true }
         fn interactive_approvals(&self) -> bool { true }
-        fn active_shell_approval_id(&self) -> Option<&str> {
+        fn active_approval_id(&self) -> Option<&str> {
             self.active.as_deref()
         }
-        async fn set_shell_approvals(&mut self, requests: &[ShellApprovalRequest]) -> CoreResult<()> {
+        async fn set_approvals(&mut self, requests: &[ApprovalRequest]) -> CoreResult<()> {
             if self.fail_approval && !requests.is_empty() {
                 return Err(CoreError::External {
                     extension: "frontend_cli".into(),
@@ -16126,14 +16126,21 @@ mod approval_tests {
         fn sync(&mut self, _: &UiView<'_>) -> CoreResult<()> { Ok(()) }
     }
 
-    fn operation() -> ShellOperation {
-        ShellOperation { kind: ShellOperationKind::External, target: "echo".into(), args: vec!["hello".into()], cwd: "/tmp".into() }
+    fn operation(command: &str) -> ApprovalOperation {
+        ApprovalOperation::Shell {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec!["hello".into()],
+            cwd: "/tmp".into(),
+            command: command.into(),
+            shell_type: "bash".into(),
+        }
     }
 
     fn ui_with(
-        owner: Arc<ShellApprovalOwner>,
+        owner: Arc<ApprovalOwner>,
         fail_approval: bool,
-    ) -> (Ui, mpsc::UnboundedReceiver<Vec<ShellApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
+    ) -> (Ui, mpsc::UnboundedReceiver<Vec<ApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
         let scope = Scope::new_root(ConfigDocument::new());
         let events = EventStreams::subscribe(&scope).unwrap();
         let (shown_tx, shown_rx) = mpsc::unbounded_channel();
@@ -16148,19 +16155,19 @@ mod approval_tests {
     }
 
     fn ui(
-        owner: Arc<ShellApprovalOwner>,
-    ) -> (Ui, mpsc::UnboundedReceiver<Vec<ShellApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
+        owner: Arc<ApprovalOwner>,
+    ) -> (Ui, mpsc::UnboundedReceiver<Vec<ApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
         ui_with(owner, false)
     }
 
     #[tokio::test]
     async fn approval_is_serviced_while_awaiting_command_result() {
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ui, mut shown, input) = ui(owner);
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation(), "echo hello", "bash", "echo greeting",
+            "call".into(), "echo greeting", operation("echo hello"),
         );
         let responder = tokio::spawn(async move {
             let requests = shown.recv().await.unwrap();
@@ -16168,46 +16175,46 @@ mod approval_tests {
             let request = requests.into_iter().next().unwrap();
             assert_eq!(request.agent_id, AgentId::new("child"));
             assert_eq!(request.description, "echo greeting");
-            input.send(InputEvent::ShellApproval {
-                request_id: request.request_id, allow: false, advice: Some("try read_file".into()),
+            input.send(InputEvent::Approval {
+                request_id: request.request_id, allow: false, advice: Some("try read".into()),
             }).unwrap();
         });
         let result = ui.await_with_events(async move { Ok(decision.await) }).await.unwrap().unwrap();
-        assert_eq!(result, ShellApprovalDecision::Deny(Some("try read_file".into())));
+        assert_eq!(result, ApprovalDecision::Deny(Some("try read".into())));
         responder.await.unwrap();
     }
 
     #[tokio::test]
     async fn explicit_allow_is_single_use_and_dropped_ui_disconnects_remaining_requests() {
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ui, _shown, _input) = ui(owner);
-        let first = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation(), "echo hello", "bash", "run first command");
-        let second = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation(), "echo hello", "bash", "run second command");
-        ui.refresh_shell_approval().await.unwrap();
-        let first_id = ui.surface.active_shell_approval_id().unwrap().to_owned();
-        ui.respond_shell_approval(first_id.clone(), true, None).await.unwrap();
-        assert_eq!(first.await, ShellApprovalDecision::Allow);
+        let first = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "first".into(), "run first command", operation("echo hello"));
+        let second = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "second".into(), "run second command", operation("echo hello"));
+        ui.refresh_approvals().await.unwrap();
+        let first_id = ui.surface.active_approval_id().unwrap().to_owned();
+        ui.respond_approval(first_id.clone(), true, None).await.unwrap();
+        assert_eq!(first.await, ApprovalDecision::Allow);
         let second_id = ui.approval_owner.as_ref().unwrap().snapshot()[0].request_id.clone();
-        assert_eq!(ui.surface.active_shell_approval_id(), Some(second_id.as_str()));
-        ui.respond_shell_approval(first_id, true, None).await.unwrap();
+        assert_eq!(ui.surface.active_approval_id(), Some(second_id.as_str()));
+        ui.respond_approval(first_id, true, None).await.unwrap();
         assert_eq!(ui.approval_owner.as_ref().unwrap().snapshot().len(), 1);
-        ui.disconnect_shell_approvals().await.unwrap();
+        ui.disconnect_approvals().await.unwrap();
         assert_eq!(
             second.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::Disconnected)
         );
-        assert!(ui.surface.active_shell_approval_id().is_none());
+        assert!(ui.surface.active_approval_id().is_none());
     }
 
     #[tokio::test]
     async fn explicit_ctrl_c_denies_while_quit_disconnects() {
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ctrl_c_ui, mut shown, input) = ui(owner);
         let denied = broker.request(
             SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"),
-            "ctrl-c".into(), &operation(), "echo hello", "bash", "echo greeting",
+            "ctrl-c".into(), "echo greeting", operation("echo hello"),
         );
         let responder = tokio::spawn(async move {
             let _requests = shown.recv().await.unwrap();
@@ -16218,15 +16225,15 @@ mod approval_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result, ShellApprovalDecision::Deny(None));
+        assert_eq!(result, ApprovalDecision::Deny(None));
         responder.await.unwrap();
 
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut quit_ui, mut shown, input) = ui(owner);
         let disconnected = broker.request(
             SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"),
-            "quit".into(), &operation(), "echo hello", "bash", "echo greeting",
+            "quit".into(), "echo greeting", operation("echo hello"),
         );
         let responder = tokio::spawn(async move {
             let _requests = shown.recv().await.unwrap();
@@ -16235,62 +16242,62 @@ mod approval_tests {
         let result = quit_ui.await_with_events(async move { Ok(disconnected.await) }).await.unwrap().unwrap();
         assert_eq!(
             result,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::Disconnected)
         );
         responder.await.unwrap();
     }
 
     #[tokio::test]
     async fn stale_response_cannot_affect_replacement_or_other_session() {
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ui, _shown, _input) = ui(Arc::clone(&owner));
-        let first = broker.request(SessionId::new("one"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation(), "echo hello", "bash", "run first command");
-        ui.refresh_shell_approval().await.unwrap();
+        let first = broker.request(SessionId::new("one"), AgentId::new("child"), TurnId::new("turn"), "first".into(), "run first command", operation("echo hello"));
+        ui.refresh_approvals().await.unwrap();
         let stale = owner.snapshot()[0].request_id.clone();
-        let second = broker.request(SessionId::new("two"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation(), "echo hello", "bash", "run second command");
+        let second = broker.request(SessionId::new("two"), AgentId::new("child"), TurnId::new("turn"), "second".into(), "run second command", operation("echo hello"));
         drop(first);
-        ui.refresh_shell_approval().await.unwrap();
-        ui.respond_shell_approval(stale, true, None).await.unwrap();
+        ui.refresh_approvals().await.unwrap();
+        ui.respond_approval(stale, true, None).await.unwrap();
         assert_eq!(owner.snapshot().len(), 1);
         broker.close_session(&SessionId::new("one"));
         assert_eq!(owner.snapshot().len(), 1);
         broker.close_session(&SessionId::new("two"));
         assert_eq!(
             second.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
         );
-        ui.refresh_shell_approval().await.unwrap();
-        assert!(ui.surface.active_shell_approval_id().is_none());
+        ui.refresh_approvals().await.unwrap();
+        assert!(ui.surface.active_approval_id().is_none());
     }
 
     #[tokio::test]
     async fn presentation_delivery_failure_is_reported_delivery_failed() {
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ui, _shown, _input) = ui_with(owner, true);
         let decision = broker.request(
             SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"),
-            "delivery".into(), &operation(), "echo hello", "bash", "echo greeting",
+            "delivery".into(), "echo greeting", operation("echo hello"),
         );
-        assert!(ui.refresh_shell_approval().await.is_err());
+        assert!(ui.refresh_approvals().await.is_err());
         assert_eq!(
             decision.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::DeliveryFailed)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::DeliveryFailed)
         );
-        assert!(ui.surface.active_shell_approval_id().is_none());
+        assert!(ui.surface.active_approval_id().is_none());
     }
 
     #[tokio::test]
     async fn queued_approvals_present_in_arrival_order_and_only_active_is_actionable() {
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ui, mut shown, _input) = ui(owner);
         let first = broker.request(
             SessionId::new("one"), AgentId::new("child"), TurnId::new("turn-1"),
-            "first".into(), &operation(), "echo one", "bash", "echo one",
+            "first".into(), "echo one", operation("echo one"),
         );
-        ui.refresh_shell_approval().await.unwrap();
+        ui.refresh_approvals().await.unwrap();
         let first_snapshot = shown.recv().await.unwrap();
         assert_eq!(first_snapshot.len(), 1);
         assert_eq!(first_snapshot[0].description, "echo one");
@@ -16298,16 +16305,16 @@ mod approval_tests {
 
         let second = broker.request(
             SessionId::new("two"), AgentId::new("child"), TurnId::new("turn-2"),
-            "second".into(), &operation(), "echo two", "bash", "echo two",
+            "second".into(), "echo two", operation("echo two"),
         );
-        ui.refresh_shell_approval().await.unwrap();
+        ui.refresh_approvals().await.unwrap();
         let queued = shown.recv().await.unwrap();
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].request_id, first_id);
         let second_id = queued[1].request_id.clone();
-        assert_eq!(ui.surface.active_shell_approval_id(), Some(first_id.as_str()));
+        assert_eq!(ui.surface.active_approval_id(), Some(first_id.as_str()));
 
-        ui.respond_shell_approval(second_id.clone(), true, None)
+        ui.respond_approval(second_id.clone(), true, None)
             .await
             .unwrap();
         let pending = ui.approval_owner.as_ref().unwrap().snapshot();
@@ -16316,13 +16323,13 @@ mod approval_tests {
         ui.handle_approval_wait_input(Ok(Some(InputEvent::Interrupt)))
             .await
             .unwrap();
-        assert_eq!(first.await, ShellApprovalDecision::Deny(None));
-        assert_eq!(ui.surface.active_shell_approval_id(), Some(second_id.as_str()));
+        assert_eq!(first.await, ApprovalDecision::Deny(None));
+        assert_eq!(ui.surface.active_approval_id(), Some(second_id.as_str()));
 
-        ui.respond_shell_approval(second_id, true, None)
+        ui.respond_approval(second_id, true, None)
             .await
             .unwrap();
-        assert_eq!(second.await, ShellApprovalDecision::Allow);
-        assert!(ui.surface.active_shell_approval_id().is_none());
+        assert_eq!(second.await, ApprovalDecision::Allow);
+        assert!(ui.surface.active_approval_id().is_none());
     }
 }

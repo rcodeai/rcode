@@ -4,13 +4,24 @@ use crate::io::{BoxedTerminalInput, BoxedTerminalOutput, LineReader};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use async_trait::async_trait;
 use rcode_core::CoreResult;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+const APPROVAL_CODE_MIN: u16 = 1000;
+const APPROVAL_CODE_MAX: u16 = 9999;
+
+#[derive(Clone)]
+struct ActiveApproval {
+    request_id: String,
+    generation: u64,
+    feedback: bool,
+    code: String,
+}
 
 /// Plain stdin/stdout (or injected) terminal surface (`CLI-ACC-01`).
 pub(crate) struct PlainSurface {
@@ -23,7 +34,8 @@ pub(crate) struct PlainSurface {
     interactive: bool,
     normal_preview_generation: Option<u64>,
     next_approval_generation: u64,
-    approval: Option<(String, u64, bool)>,
+    approval: Option<ActiveApproval>,
+    issued_approval_codes: HashSet<u16>,
     deferred: VecDeque<(String, Option<u64>)>,
 }
 
@@ -43,6 +55,7 @@ impl PlainSurface {
             normal_preview_generation: None,
             next_approval_generation: u64::MAX,
             approval: None,
+            issued_approval_codes: HashSet::new(),
             deferred: VecDeque::new(),
         }
     }
@@ -105,15 +118,63 @@ impl PlainSurface {
         Ok(())
     }
 
-    async fn arm_approval(&mut self, request_id: String, feedback: bool, text: &str) -> CoreResult<()> {
+    fn fresh_approval_code(&mut self) -> String {
+        let random_code = || {
+            let bytes = uuid::Uuid::new_v4();
+            let bytes = bytes.as_bytes();
+            let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+            APPROVAL_CODE_MIN
+                + (u32::from(raw) % u32::from(APPROVAL_CODE_MAX - APPROVAL_CODE_MIN + 1)) as u16
+        };
+        for _ in 0..64 {
+            let code = random_code();
+            if self.issued_approval_codes.insert(code) {
+                return code.to_string();
+            }
+        }
+        for code in APPROVAL_CODE_MIN..=APPROVAL_CODE_MAX {
+            if self.issued_approval_codes.insert(code) {
+                return code.to_string();
+            }
+        }
+        self.issued_approval_codes.clear();
+        let code = random_code();
+        self.issued_approval_codes.insert(code);
+        code.to_string()
+    }
+
+    async fn arm_approval(
+        &mut self,
+        request_id: String,
+        feedback: bool,
+        code: String,
+        text: &str,
+    ) -> CoreResult<()> {
         *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = None;
         self.write_text(text).await?;
         let generation = self.next_approval_generation;
         self.next_approval_generation = generation.checked_sub(1).expect("approval generation exhausted");
-        self.approval = Some((request_id, generation, feedback));
+        self.approval = Some(ActiveApproval {
+            request_id,
+            generation,
+            feedback,
+            code,
+        });
         *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = Some(generation);
         Ok(())
     }
+}
+
+fn approval_prompt(code: &str) -> String {
+    format!("Allow once: allow {code}  [d] Deny  [f] Deny with feedback: ")
+}
+
+fn line_is_allow(line: &str, code: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    matches!(
+        (tokens.next(), tokens.next(), tokens.next()),
+        (Some("allow"), Some(candidate), None) if candidate == code
+    )
 }
 
 #[async_trait]
@@ -126,21 +187,27 @@ impl Surface for PlainSurface {
         self.interactive
     }
 
-    async fn set_shell_approvals(
+    async fn set_approvals(
         &mut self,
-        requests: &[rcode_protocol::ShellApprovalRequest],
+        requests: &[rcode_protocol::ApprovalRequest],
     ) -> CoreResult<()> {
         match requests.first().filter(|_| self.interactive) {
             Some(request) => {
                 if self
                     .approval
                     .as_ref()
-                    .is_some_and(|(request_id, _, _)| request_id == &request.request_id)
+                    .is_some_and(|approval| approval.request_id == request.request_id)
                 {
                     return Ok(());
                 }
-                let text = format!("\n{}\n[a] Allow once  [d] Deny  [f] Deny with feedback: ", crate::approval::describe(request));
-                self.arm_approval(request.request_id.clone(), false, &text).await
+                let code = self.fresh_approval_code();
+                let text = format!(
+                    "\n{}\n{}",
+                    crate::approval::describe(request),
+                    approval_prompt(&code)
+                );
+                self.arm_approval(request.request_id.clone(), false, code, &text)
+                    .await
             }
             None => {
                 self.approval = None;
@@ -150,10 +217,10 @@ impl Surface for PlainSurface {
         }
     }
 
-    fn active_shell_approval_id(&self) -> Option<&str> {
+    fn active_approval_id(&self) -> Option<&str> {
         self.approval
             .as_ref()
-            .map(|(request_id, _, _)| request_id.as_str())
+            .map(|approval| approval.request_id.as_str())
     }
 
     async fn write(
@@ -208,7 +275,13 @@ impl Surface for PlainSurface {
                 Some(Ok(None)) | None => return Ok(None),
                 Some(Err(error)) => return Err(error.into()),
             };
-            if let Some((request_id, armed, feedback)) = self.approval.clone() {
+            if let Some(ActiveApproval {
+                request_id,
+                generation: armed,
+                feedback,
+                code,
+            }) = self.approval.clone()
+            {
                 if generation != Some(armed) {
                     if generation.is_none_or(|generation| generation <= self.next_approval_generation) {
                         self.deferred.push_back((line, generation));
@@ -217,15 +290,19 @@ impl Surface for PlainSurface {
                 }
                 if feedback {
                     if !line.trim().is_empty() {
-                        return Ok(Some(InputEvent::ShellApproval { request_id, allow: false, advice: Some(line) }));
+                        return Ok(Some(InputEvent::Approval { request_id, allow: false, advice: Some(line) }));
                     }
-                    self.arm_approval(request_id, true, "What to do instead? ").await?;
+                    self.arm_approval(request_id, true, code, "What to do instead? ").await?;
+                } else if line_is_allow(&line, &code) {
+                    return Ok(Some(InputEvent::Approval { request_id, allow: true, advice: None }));
                 } else {
                     match line.trim() {
-                        "a" | "allow" => return Ok(Some(InputEvent::ShellApproval { request_id, allow: true, advice: None })),
-                        "d" | "deny" => return Ok(Some(InputEvent::ShellApproval { request_id, allow: false, advice: None })),
-                        "f" => self.arm_approval(request_id, true, "What to do instead? ").await?,
-                        _ => self.arm_approval(request_id, false, "[a] Allow once  [d] Deny  [f] Deny with feedback: ").await?,
+                        "d" | "deny" => return Ok(Some(InputEvent::Approval { request_id, allow: false, advice: None })),
+                        "f" => self.arm_approval(request_id, true, code, "What to do instead? ").await?,
+                        _ => {
+                            let prompt = approval_prompt(&code);
+                            self.arm_approval(request_id, false, code, &prompt).await?
+                        }
                     }
                 }
                 continue;
@@ -417,21 +494,25 @@ mod tests {
 
     #[tokio::test]
     async fn approval_feedback_is_private_and_preserves_prefetched_input() {
-        use rcode_protocol::{AgentId, SessionId, ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind, TurnId};
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, SessionId,
+            ShellOperationKind, TurnId,
+        };
         use tokio::io::AsyncReadExt;
 
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
+        let operation = ApprovalOperation::Shell {
             kind: ShellOperationKind::External,
             target: "echo".to_string(),
             args: vec![format!("--payload={} ARG-END-MARKER", "y".repeat(120))],
             cwd: "/tmp".into(),
+            command: "echo ORIGINAL-COMMAND-MARKER".into(),
+            shell_type: "bash".into(),
         };
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, "echo ORIGINAL-COMMAND-MARKER", "bash",
-            "show approval details",
+            "call".into(), "show approval details", operation,
         );
         let request = owner.snapshot().remove(0);
         assert_eq!(request.description, "show approval details");
@@ -441,9 +522,10 @@ mod tests {
         surface.interactive = true;
         let sender = surface.input_sender.as_ref().unwrap().clone();
         sender.send(Ok(Some(("draft".into(), None)))).await.unwrap();
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
-        assert_eq!(surface.active_shell_approval_id(), Some(request.request_id.as_str()));
-        let generation = surface.approval.as_ref().unwrap().1;
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(surface.active_approval_id(), Some(request.request_id.as_str()));
+        let code = surface.approval.as_ref().unwrap().code.clone();
+        let generation = surface.approval.as_ref().unwrap().generation;
         sender.send(Ok(Some(("f".into(), Some(generation))))).await.unwrap();
         let feedback_sender = sender.clone();
         let feedback = tokio::spawn(async move {
@@ -461,21 +543,22 @@ mod tests {
             output
         });
         let event = surface.next_input().await.unwrap().unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: false,
             advice: Some("use a safer command".into()),
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("use a safer command".into())));
+        assert_eq!(decision.await, ApprovalDecision::Deny(Some("use a safer command".into())));
         let rendered = feedback.await.unwrap();
         assert!(rendered.contains("child"));
         assert!(rendered.contains("echo"));
         assert!(rendered.contains("ARG-END-MARKER"));
         assert!(rendered.contains("ORIGINAL-COMMAND-MARKER"));
         assert!(rendered.contains("Dialect: \"bash\""));
-        surface.set_shell_approvals(&[]).await.unwrap();
-        assert_eq!(surface.active_shell_approval_id(), None);
+        assert!(rendered.contains(&format!("Allow once: allow {code}")));
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(surface.active_approval_id(), None);
         assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
             line: "draft".into(), preview_generation: None,
         }));
@@ -484,23 +567,25 @@ mod tests {
     #[tokio::test]
     async fn plain_keeps_feedback_when_later_requests_arrive_and_rearms_on_first_change() {
         use rcode_protocol::{
-            AgentId, SessionId, ShellApprovalBroker, ShellOperation, ShellOperationKind, TurnId,
+            AgentId, ApprovalBroker, ApprovalOperation, SessionId, ShellOperationKind, TurnId,
         };
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
+        let operation = |command: &str| ApprovalOperation::Shell {
             kind: ShellOperationKind::External,
             target: "echo".into(),
             args: vec![],
             cwd: "/tmp".into(),
+            command: command.into(),
+            shell_type: "bash".into(),
         };
         let _first = broker.request(
             SessionId::new("one"), AgentId::new("agent"), TurnId::new("turn-1"),
-            "first".into(), &operation, "echo one", "bash", "run first command",
+            "first".into(), "run first command", operation("echo one"),
         );
         let _second = broker.request(
             SessionId::new("two"), AgentId::new("agent"), TurnId::new("turn-2"),
-            "second".into(), &operation, "echo two", "bash", "run second command",
+            "second".into(), "run second command", operation("echo two"),
         );
         let requests = owner.snapshot();
         assert_eq!(requests.len(), 2);
@@ -510,57 +595,390 @@ mod tests {
             Box::new(tokio::io::sink()),
         );
         surface.interactive = true;
-        surface.set_shell_approvals(&requests).await.unwrap();
+        surface.set_approvals(&requests).await.unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[0].request_id.as_str())
         );
+        let code = surface.approval.as_ref().unwrap().code.clone();
         let feedback_generation = surface.next_approval_generation;
         surface
-            .arm_approval(requests[0].request_id.clone(), true, "What to do instead? ")
+            .arm_approval(
+                requests[0].request_id.clone(),
+                true,
+                code.clone(),
+                "What to do instead? ",
+            )
             .await
             .unwrap();
-        surface.set_shell_approvals(&requests).await.unwrap();
+        surface.set_approvals(&requests).await.unwrap();
+        let active = surface.approval.as_ref().unwrap();
+        assert_eq!(active.request_id, requests[0].request_id);
+        assert_eq!(active.generation, feedback_generation);
+        assert!(active.feedback);
+        assert_eq!(active.code, code);
+        surface.set_approvals(&requests[1..]).await.unwrap();
         assert_eq!(
-            surface.approval,
-            Some((
-                requests[0].request_id.clone(),
-                feedback_generation,
-                true
-            ))
-        );
-        surface.set_shell_approvals(&requests[1..]).await.unwrap();
-        assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[1].request_id.as_str())
         );
-        let (_, generation, feedback) = surface.approval.as_ref().unwrap();
-        assert!(!*feedback);
-        assert!(*generation < feedback_generation);
+        let active = surface.approval.as_ref().unwrap();
+        assert!(!active.feedback);
+        assert!(active.generation < feedback_generation);
+        assert_ne!(active.code, code);
     }
 
     #[tokio::test]
     async fn injected_plain_input_cannot_approve() {
-        use rcode_protocol::{AgentId, SessionId, ShellApprovalBroker, ShellOperation, ShellOperationKind, TurnId};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalOperation, SessionId, ShellOperationKind, TurnId,
+        };
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation { kind: ShellOperationKind::Builtin, target: "cd".into(), args: vec![], cwd: "/tmp".into() };
+        let operation = ApprovalOperation::Shell {
+            kind: ShellOperationKind::Builtin,
+            target: "cd".into(),
+            args: vec![],
+            cwd: "/tmp".into(),
+            command: "cd /tmp".into(),
+            shell_type: "bash".into(),
+        };
         let decision = broker.request(
             SessionId::new("session"), AgentId::new("agent"), TurnId::new("turn"),
-            "call".into(), &operation, "cd /tmp", "bash", "change directory",
+            "call".into(), "change directory", operation,
         );
         let request = owner.snapshot().remove(0);
         let (input, mut writer) = tokio::io::duplex(64);
         let mut surface = PlainSurface::new(Box::new(tokio::io::BufReader::new(input)), Box::new(tokio::io::sink()));
         assert!(!surface.interactive_approvals());
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
-        assert_eq!(surface.active_shell_approval_id(), None);
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(surface.active_approval_id(), None);
         writer.write_all(b"a\n").await.unwrap();
         assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
             line: "a".into(), preview_generation: None,
         }));
         assert_eq!(owner.snapshot().len(), 1);
         drop(decision);
+    }
+
+    #[tokio::test]
+    async fn file_approval_description_omits_absent_move_fields() {
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalOperation, FileOperation, SessionId, TurnId,
+        };
+        let broker = ApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let _decision = broker.request(
+            SessionId::new("session"),
+            AgentId::new("agent"),
+            TurnId::new("turn"),
+            "call".into(),
+            "inspect the configuration",
+            ApprovalOperation::File {
+                action: FileOperation::Read,
+                workspace_root: "/workspace".into(),
+                path: "config.toml".into(),
+                resolved_path: "/workspace/config.toml".into(),
+                destination: None,
+                resolved_destination: None,
+            },
+        );
+        let text = crate::approval::describe(&owner.snapshot().remove(0));
+        assert!(text.starts_with("File approval\nSession: \"session\"\nAgent: \"agent\"\nTurn: \"turn\"\nCall: \"call\"\n"));
+        assert!(text.contains("Operation: Read"));
+        assert!(text.contains("Workspace: \"/workspace\""));
+        assert!(text.contains("Path: \"config.toml\""));
+        assert!(text.contains("Resolved path: \"/workspace/config.toml\""));
+        assert!(!text.contains("Destination:"));
+        assert!(!text.contains("Resolved destination:"));
+    }
+
+    #[tokio::test]
+    async fn plain_presents_file_approval_inertly_and_applies_decision() {
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, FileOperation,
+            SessionId, TurnId,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let broker = ApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ApprovalOperation::File {
+            action: FileOperation::Edit,
+            workspace_root: "/workspace".into(),
+            path: "src/\u{1b}[31mlib.rs".into(),
+            resolved_path: "/workspace/src/\u{1b}[31mlib.rs".into(),
+            destination: Some("archive/\u{1b}[0mlib.rs".into()),
+            resolved_destination: Some("/workspace/archive/\u{1b}[0mlib.rs".into()),
+        };
+        let decision = broker.request(
+            SessionId::new("internal-session-id"),
+            AgentId::new("internal-agent-id"),
+            TurnId::new("internal-turn-id"),
+            "internal-call-id".into(),
+            "move the module",
+            operation,
+        );
+        let request = owner.snapshot().remove(0);
+        let (input, _input_writer) = tokio::io::duplex(64);
+        let (output, mut output_reader) = tokio::io::duplex(4096);
+        let mut surface = PlainSurface::new(
+            Box::new(tokio::io::BufReader::new(input)),
+            Box::new(output),
+        );
+        surface.interactive = true;
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(request.request_id.as_str())
+        );
+        let code = surface.approval.as_ref().unwrap().code.clone();
+        let generation = surface.approval.as_ref().unwrap().generation;
+        let sender = surface.input_sender.as_ref().unwrap().clone();
+        sender
+            .send(Ok(Some(("d".into(), Some(generation)))))
+            .await
+            .unwrap();
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: request.request_id.clone(),
+                allow: false,
+                advice: None,
+            }
+        );
+        let mut rendered = String::new();
+        let mut bytes = [0; 256];
+        loop {
+            let count = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                output_reader.read(&mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_ne!(count, 0);
+            rendered.push_str(&String::from_utf8_lossy(&bytes[..count]));
+            if rendered.contains("Deny with feedback: ") {
+                break;
+            }
+        }
+        assert!(rendered.contains(
+            "File approval\nSession: \"internal-session-id\"\nAgent: \"internal-agent-id\"\nTurn: \"internal-turn-id\"\nCall: \"internal-call-id\"\n"
+        ));
+        assert!(rendered.contains("Description: \"move the module\""));
+        assert!(rendered.contains(&format!("Allow once: allow {code}")));
+        assert!(rendered.contains("Operation: Edit"));
+        assert!(rendered.contains("Workspace: \"/workspace\""));
+        assert!(rendered.contains(r#"Path: "src/\x1b[31mlib.rs""#));
+        assert!(rendered.contains(r#"Resolved path: "/workspace/src/\x1b[31mlib.rs""#));
+        assert!(rendered.contains(r#"Destination: "archive/\x1b[0mlib.rs""#));
+        assert!(rendered.contains(r#"Resolved destination: "/workspace/archive/\x1b[0mlib.rs""#));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains(&request.request_id));
+        owner.respond(&request.request_id, false, None).unwrap();
+        assert_eq!(decision.await, ApprovalDecision::Deny(None));
+    }
+
+    #[test]
+    fn allow_code_requires_exact_request_code() {
+        assert!(line_is_allow("allow 4821", "4821"));
+        assert!(line_is_allow("  allow   4821  ", "4821"));
+        assert!(!line_is_allow("allow", "4821"));
+        assert!(!line_is_allow("a", "4821"));
+        assert!(!line_is_allow("allow 48212", "4821"));
+        assert!(!line_is_allow("allow 4821 extra", "4821"));
+        assert!(!line_is_allow("allow 1234", "4821"));
+        assert!(!line_is_allow("Allow 4821", "4821"));
+    }
+
+    #[tokio::test]
+    async fn plain_requires_fresh_allow_code_per_request() {
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, FileOperation,
+            SessionId, ShellOperationKind, TurnId,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let broker = ApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let file_operation = |path: &str| ApprovalOperation::File {
+            action: FileOperation::Write,
+            workspace_root: "/workspace".into(),
+            path: path.into(),
+            resolved_path: format!("/workspace/{path}").into(),
+            destination: None,
+            resolved_destination: None,
+        };
+        let shell_operation = || ApprovalOperation::Shell {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec![],
+            cwd: "/workspace".into(),
+            command: "echo ok".into(),
+            shell_type: "bash".into(),
+        };
+
+        let (input, _input_writer) = tokio::io::duplex(64);
+        let (output, mut output_reader) = tokio::io::duplex(16384);
+        let mut surface = PlainSurface::new(
+            Box::new(tokio::io::BufReader::new(input)),
+            Box::new(output),
+        );
+        surface.interactive = true;
+        let sender = surface.input_sender.as_ref().unwrap().clone();
+
+        // File request A: bare `allow` is rejected and re-prompts with the same code.
+        let decision_a = broker.request(
+            SessionId::new("one"),
+            AgentId::new("agent"),
+            TurnId::new("turn-a"),
+            "a".into(),
+            "write first",
+            file_operation("a.txt"),
+        );
+        let request_a = owner.snapshot().remove(0);
+        surface
+            .set_approvals(std::slice::from_ref(&request_a))
+            .await
+            .unwrap();
+        let code_a = surface.approval.as_ref().unwrap().code.clone();
+        let gen_a = surface.approval.as_ref().unwrap().generation;
+        surface
+            .set_approvals(std::slice::from_ref(&request_a))
+            .await
+            .unwrap();
+        assert_eq!(surface.approval.as_ref().unwrap().code, code_a);
+        assert_eq!(surface.approval.as_ref().unwrap().generation, gen_a);
+        sender
+            .send(Ok(Some(("allow".into(), Some(gen_a)))))
+            .await
+            .unwrap();
+        sender
+            .send(Ok(Some(("d".into(), Some(gen_a - 1)))))
+            .await
+            .unwrap();
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: request_a.request_id.clone(),
+                allow: false,
+                advice: None,
+            }
+        );
+        let InputEvent::Approval { allow, advice, .. } = event else {
+            unreachable!()
+        };
+        owner.respond(&request_a.request_id, allow, advice).unwrap();
+        assert_eq!(decision_a.await, ApprovalDecision::Deny(None));
+        surface.set_approvals(&[]).await.unwrap();
+
+        // Shell request B: the previous request's code is stale and rejected.
+        let decision_b = broker.request(
+            SessionId::new("two"),
+            AgentId::new("agent"),
+            TurnId::new("turn-b"),
+            "b".into(),
+            "run shell",
+            shell_operation(),
+        );
+        let request_b = owner.snapshot().remove(0);
+        surface
+            .set_approvals(std::slice::from_ref(&request_b))
+            .await
+            .unwrap();
+        let code_b = surface.approval.as_ref().unwrap().code.clone();
+        let gen_b = surface.approval.as_ref().unwrap().generation;
+        assert_ne!(code_b, code_a);
+        sender
+            .send(Ok(Some((format!("allow {code_a}"), Some(gen_b)))))
+            .await
+            .unwrap();
+        sender
+            .send(Ok(Some(("deny".into(), Some(gen_b - 1)))))
+            .await
+            .unwrap();
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: request_b.request_id.clone(),
+                allow: false,
+                advice: None,
+            }
+        );
+        let InputEvent::Approval { allow, advice, .. } = event else {
+            unreachable!()
+        };
+        owner.respond(&request_b.request_id, allow, advice).unwrap();
+        assert_eq!(decision_b.await, ApprovalDecision::Deny(None));
+        surface.set_approvals(&[]).await.unwrap();
+
+        // File request C: only the displayed code grants this request once.
+        let decision_c = broker.request(
+            SessionId::new("three"),
+            AgentId::new("agent"),
+            TurnId::new("turn-c"),
+            "c".into(),
+            "write third",
+            file_operation("c.txt"),
+        );
+        let request_c = owner.snapshot().remove(0);
+        surface
+            .set_approvals(std::slice::from_ref(&request_c))
+            .await
+            .unwrap();
+        let code_c = surface.approval.as_ref().unwrap().code.clone();
+        let gen_c = surface.approval.as_ref().unwrap().generation;
+        assert_ne!(code_c, code_b);
+        assert_ne!(code_c, code_a);
+        sender
+            .send(Ok(Some((format!("allow {code_c}"), Some(gen_c)))))
+            .await
+            .unwrap();
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: request_c.request_id.clone(),
+                allow: true,
+                advice: None,
+            }
+        );
+        let InputEvent::Approval { allow, advice, .. } = event else {
+            unreachable!()
+        };
+        owner.respond(&request_c.request_id, allow, advice).unwrap();
+        assert_eq!(decision_c.await, ApprovalDecision::Allow);
+
+        let mut rendered = String::new();
+        let mut bytes = [0; 1024];
+        loop {
+            let count = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                output_reader.read(&mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_ne!(count, 0);
+            rendered.push_str(&String::from_utf8_lossy(&bytes[..count]));
+            if rendered.contains(&format!("Allow once: allow {code_c}")) {
+                break;
+            }
+        }
+        let prompt_a = format!("Allow once: allow {code_a}");
+        let prompt_b = format!("Allow once: allow {code_b}");
+        assert_eq!(rendered.matches(&prompt_a).count(), 2);
+        assert_eq!(rendered.matches(&prompt_b).count(), 2);
+        assert_eq!(
+            rendered
+                .matches(&format!("Allow once: allow {code_c}"))
+                .count(),
+            1
+        );
     }
 
 }

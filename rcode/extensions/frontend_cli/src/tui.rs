@@ -43,7 +43,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::path::PathBuf;
 use std::ops::Range;
 use std::time::Duration;
@@ -5869,6 +5869,93 @@ enum ApprovalRefresh {
     Emptied,
 }
 
+/// Serializes request-transition arming with the terminal reader's pending-input drain.
+///
+/// The surface asks the reader to drain every terminal event that was already ready, draws
+/// the new request, and only then arms the new generation. Drained events keep the prior
+/// generation (or normal-input classification), so they can never authorize the request
+/// that was not on screen when they arrived.
+struct ApprovalInputFence {
+    state: Mutex<ApprovalInputFenceState>,
+    condvar: Condvar,
+}
+
+struct ApprovalFenceGuard(Arc<ApprovalInputFence>);
+
+impl Drop for ApprovalFenceGuard {
+    fn drop(&mut self) {
+        self.0.deactivate();
+    }
+}
+
+#[derive(Default)]
+struct ApprovalInputFenceState {
+    active: bool,
+    pending: Option<u64>,
+    completed: u64,
+    next_request: u64,
+}
+
+impl ApprovalInputFence {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ApprovalInputFenceState {
+                active: true,
+                ..ApprovalInputFenceState::default()
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn take_pending(&self) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("approval fence lock is not poisoned");
+        state.pending.take()
+    }
+
+    fn complete(&self, request: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("approval fence lock is not poisoned");
+        state.completed = state.completed.max(request);
+        self.condvar.notify_all();
+    }
+
+    fn deactivate(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("approval fence lock is not poisoned");
+        state.active = false;
+        self.condvar.notify_all();
+    }
+
+    fn wait_for_fence(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("approval fence lock is not poisoned");
+        if !state.active {
+            return;
+        }
+        state.next_request = state
+            .next_request
+            .checked_add(1)
+            .expect("approval fence request exhausted");
+        let request = state.next_request;
+        state.pending = Some(request);
+        while state.active && state.completed < request {
+            state = self
+                .condvar
+                .wait(state)
+                .expect("approval fence wait lock is not poisoned");
+        }
+    }
+}
+
 struct TuiModel {
     lines: Vec<TuiLine>,
     stream_open: bool,
@@ -5926,6 +6013,7 @@ struct TuiModel {
     inactive_approvals: Vec<TuiApproval>,
     active_approval_rank: usize,
     approval_receipt: Arc<Mutex<Option<u64>>>,
+    approval_input_fence: Option<Arc<ApprovalInputFence>>,
     next_approval_generation: u64,
     approval_deferred: VecDeque<TerminalInput>,
     approval_unknown_sessions: Vec<String>,
@@ -5942,6 +6030,8 @@ struct TuiModel {
     has_rendered: bool,
     #[cfg(test)]
     render_count: usize,
+    #[cfg(test)]
+    approval_receipt_draws: Vec<Option<u64>>,
 }
 
 impl TuiModel {
@@ -6011,6 +6101,7 @@ impl TuiModel {
             inactive_approvals: Vec::new(),
             active_approval_rank: 0,
             approval_receipt: Arc::new(Mutex::new(None)),
+            approval_input_fence: None,
             next_approval_generation: 1,
             approval_deferred: VecDeque::new(),
             approval_unknown_sessions: Vec::new(),
@@ -6027,6 +6118,8 @@ impl TuiModel {
             has_rendered: false,
             #[cfg(test)]
             render_count: 0,
+            #[cfg(test)]
+            approval_receipt_draws: Vec::new(),
         };
         model.set_config(config, shared, false);
         model.refresh_status_bars();
@@ -8870,7 +8963,7 @@ impl TuiModel {
         }
     }
 
-    fn approval_requests_match(&self, requests: &[rcode_protocol::ShellApprovalRequest]) -> bool {
+    fn approval_requests_match(&self, requests: &[rcode_protocol::ApprovalRequest]) -> bool {
         if self.approval_count() != requests.len() {
             return false;
         }
@@ -8900,7 +8993,7 @@ impl TuiModel {
 
     fn refresh_approvals(
         &mut self,
-        requests: &[rcode_protocol::ShellApprovalRequest],
+        requests: &[rcode_protocol::ApprovalRequest],
     ) -> ApprovalRefresh {
         if self.approval_requests_match(requests) {
             return ApprovalRefresh::Unchanged;
@@ -8928,10 +9021,17 @@ impl TuiModel {
             states.insert(approval.request.request_id.clone(), (approval, rank));
         }
         let mut reconciled = Vec::with_capacity(requests.len());
+        let mut old_ranks = Vec::with_capacity(requests.len());
         for request in requests {
             match states.remove(request.request_id.as_str()) {
-                Some((approval, _)) => reconciled.push(approval),
-                None => reconciled.push(TuiApproval::new(request.clone())),
+                Some((approval, rank)) => {
+                    reconciled.push(approval);
+                    old_ranks.push(Some(rank));
+                }
+                None => {
+                    reconciled.push(TuiApproval::new(request.clone()));
+                    old_ranks.push(None);
+                }
             }
         }
         let active_survived = old_active_id.as_deref().is_some_and(|old_id| {
@@ -8957,7 +9057,14 @@ impl TuiModel {
                 })
                 .expect("surviving active approval is present in the snapshot")
         } else if old_active_id.is_some() {
-            old_active_rank % reconciled.len()
+            // The next surviving request by arrival identity: first surviving old request
+            // after the retired active one, then newly arrived requests, then wrap to the
+            // first remaining request.
+            old_ranks
+                .iter()
+                .position(|rank| matches!(rank, Some(rank) if *rank > old_active_rank))
+                .or_else(|| old_ranks.iter().position(|rank| rank.is_none()))
+                .unwrap_or(0)
         } else {
             0
         };
@@ -10308,12 +10415,15 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
         let (sender, keys) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let input_preview_generation = Arc::new(Mutex::new(None));
-        let model = TuiModel::new_with_templates(&config.cli, &config.shared);
+        let approval_input_fence = Arc::new(ApprovalInputFence::new());
+        let mut model = TuiModel::new_with_templates(&config.cli, &config.shared);
+        model.approval_input_fence = Some(Arc::clone(&approval_input_fence));
         let reader = spawn_key_reader(
             sender,
             Arc::clone(&stop),
             Arc::clone(&input_preview_generation),
             Arc::clone(&model.approval_receipt),
+            approval_input_fence,
         )?;
         guard.reader = Some((Arc::clone(&stop), reader));
         let mut surface = Self {
@@ -10341,9 +10451,19 @@ where
         *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = Some(generation);
     }
 
+    fn drain_pending_terminal_input(&self) {
+        if let Some(fence) = &self.model.approval_input_fence {
+            fence.wait_for_fence();
+        }
+    }
+
     fn fence_approval_input(&mut self) -> CoreResult<()> {
-        self.arm_approval_input();
+        // Drain pending terminal input while the previous state is still displayed, then
+        // draw the request before arming its new generation so buffered decisions can never
+        // authorize an unseen request or leak into the editor.
+        self.drain_pending_terminal_input();
         self.draw()?;
+        self.arm_approval_input();
         Ok(())
     }
 
@@ -10386,7 +10506,7 @@ where
         let interrupts = (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
             || (actions.contains(&KeyAction::CancelTurn) && !explicit_panel_key);
         if interrupts {
-            return Ok(Some(InputEvent::ShellApproval {
+            return Ok(Some(InputEvent::Approval {
                 request_id,
                 allow: false,
                 advice: None,
@@ -10452,7 +10572,7 @@ where
                                     changed = true;
                                 }
                                 KeyCode::Esc => {
-                                    event = Some(InputEvent::ShellApproval {
+                                    event = Some(InputEvent::Approval {
                                         request_id: request_id.clone(),
                                         allow: false,
                                         advice: None,
@@ -10490,7 +10610,7 @@ where
                                 }
                                 KeyCode::Enter => {
                                     if approval.visible {
-                                        event = Some(InputEvent::ShellApproval {
+                                        event = Some(InputEvent::Approval {
                                             request_id: request_id.clone(),
                                             allow: true,
                                             advice: None,
@@ -10523,7 +10643,7 @@ where
                             } else {
                                 Some(approval.advice.clone())
                             };
-                            event = Some(InputEvent::ShellApproval {
+                            event = Some(InputEvent::Approval {
                                 request_id: request_id.clone(),
                                 allow: false,
                                 advice,
@@ -10651,6 +10771,15 @@ where
         Ok(None)
     }
     fn draw(&mut self) -> CoreResult<()> {
+        #[cfg(test)]
+        {
+            let receipt = *self
+                .model
+                .approval_receipt
+                .lock()
+                .expect("approval receipt lock is not poisoned");
+            self.model.approval_receipt_draws.push(receipt);
+        }
         self.draw_io().map_err(TuiBackendError::into_core_error)?;
         Ok(())
     }
@@ -10689,22 +10818,23 @@ where
         true
     }
 
-    async fn set_shell_approvals(
+    async fn set_approvals(
         &mut self,
-        requests: &[rcode_protocol::ShellApprovalRequest],
+        requests: &[rcode_protocol::ApprovalRequest],
     ) -> CoreResult<()> {
         match self.model.refresh_approvals(requests) {
             ApprovalRefresh::Unchanged => Ok(()),
             ApprovalRefresh::QueueChanged => self.draw(),
             ApprovalRefresh::ActiveChanged => self.fence_approval_input(),
             ApprovalRefresh::Emptied => {
+                self.drain_pending_terminal_input();
                 *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = None;
                 self.draw()
             }
         }
     }
 
-    fn active_shell_approval_id(&self) -> Option<&str> {
+    fn active_approval_id(&self) -> Option<&str> {
         self.model
             .approval
             .as_ref()
@@ -11387,54 +11517,140 @@ where
     }
 }
 
+fn terminal_input_for_event(
+    event: Event,
+    preview_generation: Option<u64>,
+    approval_generation: Option<u64>,
+) -> Option<TerminalInput> {
+    match (event, approval_generation) {
+        (Event::Key(key), Some(generation)) => Some(TerminalInput::ApprovalKey { key, generation }),
+        (Event::Paste(text), Some(generation)) => {
+            Some(TerminalInput::ApprovalPaste { text, generation })
+        }
+        (event, _) => terminal_input_from_event_with_generation(event, preview_generation),
+    }
+}
+
+/// Drains terminal events already ready at a request transition, keeping their current
+/// generation (or normal-input classification when unarmed). They can therefore never be
+/// tagged for a request that had not been displayed when they became pending.
+fn drain_ready_terminal_events(
+    sender: &mpsc::UnboundedSender<TerminalInput>,
+    stop: &AtomicBool,
+    input_preview_generation: &Mutex<Option<u64>>,
+    approval_receipt: &Mutex<Option<u64>>,
+) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        match crossterm::event::poll(Duration::ZERO) {
+            Ok(true) => {}
+            _ => return true,
+        }
+        let generation = input_preview_generation
+            .lock()
+            .expect("input preview generation lock is not poisoned");
+        let approval = approval_receipt
+            .lock()
+            .expect("approval receipt lock is not poisoned");
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let event = match crossterm::event::read() {
+            Ok(event) => event,
+            Err(_) => return false,
+        };
+        let preview_generation = *generation;
+        let approval_generation = *approval;
+        drop(approval);
+        drop(generation);
+        let input = terminal_input_for_event(event, preview_generation, approval_generation);
+        if let Some(input) = input {
+            if sender.send(input).is_err() {
+                return false;
+            }
+        }
+    }
+}
+
 fn spawn_key_reader(
     sender: mpsc::UnboundedSender<TerminalInput>,
     stop: Arc<AtomicBool>,
     input_preview_generation: Arc<Mutex<Option<u64>>>,
     approval_receipt: Arc<Mutex<Option<u64>>>,
+    approval_fence: Arc<ApprovalInputFence>,
 ) -> CoreResult<std::thread::JoinHandle<()>> {
     // The join handle is owned by `TerminalGuard`, which stops and joins this thread before
     // restoring the terminal; `TuiSurface::drop` flips the stop flag first.
     const POLL_TIMEOUT: Duration = Duration::from_millis(50);
     let handle = std::thread::Builder::new()
         .name("rcode-frontend-cli-tui-input".to_string())
-        .spawn(move || loop {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let ready = match crossterm::event::poll(POLL_TIMEOUT) {
-                Ok(ready) => ready,
-                Err(_) => break,
-            };
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if !ready {
-                continue;
-            }
-            let generation = input_preview_generation
-                .lock()
-                .expect("input preview generation lock is not poisoned");
-            let approval = approval_receipt.lock().expect("approval receipt lock is not poisoned");
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let event = match crossterm::event::read() {
-                Ok(event) => event,
-                Err(_) => break,
-            };
-            let preview_generation = *generation;
-            let approval_generation = *approval;
-            drop(approval);
-            drop(generation);
-            let input = match (event, approval_generation) {
-                (Event::Key(key), Some(generation)) => Some(TerminalInput::ApprovalKey { key, generation }),
-                (Event::Paste(text), Some(generation)) => Some(TerminalInput::ApprovalPaste { text, generation }),
-                (event, _) => terminal_input_from_event_with_generation(event, preview_generation),
-            };
-            if let Some(input) = input {
-                if sender.send(input).is_err() {
+        .spawn(move || {
+            let _fence_guard = ApprovalFenceGuard(Arc::clone(&approval_fence));
+            loop {
+                if stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if let Some(request) = approval_fence.take_pending() {
+                    let drained = drain_ready_terminal_events(
+                        &sender,
+                        &stop,
+                        &input_preview_generation,
+                        &approval_receipt,
+                    );
+                    approval_fence.complete(request);
+                    if !drained {
+                        break;
+                    }
+                    continue;
+                }
+                let ready = match crossterm::event::poll(POLL_TIMEOUT) {
+                    Ok(ready) => ready,
+                    Err(_) => break,
+                };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !ready {
+                    continue;
+                }
+                if let Some(request) = approval_fence.take_pending() {
+                    let drained = drain_ready_terminal_events(
+                        &sender,
+                        &stop,
+                        &input_preview_generation,
+                        &approval_receipt,
+                    );
+                    approval_fence.complete(request);
+                    if !drained {
+                        break;
+                    }
+                    continue;
+                }
+                let generation = input_preview_generation
+                    .lock()
+                    .expect("input preview generation lock is not poisoned");
+                let approval = approval_receipt
+                    .lock()
+                    .expect("approval receipt lock is not poisoned");
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let event = match crossterm::event::read() {
+                    Ok(event) => event,
+                    Err(_) => break,
+                };
+                let preview_generation = *generation;
+                let approval_generation = *approval;
+                drop(approval);
+                drop(generation);
+                let input =
+                    terminal_input_for_event(event, preview_generation, approval_generation);
+                if let Some(input) = input {
+                    if sender.send(input).is_err() {
+                        break;
+                    }
                 }
             }
         })?;
@@ -23740,20 +23956,24 @@ mod tests {
 
     #[cfg(unix)]
     fn pty_approval_fixture(config: &ResolvedFrontendConfig) {
-        use rcode_protocol::{AgentId, SessionId, ShellApprovalRequest, ShellOperationKind, TurnId};
-        let request = ShellApprovalRequest {
+        use rcode_protocol::{
+            AgentId, ApprovalOperation, ApprovalRequest, SessionId, ShellOperationKind, TurnId,
+        };
+        let request = ApprovalRequest {
             request_id: "pty-approval".into(),
             session_id: SessionId::new("pty-session"),
             agent_id: AgentId::new("pty-agent"),
             turn_id: TurnId::new("pty-turn"),
             call_id: "pty-call".into(),
-            kind: ShellOperationKind::External,
-            target: "echo".into(),
-            args: vec!["pty".into()],
-            cwd: std::path::PathBuf::from("/tmp"),
-            command: "echo pty".into(),
-            shell_type: "bash".into(),
             description: "pty echo".into(),
+            operation: ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo".into(),
+                args: vec!["pty".into()],
+                cwd: std::path::PathBuf::from("/tmp"),
+                command: "echo pty".into(),
+                shell_type: "bash".into(),
+            },
         };
         let mut surface = TuiSurface::start(config).expect("approval PTY surface starts");
         assert!(pty_raw_mode_enabled(), "approval PTY surface enables raw mode");
@@ -23761,10 +23981,10 @@ mod tests {
             .build()
             .expect("approval PTY test runtime");
         runtime
-            .block_on(surface.set_shell_approvals(std::slice::from_ref(&request)))
+            .block_on(surface.set_approvals(std::slice::from_ref(&request)))
             .expect("approval PTY fixture installs the request");
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some("pty-approval"),
             "approval PTY fixture exposes the active request identity"
         );
@@ -23822,7 +24042,7 @@ mod tests {
             .expect("Enter denies with the focused advice draft");
         assert_eq!(
             event,
-            InputEvent::ShellApproval {
+            InputEvent::Approval {
                 request_id: "pty-approval".into(),
                 allow: false,
                 advice: Some("use 读取".into()),
@@ -23840,6 +24060,29 @@ mod tests {
     fn pty_raw_mode_enabled() -> bool {
         crossterm::terminal::is_raw_mode_enabled().expect("query PTY raw mode")
     }
+    struct TestFenceReader {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestFenceReader {
+        fn stop_and_join(mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("test fence reader exits");
+            }
+        }
+    }
+
+    impl Drop for TestFenceReader {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     fn approval_test_surface(
         width: u16,
         height: u16,
@@ -24280,41 +24523,110 @@ mod tests {
         request_id: &str,
         marker: &str,
         payload: &str,
-    ) -> rcode_protocol::ShellApprovalRequest {
+    ) -> rcode_protocol::ApprovalRequest {
         use rcode_protocol::{
-            AgentId, SessionId, ShellApprovalRequest, ShellOperationKind, TurnId,
+            AgentId, ApprovalOperation, ApprovalRequest, SessionId, ShellOperationKind, TurnId,
         };
-        ShellApprovalRequest {
+        ApprovalRequest {
             request_id: request_id.into(),
             session_id: SessionId::new(format!("{request_id}-session")),
             agent_id: AgentId::new(format!("{request_id}-agent")),
             turn_id: TurnId::new(format!("{request_id}-turn")),
             call_id: format!("{request_id}-call"),
-            kind: ShellOperationKind::External,
-            target: "echo".into(),
-            args: vec![marker.into(), format!("--payload={payload}")],
-            cwd: std::path::PathBuf::from("/tmp"),
-            command: format!("echo {marker} --payload={payload}"),
-            shell_type: "bash".into(),
             description: format!("queue {}", marker.to_ascii_lowercase()),
+            operation: ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo".into(),
+                args: vec![marker.into(), format!("--payload={payload}")],
+                cwd: std::path::PathBuf::from("/tmp"),
+                command: format!("echo {marker} --payload={payload}"),
+                shell_type: "bash".into(),
+            },
+        }
+    }
+
+    fn approval_file_request(
+        request_id: &str,
+        description: &str,
+        action: rcode_protocol::FileOperation,
+        workspace: &str,
+        path: &str,
+        resolved_path: &str,
+        destination: Option<(&str, &str)>,
+    ) -> rcode_protocol::ApprovalRequest {
+        use rcode_protocol::{AgentId, ApprovalOperation, ApprovalRequest, SessionId, TurnId};
+        let (destination, resolved_destination) = match destination {
+            Some((destination, resolved_destination)) => (
+                Some(std::path::PathBuf::from(destination)),
+                Some(std::path::PathBuf::from(resolved_destination)),
+            ),
+            None => (None, None),
+        };
+        ApprovalRequest {
+            request_id: request_id.into(),
+            session_id: SessionId::new(format!("{request_id}-session")),
+            agent_id: AgentId::new(format!("{request_id}-agent")),
+            turn_id: TurnId::new(format!("{request_id}-turn")),
+            call_id: format!("{request_id}-call"),
+            description: description.into(),
+            operation: ApprovalOperation::File {
+                action,
+                workspace_root: std::path::PathBuf::from(workspace),
+                path: std::path::PathBuf::from(path),
+                resolved_path: std::path::PathBuf::from(resolved_path),
+                destination,
+                resolved_destination,
+            },
+        }
+    }
+
+    fn approval_panel_text(surface: &TuiSurface<TestBackend>) -> String {
+        let rows = approval_rows(surface);
+        let top = rows
+            .iter()
+            .position(|row| row.starts_with('┌'))
+            .expect("approval panel top border");
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.starts_with('└'))
+            .expect("approval panel bottom border");
+        rows[top..=bottom].join("\n")
+    }
+
+    fn assert_file_panel_has_no_shell_jargon(text: &str) {
+        for absent in [
+            "Shell",
+            "shell",
+            "Command:",
+            "Dialect:",
+            "Arguments:",
+            "Blocked:",
+            "Directory:",
+            "Operation:",
+        ] {
+            assert!(
+                !text.contains(absent),
+                "file approval must not show shell jargon {absent:?}:\n{text}"
+            );
         }
     }
 
     #[tokio::test]
     async fn approval_backend_keeps_draft_and_rejects_buffered_gestures() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{ApprovalBroker, ApprovalDecision, ApprovalOperation, ShellOperationKind};
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
-            kind: ShellOperationKind::External,
-            target: "echo\u{1b}[2J".into(),
-            args: vec!["读取".into(), "ARG-WALL-MARKER".into()],
-            cwd: "/tmp".into(),
-        };
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, "echo \\u{1b}[2J {bold}", "bash",
-            "echo hostile text",
+            "call".into(), "echo hostile text",
+            ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo\u{1b}[2J".into(),
+                args: vec!["读取".into(), "ARG-WALL-MARKER".into()],
+                cwd: "/tmp".into(),
+                command: "echo \\u{1b}[2J {bold}".into(),
+                shell_type: "bash".into(),
+            },
         );
         let request = owner.snapshot().remove(0);
         let (mut surface, sender) = approval_test_surface(80, 20);
@@ -24324,7 +24636,7 @@ mod tests {
         let input_before = approval_input_row(&surface);
         assert!(input_before.contains("rcode> draft"));
         sender.send(TerminalInput::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))).unwrap();
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         let rendered = approval_frame(&surface);
         let compact = approval_frame(&surface);
         assert_approval_tool_frame_geometry(&surface, "wide 80x20");
@@ -24520,21 +24832,21 @@ mod tests {
         // Immediately typed advice with the re-armed generation lands in the draft.
         approval_send_key(&sender, KeyCode::Char('u'), KeyModifiers::NONE, generation + 1);
         sender.send(TerminalInput::ApprovalPaste {
-            text: "se read_file".into(),
+            text: "se read".into(),
             generation: generation + 1,
         }).unwrap();
         approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation + 1);
         let event = surface.next_input().await.unwrap().unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
-            request_id: request.request_id.clone(), allow: false, advice: Some("use read_file".into()),
+        assert_eq!(event, InputEvent::Approval {
+            request_id: request.request_id.clone(), allow: false, advice: Some("use read".into()),
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("use read_file".into())));
+        assert_eq!(decision.await, ApprovalDecision::Deny(Some("use read".into())));
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         assert_eq!(
             approval_input_row(&surface),
             input_before,
@@ -24554,21 +24866,22 @@ mod tests {
 
     #[tokio::test]
     async fn approval_narrow_panel_keeps_transcript_and_allows_unread_approve() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{ApprovalBroker, ApprovalDecision, ApprovalOperation, ShellOperationKind};
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
         let long = "x".repeat(120);
-        let operation = ShellOperation {
-            kind: ShellOperationKind::External,
-            target: "echo".into(),
-            args: vec!["读取 😀".into(), format!("--payload={long}")],
-            cwd: "/tmp".into(),
-        };
         let command = format!("echo --payload={long}");
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, &command, "bash",
-            "inspect long payload",
+            "call".into(), "inspect long payload",
+            ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo".into(),
+                args: vec!["读取 😀".into(), format!("--payload={long}")],
+                cwd: "/tmp".into(),
+                command,
+                shell_type: "bash".into(),
+            },
         );
         let request = owner.snapshot().remove(0);
         let (mut surface, _sender) = approval_test_surface(30, 16);
@@ -24580,7 +24893,7 @@ mod tests {
         let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
         let chrome_before = approval_chrome_rows(&surface);
         let input_before = approval_input_row(&surface);
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         {
             let approval = surface.model.approval.as_ref().unwrap();
             assert!(approval.max_scroll > 0);
@@ -24709,16 +25022,16 @@ mod tests {
             .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap()
             .unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: true, advice: None,
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Allow);
+        assert_eq!(decision.await, ApprovalDecision::Allow);
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
         assert_eq!(approval_input_row(&surface), input_before);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
@@ -24726,24 +25039,25 @@ mod tests {
 
     #[tokio::test]
     async fn approval_f2_popup_scrolls_complete_details_and_esc_keeps_decision() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{ApprovalBroker, ApprovalDecision, ApprovalOperation, ShellOperationKind};
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
         let long = "x".repeat(160);
-        let operation = ShellOperation {
-            kind: ShellOperationKind::External,
-            target: "echo".into(),
-            args: vec![
-                format!("--payload={long} ARG-END-MARKER"),
-                "读取 😀 UNIQUE-ARG".into(),
-            ],
-            cwd: "/tmp/approval/deeply/nested/working/directory".into(),
-        };
         let command = format!("echo --payload={long}");
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, &command, "bash",
-            "inspect nested payload and show full description in details",
+            "call".into(), "inspect nested payload and show full description in details",
+            ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo".into(),
+                args: vec![
+                    format!("--payload={long} ARG-END-MARKER"),
+                    "读取 😀 UNIQUE-ARG".into(),
+                ],
+                cwd: "/tmp/approval/deeply/nested/working/directory".into(),
+                command,
+                shell_type: "bash".into(),
+            },
         );
         let request = owner.snapshot().remove(0);
         let (mut surface, _sender) = approval_test_surface(40, 16);
@@ -24751,7 +25065,7 @@ mod tests {
         let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
         let chrome_before = approval_chrome_rows(&surface);
         let input_before = approval_input_row(&surface);
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         let title_row = approval_top_border_row(&surface);
         assert!(
             title_row.starts_with("┌─ inspect nested"),
@@ -24908,16 +25222,16 @@ mod tests {
             .handle_approval_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             .unwrap()
             .unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: false, advice: None,
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(decision.await, ApprovalDecision::Deny(None));
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
         assert_eq!(approval_input_row(&surface), input_before);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
@@ -24925,19 +25239,20 @@ mod tests {
 
     #[tokio::test]
     async fn approval_advice_blank_enter_denies_and_esc_returns_to_actions() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{ApprovalBroker, ApprovalDecision, ApprovalOperation, ShellOperationKind};
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
+        let operation = ApprovalOperation::Shell {
             kind: ShellOperationKind::External,
             target: "echo".into(),
             args: vec!["hello".into()],
             cwd: "/tmp".into(),
+            command: "echo hello".into(),
+            shell_type: "bash".into(),
         };
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, "echo hello", "bash",
-            "echo greeting",
+            "call".into(), "echo greeting", operation.clone(),
         );
         let request = owner.snapshot().remove(0);
         let (mut surface, _sender) = approval_test_surface(80, 20);
@@ -24945,7 +25260,7 @@ mod tests {
         let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
         let chrome_before = approval_chrome_rows(&surface);
         let input_before = approval_input_row(&surface);
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         let joined = approval_frame(&surface);
         let compact = approval_frame(&surface);
         assert_approval_tool_frame_geometry(&surface, "advice 80x20");
@@ -25089,16 +25404,16 @@ mod tests {
             .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap()
             .unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: false, advice: None,
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(decision.await, ApprovalDecision::Deny(None));
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         let restored = approval_frame(&surface);
         assert!(restored.contains("rcode> draft"), "{restored}");
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
@@ -25107,11 +25422,10 @@ mod tests {
 
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, "echo hello", "bash",
-            "echo greeting",
+            "call".into(), "echo greeting", operation,
         );
         let request = owner.snapshot().remove(0);
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         assert_eq!(
             surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
             None
@@ -25145,16 +25459,16 @@ mod tests {
             .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap()
             .unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: false, advice: None,
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(decision.await, ApprovalDecision::Deny(None));
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
         assert_eq!(approval_input_row(&surface), input_before);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
@@ -25162,19 +25476,20 @@ mod tests {
 
     #[tokio::test]
     async fn approval_advice_paste_navigation_and_utf8_feedback() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{ApprovalBroker, ApprovalDecision, ApprovalOperation, ShellOperationKind};
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
-            kind: ShellOperationKind::External,
-            target: "echo".into(),
-            args: vec!["读取 😀".into()],
-            cwd: "/tmp".into(),
-        };
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, "echo 读取 😀", "bash",
-            "run unicode echo",
+            "call".into(), "run unicode echo",
+            ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo".into(),
+                args: vec!["读取 😀".into()],
+                cwd: "/tmp".into(),
+                command: "echo 读取 😀".into(),
+                shell_type: "bash".into(),
+            },
         );
         let request = owner.snapshot().remove(0);
         let (mut surface, sender) = approval_test_surface(80, 20);
@@ -25182,7 +25497,7 @@ mod tests {
         let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
         let chrome_before = approval_chrome_rows(&surface);
         let input_before = approval_input_row(&surface);
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         let unicode = approval_frame(&surface);
         let unicode_compact = approval_frame(&surface);
         assert_approval_tool_frame_geometry(&surface, "unicode 80x20");
@@ -25245,7 +25560,7 @@ mod tests {
             .unwrap();
         send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, advice_generation);
         let event = surface.next_input().await.unwrap().unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(),
             allow: false,
             advice: Some("use 读取 安好\n其次".into()),
@@ -25264,16 +25579,16 @@ mod tests {
                 .any(|row| approval_row_has_reversed(&surface, row)),
             "active advice cursor stays in the input area:\n{multiline}"
         );
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
         assert_eq!(
             decision.await,
-            ShellApprovalDecision::Deny(Some("use 读取 安好\n其次".into()))
+            ApprovalDecision::Deny(Some("use 读取 安好\n其次".into()))
         );
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         let restored = approval_frame(&surface);
         assert!(restored.contains("rcode> draft"), "{restored}");
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
@@ -25283,19 +25598,20 @@ mod tests {
 
     #[tokio::test]
     async fn approval_panel_resize_updates_bounds_and_overflow() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
-        let broker = ShellApprovalBroker::new();
+        use rcode_protocol::{ApprovalBroker, ApprovalDecision, ApprovalOperation, ShellOperationKind};
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
-            kind: ShellOperationKind::External,
-            target: "echo".into(),
-            args: vec!["hello".into()],
-            cwd: "/tmp".into(),
-        };
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation, "echo hello", "bash",
-            "echo resize",
+            "call".into(), "echo resize",
+            ApprovalOperation::Shell {
+                kind: ShellOperationKind::External,
+                target: "echo".into(),
+                args: vec!["hello".into()],
+                cwd: "/tmp".into(),
+                command: "echo hello".into(),
+                shell_type: "bash".into(),
+            },
         );
         let request = owner.snapshot().remove(0);
         let (mut surface, _sender) = approval_test_surface(80, 20);
@@ -25319,7 +25635,7 @@ mod tests {
         assert_eq!(approval_chrome_rows(&surface), chrome_80);
         assert_eq!(approval_input_row(&surface), input_80);
 
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         {
             let approval = surface.model.approval.as_ref().unwrap();
             assert!(!approval.overflow, "short details fit at 80 columns");
@@ -25452,16 +25768,16 @@ mod tests {
             .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap()
             .unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: true, advice: None,
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(decision.await, ShellApprovalDecision::Allow);
+        assert_eq!(decision.await, ApprovalDecision::Allow);
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         assert_eq!(approval_chrome_rows(&surface), chrome_80);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_80);
     }
@@ -25469,26 +25785,26 @@ mod tests {
     #[tokio::test]
     async fn approval_ctrl_c_denies_only_displayed_request_and_preserves_draft() {
         use rcode_protocol::{
-            ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable, ShellOperation,
+            ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable,
             ShellOperationKind,
         };
-        let broker = ShellApprovalBroker::new();
+        let broker = ApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
-        let operation = ShellOperation {
+        let operation = ApprovalOperation::Shell {
             kind: ShellOperationKind::External,
             target: "echo".into(),
             args: vec!["hello".into()],
             cwd: "/tmp".into(),
+            command: "echo hello".into(),
+            shell_type: "bash".into(),
         };
         let first = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn-1"),
-            "call-1".into(), &operation, "echo hello", "bash",
-            "echo ctrl c",
+            "call-1".into(), "echo ctrl c", operation.clone(),
         );
         let second = broker.request(
             SessionId::new("other"), AgentId::new("child"), TurnId::new("turn-2"),
-            "call-2".into(), &operation, "echo hello", "bash",
-            "echo other request",
+            "call-2".into(), "echo other request", operation,
         );
         let pending = owner.snapshot();
         let request = pending[0].clone();
@@ -25498,7 +25814,7 @@ mod tests {
         let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
         let chrome_before = approval_chrome_rows(&surface);
         let input_before = approval_input_row(&surface);
-        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        surface.set_approvals(std::slice::from_ref(&request)).await.unwrap();
         let frame = approval_frame(&surface);
         let compact = approval_frame(&surface);
         assert_approval_tool_frame_geometry(&surface, "ctrl-c 80x20");
@@ -25526,24 +25842,24 @@ mod tests {
             .handle_approval_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             .unwrap()
             .unwrap();
-        assert_eq!(event, InputEvent::ShellApproval {
+        assert_eq!(event, InputEvent::Approval {
             request_id: request.request_id.clone(), allow: false, advice: None,
         });
-        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        let InputEvent::Approval { request_id, allow, advice } = event else { unreachable!() };
         owner.respond(&request_id, allow, advice).unwrap();
-        assert_eq!(first.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(first.await, ApprovalDecision::Deny(None));
         assert_eq!(owner.snapshot(), vec![unrelated.clone()]);
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approvals(&[]).await.unwrap();
+        surface.set_approvals(&[]).await.unwrap();
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
         assert_eq!(approval_input_row(&surface), input_before);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
         drop(owner);
         assert_eq!(
             second.await,
-            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+            ApprovalDecision::Unavailable(ApprovalUnavailable::Disconnected)
         );
     }
 
@@ -25556,9 +25872,9 @@ mod tests {
         ];
         let (mut surface, _sender) = approval_test_surface(80, 20);
         surface.draw().unwrap();
-        surface.set_shell_approvals(&requests).await.unwrap();
+        surface.set_approvals(&requests).await.unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[0].request_id.as_str())
         );
         assert_eq!(surface.model.approval_count(), 3);
@@ -25641,7 +25957,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[1].request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (2, 3));
@@ -25720,7 +26036,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[2].request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (3, 3));
@@ -25746,7 +26062,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[0].request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (1, 3));
@@ -25773,7 +26089,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[2].request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (3, 3));
@@ -25785,7 +26101,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[1].request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (2, 3));
@@ -25861,7 +26177,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[0].request_id.as_str())
         );
         {
@@ -25884,7 +26200,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(requests[1].request_id.as_str())
         );
         {
@@ -25931,11 +26247,11 @@ mod tests {
         let chrome_before = approval_chrome_rows(&surface);
         let input_before = approval_input_row(&surface);
         surface
-            .set_shell_approvals(&[alpha.clone(), beta.clone(), gamma.clone()])
+            .set_approvals(&[alpha.clone(), beta.clone(), gamma.clone()])
             .await
             .unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(alpha.request_id.as_str())
         );
         assert_eq!(surface.model.approval_count(), 3);
@@ -25958,11 +26274,11 @@ mod tests {
 
         // Retiring a non-active request keeps active A and its receipt untouched.
         surface
-            .set_shell_approvals(&[alpha.clone(), beta.clone()])
+            .set_approvals(&[alpha.clone(), beta.clone()])
             .await
             .unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(alpha.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (1, 2));
@@ -25988,11 +26304,11 @@ mod tests {
 
         // Arriving D appends in arrival order without stealing active A or its state.
         surface
-            .set_shell_approvals(&[alpha.clone(), beta.clone(), delta.clone()])
+            .set_approvals(&[alpha.clone(), beta.clone(), delta.clone()])
             .await
             .unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(alpha.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (1, 3));
@@ -26018,7 +26334,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(beta.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (2, 3));
@@ -26055,7 +26371,7 @@ mod tests {
         let event = surface.next_input().await.unwrap().unwrap();
         assert_eq!(
             event,
-            InputEvent::ShellApproval {
+            InputEvent::Approval {
                 request_id: beta.request_id.clone(),
                 allow: false,
                 advice: Some("B advice".into()),
@@ -26067,11 +26383,11 @@ mod tests {
         // Retire active B: its original rank selects the next remaining request D.
         let generation_b_ready = surface.model.approval_receipt.lock().unwrap().unwrap();
         surface
-            .set_shell_approvals(&[alpha.clone(), delta.clone()])
+            .set_approvals(&[alpha.clone(), delta.clone()])
             .await
             .unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(delta.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (2, 2));
@@ -26122,7 +26438,7 @@ mod tests {
         let event = surface.next_input().await.unwrap().unwrap();
         assert_eq!(
             event,
-            InputEvent::ShellApproval {
+            InputEvent::Approval {
                 request_id: delta.request_id.clone(),
                 allow: false,
                 advice: Some("D advice".into()),
@@ -26139,7 +26455,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(alpha.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (1, 2));
@@ -26162,7 +26478,7 @@ mod tests {
             None
         );
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(delta.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (2, 2));
@@ -26180,11 +26496,11 @@ mod tests {
 
         // Retiring active D wraps to sole remaining A; multi-request counter disappears.
         surface
-            .set_shell_approvals(std::slice::from_ref(&alpha))
+            .set_approvals(std::slice::from_ref(&alpha))
             .await
             .unwrap();
         assert_eq!(
-            surface.active_shell_approval_id(),
+            surface.active_approval_id(),
             Some(alpha.request_id.as_str())
         );
         assert_eq!(surface.model.approval_position(), (1, 1));
@@ -26209,8 +26525,8 @@ mod tests {
         }
 
         // Retiring every pending request clears the queue, receipt and panel cleanly.
-        surface.set_shell_approvals(&[]).await.unwrap();
-        assert_eq!(surface.active_shell_approval_id(), None);
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(surface.active_approval_id(), None);
         assert_eq!(surface.model.approval_count(), 0);
         assert_eq!(surface.model.approval_position(), (0, 0));
         assert_eq!(surface.model.active_approval_rank, 0);
@@ -26224,6 +26540,774 @@ mod tests {
             "clearing the queue removes the titled approval frame:\n{cleared}"
         );
         assert!(cleared.contains("rcode> draft"), "{cleared}");
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_transition_draws_before_arming_and_fences_buffered_terminal_input() {
+        let alpha = approval_queue_request("fence-alpha", "ALPHA", "a");
+        let beta = approval_queue_request("fence-beta", "BETA", "b");
+        let (mut surface, sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let fence = Arc::new(ApprovalInputFence::new());
+        surface.model.approval_input_fence = Some(Arc::clone(&fence));
+        let receipt = Arc::clone(&surface.model.approval_receipt);
+        let reader_receipt = Arc::clone(&receipt);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_reader = Arc::clone(&observed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = Arc::clone(&stop);
+        let fence_reader = Arc::clone(&fence);
+        let reader_sender = sender.clone();
+        let reader = std::thread::spawn(move || {
+            let _fence_guard = ApprovalFenceGuard(Arc::clone(&fence_reader));
+            while !stop_reader.load(Ordering::Acquire) {
+                let Some(request) = fence_reader.take_pending() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let armed = *reader_receipt
+                    .lock()
+                    .expect("approval receipt lock is not poisoned");
+                observed_reader
+                    .lock()
+                    .expect("observed receipt lock is not poisoned")
+                    .push(armed);
+                let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                let input = match armed {
+                    Some(generation) => TerminalInput::ApprovalKey { key, generation },
+                    None => TerminalInput::KeyReceived {
+                        key,
+                        preview_generation: None,
+                    },
+                };
+                if reader_sender.send(input).is_err() {
+                    break;
+                }
+                fence_reader.complete(request);
+            }
+        });
+        let reader = TestFenceReader {
+            stop,
+            handle: Some(reader),
+        };
+
+        surface
+            .set_approvals(std::slice::from_ref(&alpha))
+            .await
+            .unwrap();
+        let generation_a = receipt
+            .lock()
+            .expect("approval receipt lock is not poisoned")
+            .unwrap();
+        assert!(generation_a > 0);
+        assert_eq!(
+            *observed
+                .lock()
+                .expect("observed receipt lock is not poisoned"),
+            vec![None],
+            "the initial transition fences pending input before arming the request"
+        );
+        assert_eq!(
+            *surface
+                .model
+                .approval_receipt_draws
+                .last()
+                .expect("initial approval draw is recorded"),
+            None,
+            "the initial request is drawn while approval input is still unarmed"
+        );
+
+        let beta_draws_start = surface.model.approval_receipt_draws.len();
+        surface
+            .set_approvals(std::slice::from_ref(&beta))
+            .await
+            .unwrap();
+        let generation_b = receipt
+            .lock()
+            .expect("approval receipt lock is not poisoned")
+            .unwrap();
+        assert!(generation_b > generation_a);
+        {
+            let armed_at_fence = observed
+                .lock()
+                .expect("observed receipt lock is not poisoned");
+            assert_eq!(
+                *armed_at_fence,
+                vec![None, Some(generation_a)],
+                "the transition fences pending input before arming the successor generation"
+            );
+            assert_ne!(armed_at_fence[1], Some(generation_b));
+        }
+        let beta_draws = &surface.model.approval_receipt_draws[beta_draws_start..];
+        assert_eq!(beta_draws.len(), 1);
+        assert_eq!(
+            beta_draws[0],
+            Some(generation_a),
+            "the successor is drawn while only the prior generation is armed"
+        );
+
+        // Enter fenced under the prior generation and normal Enter fenced before the
+        // initial arm must not decide beta; stale approval input is dropped while normal
+        // input is preserved for the editor.
+        approval_send_key(&sender, KeyCode::Char('q'), KeyModifiers::CONTROL, generation_b);
+        assert_eq!(
+            surface.next_input().await.unwrap(),
+            Some(InputEvent::Quit),
+            "buffered decisions never resolve the displayed request"
+        );
+        assert_eq!(surface.model.approval_deferred.len(), 1);
+        assert!(matches!(
+            surface.model.approval_deferred.front(),
+            Some(TerminalInput::KeyReceived { key, .. }) if key.code == KeyCode::Enter
+        ));
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(beta.request_id.as_str())
+        );
+
+        let empty_draws_start = surface.model.approval_receipt_draws.len();
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(
+            *observed
+                .lock()
+                .expect("observed receipt lock is not poisoned"),
+            vec![None, Some(generation_a), Some(generation_b)]
+        );
+        assert!(receipt.lock().unwrap().is_none());
+        let empty_draws = &surface.model.approval_receipt_draws[empty_draws_start..];
+        assert_eq!(empty_draws.len(), 1);
+        assert_eq!(
+            empty_draws[0], None,
+            "the empty transition fences old-generation input before clearing and drawing"
+        );
+        assert_eq!(
+            surface.next_input().await.unwrap(),
+            Some(InputEvent::SubmittedLine {
+                line: "draft".into(),
+                preview_generation: None,
+            }),
+            "fence-drained pre-arm input retains normal editor semantics"
+        );
+
+        reader.stop_and_join();
+    }
+
+    #[tokio::test]
+    async fn approval_multiple_retirements_select_next_surviving_identity() {
+        let alpha = approval_queue_request("identity-alpha", "ALPHA", "a");
+        let beta = approval_queue_request("identity-beta", "BETA", "b");
+        let gamma = approval_queue_request("identity-gamma", "GAMMA", "c");
+        let delta = approval_queue_request("identity-delta", "DELTA", "d");
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        surface
+            .set_approvals(&[
+                alpha.clone(),
+                beta.clone(),
+                gamma.clone(),
+                delta.clone(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 4));
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(surface.active_approval_id(), Some(beta.request_id.as_str()));
+        assert_eq!(surface.model.active_approval_rank, 1);
+
+        // Active B with A and B retiring together: the next surviving identity is C, not D
+        // selected by numeric rank.
+        surface
+            .set_approvals(&[gamma.clone(), delta.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(gamma.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 2));
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert_eq!(surface.model.inactive_approvals.len(), 1);
+        assert_eq!(
+            surface.model.inactive_approvals[0].request.request_id,
+            delta.request_id
+        );
+        let frame = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue gamma");
+        assert!(frame.contains("1/2 · Ctrl+←/→ · F2 details"), "{frame}");
+
+        // Active C with B and C retiring together and A surviving: the next surviving
+        // identity is D, not A selected by numeric rank.
+        surface.set_approvals(&[]).await.unwrap();
+        surface
+            .set_approvals(&[
+                alpha.clone(),
+                beta.clone(),
+                gamma.clone(),
+                delta.clone(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(gamma.request_id.as_str())
+        );
+        assert_eq!(surface.model.active_approval_rank, 2);
+        surface
+            .set_approvals(&[alpha.clone(), delta.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(delta.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 2));
+        assert_eq!(surface.model.active_approval_rank, 1);
+        assert_eq!(
+            surface.model.inactive_approvals[0].request.request_id,
+            alpha.request_id
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_file_panel_shows_action_workspace_paths_and_destination() {
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, FileOperation,
+            SessionId, TurnId,
+        };
+        let broker = ApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let decision = broker.request(
+            SessionId::new("file-session"),
+            AgentId::new("file-agent"),
+            TurnId::new("file-turn"),
+            "file-call".into(),
+            "write {bold} summary",
+            ApprovalOperation::File {
+                action: FileOperation::Write,
+                workspace_root: "/work/project".into(),
+                path: "reports/summary.md".into(),
+                resolved_path: "/work/project/reports/summary.md".into(),
+                destination: Some("archive/\u{1b}[2Jsummary.md".into()),
+                resolved_destination: Some(
+                    "/work/project/archive/\u{1b}[2Jsummary.md".into(),
+                ),
+            },
+        );
+        let request = owner.snapshot().remove(0);
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        assert_approval_tool_frame_geometry(&surface, "file 80x20");
+        assert_approval_short_title(&surface, "write {bold} summary");
+        let full = approval_frame(&surface);
+        assert_eq!(
+            approval_inner_rules(&surface),
+            3,
+            "file panel uses the same frame and dividers:\n{full}"
+        );
+        let collapsed = approval_panel_text(&surface);
+        assert!(
+            collapsed.contains("Write · /work/project"),
+            "header shows the action and effective workspace:\n{collapsed}"
+        );
+        assert!(
+            collapsed.contains("Write reports/summary.md"),
+            "primary shows the requested path:\n{collapsed}"
+        );
+        assert!(
+            collapsed.contains("Resolved target: /work/project/reports/summary.md"),
+            "{collapsed}"
+        );
+        assert!(
+            collapsed.contains("Destination: archive/\\u{1b}[2Jsummary.md"),
+            "{collapsed}"
+        );
+        assert!(
+            collapsed.contains("Resolved destination: /work/project/archive/\\u{1b}[2Jsummary.md"),
+            "{collapsed}"
+        );
+        assert!(!full.contains('\u{1b}'), "terminal controls stay inert:\n{full}");
+        assert_file_panel_has_no_shell_jargon(&collapsed);
+        assert_no_approval_ids(&full);
+        assert_no_approval_instruction_prompt(&full);
+        for absent in ["file-session", "file-agent", "file-turn", "file-call"] {
+            assert!(
+                !full.contains(absent),
+                "file approval must not show raw identifier {absent:?}:\n{full}"
+            );
+        }
+        assert!(collapsed.contains("> Approve"), "{collapsed}");
+        assert!(
+            collapsed.contains("Reject & Send what to do instead"),
+            "{collapsed}"
+        );
+        assert!(collapsed.contains("F2 details"), "{collapsed}");
+        let rows = approval_rows(&surface);
+        let primary_row = rows
+            .iter()
+            .position(|row| row.contains("Write reports/summary.md"))
+            .expect("file primary row");
+        let buffer = surface.terminal.backend().buffer();
+        let primary_cell = buffer.cell((2, primary_row as u16)).unwrap();
+        assert_eq!(primary_cell.symbol(), "W", "{full}");
+        assert_eq!(
+            primary_cell.fg,
+            Color::Reset,
+            "file path uses no shell syntax highlighting:\n{full}"
+        );
+        assert!(
+            primary_cell.modifier.contains(Modifier::BOLD),
+            "file path stays prominent:\n{full}"
+        );
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+
+        // F2 full details show every file field without shell jargon.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().expanded);
+        let opened = approval_frame(&surface);
+        for expected in [
+            "File approval · full details",
+            "Description: write {bold} summary",
+            "Action: Write",
+            "Workspace: /work/project",
+            "Path: reports/summary.md",
+            "Resolved target: /work/project/reports/summary.md",
+            "Destination: archive/\\u{1b}[2Jsummary.md",
+            "Resolved destination: /work/project/archive/\\u{1b}[2Jsummary.md",
+            "Source: session 1 · agent 1",
+        ] {
+            assert!(
+                opened.contains(expected),
+                "full file details missing {expected:?}:\n{opened}"
+            );
+        }
+        assert!(!opened.contains('\u{1b}'), "full file details keep controls inert:\n{opened}");
+        assert_file_panel_has_no_shell_jargon(&opened);
+        assert_no_approval_ids(&opened);
+        assert_no_approval_instruction_prompt(&opened);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.expanded);
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+        }
+        // File rejection uses the same independent feedback draft.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(surface
+            .model
+            .approval
+            .as_mut()
+            .unwrap()
+            .insert_advice_text("keep the original file"));
+        surface.draw().unwrap();
+        let advice = approval_frame(&surface);
+        assert!(advice.contains("Esc to Approve"), "{advice}");
+        assert!(
+            advice.contains("> Reject & Send what to do instead"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("rcode> keep the original file"),
+            "{advice}"
+        );
+        assert_file_panel_has_no_shell_jargon(&approval_panel_text(&surface));
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: request.request_id.clone(),
+                allow: false,
+                advice: Some("keep the original file".into()),
+            }
+        );
+        let InputEvent::Approval {
+            request_id,
+            allow,
+            advice,
+        } = event
+        else {
+            unreachable!()
+        };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(
+            decision.await,
+            ApprovalDecision::Deny(Some("keep the original file".into()))
+        );
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_mixed_queue_cycles_shell_and_file_requests_with_retained_state() {
+        let shell = approval_queue_request("queue-shell", "SHELL", &"s".repeat(200));
+        let file_write = approval_file_request(
+            "queue-file-write",
+            "queue file write",
+            rcode_protocol::FileOperation::Write,
+            "/work/project",
+            "src/move.txt",
+            "/work/project/src/move.txt",
+            Some(("archive/move.txt", "/work/project/archive/move.txt")),
+        );
+        let file_read = approval_file_request(
+            "queue-file-read",
+            "queue file read",
+            rcode_protocol::FileOperation::Read,
+            "/work/docs",
+            "docs/readme.md",
+            "/work/docs/docs/readme.md",
+            None,
+        );
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_approvals(&[shell.clone(), file_write.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(shell.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 2));
+        let initial_shell = approval_panel_text(&surface);
+        assert!(initial_shell.contains("bash · /tmp"), "{initial_shell}");
+        assert!(initial_shell.contains("Blocked: external"), "{initial_shell}");
+
+        // The active shell request keeps its scroll while a file request arrives behind it.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let shell_scroll = surface.model.approval.as_ref().unwrap().scroll;
+        assert!(shell_scroll > 0, "long shell request scrolls in the mixed queue");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(surface
+            .model
+            .approval
+            .as_mut()
+            .unwrap()
+            .insert_advice_paste("shell advice"));
+        let requests = vec![shell.clone(), file_write.clone(), file_read.clone()];
+        surface.set_approvals(&requests).await.unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(shell.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 3));
+        assert_eq!(surface.model.approval.as_ref().unwrap().scroll, shell_scroll);
+        assert_eq!(
+            surface.model.approval.as_ref().unwrap().advice,
+            "shell advice"
+        );
+        let shell_frame = approval_panel_text(&surface);
+        assert!(
+            shell_frame.contains("1/3 · Ctrl+←/→ · F2 details"),
+            "{shell_frame}"
+        );
+        assert!(shell_frame.contains("bash · /tmp"), "{shell_frame}");
+        assert!(!shell_frame.contains("move.txt"), "{shell_frame}");
+        assert!(approval_frame(&surface).contains("rcode> shell advice"));
+
+        // Cycle to the queued file write request; its frame and draft are independent.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(file_write.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 3));
+        assert_eq!(
+            surface.model.approval.as_ref().unwrap().mode,
+            ApprovalMode::Actions
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().scroll, 0);
+        assert!(approval_frame(&surface).contains("rcode> draft"));
+        let file_frame = approval_panel_text(&surface);
+        assert!(
+            file_frame.contains("2/3 · Ctrl+←/→ · F2 details"),
+            "{file_frame}"
+        );
+        assert!(file_frame.contains("Write · /work/project"), "{file_frame}");
+        assert!(file_frame.contains("Write src/move.txt"), "{file_frame}");
+        assert!(
+            file_frame.contains("Resolved target: /work/project/src/move.txt"),
+            "{file_frame}"
+        );
+        assert!(
+            file_frame.contains("Destination: archive/move.txt"),
+            "{file_frame}"
+        );
+        assert!(
+            file_frame.contains("Resolved destination: /work/project/archive/move.txt"),
+            "{file_frame}"
+        );
+        assert_file_panel_has_no_shell_jargon(&file_frame);
+        assert!(
+            !file_frame.contains("SHELL") && !file_frame.contains("Blocked:"),
+            "{file_frame}"
+        );
+
+        // The file request keeps its own advice and full-screen details inside the queue.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(surface
+            .model
+            .approval
+            .as_mut()
+            .unwrap()
+            .insert_advice_paste("file advice"));
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let file_details = approval_frame(&surface);
+        assert!(
+            file_details.contains("File approval · full details"),
+            "{file_details}"
+        );
+        assert!(
+            file_details.contains("2/3 · Ctrl+←/→ · F2"),
+            "{file_details}"
+        );
+        assert!(
+            file_details.contains("Description: queue file write"),
+            "{file_details}"
+        );
+        assert!(
+            file_details.contains("Action: Write")
+                && file_details.contains("Workspace: /work/project"),
+            "{file_details}"
+        );
+        assert!(
+            file_details.contains("Destination: archive/move.txt"),
+            "{file_details}"
+        );
+        assert_file_panel_has_no_shell_jargon(&file_details);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.expanded);
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "file advice");
+        }
+
+        // The next request is a file read without a move destination.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(file_read.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (3, 3));
+        assert!(approval_frame(&surface).contains("rcode> draft"));
+        let read_frame = approval_panel_text(&surface);
+        assert!(
+            read_frame.contains("3/3 · Ctrl+←/→ · F2 details"),
+            "{read_frame}"
+        );
+        assert!(read_frame.contains("Read · /work/docs"), "{read_frame}");
+        assert!(read_frame.contains("Read docs/readme.md"), "{read_frame}");
+        assert!(
+            read_frame.contains("Resolved target: /work/docs/docs/readme.md"),
+            "{read_frame}"
+        );
+        assert!(!read_frame.contains("Destination:"), "{read_frame}");
+        assert_file_panel_has_no_shell_jargon(&read_frame);
+
+        // Cycling wraps across both operation types and restores each request's state.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(shell.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 3));
+        assert!(approval_frame(&surface).contains("rcode> shell advice"));
+        assert_eq!(surface.model.approval.as_ref().unwrap().scroll, shell_scroll);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(file_read.request_id.as_str())
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(file_write.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 3));
+        assert!(approval_frame(&surface).contains("rcode> file advice"));
+
+        // Approve the displayed file write request explicitly.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+        }
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: file_write.request_id.clone(),
+                allow: true,
+                advice: None,
+            }
+        );
+
+        // Retiring the active file request selects the next remaining request.
+        surface
+            .set_approvals(&[shell.clone(), file_read.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(file_read.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 2));
+        let remaining = approval_panel_text(&surface);
+        assert!(
+            remaining.contains("2/2 · Ctrl+←/→ · F2 details"),
+            "{remaining}"
+        );
+        assert!(
+            remaining.contains("Read · /work/docs") && !remaining.contains("move.txt"),
+            "{remaining}"
+        );
+        assert!(approval_frame(&surface).contains("rcode> draft"));
+        assert!(!approval_frame(&surface).contains("file advice"));
+
+        // Retiring the active file read wraps to the sole shell request without a counter.
+        surface
+            .set_approvals(std::slice::from_ref(&shell))
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_approval_id(),
+            Some(shell.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 1));
+        let single = approval_panel_text(&surface);
+        assert!(single.contains("bash · /tmp"), "{single}");
+        assert!(!single.contains("readme.md"), "{single}");
+        assert!(!single.contains("Ctrl+←/→") && !single.contains("1/1"), "{single}");
+        assert!(single.contains("F2 details"), "{single}");
+        assert!(approval_frame(&surface).contains("rcode> shell advice"));
+        assert_eq!(surface.model.approval.as_ref().unwrap().scroll, shell_scroll);
+
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(surface.active_approval_id(), None);
+        assert_eq!(surface.model.approval_count(), 0);
+        assert_eq!(surface.model.approval_position(), (0, 0));
+        assert!(surface.model.approval.is_none());
+        assert!(surface.model.approval_receipt.lock().unwrap().is_none());
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
         assert_eq!(approval_input_row(&surface), input_before);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);

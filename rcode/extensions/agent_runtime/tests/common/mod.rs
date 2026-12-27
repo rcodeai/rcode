@@ -608,7 +608,7 @@ impl ToolExecutor for FakeExecutor {
         calls: Vec<ToolCallRequest>,
     ) -> CoreResult<Vec<ToolCallResult>> {
         let iteration = scope
-            .get_local(&keys::TURN_STATE)
+            .get_inherited(&keys::TURN_STATE)
             .ok()
             .flatten()
             .map(|state| state.iteration);

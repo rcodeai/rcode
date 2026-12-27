@@ -1270,24 +1270,24 @@ mod tests {
         );
 
         presentation.title = "Read file".to_string();
-        presentation.name = "read_file".to_string();
+        presentation.name = "read".to_string();
         assert_eq!(
             tool_header_names(&presentation),
-            ("Read file".to_string(), Some("read_file".to_string())),
+            ("Read file".to_string(), Some("read".to_string())),
             "distinct title and tool name are both retained"
         );
 
-        presentation.title = "READ_FILE".to_string();
+        presentation.title = "READ".to_string();
         assert_eq!(
             tool_header_names(&presentation),
-            ("read_file".to_string(), None),
-            "case-equivalent underscore title shows the tool name only"
+            ("read".to_string(), None),
+            "case-equivalent title shows the tool name only"
         );
 
         presentation.title = " \t ".to_string();
         assert_eq!(
             tool_header_names(&presentation),
-            ("read_file".to_string(), None),
+            ("read".to_string(), None),
             "blank title falls back to the tool name"
         );
 
@@ -1318,7 +1318,7 @@ mod tests {
         presentation.summary = "Shell".to_string();
         assert_eq!(tool_display_summary(&presentation), None);
         presentation.title = "Read file".to_string();
-        presentation.name = "read_file".to_string();
+        presentation.name = "read".to_string();
         presentation.summary = "read a file".to_string();
         assert_eq!(
             tool_display_summary(&presentation),
@@ -1326,7 +1326,7 @@ mod tests {
         );
         presentation.summary = "Read file".to_string();
         assert_eq!(tool_display_summary(&presentation), None);
-        presentation.summary = "read_file".to_string();
+        presentation.summary = "read".to_string();
         assert_eq!(tool_display_summary(&presentation), None);
         presentation.status = ToolPresentationStatus::OutcomeUnknown;
         presentation.summary = "outcome_unknown".to_string();

@@ -48,7 +48,7 @@ use rcode_protocol::{
     SubagentMessage, SubagentSummary, SubagentView,
 };
 use rcode_protocol::{
-    ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable, ShellOperation,
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileOperation,
     ShellOperationKind,
 };
 use serde_json::{json, Value};
@@ -1123,6 +1123,9 @@ impl SessionController for MockController {
         lock_or_recover(&self.closed).push((session_id.0.clone(), reason.clone()));
         let session_scope = lock_or_recover(&self.live_scopes).remove(&session_id.0);
         if let Some(scope) = &session_scope {
+            if let Some(broker) = self.scope.service::<ApprovalBroker>() {
+                broker.close_session(session_id);
+            }
             scope
                 .event_bus()
                 .publish(
@@ -1168,6 +1171,9 @@ impl SessionController for MockController {
         self.delete_call_count.fetch_add(1, Ordering::SeqCst);
         let session_scope = lock_or_recover(&self.live_scopes).remove(&session_id.0);
         if let Some(scope) = &session_scope {
+            if let Some(broker) = self.scope.service::<ApprovalBroker>() {
+                broker.close_session(session_id);
+            }
             scope
                 .event_bus()
                 .publish(
@@ -3503,12 +3509,12 @@ async fn stdio_ndjson_rpc_methods_return_typed_operation_outcomes() {
 }
 
 #[tokio::test]
-async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
+async fn approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     let scope = Scope::new_root(document(&creator_config()));
     let controller = Arc::new(MockController::new(&scope));
     scope.register_service::<dyn SessionController>(controller).expect("register controller");
-    let broker = Arc::new(ShellApprovalBroker::new());
-    scope.register_service::<ShellApprovalBroker>(broker.clone()).expect("register broker");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
@@ -3517,42 +3523,64 @@ async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     let create = owner.send_request("session.create", json!({})).await;
     let (created, _) = owner.read_until_response(create).await;
     let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
-    let unknown = owner.send_request("shell.approval.subscribe", json!({"session_id":"missing"})).await;
+    for alias in [
+        "shell.approval.subscribe",
+        "shell.approval.list",
+        "shell.approval.respond",
+        "shell.approval.unsubscribe",
+    ] {
+        let id = owner.send_request(alias, json!({"session_id":session})).await;
+        let (response, _) = owner.read_until_response(id).await;
+        assert_fixed_error(&response, -32601, "Method not found");
+    }
+    let unknown = owner.send_request("approval.subscribe", json!({"session_id":"missing"})).await;
     assert!(owner.read_until_response(unknown).await.0.get("error").is_some());
-    let subscribe = owner.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
-    let duplicate = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    let duplicate = foreign.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(duplicate).await.0.get("error").is_some());
 
-    let operation = ShellOperation {
+    let command = "  printf '%s\\n' \"$HOME\" &&\n    echo \"\\u{1b}[31m你好\\u{1b}[0m\"  ";
+    let shell_type = "bash";
+    let description = "print greeting";
+    let operation = ApprovalOperation::Shell {
         kind: ShellOperationKind::External,
         target: "example".into(),
         args: vec!["argument".into()],
         cwd: PathBuf::from("/tmp"),
+        command: command.to_string(),
+        shell_type: shell_type.to_string(),
     };
-    let command = "  printf '%s\\n' \"$HOME\" &&\n    echo \"\\u{1b}[31m你好\\u{1b}[0m\"  ";
-    let shell_type = "bash";
-    let description = "print greeting";
     let request = || broker.request(
         SessionId::new(&session), AgentId::new("child"), TurnId::new("turn"),
-        "call".into(), &operation, command, shell_type, description,
+        "call".into(), description, operation.clone(),
     );
     let decision = request();
-    let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
     let (listed, _) = owner.read_until_response(list).await;
-    assert_eq!(listed["result"][0]["session_id"], json!(session));
-    assert_eq!(listed["result"][0]["agent_id"], "child");
-    assert_eq!(listed["result"][0]["turn_id"], "turn");
-    assert_eq!(listed["result"][0]["call_id"], "call");
-    assert_eq!(listed["result"][0]["kind"], "external");
-    assert_eq!(listed["result"][0]["target"], "example");
-    assert_eq!(listed["result"][0]["args"], json!(["argument"]));
-    assert_eq!(listed["result"][0]["cwd"], json!(PathBuf::from("/tmp")));
-    assert_eq!(listed["result"][0]["command"], json!(command));
-    assert_eq!(listed["result"][0]["shell_type"], json!(shell_type));
-    assert_eq!(listed["result"][0]["description"], json!(description));
-    let request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
-    let foreign_response = foreign.send_request("shell.approval.respond", json!({"request_id":request_id,"allow":true})).await;
+    let first = &listed["result"][0];
+    assert_eq!(first["session_id"], json!(session));
+    assert_eq!(first["agent_id"], "child");
+    assert_eq!(first["turn_id"], "turn");
+    assert_eq!(first["call_id"], "call");
+    assert_eq!(first["description"], json!(description));
+    assert_eq!(first["operation"], json!({
+        "type": "shell",
+        "kind": "external",
+        "target": "example",
+        "args": ["argument"],
+        "cwd": PathBuf::from("/tmp"),
+        "command": command,
+        "shell_type": shell_type,
+    }));
+    assert!(first.get("kind").is_none());
+    assert!(first.get("target").is_none());
+    assert!(first.get("args").is_none());
+    assert!(first.get("cwd").is_none());
+    assert!(first.get("command").is_none());
+    assert!(first.get("shell_type").is_none());
+    let request_id = first["request_id"].as_str().unwrap().to_owned();
+    let foreign_response = foreign.send_request("approval.respond", json!({"request_id":request_id,"allow":true})).await;
     assert!(foreign.read_until_response(foreign_response).await.0.get("error").is_some());
     for invalid in [
         json!({"request_id":request_id,"allow":true,"what_to_do_instead":"no"}),
@@ -3560,80 +3588,489 @@ async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
         json!({"request_id":request_id,"allow":"yes"}),
         json!({"request_id":request_id,"allow":false,"what_to_do_instead":null}),
     ] {
-        let id = owner.send_request("shell.approval.respond", invalid).await;
+        let id = owner.send_request("approval.respond", invalid).await;
         assert!(owner.read_until_response(id).await.0.get("error").is_some());
     }
-    let deny = owner.send_request("shell.approval.respond", json!({
+    let deny = owner.send_request("approval.respond", json!({
         "request_id":request_id,"allow":false,"what_to_do_instead":"Use a safer command"
     })).await;
     let (deny_response, _) = owner.read_until_response(deny).await;
     assert_eq!(deny_response["result"], json!({}));
-    assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("Use a safer command".into())));
-    let stale = owner.send_request("shell.approval.respond", json!({"request_id":request_id,"allow":true})).await;
+    assert_eq!(decision.await, ApprovalDecision::Deny(Some("Use a safer command".into())));
+    let stale = owner.send_request("approval.respond", json!({"request_id":request_id,"allow":true})).await;
     assert!(owner.read_until_response(stale).await.0.get("error").is_some());
     let allowed = request();
-    let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
     let (listed, _) = owner.read_until_response(list).await;
     let allow_id = listed["result"][0]["request_id"].as_str().unwrap();
-    assert_eq!(listed["result"][0]["command"], json!(command));
-    assert_eq!(listed["result"][0]["shell_type"], json!(shell_type));
+    assert_eq!(listed["result"][0]["operation"]["command"], json!(command));
+    assert_eq!(listed["result"][0]["operation"]["shell_type"], json!(shell_type));
     assert_eq!(listed["result"][0]["description"], json!(description));
-    let allow = owner.send_request("shell.approval.respond", json!({"request_id":allow_id,"allow":true})).await;
+    let allow = owner.send_request("approval.respond", json!({"request_id":allow_id,"allow":true})).await;
     let (allow_response, _) = owner.read_until_response(allow).await;
     assert_eq!(allow_response["result"], json!({}));
-    assert_eq!(allowed.await, ShellApprovalDecision::Allow);
+    assert_eq!(allowed.await, ApprovalDecision::Allow);
     let denied_without_advice = request();
-    let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
     let (listed, _) = owner.read_until_response(list).await;
     let deny_id = listed["result"][0]["request_id"].as_str().unwrap();
-    let deny = owner.send_request("shell.approval.respond", json!({"request_id":deny_id,"allow":false})).await;
+    let deny = owner.send_request("approval.respond", json!({"request_id":deny_id,"allow":false})).await;
     let (deny_response, _) = owner.read_until_response(deny).await;
     assert_eq!(deny_response["result"], json!({}));
-    assert_eq!(denied_without_advice.await, ShellApprovalDecision::Deny(None));
+    assert_eq!(denied_without_advice.await, ApprovalDecision::Deny(None));
 
 
     let pending = request();
     drop(owner);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(),
-        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+        ApprovalDecision::Unavailable(ApprovalUnavailable::Disconnected)
     );
-    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    let subscribe = foreign.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending = request();
-    let unsubscribe = foreign.send_request("shell.approval.unsubscribe", json!({"session_id":session})).await;
+    let unsubscribe = foreign.send_request("approval.unsubscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(unsubscribe).await.0.get("result").is_some());
     assert_eq!(
         pending.await,
-        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Unsubscribed)
+        ApprovalDecision::Unavailable(ApprovalUnavailable::Unsubscribed)
     );
-    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    let subscribe = foreign.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending = request();
     let close = foreign.send_request("session.close", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(close).await.0.get("result").is_some());
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(),
-        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
     );
-    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    let subscribe = foreign.send_request("approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("error").is_some());
     let create = foreign.send_request("session.create", json!({})).await;
     let (created, _) = foreign.read_until_response(create).await;
     let other = created["result"]["outcome"]["session_id"].as_str().unwrap();
-    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":other})).await;
+    let subscribe = foreign.send_request("approval.subscribe", json!({"session_id":other})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending_shutdown = broker.request(
         SessionId::new(other), AgentId::new("agent"), TurnId::new("turn"),
-        "call".into(), &operation, command, shell_type, description,
+        "call".into(), description, operation.clone(),
     );
     scope.request_shutdown();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), pending_shutdown).await.unwrap(),
-        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+        ApprovalDecision::Unavailable(ApprovalUnavailable::Disconnected)
     );
     finish_run(owner_task).await.expect("owner connection shutdown");
     finish_run(foreign_task).await.expect("foreign connection shutdown");
+}
+
+#[tokio::test]
+async fn approval_rpc_queues_mixed_file_and_shell_requests_in_order() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+
+    let shell_operation = || ApprovalOperation::Shell {
+        kind: ShellOperationKind::Builtin,
+        target: "printf".into(),
+        args: vec!["%s".into(), "hello".into()],
+        cwd: PathBuf::from("/workspace"),
+        command: "printf '%s' hello".into(),
+        shell_type: "bash".into(),
+    };
+    let session_id = SessionId::new(&session);
+    let mut shell_first = Box::pin(broker.request(
+        session_id.clone(), AgentId::new("session-1.agent-0"), TurnId::new("turn-shell"),
+        "call-shell".into(), "run printf", shell_operation(),
+    ));
+    let mut file_read = Box::pin(broker.request(
+        session_id.clone(), AgentId::new("child"), TurnId::new("turn-file"),
+        "call-read".into(), "read notes", ApprovalOperation::File {
+            action: FileOperation::Read,
+            workspace_root: PathBuf::from("/workspace"),
+            path: PathBuf::from("notes.txt"),
+            resolved_path: PathBuf::from("/workspace/notes.txt"),
+            destination: None,
+            resolved_destination: None,
+        },
+    ));
+    let mut shell_second = Box::pin(broker.request(
+        session_id.clone(), AgentId::new("child"), TurnId::new("turn-shell-2"),
+        "call-shell-2".into(), "run printf again", shell_operation(),
+    ));
+    let mut file_edit = Box::pin(broker.request(
+        session_id.clone(), AgentId::new("child"), TurnId::new("turn-edit"),
+        "call-edit".into(), "rename draft", ApprovalOperation::File {
+            action: FileOperation::Edit,
+            workspace_root: PathBuf::from("/workspace"),
+            path: PathBuf::from("draft.txt"),
+            resolved_path: PathBuf::from("/workspace/draft.txt"),
+            destination: Some(PathBuf::from("final.txt")),
+            resolved_destination: Some(PathBuf::from("/workspace/final.txt")),
+        },
+    ));
+    assert_pending_once(shell_first.as_mut());
+    assert_pending_once(file_read.as_mut());
+    assert_pending_once(shell_second.as_mut());
+    assert_pending_once(file_edit.as_mut());
+
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let items = listed["result"].as_array().expect("approval list result");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["call_id"], "call-shell");
+    assert_eq!(items[1]["call_id"], "call-read");
+    assert_eq!(items[2]["call_id"], "call-shell-2");
+    assert_eq!(items[3]["call_id"], "call-edit");
+    assert_eq!(items[0]["operation"], json!({
+        "type": "shell",
+        "kind": "builtin",
+        "target": "printf",
+        "args": ["%s", "hello"],
+        "cwd": "/workspace",
+        "command": "printf '%s' hello",
+        "shell_type": "bash",
+    }));
+    assert_eq!(items[1]["operation"], json!({
+        "type": "file",
+        "action": "read",
+        "workspace_root": "/workspace",
+        "path": "notes.txt",
+        "resolved_path": "/workspace/notes.txt",
+    }));
+    assert!(items[1]["operation"].get("destination").is_none());
+    assert!(items[1]["operation"].get("resolved_destination").is_none());
+    assert!(items[1].get("action").is_none());
+    assert!(items[1].get("path").is_none());
+    assert_eq!(items[2]["operation"]["type"], "shell");
+    assert_eq!(items[3]["operation"], json!({
+        "type": "file",
+        "action": "edit",
+        "workspace_root": "/workspace",
+        "path": "draft.txt",
+        "resolved_path": "/workspace/draft.txt",
+        "destination": "final.txt",
+        "resolved_destination": "/workspace/final.txt",
+    }));
+
+    let read_id = items[1]["request_id"].as_str().unwrap().to_owned();
+    for invalid in [
+        json!({"request_id":read_id,"allow":true,"what_to_do_instead":"no"}),
+        json!({"request_id":read_id,"allow":false,"what_to_do_instead":"  "}),
+    ] {
+        let id = owner.send_request("approval.respond", invalid).await;
+        assert!(owner.read_until_response(id).await.0.get("error").is_some());
+    }
+    let allow_read = owner.send_request("approval.respond", json!({"request_id":read_id,"allow":true})).await;
+    let (allow_read_response, _) = owner.read_until_response(allow_read).await;
+    assert_eq!(allow_read_response["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), file_read.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+    assert_pending_once(shell_first.as_mut());
+    assert_pending_once(shell_second.as_mut());
+    assert_pending_once(file_edit.as_mut());
+    let stale_read = owner.send_request("approval.respond", json!({"request_id":read_id,"allow":true})).await;
+    assert!(owner.read_until_response(stale_read).await.0.get("error").is_some());
+
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let remaining = listed["result"].as_array().expect("remaining approvals");
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(remaining[0]["call_id"], "call-shell");
+    assert_eq!(remaining[1]["call_id"], "call-shell-2");
+    assert_eq!(remaining[2]["call_id"], "call-edit");
+
+    let edit_id = remaining[2]["request_id"].as_str().unwrap().to_owned();
+    let deny_edit = owner.send_request("approval.respond", json!({
+        "request_id":edit_id,"allow":false,"what_to_do_instead":"Keep the draft name"
+    })).await;
+    let (deny_edit_response, _) = owner.read_until_response(deny_edit).await;
+    assert_eq!(deny_edit_response["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), file_edit.as_mut()).await.unwrap(),
+        ApprovalDecision::Deny(Some("Keep the draft name".into()))
+    );
+
+    let first_id = remaining[0]["request_id"].as_str().unwrap().to_owned();
+    let second_id = remaining[1]["request_id"].as_str().unwrap().to_owned();
+    let allow_first = owner.send_request("approval.respond", json!({"request_id":first_id,"allow":true})).await;
+    assert!(owner.read_until_response(allow_first).await.0.get("result").is_some());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), shell_first.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+    assert_pending_once(shell_second.as_mut());
+    let deny_second = owner.send_request("approval.respond", json!({"request_id":second_id,"allow":false})).await;
+    assert!(owner.read_until_response(deny_second).await.0.get("result").is_some());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), shell_second.as_mut()).await.unwrap(),
+        ApprovalDecision::Deny(None)
+    );
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    assert_eq!(listed["result"], json!([]));
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
+}
+
+#[tokio::test]
+async fn approval_rpc_routes_mixed_queues_per_connection() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut alpha, alpha_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut beta, beta_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create_a = alpha.send_request("session.create", json!({})).await;
+    let (created_a, _) = alpha.read_until_response(create_a).await;
+    let session_a = created_a["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let create_b = beta.send_request("session.create", json!({})).await;
+    let (created_b, _) = beta.read_until_response(create_b).await;
+    let session_b = created_b["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let subscribe_a = alpha.send_request("approval.subscribe", json!({"session_id":session_a})).await;
+    assert!(alpha.read_until_response(subscribe_a).await.0.get("result").is_some());
+    let subscribe_b = beta.send_request("approval.subscribe", json!({"session_id":session_b})).await;
+    assert!(beta.read_until_response(subscribe_b).await.0.get("result").is_some());
+    let cross_subscribe = alpha.send_request("approval.subscribe", json!({"session_id":session_b})).await;
+    assert!(alpha.read_until_response(cross_subscribe).await.0.get("error").is_some());
+    let cross_list_b = alpha.send_request("approval.list", json!({"session_id":session_b})).await;
+    assert!(alpha.read_until_response(cross_list_b).await.0.get("error").is_some());
+    let cross_list_a = beta.send_request("approval.list", json!({"session_id":session_a})).await;
+    assert!(beta.read_until_response(cross_list_a).await.0.get("error").is_some());
+
+    let shell_operation = || ApprovalOperation::Shell {
+        kind: ShellOperationKind::External,
+        target: "ls".into(),
+        args: vec!["-la".into()],
+        cwd: PathBuf::from("/workspace-a"),
+        command: "ls -la".into(),
+        shell_type: "bash".into(),
+    };
+    let mut shell_pending = Box::pin(broker.request(
+        SessionId::new(&session_a), AgentId::new("session-a.agent-0"), TurnId::new("turn-a"),
+        "call-a".into(), "list files", shell_operation(),
+    ));
+    let mut write_pending = Box::pin(broker.request(
+        SessionId::new(&session_b), AgentId::new("session-b.agent-0"), TurnId::new("turn-b"),
+        "call-b".into(), "write output", ApprovalOperation::File {
+            action: FileOperation::Write,
+            workspace_root: PathBuf::from("/workspace-b"),
+            path: PathBuf::from("out.txt"),
+            resolved_path: PathBuf::from("/workspace-b/out.txt"),
+            destination: None,
+            resolved_destination: None,
+        },
+    ));
+    assert_pending_once(shell_pending.as_mut());
+    assert_pending_once(write_pending.as_mut());
+
+    let list_a = alpha.send_request("approval.list", json!({"session_id":session_a})).await;
+    let (listed_a, _) = alpha.read_until_response(list_a).await;
+    let items_a = listed_a["result"].as_array().expect("alpha approvals");
+    assert_eq!(items_a.len(), 1);
+    assert_eq!(items_a[0]["call_id"], "call-a");
+    assert_eq!(items_a[0]["operation"], json!({
+        "type": "shell",
+        "kind": "external",
+        "target": "ls",
+        "args": ["-la"],
+        "cwd": "/workspace-a",
+        "command": "ls -la",
+        "shell_type": "bash",
+    }));
+    let list_b = beta.send_request("approval.list", json!({"session_id":session_b})).await;
+    let (listed_b, _) = beta.read_until_response(list_b).await;
+    let items_b = listed_b["result"].as_array().expect("beta approvals");
+    assert_eq!(items_b.len(), 1);
+    assert_eq!(items_b[0]["call_id"], "call-b");
+    assert_eq!(items_b[0]["operation"], json!({
+        "type": "file",
+        "action": "write",
+        "workspace_root": "/workspace-b",
+        "path": "out.txt",
+        "resolved_path": "/workspace-b/out.txt",
+    }));
+    assert!(items_b[0]["operation"].get("destination").is_none());
+
+    let request_a = items_a[0]["request_id"].as_str().unwrap().to_owned();
+    let request_b = items_b[0]["request_id"].as_str().unwrap().to_owned();
+    let foreign_a = beta.send_request("approval.respond", json!({"request_id":request_a,"allow":true})).await;
+    assert!(beta.read_until_response(foreign_a).await.0.get("error").is_some());
+    let foreign_b = alpha.send_request("approval.respond", json!({"request_id":request_b,"allow":true})).await;
+    assert!(alpha.read_until_response(foreign_b).await.0.get("error").is_some());
+
+    let allow_a = alpha.send_request("approval.respond", json!({"request_id":request_a,"allow":true})).await;
+    assert!(alpha.read_until_response(allow_a).await.0.get("result").is_some());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), shell_pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+    assert_pending_once(write_pending.as_mut());
+    let deny_b = beta.send_request("approval.respond", json!({
+        "request_id":request_b,"allow":false,"what_to_do_instead":"Use a scratch file"
+    })).await;
+    assert!(beta.read_until_response(deny_b).await.0.get("result").is_some());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), write_pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Deny(Some("Use a scratch file".into()))
+    );
+    let list_a = alpha.send_request("approval.list", json!({"session_id":session_a})).await;
+    let (listed_a, _) = alpha.read_until_response(list_a).await;
+    assert_eq!(listed_a["result"], json!([]));
+
+    let pending_shell = Box::pin(broker.request(
+        SessionId::new(&session_a), AgentId::new("session-a.agent-0"), TurnId::new("turn-close-shell"),
+        "call-close-shell".into(), "list files", shell_operation(),
+    ));
+    let pending_file = Box::pin(broker.request(
+        SessionId::new(&session_a), AgentId::new("session-a.agent-0"), TurnId::new("turn-close-file"),
+        "call-close-file".into(), "write note", ApprovalOperation::File {
+            action: FileOperation::Write,
+            workspace_root: PathBuf::from("/workspace-a"),
+            path: PathBuf::from("note.txt"),
+            resolved_path: PathBuf::from("/workspace-a/note.txt"),
+            destination: None,
+            resolved_destination: None,
+        },
+    ));
+    let close_a = alpha.send_request("session.close", json!({"session_id":session_a})).await;
+    assert!(alpha.read_until_response(close_a).await.0.get("result").is_some());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending_shell).await.unwrap(),
+        ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending_file).await.unwrap(),
+        ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
+    );
+
+    scope.request_shutdown();
+    finish_run(alpha_task).await.expect("alpha connection shutdown");
+    finish_run(beta_task).await.expect("beta connection shutdown");
+}
+
+#[tokio::test]
+async fn approval_rpc_fences_reattached_session_and_stale_close() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller.clone()).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session_id = SessionId::new(&session);
+    let old_scope = controller.session_scope(&session_id).expect("created live session scope");
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+
+    let mut old_pending = Box::pin(broker.request(
+        session_id.clone(), AgentId::new("child"), TurnId::new("turn-old"),
+        "call-old".into(), "old operation", ApprovalOperation::Shell {
+            kind: ShellOperationKind::External,
+            target: "ls".into(),
+            args: vec!["-la".into()],
+            cwd: PathBuf::from("/workspace"),
+            command: "ls -la".into(),
+            shell_type: "bash".into(),
+        },
+    ));
+    assert_pending_once(old_pending.as_mut());
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let old_request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+
+    let replacement_scope = controller.replace_session_scope(&session_id);
+    assert_ne!(old_scope.id(), replacement_scope.id());
+
+    let stale_list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(stale_list).await.0.get("error").is_some());
+    let stale_respond = owner.send_request("approval.respond", json!({
+        "request_id":old_request_id,"allow":true
+    })).await;
+    assert!(owner.read_until_response(stale_respond).await.0.get("error").is_some());
+    assert_pending_once(old_pending.as_mut());
+
+    broker.close_session(&session_id);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), old_pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
+    );
+
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+    let mut fresh_pending = Box::pin(broker.request(
+        session_id.clone(), AgentId::new("child"), TurnId::new("turn-new"),
+        "call-new".into(), "new operation", ApprovalOperation::File {
+            action: FileOperation::Write,
+            workspace_root: PathBuf::from("/workspace"),
+            path: PathBuf::from("out.txt"),
+            resolved_path: PathBuf::from("/workspace/out.txt"),
+            destination: None,
+            resolved_destination: None,
+        },
+    ));
+    assert_pending_once(fresh_pending.as_mut());
+
+    old_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CLOSED,
+            &old_scope,
+            "frontend_daemon_test",
+            None,
+            SessionClosedEvent {
+                session_id: session_id.clone(),
+                reason: "delayed close".to_string(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish delayed session close");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain delayed session close");
+
+    assert_pending_once(fresh_pending.as_mut());
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    assert_eq!(listed["result"][0]["call_id"], "call-new");
+    assert_eq!(listed["result"][0]["operation"]["type"], "file");
+    let fresh_request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let allow = owner.send_request("approval.respond", json!({
+        "request_id":fresh_request_id,"allow":true
+    })).await;
+    assert!(owner.read_until_response(allow).await.0.get("result").is_some());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), fresh_pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
 }
 
 #[tokio::test]

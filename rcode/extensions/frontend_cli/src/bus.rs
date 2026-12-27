@@ -2085,8 +2085,8 @@ mod tests {
         child_tool.agent_id = child;
         child_tool.execution_id = "exec-child".to_string();
         child_tool.call_id = "call-child".to_string();
-        child_tool.name = "read_file".to_string();
-        child_tool.title = "read_file".to_string();
+        child_tool.name = "read".to_string();
+        child_tool.title = "read".to_string();
         child_tool.is_root = false;
         child_tool.content = None;
         child_tool.preview = Some(ToolPreview {

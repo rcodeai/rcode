@@ -175,7 +175,7 @@ fn tool_presentation(
         turn_id: turn_id.clone(),
         execution_id: execution_id.to_string(),
         call_id: format!("call-{execution_id}"),
-        name: "read_file".to_string(),
+        name: "read".to_string(),
         title: "Read file".to_string(),
         summary: String::new(),
         is_root,

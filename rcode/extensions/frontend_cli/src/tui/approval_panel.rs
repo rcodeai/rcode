@@ -1,10 +1,12 @@
-//! Local bottom shell approval panel and F2 fullscreen detail popup (`CLI-API-03`).
+//! Local bottom approval panel and F2 fullscreen detail popup (`CLI-API-03`).
 //!
 //! The panel overlays a bounded region above the input bar so the transcript and the
 //! original input remain visible. Decisions stay private to this module's state: the
 //! normal input draft, history, completion selection and focus are never touched. The
 //! feedback editor is drawn by the caller in the real input area; this module only
-//! owns the approval state and its compact/F2 presentation.
+//! owns the approval state and its compact/F2 presentation. Shell and file operations
+//! share one queue and frame; shell requests keep syntax highlighting and dialect
+//! context while file requests show the action, workspace and resolved paths.
 
 use super::transcript_reading::horizontal_content_area;
 use super::{
@@ -12,13 +14,14 @@ use super::{
     str_display_width, style_selected_item_row, wrap_str_words, COMPLETION_SELECTED_MARKER,
     COMPLETION_UNSELECTED_MARKER,
 };
+use crate::approval::{display_path, display_text, file_operation_label};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
-use rcode_protocol::{ShellApprovalRequest, ShellOperationKind};
+use rcode_protocol::{ApprovalOperation, ApprovalRequest, ShellOperationKind};
 
 const MAX_COLLAPSED_DETAIL_ROWS: usize = 8;
 const MIN_BORDERED_HEIGHT: usize = 9;
@@ -63,23 +66,6 @@ impl ApprovalSource {
     }
 }
 
-/// Escapes only control characters; printable Unicode stays verbatim.
-fn display_text(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if ch.is_control() {
-            output.extend(ch.escape_default());
-        } else {
-            output.push(ch);
-        }
-    }
-    output
-}
-
-fn display_path(path: &std::path::Path) -> String {
-    display_text(&path.to_string_lossy())
-}
-
 /// Quotes an expanded argument, escaping quotes, backslashes and controls only.
 fn display_quoted(value: &str) -> String {
     let mut output = String::with_capacity(value.len() + 2);
@@ -118,18 +104,17 @@ fn truncate_left_to_width(text: &str, width: usize) -> String {
         .collect()
 }
 
-fn compact_cwd(path: &std::path::Path, max_width: usize) -> String {
-    let full = display_path(path);
+fn compact_tail(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    if str_display_width(&full) <= max_width {
-        return full;
+    if str_display_width(text) <= max_width {
+        return text.to_string();
     }
     if max_width == 1 {
         return "…".to_string();
     }
-    let tail = truncate_left_to_width(&full, max_width - 1);
+    let tail = truncate_left_to_width(text, max_width - 1);
     format!("…{tail}")
 }
 
@@ -155,19 +140,78 @@ fn display_arg(arg: &str) -> String {
     }
 }
 
-fn blocked_operation_text(request: &ShellApprovalRequest) -> String {
-    let kind = operation_kind_label(request.kind);
-    let target = display_text(&request.target);
+fn blocked_operation_text(request: &ApprovalRequest) -> String {
+    let ApprovalOperation::Shell {
+        kind,
+        target,
+        args,
+        ..
+    } = &request.operation
+    else {
+        return String::new();
+    };
+    let kind = operation_kind_label(*kind);
+    let target = display_text(target);
     let mut text = if target.is_empty() {
         format!("Blocked: {kind}")
     } else {
         format!("Blocked: {kind} · {target}")
     };
-    for arg in &request.args {
+    for arg in args {
         text.push(' ');
         text.push_str(&display_arg(arg));
     }
     text
+}
+
+/// Pre-escaped file-operation fields for the compact and full detail views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilePanelInfo {
+    action: &'static str,
+    workspace_root: String,
+    path: String,
+    resolved_path: String,
+    destination: Option<String>,
+    resolved_destination: Option<String>,
+}
+
+impl FilePanelInfo {
+    fn from_operation(operation: &ApprovalOperation) -> Option<Self> {
+        let ApprovalOperation::File {
+            action,
+            workspace_root,
+            path,
+            resolved_path,
+            destination,
+            resolved_destination,
+        } = operation
+        else {
+            return None;
+        };
+        Some(Self {
+            action: file_operation_label(*action),
+            workspace_root: display_path(workspace_root),
+            path: display_path(path),
+            resolved_path: display_path(resolved_path),
+            destination: destination.as_deref().map(display_path),
+            resolved_destination: resolved_destination.as_deref().map(display_path),
+        })
+    }
+
+    fn primary_text(&self) -> String {
+        format!("{} {}", self.action, self.path)
+    }
+
+    fn compact_operation_texts(&self) -> Vec<String> {
+        let mut lines = vec![format!("Resolved target: {}", self.resolved_path)];
+        if let Some(destination) = &self.destination {
+            lines.push(format!("Destination: {destination}"));
+        }
+        if let Some(destination) = &self.resolved_destination {
+            lines.push(format!("Resolved destination: {destination}"));
+        }
+        lines
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +236,7 @@ pub(super) enum ApprovalMode {
 }
 
 pub(super) struct TuiApproval {
-    pub(super) request: ShellApprovalRequest,
+    pub(super) request: ApprovalRequest,
     pub(super) mode: ApprovalMode,
     pub(super) selected: ApprovalAction,
     pub(super) advice: String,
@@ -208,6 +252,7 @@ pub(super) struct TuiApproval {
     pub(super) visible: bool,
     command_lines: Vec<Line<'static>>,
     source: ApprovalSource,
+    file: Option<FilePanelInfo>,
     detail_source: Vec<DetailLine>,
     wrapped_width: Option<usize>,
     wrapped_lines: Vec<Line<'static>>,
@@ -228,10 +273,20 @@ struct DetailLine {
 }
 
 impl TuiApproval {
-    pub(super) fn new(request: ShellApprovalRequest) -> Self {
-        let command_lines = super::markdown::highlight_shell(&request.command, &request.shell_type);
+    pub(super) fn new(request: ApprovalRequest) -> Self {
+        let file = FilePanelInfo::from_operation(&request.operation);
+        let command_lines = match &request.operation {
+            ApprovalOperation::Shell {
+                command, shell_type, ..
+            } => super::markdown::highlight_shell(command, shell_type),
+            ApprovalOperation::File { .. } => vec![Line::raw(
+                file.as_ref()
+                    .map(FilePanelInfo::primary_text)
+                    .unwrap_or_default(),
+            )],
+        };
         let source = ApprovalSource::default();
-        let detail_source = build_detail_source(&request, &source, &command_lines);
+        let detail_source = build_detail_source(&request, &source, &command_lines, file.as_ref());
         Self {
             request,
             mode: ApprovalMode::Actions,
@@ -249,6 +304,7 @@ impl TuiApproval {
             visible: false,
             command_lines,
             source,
+            file,
             detail_source,
             wrapped_width: None,
             wrapped_lines: Vec::new(),
@@ -263,9 +319,34 @@ impl TuiApproval {
             return;
         }
         self.source = source.clone();
-        self.detail_source = build_detail_source(&self.request, &self.source, &self.command_lines);
+        self.detail_source = build_detail_source(
+            &self.request,
+            &self.source,
+            &self.command_lines,
+            self.file.as_ref(),
+        );
         self.wrapped_width = None;
         self.wrapped_lines.clear();
+    }
+
+    fn header_parts(&self) -> (String, String) {
+        if let Some(file) = &self.file {
+            return (file.action.to_string(), file.workspace_root.clone());
+        }
+        match &self.request.operation {
+            ApprovalOperation::Shell {
+                cwd, shell_type, ..
+            } => (display_text(shell_type), display_path(cwd)),
+            ApprovalOperation::File { .. } => (String::new(), String::new()),
+        }
+    }
+
+    fn expanded_title(&self) -> &'static str {
+        if self.file.is_some() {
+            "File approval · full details"
+        } else {
+            "Shell approval · full details"
+        }
     }
 
     pub(super) fn on_empty_area(&mut self) {
@@ -315,12 +396,17 @@ impl TuiApproval {
             prominent.style = prominent.style.add_modifier(Modifier::BOLD);
             command.extend(wrap_styled_line(&prominent, inner_width));
         }
-        let operation = Line::from(Span::styled(
-            blocked_operation_text(&self.request),
-            operation_style(),
-        ));
+        let operation_texts = match &self.file {
+            Some(file) => file.compact_operation_texts(),
+            None => vec![blocked_operation_text(&self.request)],
+        };
+        let mut operation = Vec::new();
+        for text in operation_texts {
+            let line = Line::from(Span::styled(text, operation_style()));
+            operation.extend(wrap_styled_words(&line, inner_width));
+        }
         self.compact_command = command;
-        self.compact_operation = wrap_styled_words(&operation, inner_width);
+        self.compact_operation = operation;
         self.compact_width = Some(inner_width);
     }
 
@@ -440,9 +526,10 @@ fn operation_style() -> Style {
 }
 
 fn build_detail_source(
-    request: &ShellApprovalRequest,
+    request: &ApprovalRequest,
     source: &ApprovalSource,
     command_lines: &[Line<'static>],
+    file: Option<&FilePanelInfo>,
 ) -> Vec<DetailLine> {
     let label = label_style();
     let value = Style::default();
@@ -460,41 +547,68 @@ fn build_detail_source(
         Span::styled("Description: ", label),
         Span::styled(display_text(&request.description), value),
     ])));
-    lines.push(words(Line::from(Span::styled("Command:", label))));
-    lines.extend(command_lines.iter().cloned().map(exact));
-    lines.push(words(Line::from(vec![
-        Span::styled("Operation: ", label),
-        Span::styled(
-            format!(
-                "{} · {}",
-                operation_kind_label(request.kind),
-                display_text(&request.target)
-            ),
-            value,
-        ),
-    ])));
-    if request.args.is_empty() {
-        lines.push(words(Line::from(vec![
-            Span::styled("Arguments: ", label),
-            Span::styled("(none)", value),
-        ])));
-    } else {
-        lines.push(words(Line::from(Span::styled("Arguments:", label))));
-        for arg in &request.args {
-            lines.push(exact(Line::from(Span::styled(
-                format!("  {}", display_quoted(arg)),
-                value,
-            ))));
+    if let Some(file) = file {
+        let field = |name: &'static str, text: &str| {
+            Line::from(vec![
+                Span::styled(name, label),
+                Span::styled(text.to_string(), value),
+            ])
+        };
+        lines.push(words(field("Action: ", file.action)));
+        lines.push(words(field("Workspace: ", &file.workspace_root)));
+        lines.push(words(field("Path: ", &file.path)));
+        lines.push(words(field("Resolved target: ", &file.resolved_path)));
+        if let Some(destination) = &file.destination {
+            lines.push(words(field("Destination: ", destination)));
         }
+        if let Some(destination) = &file.resolved_destination {
+            lines.push(words(field("Resolved destination: ", destination)));
+        }
+    } else if let ApprovalOperation::Shell {
+        kind,
+        target,
+        args,
+        cwd,
+        shell_type,
+        ..
+    } = &request.operation
+    {
+        lines.push(words(Line::from(Span::styled("Command:", label))));
+        lines.extend(command_lines.iter().cloned().map(exact));
+        lines.push(words(Line::from(vec![
+            Span::styled("Operation: ", label),
+            Span::styled(
+                format!(
+                    "{} · {}",
+                    operation_kind_label(*kind),
+                    display_text(target)
+                ),
+                value,
+            ),
+        ])));
+        if args.is_empty() {
+            lines.push(words(Line::from(vec![
+                Span::styled("Arguments: ", label),
+                Span::styled("(none)", value),
+            ])));
+        } else {
+            lines.push(words(Line::from(Span::styled("Arguments:", label))));
+            for arg in args {
+                lines.push(exact(Line::from(Span::styled(
+                    format!("  {}", display_quoted(arg)),
+                    value,
+                ))));
+            }
+        }
+        lines.push(words(Line::from(vec![
+            Span::styled("Shell: ", label),
+            Span::styled(display_text(shell_type), value),
+        ])));
+        lines.push(words(Line::from(vec![
+            Span::styled("Directory: ", label),
+            Span::styled(display_path(cwd), value),
+        ])));
     }
-    lines.push(words(Line::from(vec![
-        Span::styled("Shell: ", label),
-        Span::styled(display_text(&request.shell_type), value),
-    ])));
-    lines.push(words(Line::from(vec![
-        Span::styled("Directory: ", label),
-        Span::styled(display_path(&request.cwd), value),
-    ])));
     lines.push(words(Line::from(vec![
         Span::styled("Source: ", label),
         Span::styled(source.session_label(), value),
@@ -682,8 +796,8 @@ fn collapsed_right_text(content_width: usize, position: (usize, usize)) -> Strin
 }
 
 fn header_line(
-    shell: &str,
-    cwd: &std::path::Path,
+    left: &str,
+    location: &str,
     inner_width: usize,
     divider_color: Color,
     position: (usize, usize),
@@ -702,12 +816,12 @@ fn header_line(
     };
     let gap = usize::from(show_hint && raw_left_budget >= 2);
     let left_budget = raw_left_budget.saturating_sub(gap);
-    let shell_style = Style::default()
+    let left_style = Style::default()
         .fg(divider_color)
         .add_modifier(Modifier::BOLD);
-    let cwd_style = Style::default().fg(Color::Gray);
-    let shell_text = {
-        let text = display_text(shell.trim());
+    let location_style = Style::default().fg(Color::Gray);
+    let left_text = {
+        let text = display_text(left.trim());
         if text.is_empty() {
             "shell".to_string()
         } else {
@@ -718,24 +832,24 @@ fn header_line(
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
     if left_budget > str_display_width(separator) + 1 {
-        let shell_trunc = truncate_to_width(
-            &shell_text,
+        let left_trunc = truncate_to_width(
+            &left_text,
             left_budget.saturating_sub(str_display_width(separator)),
         );
-        used = used.saturating_add(str_display_width(&shell_trunc));
-        spans.push(Span::styled(shell_trunc, shell_style));
+        used = used.saturating_add(str_display_width(&left_trunc));
+        spans.push(Span::styled(left_trunc, left_style));
         let remaining = left_budget.saturating_sub(used);
         if remaining > str_display_width(separator) + 1 {
-            spans.push(Span::styled(separator.to_string(), cwd_style));
+            spans.push(Span::styled(separator.to_string(), location_style));
             used = used.saturating_add(str_display_width(separator));
-            let cwd_text = compact_cwd(cwd, left_budget.saturating_sub(used));
-            used = used.saturating_add(str_display_width(&cwd_text));
-            spans.push(Span::styled(cwd_text, cwd_style));
+            let location_text = compact_tail(location, left_budget.saturating_sub(used));
+            used = used.saturating_add(str_display_width(&location_text));
+            spans.push(Span::styled(location_text, location_style));
         }
     } else if left_budget > 0 {
-        let text = truncate_to_width(&shell_text, left_budget);
+        let text = truncate_to_width(&left_text, left_budget);
         used = used.saturating_add(str_display_width(&text));
-        spans.push(Span::styled(text, shell_style));
+        spans.push(Span::styled(text, left_style));
     }
     if show_hint {
         let padding = content_width.saturating_sub(used.saturating_add(hint_width));
@@ -1051,9 +1165,10 @@ fn render_collapsed(
 
     let mut y = inner_rect.y;
     if layout.header_rows > 0 {
+        let (left, location) = approval.header_parts();
         let header = header_line(
-            &approval.request.shell_type,
-            &approval.request.cwd,
+            &left,
+            &location,
             layout.inner_width,
             divider_color,
             position,
@@ -1137,8 +1252,11 @@ fn render_collapsed(
     }
 }
 
-fn expanded_header_lines(width: usize, position: (usize, usize)) -> Vec<Line<'static>> {
-    let title = "Shell approval · full details";
+fn expanded_header_lines(
+    width: usize,
+    position: (usize, usize),
+    title: &'static str,
+) -> Vec<Line<'static>> {
     let Some((pos, count)) = valid_position(position) else {
         return wrap_styled_line(
             &Line::from(Span::styled(title, title_style())),
@@ -1199,7 +1317,7 @@ fn render_expanded(
     approval.ensure_wrapped(width);
     let total_details = approval.wrapped_lines.len();
 
-    let header_lines = expanded_header_lines(width, position);
+    let header_lines = expanded_header_lines(width, position, approval.expanded_title());
     let footer_source = Line::from(Span::styled(popup_hint(width), hint_style()));
     let footer_lines = wrap_styled_line(&footer_source, width);
     let layout = popup_vertical_layout(height, header_lines.len(), footer_lines.len());

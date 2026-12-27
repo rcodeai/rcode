@@ -315,7 +315,8 @@ mod tests {
         InMemoryCheckpointBackend, Scope, HOOK_CONFIG_VALIDATE,
     };
     use rcode_protocol::{
-        hooks, SessionId, ShellPolicy, ToolRegistry, TurnId, TurnInputHookPayload, WorkspacePolicy,
+        hooks, FilePolicy, SessionId, ShellPolicy, ToolRegistry, TurnId, TurnInputHookPayload,
+        WorkspacePolicy,
     };
     use serde_json::{json, Map, Value};
     use std::path::PathBuf;
@@ -335,6 +336,7 @@ mod tests {
             default_timeout_ms: 1_000,
             max_output_bytes,
             shell: ShellPolicy::default(),
+            files: FilePolicy::default(),
         }
     }
 

@@ -2427,7 +2427,7 @@ fn dedupe(names: Vec<String>) -> Vec<String> {
 }
 
 /// Intersects current permission constraints with a recorded original ceiling.
-fn intersect_tool_allowlists(
+pub(crate) fn intersect_tool_allowlists(
     current: Option<&[String]>,
     ceiling: Option<&[String]>,
 ) -> Option<Vec<String>> {
@@ -2518,10 +2518,13 @@ fn resolved_path_contains(parent: &Path, child: &Path) -> CoreResult<bool> {
 /// Rebinds a resumed child workspace policy from the current trusted parent and the persisted
 /// original ceiling as restrictions (`AGT-API-05`, `PROTO-API-06`, `PROTO-INV-02`, `CTR-INV-13`).
 ///
-/// Each side resolves against its own captured base. The current parent supplies the shell
-/// policy; the persisted ceiling never carries shell state and grants no authority when the
-/// current parent has none. The result retains both boundary chains and the lower timeout and
-/// output bounds, and rejects an intersection that cannot be proven.
+/// Each side resolves against its own captured base. The current parent supplies the shell and
+/// file policies; the persisted ceiling never carries shell or file state and grants no
+/// authority when the current parent has none. The current parent's original policy root stays
+/// the first strict ancestor so relative file rules never shift to broader historical ancestry;
+/// only historical boundaries nested at or below that root are retained. The result never
+/// repeats the effective root, keeps the lower timeout and output bounds, and rejects an
+/// intersection that cannot be proven.
 pub(crate) fn resume_child_workspace_policy(
     parent: &WorkspacePolicy,
     original: Option<&WorkspaceCeiling>,
@@ -2530,11 +2533,33 @@ pub(crate) fn resume_child_workspace_policy(
         return narrow_child_workspace_policy(parent);
     };
     let output_base = parent.base_directory.as_deref();
+    let parent_ancestors = parent
+        .ancestor_roots
+        .iter()
+        .map(|ancestor| {
+            resolve_policy_boundary(
+                parent.base_directory.as_deref(),
+                output_base,
+                ancestor,
+            )
+        })
+        .collect::<CoreResult<Vec<_>>>()?;
     let parent_root = resolve_policy_boundary(
         parent.base_directory.as_deref(),
         output_base,
         &parent.workspace_root,
     )?;
+    let original_ancestors = original
+        .ancestor_roots
+        .iter()
+        .map(|ancestor| {
+            resolve_policy_boundary(
+                original.base_directory.as_deref(),
+                output_base,
+                ancestor,
+            )
+        })
+        .collect::<CoreResult<Vec<_>>>()?;
     let original_root = resolve_policy_boundary(
         original.base_directory.as_deref(),
         output_base,
@@ -2554,25 +2579,30 @@ pub(crate) fn resume_child_workspace_policy(
     } else {
         parent_root.clone()
     };
+    let current_rule_base = parent_ancestors
+        .first()
+        .map(|boundary| boundary.resolved.clone())
+        .unwrap_or_else(|| parent_root.resolved.clone());
+    if !resolved_path_contains(&current_rule_base, &effective_root.resolved)? {
+        return Err(CoreError::Config(
+            "workspace policy ceiling boundary does not contain the proven intersection"
+                .to_string(),
+        ));
+    }
 
-    let mut candidates = Vec::new();
-    for ancestor in parent.ancestor_roots.iter() {
-        candidates.push(resolve_policy_boundary(
-            parent.base_directory.as_deref(),
-            output_base,
-            ancestor,
-        )?);
-    }
+    let mut candidates = parent_ancestors;
     candidates.push(parent_root);
-    for ancestor in original.ancestor_roots.iter() {
-        candidates.push(resolve_policy_boundary(
-            original.base_directory.as_deref(),
-            output_base,
-            ancestor,
-        )?);
-    }
-    if original_root.resolved != effective_root.resolved {
-        candidates.push(original_root);
+    for candidate in original_ancestors.into_iter().chain(std::iter::once(original_root)) {
+        if !resolved_path_contains(&candidate.resolved, &effective_root.resolved)? {
+            return Err(CoreError::Config(
+                "workspace policy ceiling boundary does not contain the proven intersection"
+                    .to_string(),
+            ));
+        }
+        if !resolved_path_contains(&current_rule_base, &candidate.resolved)? {
+            continue;
+        }
+        candidates.push(candidate);
     }
 
     let mut boundaries: Vec<ResolvedPolicyBoundary> = Vec::with_capacity(candidates.len());
@@ -2582,6 +2612,9 @@ pub(crate) fn resume_child_workspace_policy(
                 "workspace policy ceiling boundary does not contain the proven intersection"
                     .to_string(),
             ));
+        }
+        if candidate.resolved == effective_root.resolved {
+            continue;
         }
         if !boundaries
             .iter()
@@ -2603,6 +2636,7 @@ pub(crate) fn resume_child_workspace_policy(
         default_timeout_ms: parent.default_timeout_ms.min(original.default_timeout_ms),
         max_output_bytes: parent.max_output_bytes.min(original.max_output_bytes),
         shell: parent.shell.clone(),
+        files: parent.files.clone(),
     }))
 }
 
@@ -2624,22 +2658,18 @@ fn normalize_policy_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Narrows the child policy from the trusted parent via `WorkspacePolicy::narrow`, which appends
-/// the parent's own root to the inherited ancestor chain.
+/// Narrows the child policy from the trusted parent via `WorkspacePolicy::narrow`, which keeps the
+/// inherited ancestor chain unchanged for an equal root and appends the parent's own root only for
+/// a strictly narrower child.
 ///
-/// A parent root that normalizes to the current directory (`.`, `./`, or empty) cannot be narrowed
-/// in place: `WorkspacePolicy::narrow` rejects a same-current-directory child root as escaping.
-/// The trusted parent policy is therefore preserved unchanged (`parent.clone()`) and returned as a
-/// concrete `Some` so the caller installs it explicitly on the child scope. This keeps a supplied
-/// captured snapshot authoritative instead of falling back to a different live inherited policy,
-/// and for the `None` fallback it still preserves the inherited policy explicitly rather than
-/// widening it (inheritance never widens; `AGT-API-05`, `AGT-EXC-05`, `PROTO-INV-02`).
+/// A supplied captured snapshot stays authoritative because the derived policy is returned as a
+/// concrete `Some` and installed explicitly on the child scope, instead of falling back to a
+/// different live inherited policy. For the `None` fallback this still preserves the inherited
+/// policy explicitly rather than widening it (inheritance never widens; `AGT-API-05`,
+/// `AGT-EXC-05`, `PROTO-INV-02`).
 fn narrow_child_workspace_policy(
     parent: &WorkspacePolicy,
 ) -> CoreResult<Option<WorkspacePolicy>> {
-    if is_current_directory_root(&parent.workspace_root) {
-        return Ok(Some(parent.clone()));
-    }
     let requested = WorkspacePolicy {
         ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
         base_directory: parent.base_directory.clone(),
@@ -2647,22 +2677,17 @@ fn narrow_child_workspace_policy(
         default_timeout_ms: parent.default_timeout_ms,
         max_output_bytes: parent.max_output_bytes,
         shell: parent.shell.clone(),
+        files: parent.files.clone(),
     };
     parent.narrow(&requested).map(Some)
-}
-
-fn is_current_directory_root(path: &Path) -> bool {
-    path.as_os_str().is_empty()
-        || path
-            .components()
-            .all(|component| matches!(component, Component::CurDir))
 }
 
 #[cfg(test)]
 mod resume_workspace_policy_tests {
     use super::*;
     use rcode_protocol::{
-        ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule,
+        FileAction, FileOperation, FilePolicy, FileRule, ShellAction, ShellMatch,
+        ShellOperationKind, ShellPolicy, ShellRule,
     };
 
     fn shell(command: &str) -> ShellPolicy {
@@ -2699,6 +2724,7 @@ mod resume_workspace_policy_tests {
             default_timeout_ms,
             max_output_bytes,
             shell,
+            files: FilePolicy::default(),
         }
     }
 
@@ -2834,7 +2860,7 @@ mod resume_workspace_policy_tests {
     }
 
     #[test]
-    fn resume_retains_broader_boundaries_and_narrows_limits_with_parent_shell() {
+    fn resume_preserves_current_rule_base_and_narrows_limits_with_parent_shell() {
         let parent = policy(None, "/a/b", &["/a"], 7_000, 3_000, shell("ls"));
         let original = ceiling(None, "/a", &["/"], 9_000, 2_000);
         let resumed = resume_child_workspace_policy(&parent, Some(&original))
@@ -2843,15 +2869,180 @@ mod resume_workspace_policy_tests {
         assert_eq!(resumed.workspace_root, PathBuf::from("/a/b"));
         assert_eq!(
             resumed.ancestor_roots.as_ref(),
-            &[
-                PathBuf::from("/"),
-                PathBuf::from("/a"),
-                PathBuf::from("/a/b")
-            ]
+            &[PathBuf::from("/a")],
+            "current rule base stays first and broader historical ancestry is dropped"
         );
+        assert!(!resumed.ancestor_roots.contains(&resumed.workspace_root));
         assert_eq!(resumed.default_timeout_ms, 7_000);
         assert_eq!(resumed.max_output_bytes, 2_000);
         assert_eq!(resumed.shell, parent.shell);
+        assert_eq!(resumed.files, parent.files);
+    }
+
+    #[test]
+    fn resume_anchors_relative_rules_to_current_root_despite_broader_history() {
+        let parent = policy(
+            Some("/workspace"),
+            "/workspace/project",
+            &["/workspace"],
+            5_000,
+            2_000,
+            shell("ls"),
+        );
+        let original = ceiling(
+            Some("/workspace"),
+            "/workspace/project/narrow",
+            &["/", "/workspace"],
+            9_000,
+            4_000,
+        );
+        let resumed = resume_child_workspace_policy(&parent, Some(&original))
+            .expect("proven intersection")
+            .expect("resumed policy");
+        assert_eq!(
+            resumed.ancestor_roots.first(),
+            Some(&PathBuf::from("/workspace")),
+            "relative file rules must stay anchored to the current trusted parent root"
+        );
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[
+                PathBuf::from("/workspace"),
+                PathBuf::from("/workspace/project"),
+            ]
+        );
+        assert_eq!(
+            resumed.workspace_root,
+            PathBuf::from("/workspace/project/narrow")
+        );
+    }
+
+    #[test]
+    fn resume_preserves_lexically_strict_ceiling_for_symlink_alias_roots() {
+        let parent = policy(
+            Some("/workspace"),
+            "/workspace",
+            &[],
+            5_000,
+            2_000,
+            shell("ls"),
+        );
+        let original = ceiling(
+            Some("/workspace"),
+            "/workspace/alias",
+            &["/workspace"],
+            9_000,
+            4_000,
+        );
+        let resumed = resume_child_workspace_policy(&parent, Some(&original))
+            .expect("proven intersection")
+            .expect("resumed policy");
+        assert_eq!(resumed.workspace_root, PathBuf::from("/workspace/alias"));
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[PathBuf::from("/workspace")],
+            "a lexically strict alias root keeps a narrowing chain even if it resolves elsewhere"
+        );
+
+        let strict_parent = policy(
+            Some("/workspace"),
+            "/workspace/alias",
+            &["/workspace"],
+            5_000,
+            2_000,
+            shell("ls"),
+        );
+        let equal_ceiling = ceiling(
+            Some("/workspace"),
+            "/workspace/alias",
+            &["/workspace"],
+            9_000,
+            4_000,
+        );
+        let resumed = resume_child_workspace_policy(&strict_parent, Some(&equal_ceiling))
+            .expect("equal alias intersection")
+            .expect("resumed policy");
+        assert_eq!(resumed.workspace_root, PathBuf::from("/workspace/alias"));
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[PathBuf::from("/workspace")],
+            "resuming a strict alias-rooted ceiling retains its narrowing chain"
+        );
+    }
+
+    #[test]
+    fn resume_inherits_current_parent_file_policy_and_never_regrants_ceilings() {
+        let parent_files = FilePolicy {
+            rules: vec![FileRule {
+                path: PathBuf::from("secret"),
+                operation: Some(FileOperation::Read),
+                recursive: true,
+                action: FileAction::Deny,
+            }],
+        };
+        let mut parent = policy(Some("/workspace"), "/workspace/project", &["/workspace"], 5_000, 2_000, shell("ls"));
+        parent.files = parent_files.clone();
+        let original = ceiling(Some("/workspace"), "/workspace/project", &["/workspace"], 9_000, 4_000);
+        let resumed = resume_child_workspace_policy(&parent, Some(&original))
+            .expect("equal policy intersection")
+            .expect("resumed policy");
+        assert_eq!(resumed.files, parent_files);
+        assert_eq!(resumed.ancestor_roots.as_ref(), &[PathBuf::from("/workspace")]);
+        assert_eq!(resumed.workspace_root, PathBuf::from("/workspace/project"));
+
+        let broadened_ceiling = ceiling(Some("/workspace"), "/workspace", &[], 20_000, 9_000);
+        let narrowed = resume_child_workspace_policy(&parent, Some(&broadened_ceiling))
+            .expect("stored broader ceiling is only a restriction")
+            .expect("resumed policy");
+        assert_eq!(narrowed.workspace_root, PathBuf::from("/workspace/project"));
+        assert_eq!(narrowed.default_timeout_ms, 5_000);
+        assert_eq!(narrowed.max_output_bytes, 2_000);
+        assert_eq!(narrowed.shell, parent.shell);
+        assert_eq!(narrowed.files, parent_files);
+    }
+
+    #[test]
+    fn equal_dot_policy_narrows_without_a_clone_shortcut() {
+        let mut parent = policy(Some("/workspace"), ".", &[], 5_000, 2_000, shell("ls"));
+        parent.files = FilePolicy {
+            rules: vec![FileRule {
+                path: PathBuf::from("notes"),
+                operation: None,
+                recursive: false,
+                action: FileAction::Ask,
+            }],
+        };
+        let narrowed = narrow_child_workspace_policy(&parent)
+            .expect("equal dot root is allowed")
+            .expect("explicit narrowed policy");
+        assert!(narrowed.workspace_root.as_os_str().is_empty());
+        assert!(narrowed.ancestor_roots.is_empty());
+        assert_eq!(narrowed.base_directory, parent.base_directory);
+        assert_eq!(narrowed.default_timeout_ms, parent.default_timeout_ms);
+        assert_eq!(narrowed.max_output_bytes, parent.max_output_bytes);
+        assert_eq!(narrowed.shell, parent.shell);
+        assert_eq!(narrowed.files, parent.files);
+    }
+
+    #[test]
+    fn recovery_allowlist_ceiling_never_regrants_beyond_current_permissions() {
+        let current = vec!["read".to_string()];
+        let broader_ceiling = vec!["read".to_string(), "write".to_string()];
+        assert_eq!(
+            intersect_tool_allowlists(Some(&current), Some(&broader_ceiling)),
+            Some(current.clone()),
+            "a persisted broader ceiling must not widen current permissions"
+        );
+        assert_eq!(
+            intersect_tool_allowlists(None, Some(&broader_ceiling)),
+            Some(broader_ceiling.clone()),
+            "a stored ceiling still restricts an unrestricted current allowlist"
+        );
+        assert_eq!(
+            intersect_tool_allowlists(Some(&current), None),
+            Some(current),
+            "current permissions remain when the stored ceiling is absent"
+        );
     }
 }
 

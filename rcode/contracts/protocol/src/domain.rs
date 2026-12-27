@@ -818,6 +818,57 @@ pub struct TurnState {
     pub started_at_ms: u64,
 }
 
+/// File operation evaluated against a file rule or approval.
+///
+/// Spec: PROTO-API-04, TOOL-API-02
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOperation {
+    Read,
+    Write,
+    Edit,
+}
+
+/// Action chosen for one file operation.
+///
+/// Spec: PROTO-API-04, TOOL-API-02
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAction {
+    Allow,
+    Deny,
+    Ask,
+}
+
+/// One ordered file access rule.
+///
+/// `path` is a literal path (absolute or relative to the original policy root). An absent
+/// `operation` matches every file operation; `recursive` defaults to false and includes
+/// descendants only when true.
+///
+/// Spec: PROTO-API-04, TOOL-API-02
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRule {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<FileOperation>,
+    #[serde(default)]
+    pub recursive: bool,
+    pub action: FileAction,
+}
+
+/// Effective immutable file policy inherited by every child scope.
+///
+/// The rules are ordered and first-match-wins; an empty policy has no rules.
+///
+/// Spec: PROTO-API-04, TOOL-API-02, PROTO-INV-02
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilePolicy {
+    pub rules: Vec<FileRule>,
+}
+
 /// Effective workspace sandbox policy inherited by every child scope.
 ///
 /// Spec: PROTO-API-01, PROTO-INV-02
@@ -834,42 +885,41 @@ pub struct WorkspacePolicy {
     pub max_output_bytes: usize,
     /// Immutable shell policy snapshot; children inherit the captured parent policy unchanged.
     pub shell: ShellPolicy,
+    /// Immutable file policy snapshot; children inherit the captured parent policy unchanged.
+    #[serde(default)]
+    pub files: FilePolicy,
 }
 
 impl WorkspacePolicy {
     /// Returns a strictly narrower policy for child scopes.
     ///
-    /// The requested root must stay inside this policy's root (checked lexically, since this crate
-    /// performs no filesystem access), timeout and output caps are capped with `min()`, and the
-    /// parent's immutable shell policy snapshot is retained unchanged. A root that
-    /// normalizes to the current directory (`.`, `./`, or an empty path) accepts only relative
-    /// children that do not climb out with `..`.
+    /// The requested root must stay inside or equal to this policy's root (checked lexically,
+    /// since this crate performs no filesystem access), timeout and output caps are capped with
+    /// `min()`, and the parent's immutable shell and file policy snapshots are retained unchanged.
+    /// A root that normalizes to the current directory (`.`, `./`, or an empty path) accepts only
+    /// relative children that do not climb out with `..`; equal roots, including `.`, are valid.
     ///
-    /// The returned policy's `ancestor_roots` is this policy's chain followed by this policy's own
-    /// normalized root, so it is root-first and records every strict ancestor. The requested
-    /// policy's ancestry is ignored and never trusted.
+    /// The returned policy's `ancestor_roots` is this policy's chain extended by this policy's own
+    /// normalized root only when the requested root is strictly narrower, so it is root-first and
+    /// records every strict ancestor. Equal roots keep the chain unchanged. The requested policy's
+    /// ancestry is ignored and never trusted.
     ///
     /// Spec: PROTO-INV-02, PROTO-API-01
     pub fn narrow(&self, requested: &WorkspacePolicy) -> CoreResult<WorkspacePolicy> {
         let parent_root = normalize_root(&self.workspace_root);
         let child_root = normalize_root(&requested.workspace_root);
 
-        if parent_root.as_os_str().is_empty() {
-            // A root that normalizes to the current directory (`.`, `./`, or an empty path) can
-            // only be narrowed by relative roots that do not climb out with `..`.
-            let escapes = child_root.as_os_str().is_empty()
-                || child_root.is_absolute()
-                || matches!(child_root.components().next(), Some(Component::ParentDir));
-            if escapes {
-                return Err(CoreError::Config(format!(
-                    "workspace policy narrowing rejected: requested root '{}' escapes the relative parent root '{}'",
-                    requested.workspace_root.display(),
-                    self.workspace_root.display()
-                )));
-            }
-        }
-
-        if !parent_root.as_os_str().is_empty() && !child_root.starts_with(&parent_root) {
+        let contained = if parent_root.as_os_str().is_empty() {
+            // A root that normalizes to the current directory (`.`, `./`, or an empty path) is
+            // equal to a child that also normalizes empty, and otherwise accepts only relative
+            // children that do not climb out with `..`.
+            child_root.as_os_str().is_empty()
+                || (!child_root.is_absolute()
+                    && !matches!(child_root.components().next(), Some(Component::ParentDir)))
+        } else {
+            child_root.starts_with(&parent_root)
+        };
+        if !contained {
             return Err(CoreError::Config(format!(
                 "workspace policy narrowing rejected: requested root '{}' escapes parent root '{}'",
                 requested.workspace_root.display(),
@@ -877,9 +927,13 @@ impl WorkspacePolicy {
             )));
         }
 
-        let mut ancestor_roots = Vec::with_capacity(self.ancestor_roots.len() + 1);
+        let strictly_narrower = child_root != parent_root;
+        let mut ancestor_roots =
+            Vec::with_capacity(self.ancestor_roots.len() + usize::from(strictly_narrower));
         ancestor_roots.extend(self.ancestor_roots.iter().cloned());
-        ancestor_roots.push(ancestor_boundary(parent_root));
+        if strictly_narrower {
+            ancestor_roots.push(ancestor_boundary(parent_root));
+        }
 
         Ok(WorkspacePolicy {
             ancestor_roots: ancestor_roots.into(),
@@ -888,6 +942,7 @@ impl WorkspacePolicy {
             default_timeout_ms: self.default_timeout_ms.min(requested.default_timeout_ms),
             max_output_bytes: self.max_output_bytes.min(requested.max_output_bytes),
             shell: self.shell.clone(),
+            files: self.files.clone(),
         })
     }
 }
