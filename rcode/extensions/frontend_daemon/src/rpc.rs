@@ -1334,7 +1334,13 @@ struct ModelProviderParams {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MetricsParams { session_id: SessionId, #[serde(default)] after_record_id: Option<String>, #[serde(default)] limit: Option<usize> }
+struct MetricsParams {
+    session_id: SessionId,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    after_record_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    limit: Option<usize>,
+}
 
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -2993,12 +2999,23 @@ async fn handle_bus_event(
         }
     }
     let status_key = if event_name == EventName::StatusUpdated { payload.get("key").and_then(Value::as_str) } else { None };
+    let scoped_status_invalidation = matches!(
+        event_name,
+        EventName::Created
+            | EventName::Closed
+            | EventName::MetadataUpdated
+            | EventName::TurnStarted
+            | EventName::TurnCompleted
+            | EventName::StatusUpdated
+    );
     if let Some(session_id) = session_id.as_ref() {
-        send_scoped_watch_hints(state, scope, watches, session_id, event_scope, &lineage, id).await;
+        if scoped_status_invalidation {
+            send_scoped_watch_hints(state, scope, watches, session_id, event_scope, &lineage, id).await;
+        }
         if closes || status_key == Some("session_state") || matches!(event_name, EventName::Created | EventName::MetadataUpdated | EventName::TurnStarted | EventName::TurnCompleted) {
             send_background_watch_hints(state, scope, watches, session_id, event_scope, &lineage, id, closes).await;
         }
-    } else if is_root && (matches!(event_name, EventName::ConfigReloaded | EventName::ConfigReloadFailed | EventName::ConfigRestartRequired) || event_name == EventName::StatusUpdated) {
+    } else if is_root && (matches!(event_name, EventName::ConfigReloaded | EventName::ConfigReloadFailed | EventName::ConfigRestartRequired) || (event_name == EventName::StatusUpdated && status_key != Some("live_session_count"))) {
         send_global_watch_hints(state, scope, watches, id).await;
     }
 }

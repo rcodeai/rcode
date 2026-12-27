@@ -14,7 +14,8 @@ use rcode_core::{
     ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloadedEvent,
     ConfigSourceAuthority, ConfigValidationPayload, ConfigReloader, CoreError, CoreResult,
     EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    ScopeFilter, SourceContext, SourceInputs, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     session_metadata_keys, topics, ActivityStatus, AgentContextState, AgentId, AgentMetrics, CallerCommand, CallerCommandResult,
@@ -10156,24 +10157,56 @@ async fn turn_metrics_list_rejects_invalid_params_before_live_lookup() {
     let mut client = tcp_client(addr).await;
 
     let invalid = [
-        json!([]),
-        json!([session_id, "cursor", 1]),
-        json!({}),
-        json!({ "session_id": session_id, "unexpected": "private-value" }),
-        json!({ "session_id": session_id, "after_record_id": 5 }),
-        json!({ "session_id": null }),
-        json!({ "session_id": session_id, "after_record_id": null }),
-        json!({ "session_id": session_id, "limit": null }),
-        json!({ "session_id": session_id, "limit": 0 }),
-        json!({ "session_id": session_id, "limit": 65 }),
-        json!({ "session_id": session_id, "limit": -1 }),
-        json!({ "session_id": session_id, "limit": "32" }),
+        (json!([]), -32600, "Invalid Request"),
+        (json!([session_id, "cursor", 1]), -32600, "Invalid Request"),
+        (json!({}), -32602, "Invalid params"),
+        (
+            json!({ "session_id": session_id, "unexpected": "private-value" }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "after_record_id": 5 }),
+            -32602,
+            "Invalid params",
+        ),
+        (json!({ "session_id": null }), -32602, "Invalid params"),
+        (
+            json!({ "session_id": session_id, "after_record_id": null }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "limit": null }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "limit": 0 }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "limit": 65 }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "limit": -1 }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "limit": "32" }),
+            -32602,
+            "Invalid params",
+        ),
     ];
-    for params in invalid {
+    for (params, code, message) in invalid {
         let id = client.send_request("turn.metrics.list", params).await;
         let (response, notifications) = client.read_until_response(id).await;
         assert!(notifications.is_empty());
-        assert_fixed_error(&response, -32602, "Invalid params");
+        assert_fixed_error(&response, code, message);
         assert!(!response.to_string().contains(session_id));
         assert!(!response.to_string().contains("private-value"));
     }
@@ -10262,7 +10295,11 @@ async fn turn_metrics_idless_page_read_offloads_followup_health_and_cancel() {
         .iter()
         .find(|response| response["id"].as_u64() == Some(cancel_id))
         .expect("cancel response before metrics read is released");
-    assert_eq!(cancelled["result"], true);
+    assert_operation_envelope(cancelled);
+    assert_eq!(
+        cancelled["result"]["outcome"],
+        json!({ "accepted": true })
+    );
     assert_eq!(gate.proceed.available_permits(), 0);
     assert_eq!(controller.calls().turn_metrics_page_calls.len(), 1);
 
@@ -14677,6 +14714,41 @@ async fn global_status_hints_coalesce_and_live_count_invalidates_once() {
         "live_session_count preserves only the single legacy update, with no bar hints"
     );
 
+    publish_global_status(&scope, Some("custom_provider_key")).await;
+    let notifications =
+        drain_and_collect_health(extension.as_ref(), &scope, &mut client).await;
+    let legacy_updates: Vec<_> = notifications
+        .iter()
+        .filter(|notification| notification["method"] == "status.updated")
+        .collect();
+    assert_eq!(legacy_updates.len(), 1);
+    assert_status_notification(legacy_updates[0], None, Some("custom_provider_key"));
+    let top_hints: Vec<_> = notifications
+        .iter()
+        .filter(|notification| notification["method"] == "status.top.updated")
+        .collect();
+    let bottom_hints: Vec<_> = notifications
+        .iter()
+        .filter(|notification| notification["method"] == "status.bottom.updated")
+        .collect();
+    assert_eq!(
+        top_hints.len(),
+        1,
+        "a custom global keyed invalidation reaches one top hint"
+    );
+    assert_eq!(
+        bottom_hints.len(),
+        1,
+        "a custom global keyed invalidation reaches one bottom hint"
+    );
+    assert_bar_notification(top_hints[0], "status.top.updated", None);
+    assert_bar_notification(bottom_hints[0], "status.bottom.updated", None);
+    assert_eq!(
+        notifications.len(),
+        3,
+        "custom global keyed invalidation preserves the legacy update and both bar hints"
+    );
+
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
 }
@@ -16006,8 +16078,9 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
         .remove("transport");
     let missing_transport_root = raw_daemon_document(missing_transport);
     assert!(
-        crate::transport_comparator(&absent, &missing_transport_root, &path).is_err(),
-        "a present section without transport is a schema error, not an implicit default"
+        crate::transport_comparator(&absent, &missing_transport_root, &path)
+            .expect("a present section without transport uses the per-field transport default"),
+        "a present partial section normalizes its omitted transport to the default"
     );
 
     let mut invalid_transport = serde_json::to_value(DaemonConfig::default())
@@ -16032,8 +16105,8 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
             .remove(field);
         assert!(
             crate::transport_comparator(&absent, &raw_daemon_document(incomplete), &path)
-                .is_err(),
-            "a present daemon child missing {field} must fail schema comparison"
+                .expect("a present partial section uses per-field defaults for hot fields"),
+            "a present daemon child missing {field} must normalize its transport to the default"
         );
     }
 }
@@ -16045,7 +16118,7 @@ fn transport_comparator_compares_unix_paths_lexically_without_io() {
     let directory = tempfile::tempdir().expect("unique tempdir");
     let active_path = directory.path().join("daemon.sock");
     let equivalent_path = std::path::PathBuf::from(format!(
-        "{}//daemon.sock//",
+        "{}//daemon.sock",
         directory.path().display()
     ));
     let alias_path = directory.path().join("alias.sock");
@@ -16080,6 +16153,21 @@ fn transport_comparator_compares_unix_paths_lexically_without_io() {
         !crate::transport_comparator(&document(&active), &document(&alias), &path)
             .expect("lexically different paths compare"),
         "a lexical alias, including a symlink target spelling, must remain restart-pending"
+    );
+    let trailing_separator = DaemonConfig {
+        transport: DaemonTransport::UnixSocket {
+            path: std::path::PathBuf::from(format!("{}/", active_path.display())),
+        },
+        ..DaemonConfig::default()
+    };
+    assert!(
+        crate::transport_comparator(
+            &document(&active),
+            &document(&trailing_separator),
+            &path
+        )
+        .is_err(),
+        "a trailing separator is rejected before transport comparison"
     );
 }
 
@@ -17435,6 +17523,21 @@ impl Extension for StopIngressProbe {
 
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
         self.inner.bind_config_source(authority)
+    }
+
+    async fn prepare_source_inputs(
+        &self,
+        scope: &Scope,
+        inputs: &mut SourceInputs,
+    ) -> CoreResult<()> {
+        self.inner.prepare_source_inputs(scope, inputs).await
+    }
+
+    async fn prepare_sources(
+        &self,
+        context: &mut SourceContext<'_>,
+    ) -> CoreResult<()> {
+        self.inner.prepare_sources(context).await
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
