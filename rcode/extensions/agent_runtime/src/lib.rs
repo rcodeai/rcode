@@ -22,7 +22,7 @@ mod turn;
 mod util;
 
 pub use checkpoint::AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION;
-pub use config::{AgentRuntimeConfig, SubagentRoleConfig};
+pub use config::{AgentRoleConfig, AgentRuntimeConfig, RoleScope, SelectedRole};
 
 use crate::checkpoint::AgentRuntimeParticipant;
 use crate::runtime::{
@@ -359,7 +359,7 @@ mod tests {
             .expect("session controller");
         assert!(matches!(
             early_controller
-                .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None)
+                .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None, None)
                 .await,
             Err(CoreError::InvalidLifecycleState { .. })
         ));
@@ -368,7 +368,7 @@ mod tests {
             .require_service::<dyn SessionController>()
             .expect("session controller");
         let session = controller
-            .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None)
+            .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect("create session")
             .outcome;

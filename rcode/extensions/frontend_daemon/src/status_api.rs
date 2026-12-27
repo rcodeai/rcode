@@ -312,6 +312,11 @@ fn display_input<'a>(
         } else {
             None
         },
+        role: if demand.session_metadata {
+            status.role.as_deref()
+        } else {
+            None
+        },
         created_at_ms: demand.session_metadata.then_some(status.created_at_ms),
         busy: demand.session_activity.then_some(status.busy),
         turn_active: demand.session_activity.then_some(status.turn_active),

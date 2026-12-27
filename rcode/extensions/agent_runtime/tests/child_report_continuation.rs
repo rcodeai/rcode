@@ -9,7 +9,7 @@ use common::{
     as_provider, as_store, config_document, subagent_spec, FakeProvider, Gate, Harness,
     MemoryStore, Respond,
 };
-use rcode_agent_runtime::{AgentRuntimeConfig, SubagentRoleConfig};
+use rcode_agent_runtime::{AgentRoleConfig, AgentRuntimeConfig};
 use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, topics, AgentId, AgentRecoveryPhase, BgTaskDelays, BgTaskInvocation, BgTaskMode,
@@ -169,16 +169,16 @@ async fn idle_completed_child_continues_from_durable_report_with_current_ceiling
         let mut roles = BTreeMap::new();
         roles.insert(
             "worker".to_string(),
-            SubagentRoleConfig {
+            AgentRoleConfig {
                 description: "worker role".to_string(),
                 allowed_tools: Some(vec!["launch_bg".to_string(), "echo".to_string()]),
-                ..SubagentRoleConfig::default()
+                ..AgentRoleConfig::default()
             },
         );
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
             stream_responses: false,
-            subagent_roles: roles,
+            roles,
             ..AgentRuntimeConfig::default()
         };
         let gate = Gate::new();
@@ -317,7 +317,7 @@ async fn idle_completed_child_continues_from_durable_report_with_current_ceiling
         // continuation must use current permissions narrowed against the original ceilings.
         let mut reloaded = config.clone();
         reloaded
-            .subagent_roles
+            .roles
             .get_mut("worker")
             .expect("worker role")
             .allowed_tools = Some(vec!["echo".to_string()]);

@@ -129,7 +129,7 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert!(results[0].output.contains("unknown tool 'spawn_subagent'"));
 
     let spawner = Arc::new(SpawnerMock::default());
-    *spawner.roles.lock().unwrap() = vec![rcode_protocol::SubagentRoleInfo {
+    *spawner.roles.lock().unwrap() = vec![rcode_protocol::AgentRoleInfo {
         name: "research".to_string(),
         description: "Research a topic".to_string(),
     }];

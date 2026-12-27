@@ -223,7 +223,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .unwrap();
 
         let engine_task = tokio::spawn(async move { engine.run().await });
-        let meta = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create session").outcome;
+        let meta = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.expect("create session").outcome;
         let created_event = created.recv().await.expect("session created event");
         assert_eq!(created_event.payload.meta.session_id, meta.session_id);
         assert_live_count_updated(&mut status_updates, &root).await;
@@ -406,7 +406,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
 
         let first = harness.create_session().await;
         let error = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect_err("second session must hit the limit");
         match error {
@@ -428,7 +428,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
         assert_live_count_updated(&mut status_updates, &harness.root).await;
 
         let second = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("limit slot must be released").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.expect("limit slot must be released").outcome;
         assert_ne!(second.session_id, first.session_id);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(harness.controller.list_active_sessions().await.unwrap().len(), 1);
@@ -521,6 +521,7 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
                 Vec::new(),
                 BTreeMap::new(),
                 None,
+                None,
             )
             .await
             .expect("create session");
@@ -568,7 +569,7 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
         let (second_operation, second_operation_id) = common::operation_context_with_id();
         let second_result = harness
             .controller
-            .create_session(second_operation, None, Vec::new(), BTreeMap::new(), None)
+            .create_session(second_operation, None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect("second create session");
         let second_envelope = created.recv().await.expect("second session created event");
@@ -653,6 +654,7 @@ async fn session_directory_is_persisted_and_invalid_paths_fail_without_creation(
                 Vec::new(),
                 BTreeMap::new(),
                 Some(directory.join(".")),
+                None,
             )
             .await
             .expect("create session with directory")
@@ -686,6 +688,7 @@ async fn session_directory_is_persisted_and_invalid_paths_fail_without_creation(
                         Vec::new(),
                         BTreeMap::new(),
                         Some(invalid_path),
+                        None,
                     )
                     .await
                     .is_err(),
@@ -738,7 +741,7 @@ async fn failed_session_created_publication_invalidates_insert_and_rollback() {
         let mut status_updates = subscribe_root_status_updates(&harness);
 
         let error = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect_err("the conflicting session.created topic must fail publication");
         assert!(matches!(error, CoreError::EventTypeMismatch { .. }));
@@ -865,7 +868,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         // Attach publishes no `session.created`: after a later create, the next event is that
         // create, never the attach.
         let new_meta = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create a live session").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.expect("create a live session").outcome;
         let next_event = created.recv().await.expect("next session.created event");
         assert_eq!(
             next_event.payload.meta.session_id, new_meta.session_id,
@@ -1344,9 +1347,9 @@ async fn status_providers_reflect_live_session_context_and_completion() {
         }
 
         let focused = harness
-            .controller.create_session(common::operation_context(), Some("Focused session".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create focused session").outcome;
+            .controller.create_session(common::operation_context(), Some("Focused session".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("create focused session").outcome;
         let background = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create background session").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.expect("create background session").outcome;
         let update = harness
             .controller
             .patch_session_model(
@@ -1501,9 +1504,9 @@ async fn stored_session_discovery_uses_configured_and_fallback_stores() {
 
         let fallback = Harness::start(&AgentRuntimeConfig::default(), |_, _, _| {}).await;
         let first = fallback
-            .controller.create_session(common::operation_context(), Some("First".to_string()), Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
+            .controller.create_session(common::operation_context(), Some("First".to_string()), Vec::new(), BTreeMap::new(), None, None).await.unwrap().outcome;
         let second = fallback
-            .controller.create_session(common::operation_context(), Some("Second".to_string()), Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
+            .controller.create_session(common::operation_context(), Some("Second".to_string()), Vec::new(), BTreeMap::new(), None, None).await.unwrap().outcome;
         fallback
             .controller.close_session(common::operation_context(), &first.session_id, "test close".to_string())
             .await
@@ -1602,12 +1605,13 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
                     "fake/selected-model:high".to_string(),
                 )]),
                 None,
+                None,
             )
             .await
             .unwrap()
             .outcome;
         let background = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.unwrap().outcome;
 
         let loads_before_status = store.load_session_calls();
         let acquisitions_before_status = store.internal_lease_acquisitions();
@@ -1852,6 +1856,7 @@ async fn update_session_metadata_patches_mixed_keys_and_resets_model_from_curren
                     ("remove_me".to_string(), "gone".to_string()),
                     ("retain_me".to_string(), "kept".to_string()),
                 ]),
+                None,
                 None,
             )
             .await

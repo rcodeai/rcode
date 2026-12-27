@@ -413,6 +413,7 @@ struct ControllerState {
     next_session: u64,
     created_operation_ids: Vec<OperationId>,
     created_directories: Vec<Option<PathBuf>>,
+    created_roles: Vec<Option<String>>,
     cancelled: Vec<(SessionId, Option<TurnId>)>,
     closed: Vec<SessionId>,
     deleted_calls: Vec<(OperationId, SessionId)>,
@@ -481,6 +482,14 @@ impl MockController {
             .lock()
             .expect("controller lock")
             .created_directories
+            .clone()
+    }
+
+    fn created_roles(&self) -> Vec<Option<String>> {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .created_roles
             .clone()
     }
 
@@ -560,6 +569,7 @@ impl SessionController for MockController {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let provided_directory = directory.clone();
@@ -570,6 +580,19 @@ impl SessionController for MockController {
             let mut state = self.state.lock().expect("controller lock");
             state.next_session += 1;
             state.created_directories.push(provided_directory);
+            state.created_roles.push(role.clone());
+            let mut extra = serde_json::Map::new();
+            if let Some(role) = role.as_deref() {
+                extra.insert(
+                    "session_settings_v1".to_string(),
+                    serde_json::json!({
+                        "agent_runtime.roles": {
+                            "name": role,
+                            "config": {}
+                        }
+                    }),
+                );
+            }
             let meta = SessionMeta {
                 session_id: SessionId::new(format!("s-{}", state.next_session)),
                 title,
@@ -577,7 +600,7 @@ impl SessionController for MockController {
                 created_at_ms: 1,
                 tags,
                 metadata,
-                extra: serde_json::Map::new(),
+                extra,
             };
             state.sessions.push(meta.clone());
             state.created_operation_ids.push(operation_id.clone());
@@ -1042,6 +1065,7 @@ impl SessionController for MockController {
         Ok(Some(LiveSessionStatus {
             scope_id: self.scope.id(),
             title: None,
+            role: None,
             created_at_ms: 1,
             busy,
             turn_active: busy,
@@ -1590,7 +1614,8 @@ impl SharedCommand for NewSessionCommand {
                 message: "session creation failed".to_string(),
             });
         }
-        let (title, directory) = rcode_command_contract::new_session_arguments(invocation);
+        let (title, directory, role) =
+            rcode_command_contract::new_session_arguments(invocation);
         let controller = scope.require_service::<dyn SessionController>()?;
         let created = match controller
             .create_session(
@@ -1599,6 +1624,7 @@ impl SharedCommand for NewSessionCommand {
                 Vec::new(),
                 BTreeMap::new(),
                 directory,
+                role,
             )
             .await
         {
@@ -2721,7 +2747,7 @@ async fn fallback_new_publishes_the_matching_operation_id_and_directory() {
     terminal.wait_for(PROMPT).await;
     terminal
         .send_line(&format!(
-            "/new alpha --dir {}",
+            "/new alpha --dir {} --role reviewer",
             requested_directory.display()
         ))
         .await;
@@ -2749,6 +2775,8 @@ async fn fallback_new_publishes_the_matching_operation_id_and_directory() {
         controller.created_directories(),
         vec![Some(requested_directory.clone())]
     );
+    assert_eq!(controller.created_roles(), vec![Some("reviewer".to_string())]);
+    assert_eq!(event.payload.meta.main_role(), Some("reviewer"));
     terminal.drain_available();
     let output = terminal.output.clone();
     assert_eq!(output.matches("[you · cli] created session s-1").count(), 1, "{output}");
@@ -2996,6 +3024,7 @@ async fn local_session_delete_requires_confirmation_and_uses_root_operation() {
                 Vec::new(),
                 BTreeMap::new(),
                 None,
+                None,
             )
             .await
             .expect("session exists")
@@ -3080,6 +3109,7 @@ async fn known_session_delete_skips_unrelated_store_listing_failure() {
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("known session creates")
@@ -3151,6 +3181,7 @@ async fn quoted_switch_is_decoded_once_and_malformed_commands_do_not_submit_or_c
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("first session creates");
@@ -3160,6 +3191,7 @@ async fn quoted_switch_is_decoded_once_and_malformed_commands_do_not_submit_or_c
             Some("second".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -3204,11 +3236,11 @@ async fn plain_mode_does_not_read_or_write_tui_focus_state() {
     let scope = scope_with(&config);
     let controller = install_controller(&scope);
     controller
-        .create_session(test_operation(&scope), None, Vec::new(), BTreeMap::new(), None)
+        .create_session(test_operation(&scope), None, Vec::new(), BTreeMap::new(), None, None)
         .await
         .expect("first session");
     controller
-        .create_session(test_operation(&scope), None, Vec::new(), BTreeMap::new(), None)
+        .create_session(test_operation(&scope), None, Vec::new(), BTreeMap::new(), None, None)
         .await
         .expect("second session");
     let (io, mut terminal) = TerminalHarness::new();
@@ -3424,6 +3456,7 @@ async fn registered_new_focuses_and_submits_to_created_session() {
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("initial session creates")
@@ -3487,6 +3520,7 @@ async fn registered_new_creation_error_keeps_previous_focus() {
             Some("alpha".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -3796,6 +3830,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
             Some("startup".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -4155,6 +4190,7 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
             Some("tools".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -5528,6 +5564,7 @@ async fn retry_command_surfaces_controller_rejection_and_restores_the_prompt() {
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("startup live session creates");
@@ -5762,6 +5799,7 @@ async fn retry_command_keeps_input_events_and_cancel_live_while_awaiting_retry()
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("startup live session creates");
@@ -5897,6 +5935,7 @@ async fn retry_pending_interrupt_before_reservation_reaches_controller_handoff()
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("startup live session creates");
@@ -6008,6 +6047,7 @@ async fn retry_then_eof_retains_producer_permit_until_direct_result() {
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("startup live session creates");
@@ -6056,6 +6096,7 @@ async fn retry_handoff_acknowledgement_releases_producer_permit_before_direct_re
             Some("focus".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -6127,6 +6168,7 @@ async fn prompt_reopens_only_after_the_owner_confirms_readiness() {
             Some("focus".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -6213,6 +6255,7 @@ async fn cli_retry_direct_result_confirms_readiness_without_duplicate_prompt() {
             Some("focus".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await
@@ -8542,6 +8585,7 @@ async fn plain_busy_input_enqueues_user_injection_and_prints_committed_root_once
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("session creates");
@@ -8668,6 +8712,7 @@ async fn plain_rejected_busy_input_is_retained_for_process_recall_without_draft_
             Some("focus".to_string()),
             Vec::new(),
             BTreeMap::new(),
+            None,
             None,
         )
         .await

@@ -7,6 +7,7 @@
 //! mutating live state or acquiring leases, and `apply_restore` installs the prepared state
 //! directly without store I/O, leases, or events.
 
+use crate::config::SelectedRole;
 use crate::memory::FallbackSessionSnapshot;
 use crate::runtime::{
     root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionHydration,
@@ -804,7 +805,10 @@ impl RuntimeCore {
                     "restored session metadata does not match its identifier",
                 ));
             }
-            metas.push(meta);
+            let selected = crate::config_bindings::selected_role(&meta).map_err(|_| {
+                checkpoint_error("restored session role selection is invalid")
+            })?;
+            metas.push((meta, selected));
         }
 
         let store: Arc<dyn SessionStore> = match mode {
@@ -829,12 +833,13 @@ impl RuntimeCore {
         }
 
         let mut built = Vec::with_capacity(snapshot.sessions.len());
-        for (meta, restored) in metas.into_iter().zip(&snapshot.sessions) {
+        for ((meta, selected), restored) in metas.into_iter().zip(&snapshot.sessions) {
             built.push(self.build_restored_handle(
                 meta,
                 restored,
                 Arc::clone(&store),
                 &config,
+                selected.as_ref(),
             ));
         }
 
@@ -860,6 +865,7 @@ impl RuntimeCore {
         restored: &LiveSessionV1,
         store: Arc<dyn SessionStore>,
         config: &crate::AgentRuntimeConfig,
+        role: Option<&SelectedRole>,
     ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<TurnJob>) {
         let session_id = meta.session_id.clone();
         let scope = self.root.fork();
@@ -880,8 +886,8 @@ impl RuntimeCore {
                 parent_agent_id: None,
                 depth: 0,
                 context_mode: ContextMode::Isolated,
-                role: None,
-                allowed_tools: None,
+                role: role.map(|selected| selected.name.clone()),
+                allowed_tools: role.and_then(|selected| selected.config.allowed_tools.clone()),
             },
         );
         let mailbox = Arc::new(AgentMailbox::new(restored.mailbox.capacity));
@@ -1224,6 +1230,9 @@ fn validate_snapshot(
                     &meta.metadata,
                     "restored live session model metadata is incomplete or invalid",
                 )?;
+                crate::config_bindings::selected_role(meta).map_err(|_| {
+                    checkpoint_error("restored session role selection is invalid")
+                })?;
             }
             (CapturedStoreMode::External, None) => {
                 return Err(checkpoint_error(
@@ -1293,6 +1302,7 @@ mod tests {
                 Some("original".to_string()),
                 Vec::new(),
                 BTreeMap::new(),
+                None,
                 None,
             )
             .await
@@ -1864,6 +1874,9 @@ fn validate_fallback(fallback: &FallbackStoreV3) -> CoreResult<()> {
     for session in &fallback.sessions {
         SessionModelConfig::from_metadata(&session.meta.metadata).map_err(|_| {
             checkpoint_error("restored fallback session model metadata is invalid")
+        })?;
+        crate::config_bindings::selected_role(&session.meta).map_err(|_| {
+            checkpoint_error("restored session role selection is invalid")
         })?;
         for pair in session.agents.windows(2) {
             if pair[0].agent_id.0 >= pair[1].agent_id.0 {

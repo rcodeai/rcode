@@ -887,6 +887,7 @@ impl SessionController for SnapshotSessionController {
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
         _directory: Option<PathBuf>,
+        _role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(snapshot_controller_error())
     }

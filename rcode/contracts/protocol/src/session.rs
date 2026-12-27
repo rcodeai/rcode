@@ -969,6 +969,8 @@ pub struct LiveSessionStatus {
     pub scope_id: ScopeId,
     /// The live handle's current title; never a synthesized ID fallback.
     pub title: Option<String>,
+    /// The frozen main role name; absent for unroled sessions.
+    pub role: Option<String>,
     pub created_at_ms: u64,
     /// True while the worker has queued or running work for this session.
     pub busy: bool,
@@ -1070,8 +1072,17 @@ pub struct SessionDeleteOutcome {
 /// Spec: PROTO-API-06
 #[async_trait::async_trait]
 pub trait SessionController: Send + Sync {
-    /// Creates a new live session. When the implementation mints the `SessionId`, it uses the
+    /// Configured main-eligible names and descriptions from the current validated snapshot.
+    ///
+    /// Spec: PROTO-API-06
+    fn available_main_roles(&self) -> Vec<AgentRoleInfo> {
+        Vec::new()
+    }
+    /// Creates a new live session with an optional main role, rejecting unknown or ineligible
+    /// roles before creation. When the implementation mints the `SessionId`, it uses the
     /// UUIDv4 `session-<uuid>` form (`PROTO-API-01`).
+    ///
+    /// Spec: PROTO-API-06
     async fn create_session(
         &self,
         operation: OperationContext,
@@ -1079,6 +1090,7 @@ pub trait SessionController: Send + Sync {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>>;
     /// Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only
     /// through a shared `SessionStore` are absent until `attach_session`.
@@ -1573,11 +1585,11 @@ pub struct ChildConversation {
     pub resumed_at: Option<u64>,
 }
 
-/// Information about one available subagent role.
+/// Information about one available agent role.
 ///
 /// Spec: PROTO-API-06
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentRoleInfo {
+pub struct AgentRoleInfo {
     pub name: String,
     pub description: String,
 }
@@ -1734,7 +1746,7 @@ pub trait SubagentSpawner: Send + Sync {
     /// Returns the currently available subagent roles and their descriptions.
     ///
     /// Spec: PROTO-API-06
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+    fn available_roles(&self) -> Vec<AgentRoleInfo> {
         Vec::new()
     }
 }

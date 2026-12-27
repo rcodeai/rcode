@@ -514,6 +514,27 @@ pub struct SessionMeta {
     pub extra: serde_json::Map<String, Value>,
 }
 
+impl SessionMeta {
+    /// Returns the frozen main role name from the runtime-owned session settings object.
+    ///
+    /// Reads the selected role object at the flat `agent_runtime.roles` key: the stored object
+    /// carries the selected role's `name`. Absent settings, a null selection or an unreadable
+    /// value yields `None`; stored-role validation remains the runtime owner's responsibility.
+    ///
+    /// Spec: PROTO-API-01
+    pub fn main_role(&self) -> Option<&str> {
+        let settings = self
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS)?
+            .as_object()?;
+        settings
+            .get("agent_runtime.roles")?
+            .as_object()?
+            .get("name")?
+            .as_str()
+    }
+}
+
 /// Supported reasoning / thinking effort levels.
 ///
 /// Spec: PROTO-API-01, PROTO-API-05
@@ -806,7 +827,7 @@ pub struct AgentContextState {
     pub context_mode: ContextMode,
     /// Optional narrowed allowlist of tool names; `None` inherits parent's effective allowlist.
     pub allowed_tools: Option<Vec<String>>,
-    /// Optional subagent role name (`None` for root agent or non-role custom subagents).
+    /// Frozen main role name or the child's own role; absent for unroled agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
 }

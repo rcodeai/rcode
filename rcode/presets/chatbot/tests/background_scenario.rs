@@ -466,6 +466,7 @@ async fn create_session(controller: &Arc<dyn SessionController>, root: &Scope) -
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         )
         .await
         .expect("create session")

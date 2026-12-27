@@ -10,21 +10,23 @@ use common::{
     with_agent_session_settings,
     as_cache_provider, as_executor, as_provider, as_store, config_document, ok_results,
     subagent_spec, text_response, tool_call, tool_response, within, FakeExecutor, FakeProvider,
-    Gate, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
-    TestProviderPlugin,
+    Gate, MemoryStore, NamedTool, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond,
+    Respond, TestProviderPlugin,
 };
-use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
+use rcode_agent_runtime::{
+    create_extension, AgentRoleConfig, AgentRuntimeConfig, RoleScope, SelectedRole,
+};
 use rcode_core::{
     CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
     ConfigDocument, CoreError, Engine, EngineBuilder, EventReceiver, Extension,
     InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, AgentMailboxMessage, ArtifactEntry,
+    hooks, keys, session_metadata_keys, topics, AgentId, AgentMailboxMessage, ArtifactEntry,
     ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
-    Role, SessionController, SessionId, SessionMeta, SessionStore, SubagentResume,
-    SubagentSpawner, OperationSource,
-    TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
+    Role, SessionController, SessionId, SessionMeta, SessionStore, StatusBarRegistry,
+    SubagentResume, SubagentSpawner, OperationSource,
+    ThinkingLevel, TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
@@ -198,7 +200,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .quiesce(&root, QuiescePhase::StopIngress)
             .await
             .expect("stop ingress");
-        let admitted = controller.create_session(common::operation_context(), Some("admitted".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress must remain admitted").outcome;
+        let admitted = controller.create_session(common::operation_context(), Some("admitted".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("create after StopIngress must remain admitted").outcome;
         assert!(
             matches!(
                 controller
@@ -233,7 +235,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .quiesce(&root, QuiescePhase::DrainProducers)
             .await
             .expect("drain producers");
-        let second = controller.create_session(common::operation_context(), Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create during DrainProducers must remain admitted").outcome;
+        let second = controller.create_session(common::operation_context(), Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("create during DrainProducers must remain admitted").outcome;
 
         // `DrainObservers` installs the durable seal first; later controller calls are cancelled.
         extension
@@ -241,7 +243,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .await
             .expect("drain observers");
         for error in [
-            controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+            controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             controller.attach_session(common::operation_context(), &SessionId::new("missing"))
@@ -387,7 +389,7 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
         // `StopIngress` returns promptly and seals nothing.
         harness.quiesce(QuiescePhase::StopIngress).await;
         let late_session = harness
-            .controller.create_session(common::operation_context(), Some("late-session".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress must remain admitted").outcome;
+            .controller.create_session(common::operation_context(), Some("late-session".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("create after StopIngress must remain admitted").outcome;
         assert!(
             matches!(
                 harness
@@ -509,7 +511,7 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -732,7 +734,7 @@ async fn drain_producers_fences_a_queued_trusted_publication_before_declaring_qu
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -845,7 +847,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
             expected_attached
         );
         let created = harness
-            .controller.create_session(common::operation_context(), Some("created-late".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress is admitted").outcome;
+            .controller.create_session(common::operation_context(), Some("created-late".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("create after StopIngress is admitted").outcome;
 
         // `cancel_turn` admitted in the window is user intent and settles normally.
         assert!(harness
@@ -871,7 +873,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -1064,7 +1066,7 @@ async fn drain_producers_waits_for_a_subagent_spawned_after_stop_ingress() {
         assert!(matches!(
             harness
                 .controller
-                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             CoreError::Cancelled
@@ -1177,11 +1179,11 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
             .expect("completed subscription");
         let run = tokio::spawn(async move { engine.run().await });
 
-        let live_a = controller.create_session(common::operation_context(), Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new(), None).await.expect("live alpha").outcome;
+        let live_a = controller.create_session(common::operation_context(), Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new(), None, None).await.expect("live alpha").outcome;
         created.recv().await.expect("alpha created event");
-        let live_b = controller.create_session(common::operation_context(), Some("beta".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("live beta").outcome;
+        let live_b = controller.create_session(common::operation_context(), Some("beta".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("live beta").outcome;
         created.recv().await.expect("beta created event");
-        let stored_only = controller.create_session(common::operation_context(), Some("closed".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("stored-only candidate").outcome;
+        let stored_only = controller.create_session(common::operation_context(), Some("closed".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("stored-only candidate").outcome;
         created.recv().await.expect("closed candidate created event");
 
         submit(&root, &live_a.session_id, "turn-a", "hello-a").await;
@@ -1339,7 +1341,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
         );
         assert_no_event(&mut created2).await;
 
-        match controller2.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+        match controller2.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect_err("current max_concurrent_sessions must govern new creates")
         {
@@ -1479,9 +1481,9 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
 
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let live = harness
-            .controller.create_session(common::operation_context(), Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new(), None).await.expect("live session").outcome;
+            .controller.create_session(common::operation_context(), Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new(), None, None).await.expect("live session").outcome;
         let stored_only = harness
-            .controller.create_session(common::operation_context(), Some("stored-title".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("stored-only session").outcome;
+            .controller.create_session(common::operation_context(), Some("stored-title".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("stored-only session").outcome;
 
         submit(&harness.root, &live.session_id, "live-turn", "live-question").await;
         let completion =
@@ -2688,6 +2690,24 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
                 .expect_err(case);
             assert!(matches!(error, CoreError::Checkpoint(_)), "{case}: {error:?}");
         }
+        let mut malformed_stored_role = valid.clone();
+        malformed_stored_role["fallback"]["sessions"][0]["meta"]["extra"]["session_settings_v1"] =
+            serde_json::json!({
+                "agent_runtime.roles": {
+                    "name": "reviewer",
+                    "config": { "scope": "invalid", "description": "Invalid scope" },
+                },
+            });
+        let malformed_role_bytes =
+            serde_json::to_vec(&malformed_stored_role).expect("malformed role payload");
+        let error = participant
+            .prepare_restore(&root, 3, &malformed_role_bytes)
+            .await
+            .expect_err("malformed stored role must reject restore preparation");
+        assert!(
+            matches!(error, CoreError::Checkpoint(_) | CoreError::Config(_)),
+            "unexpected error: {error:?}"
+        );
         assert!(
             controller
                 .list_active_sessions()
@@ -2705,6 +2725,228 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
             "failed prepare must not mutate the fallback store"
         );
         extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn checkpoint_restore_preserves_frozen_role_over_conflicting_live_catalog() {
+    within(async {
+        let reviewer = AgentRoleConfig {
+            scope: RoleScope::All,
+            description: "Frozen restore role".to_string(),
+            model: Some("role/r-model:high".to_string()),
+            fallback_models: vec!["role-fallback/r-fallback:low".to_string()],
+            system_prompt: Some("Frozen restore prompt".to_string()),
+            allowed_tools: Some(vec!["read".to_string()]),
+            max_iterations: Some(2),
+            temperature: Some(0.6),
+            max_tokens: Some(200),
+        };
+        let mut roles = BTreeMap::new();
+        roles.insert("reviewer".to_string(), reviewer.clone());
+        let config = AgentRuntimeConfig {
+            default_provider: "role".to_string(),
+            default_model: "base-model".to_string(),
+            default_thinking_level: "default".to_string(),
+            roles,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("role", echo_responder());
+        let setup_provider = Arc::clone(&provider);
+        let harness = common::Harness::start(&config, move |_root, providers, tools| {
+            providers.declare_provider(as_provider(setup_provider));
+            tools
+                .register(NamedTool::new("read"))
+                .expect("register read tool");
+            tools
+                .register(NamedTool::new("write"))
+                .expect("register write tool");
+        })
+        .await;
+        let session = harness
+            .controller
+            .create_session(
+                common::operation_context(),
+                Some("restore roled".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+                Some("reviewer".to_string()),
+            )
+            .await
+            .expect("create roled session")
+            .outcome;
+        assert_eq!(session.main_role(), Some("reviewer"));
+        let expected_selection = serde_json::to_value(SelectedRole {
+            name: "reviewer".to_string(),
+            config: reviewer.clone(),
+        })
+        .expect("selected role serialization");
+
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        harness.quiesce(QuiescePhase::DrainProducers).await;
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        let participant = harness.checkpoint_participant();
+        let payload = participant
+            .capture(&harness.root)
+            .await
+            .expect("capture roled session");
+        harness.stop().await;
+
+        let restore_config = AgentRuntimeConfig {
+            default_provider: "role".to_string(),
+            default_model: "other-model".to_string(),
+            default_thinking_level: "low".to_string(),
+            fallback_models: vec!["role/other-fallback:default".to_string()],
+            roles: BTreeMap::from([(
+                "reviewer".to_string(),
+                AgentRoleConfig {
+                    scope: RoleScope::All,
+                    description: "Live reviewer".to_string(),
+                    model: Some("role/live-model:low".to_string()),
+                    fallback_models: vec!["role-fallback/live-fallback:max".to_string()],
+                    system_prompt: Some("Live prompt".to_string()),
+                    allowed_tools: Some(vec!["write".to_string()]),
+                    max_iterations: Some(7),
+                    temperature: Some(0.9),
+                    max_tokens: Some(999),
+                },
+            )]),
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let backend = Arc::new(InMemoryCheckpointBackend::new());
+        let provider_restore = FakeProvider::new("role", echo_responder());
+        let (engine2, root2, extension2) = build_engine(
+            &restore_config,
+            &backend,
+            None,
+            Some(Arc::clone(&provider_restore)),
+        );
+        let tools = root2
+            .require_service::<ToolRegistry>()
+            .expect("restored tool registry");
+        tools
+            .register(NamedTool::new("read"))
+            .expect("register restored read tool");
+        tools
+            .register(NamedTool::new("write"))
+            .expect("register restored write tool");
+        engine2.init().await.expect("restore engine init");
+        let participant2 = participant_of(&extension2);
+        let prepared = participant2
+            .prepare_restore(&root2, 3, &payload)
+            .await
+            .expect("prepare roled restore");
+        participant2
+            .apply_restore(&root2, prepared)
+            .await
+            .expect("apply roled restore");
+
+        let controller2 = root2
+            .require_service::<dyn SessionController>()
+            .expect("restored controller");
+        let live_roles = controller2.available_main_roles();
+        assert!(live_roles.iter().any(|role| role.name == "reviewer"));
+        assert!(live_roles
+            .iter()
+            .any(|role| role.name == "reviewer" && role.description == "Live reviewer"));
+        let active = controller2
+            .list_active_sessions()
+            .await
+            .expect("restored active sessions");
+        assert_eq!(active.len(), 1);
+        let restored = &active[0];
+        assert_eq!(restored.session_id, session.session_id);
+        assert_eq!(restored.title.as_deref(), Some("restore roled"));
+        assert_eq!(restored.main_role(), Some("reviewer"));
+        assert_eq!(
+            restored.metadata.get("model").map(String::as_str),
+            Some("role/r-model:high")
+        );
+        assert_eq!(
+            restored
+                .metadata
+                .get("model_fallbacks")
+                .map(String::as_str),
+            Some("role-fallback/r-fallback:low")
+        );
+        let restored_settings = restored
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS)
+            .and_then(serde_json::Value::as_object)
+            .expect("restored session settings object");
+        assert_eq!(
+            restored_settings.get("agent_runtime.roles"),
+            Some(&expected_selection)
+        );
+        let live = controller2
+            .read_live_session_status(&restored.session_id, false)
+            .await
+            .expect("restored live status")
+            .expect("restored session is live");
+        assert_eq!(live.role.as_deref(), Some("reviewer"));
+        let statuses = root2
+            .require_service::<StatusBarRegistry>()
+            .expect("restored status registry");
+        assert_eq!(
+            statuses
+                .items(&root2, Some(&restored.session_id))
+                .get("role")
+                .map(String::as_str),
+            Some("reviewer")
+        );
+
+        let mut completed2 = root2
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("restored completed subscription");
+        let run = tokio::spawn(async move { engine2.run().await });
+        submit(
+            &root2,
+            &session.session_id,
+            "restored-role-turn",
+            "hello restored",
+        )
+        .await;
+        let completion =
+            common::Harness::next_completion(&mut completed2, &TurnId::new("restored-role-turn"))
+                .await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            completion.final_content.as_deref(),
+            Some("echo:hello restored")
+        );
+        let request = provider_restore.request(0);
+        assert_eq!(request.provider, "role");
+        assert_eq!(request.model, "r-model");
+        assert_eq!(request.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            request.system_prompt.as_deref(),
+            Some("Frozen restore prompt")
+        );
+        assert_eq!(request.temperature, Some(0.6));
+        assert_eq!(request.max_tokens, Some(200));
+        let mut tool_names: Vec<String> = request
+            .tools
+            .iter()
+            .map(|definition| definition.name.clone())
+            .collect();
+        tool_names.sort();
+        assert_eq!(tool_names, vec!["read"]);
+        let context = provider_restore
+            .scope(0)
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .expect("restored context lookup")
+            .expect("restored agent context");
+        assert_eq!(context.role.as_deref(), Some("reviewer"));
+        assert_eq!(context.allowed_tools, Some(vec!["read".to_string()]));
+        root2.request_shutdown();
+        run.await
+            .expect("restored engine run join")
+            .expect("graceful restored engine run");
     })
     .await;
 }
@@ -2735,7 +2977,7 @@ async fn forced_shutdown_skips_checkpoint_preparation() {
             .require_service::<dyn SessionController>()
             .expect("controller");
         let run = tokio::spawn(async move { engine.run().await });
-        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create session").outcome;
+        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.expect("create session").outcome;
 
         root.request_forced_shutdown();
         run.await
@@ -2840,6 +3082,7 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
                 Some("nested-drain".to_string()),
                 Vec::new(),
                 BTreeMap::new(),
+                None,
                 None,
             )
             .await
@@ -3116,7 +3359,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         let entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
         let create = tokio::spawn(async move {
-            controller.create_session(common::operation_context(), Some("in-flight-created".to_string()), Vec::new(), BTreeMap::new(), None)
+            controller.create_session(common::operation_context(), Some("in-flight-created".to_string()), Vec::new(), BTreeMap::new(), None, None)
                 .await
         });
         entered.wait().await;
@@ -3146,7 +3389,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         assert!(matches!(
             harness
                 .controller
-                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             CoreError::Cancelled
@@ -3233,7 +3476,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         let create_entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
         let create = tokio::spawn(async move {
-            controller.create_session(common::operation_context(), Some("during-drain".to_string()), Vec::new(), BTreeMap::new(), None)
+            controller.create_session(common::operation_context(), Some("during-drain".to_string()), Vec::new(), BTreeMap::new(), None, None)
                 .await
         });
         create_entered.wait().await;
@@ -3261,7 +3504,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -3367,7 +3610,7 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("session controller");
-        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create fallback session").outcome;
+        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None, None).await.expect("create fallback session").outcome;
         let mut completed = root
             .event_bus()
             .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)

@@ -156,6 +156,7 @@ impl SessionController for MockController {
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
         _directory: Option<PathBuf>,
+        _role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(mock_unused())
     }

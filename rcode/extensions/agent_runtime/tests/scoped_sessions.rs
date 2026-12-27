@@ -10,7 +10,7 @@ use common::{
     text_response, tool_call, tool_response, within, ExecuteBatch, FakeExecutor, FakeProvider,
     Harness, MemoryStore, Respond,
 };
-use rcode_agent_runtime::{AgentRuntimeConfig, SubagentRoleConfig};
+use rcode_agent_runtime::{AgentRoleConfig, AgentRuntimeConfig, RoleScope};
 use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, session_metadata_keys, topics, AgentContextState, ContextMode, FilePolicy, LlmRequest,
@@ -483,7 +483,8 @@ async fn two_agents_bind_distinct_models_and_scoped_discovery_agrees_during_exec
         let mut roles = BTreeMap::new();
         roles.insert(
             "reviewer".to_string(),
-            SubagentRoleConfig {
+            AgentRoleConfig {
+                scope: RoleScope::All,
                 description: "Scoped reviewer".to_string(),
                 model: Some("worker/role-model:high".to_string()),
                 fallback_models: Vec::new(),
@@ -499,7 +500,7 @@ async fn two_agents_bind_distinct_models_and_scoped_discovery_agrees_during_exec
             default_model: "parent-model".to_string(),
             default_thinking_level: "low".to_string(),
             max_retries: 0,
-            subagent_roles: roles,
+            roles,
             ..AgentRuntimeConfig::default()
         };
         let parent_provider = FakeProvider::new(

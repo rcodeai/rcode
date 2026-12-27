@@ -7,7 +7,7 @@ use rcode_core::{
     BoxFuture, ConfigDiagnostic, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult,
     DurationResolver, DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
-use rcode_protocol::{ModelSpec, ThinkingLevel};
+use rcode_protocol::{AgentRoleInfo, ModelSpec, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ const AGENT_RUNTIME_FIELDS: [&str; 19] = [
     "default_model",
     "default_thinking_level",
     "fallback_models",
-    "subagent_roles",
+    "roles",
     "system_prompt",
     "temperature",
     "max_tokens",
@@ -47,12 +47,39 @@ const AGENT_RUNTIME_FIELDS: [&str; 19] = [
 const DURATION_GUIDANCE: &str =
     "use whole milliseconds or a duration string ending in 'ms', 's', 'm', 'h', or 'd'";
 
-/// Configuration for one named subagent role.
-///
-/// Spec: AGT-API-02
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Which agent kinds may select one named role (`AGT-API-02`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleScope {
+    Main,
+    Subagent,
+    #[default]
+    All,
+}
+
+impl RoleScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Subagent => "subagent",
+            Self::All => "all",
+        }
+    }
+
+    pub(crate) fn allows_main(self) -> bool {
+        matches!(self, Self::Main | Self::All)
+    }
+
+    pub(crate) fn allows_subagent(self) -> bool {
+        matches!(self, Self::Subagent | Self::All)
+    }
+}
+
+/// Configuration for one named agent role (`AGT-API-02`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct SubagentRoleConfig {
+pub struct AgentRoleConfig {
+    pub scope: RoleScope,
     pub description: String,
     pub model: Option<String>,
     pub fallback_models: Vec<String>,
@@ -61,6 +88,60 @@ pub struct SubagentRoleConfig {
     pub max_iterations: Option<u32>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+}
+
+/// Frozen selection of one validated named role stored with a session (`AGT-API-03`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedRole {
+    pub name: String,
+    pub config: AgentRoleConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleValidationProblem {
+    Name,
+    Description,
+    Model,
+    FallbackModels,
+    MaxIterations,
+}
+
+pub(crate) fn valid_role_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+pub(crate) fn role_validation_problem(
+    name: &str,
+    role: &AgentRoleConfig,
+) -> Option<RoleValidationProblem> {
+    if !valid_role_name(name) {
+        return Some(RoleValidationProblem::Name);
+    }
+    if role.description.trim().is_empty() {
+        return Some(RoleValidationProblem::Description);
+    }
+    if role
+        .model
+        .as_deref()
+        .is_some_and(|model| ModelSpec::parse(model).is_err())
+    {
+        return Some(RoleValidationProblem::Model);
+    }
+    if role
+        .fallback_models
+        .iter()
+        .any(|fallback| ModelSpec::parse(fallback).is_err())
+    {
+        return Some(RoleValidationProblem::FallbackModels);
+    }
+    if role.max_iterations == Some(0) {
+        return Some(RoleValidationProblem::MaxIterations);
+    }
+    None
 }
 
 /// Hot-reloadable orchestration policy, read once per turn from the pinned `ConfigSnapshot`.
@@ -82,7 +163,8 @@ pub struct AgentRuntimeConfig {
     ///
     /// Spec: AGT-API-02, AGT-ACC-15
     pub fallback_models: Vec<String>,
-    pub subagent_roles: BTreeMap<String, SubagentRoleConfig>,
+    /// Named main/subagent roles; stored sessions freeze only the selected main role.
+    pub roles: BTreeMap<String, AgentRoleConfig>,
     pub system_prompt: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -109,7 +191,7 @@ impl Default for AgentRuntimeConfig {
             default_model: defaults::DEFAULT_MODEL.to_string(),
             default_thinking_level: defaults::DEFAULT_THINKING_LEVEL.to_string(),
             fallback_models: Vec::new(),
-            subagent_roles: BTreeMap::new(),
+            roles: BTreeMap::new(),
             system_prompt: None,
             temperature: None,
             max_tokens: None,
@@ -129,6 +211,23 @@ impl Default for AgentRuntimeConfig {
 }
 
 impl AgentRuntimeConfig {
+    /// Configured main-eligible role names and descriptions in deterministic name order
+    /// (`AGT-API-03`). No role is synthesized.
+    pub fn main_roles(&self) -> Vec<AgentRoleInfo> {
+        self.roles
+            .iter()
+            .filter(|(_, role)| role.scope.allows_main())
+            .map(|(name, role)| AgentRoleInfo {
+                name: name.clone(),
+                description: role.description.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn selected_main_role(&self, name: &str) -> Option<&AgentRoleConfig> {
+        self.roles.get(name).filter(|role| role.scope.allows_main())
+    }
+
     /// Builds the complete default primary model target from the split defaults.
     ///
     /// `default` and `auto` map to an unspecified thinking level, while `none` remains explicit.
@@ -223,61 +322,42 @@ impl AgentRuntimeConfig {
                 "use complete provider/model:level model targets in fallback_models",
             ));
         }
-        for (name, role_cfg) in &self.subagent_roles {
-            if name.is_empty()
-                || !name.bytes().all(|byte| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'_' | b'-')
-                })
-            {
-                return Err(ConfigDiagnostic::new(
+        for (name, role_cfg) in &self.roles {
+            let Some(problem) = role_validation_problem(name, role_cfg) else {
+                continue;
+            };
+            return Err(match problem {
+                RoleValidationProblem::Name => ConfigDiagnostic::new(
                     SECTION,
-                    "subagent_roles",
+                    "roles",
                     "role_name",
-                    "use subagent role names containing only lowercase ASCII letters, digits, '_' or '-'",
-                ));
-            }
-            if role_cfg.description.trim().is_empty() {
-                return Err(ConfigDiagnostic::new(
+                    "use role names containing only lowercase ASCII letters, digits, '_' or '-'",
+                ),
+                RoleValidationProblem::Description => ConfigDiagnostic::new(
                     SECTION,
-                    "subagent_roles",
+                    "roles",
                     "role_description",
-                    "give every subagent role a non-empty description",
-                ));
-            }
-            if role_cfg
-                .model
-                .as_deref()
-                .is_some_and(|model| ModelSpec::parse(model).is_err())
-            {
-                return Err(ConfigDiagnostic::new(
+                    "give every role a non-empty description",
+                ),
+                RoleValidationProblem::Model => ConfigDiagnostic::new(
                     SECTION,
-                    "subagent_roles",
+                    "roles",
                     "role_model",
-                    "use a complete provider/model:level model target for each subagent role model",
-                ));
-            }
-            if role_cfg
-                .fallback_models
-                .iter()
-                .any(|fallback| ModelSpec::parse(fallback).is_err())
-            {
-                return Err(ConfigDiagnostic::new(
+                    "use a complete provider/model:level model target for each role model",
+                ),
+                RoleValidationProblem::FallbackModels => ConfigDiagnostic::new(
                     SECTION,
-                    "subagent_roles",
+                    "roles",
                     "role_fallback_models",
-                    "use complete provider/model:level model targets for each subagent role fallback model",
-                ));
-            }
-            if role_cfg.max_iterations == Some(0) {
-                return Err(ConfigDiagnostic::new(
+                    "use complete provider/model:level model targets for each role fallback model",
+                ),
+                RoleValidationProblem::MaxIterations => ConfigDiagnostic::new(
                     SECTION,
-                    "subagent_roles",
+                    "roles",
                     "role_max_iterations",
-                    "set subagent role max_iterations to 1 or greater",
-                ));
-            }
+                    "set role max_iterations to 1 or greater",
+                ),
+            });
         }
         Ok(())
     }
@@ -390,12 +470,12 @@ fn validate_raw_field(
                 .map_err(|_| field_type_diagnostic(field, "use an array of strings"))?;
             Ok(None)
         }
-        "subagent_roles" => {
-            serde_json::from_value::<BTreeMap<String, SubagentRoleConfig>>(value.clone())
+        "roles" => {
+            serde_json::from_value::<BTreeMap<String, AgentRoleConfig>>(value.clone())
                 .map_err(|_| {
                     field_type_diagnostic(
                         field,
-                        "configure subagent_roles as a table of role definitions with known fields and correct value types",
+                        "configure roles as a table of role definitions with known fields and correct value types",
                     )
                 })?;
             Ok(None)
@@ -744,18 +824,75 @@ mod tests {
         config.fallback_models = vec!["vendor/model-b:auto".to_string()];
         assert!(config.validate().is_ok());
 
-        config.subagent_roles.insert(
+        config.roles.insert(
             "worker".to_string(),
-            super::SubagentRoleConfig {
+            super::AgentRoleConfig {
                 description: "Worker".to_string(),
                 model: Some("vendor/model-b".to_string()),
                 ..Default::default()
             },
         );
         assert!(config.validate().is_err());
-        config.subagent_roles.get_mut("worker").unwrap().model =
+        config.roles.get_mut("worker").unwrap().model =
             Some("vendor/model-c:none".to_string());
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn role_scope_defaults_to_all_and_filters_main_discovery() {
+        use super::{AgentRoleConfig, RoleScope};
+        use rcode_protocol::AgentRoleInfo;
+
+        assert_eq!(RoleScope::default(), RoleScope::All);
+        assert_eq!(serde_json::to_value(RoleScope::Main).unwrap(), json!("main"));
+        assert_eq!(
+            serde_json::to_value(RoleScope::Subagent).unwrap(),
+            json!("subagent")
+        );
+        assert_eq!(serde_json::to_value(RoleScope::All).unwrap(), json!("all"));
+
+        let mut config = AgentRuntimeConfig::default();
+        config.roles.insert(
+            "defaulted".to_string(),
+            AgentRoleConfig {
+                description: "No explicit scope".to_string(),
+                ..Default::default()
+            },
+        );
+        config.roles.insert(
+            "main_only".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Main,
+                description: "Main only".to_string(),
+                ..Default::default()
+            },
+        );
+        config.roles.insert(
+            "child_only".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Subagent,
+                description: "Child only".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config.main_roles(),
+            vec![
+                AgentRoleInfo {
+                    name: "defaulted".to_string(),
+                    description: "No explicit scope".to_string(),
+                },
+                AgentRoleInfo {
+                    name: "main_only".to_string(),
+                    description: "Main only".to_string(),
+                },
+            ]
+        );
+        assert!(config.selected_main_role("defaulted").is_some());
+        assert!(config.selected_main_role("main_only").is_some());
+        assert!(config.selected_main_role("child_only").is_none());
+        assert!(config.selected_main_role("missing").is_none());
     }
 
     #[tokio::test]

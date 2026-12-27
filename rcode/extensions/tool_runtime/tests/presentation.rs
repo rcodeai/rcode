@@ -13,7 +13,7 @@ use common::{
 use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
     hooks, keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, DialogMessage, ParamType,
-    ParameterSpec, SessionId, SubagentResult, SubagentResume, SubagentRoleInfo, SubagentSpawner,
+    ParameterSpec, SessionId, SubagentResult, SubagentResume, AgentRoleInfo, SubagentSpawner,
     SubagentSpec, TokenUsage, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolExecuteHookPayload, ToolExecutor, ToolPresentation, ToolPresentationHandle,
     ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
@@ -370,8 +370,8 @@ impl SubagentSpawner for PresentedSpawner {
         })
     }
 
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
-        vec![SubagentRoleInfo {
+    fn available_roles(&self) -> Vec<AgentRoleInfo> {
+        vec![AgentRoleInfo {
             name: "researcher".to_string(),
             description: "Researches".to_string(),
         }]

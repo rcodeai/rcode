@@ -2,7 +2,9 @@
 //!
 //! Spec: AGT-API-02, CQC-API-01..02
 
-use crate::config::{AgentRuntimeConfig, SubagentRoleConfig, SECTION};
+use crate::config::{
+    role_validation_problem, AgentRoleConfig, AgentRuntimeConfig, SelectedRole, SECTION,
+};
 use rcode_config_contract::{
     session_setting, ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry,
     ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey,
@@ -148,15 +150,15 @@ define_field!(
     decode_json, "set ordered fallback targets for model requests"
 );
 define_field!(
-    subagent_roles,
-    subagent_roles,
-    BTreeMap<String, SubagentRoleConfig>,
+    roles,
+    roles,
+    BTreeMap<String, AgentRoleConfig>,
     BTreeMap::new(),
     FieldNull::Reject,
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
-    PersistenceSensitivity::Sensitive,
-    decode_json, "configure named subagent roles and their prompts"
+    PersistenceSensitivity::Ordinary,
+    decode_json, "configure named agent roles and their prompts"
 );
 define_field!(
     system_prompt,
@@ -313,8 +315,9 @@ define_field!(
     decode_json, "limit unread messages buffered for each agent"
 );
 
-const SUBAGENT_ROLES_MEMBER_SCHEMA: MemberSelection =
+const ROLES_MEMBER_SCHEMA: MemberSelection =
     MemberSelection::Map(&MemberSelection::Fields(&[
+        ("scope", MemberSelection::Scalar),
         ("description", MemberSelection::Scalar),
         ("model", MemberSelection::Scalar),
         (
@@ -418,6 +421,85 @@ fn validate_session_fallback_models(value: &ConfigValue) -> CoreResult<()> {
     Ok(())
 }
 
+const ROLE_CONFIG_KEYS: [&str; 9] = [
+    "scope",
+    "description",
+    "model",
+    "fallback_models",
+    "system_prompt",
+    "allowed_tools",
+    "max_iterations",
+    "temperature",
+    "max_tokens",
+];
+
+fn validate_selected_role(value: &ConfigValue) -> CoreResult<SelectedRole> {
+    let ConfigValue::Object(object) = value else {
+        return Err(session_setting_error("roles"));
+    };
+    if object.len() != 2
+        || !object.contains_key("name")
+        || !object.contains_key("config")
+    {
+        return Err(session_setting_error("roles"));
+    }
+    let Some(ConfigValue::Object(config_object)) = object.get("config") else {
+        return Err(session_setting_error("roles"));
+    };
+    if config_object.len() != ROLE_CONFIG_KEYS.len()
+        || ROLE_CONFIG_KEYS
+            .iter()
+            .any(|key| !config_object.contains_key(*key))
+    {
+        return Err(session_setting_error("roles"));
+    }
+    let selected: SelectedRole =
+        serde_json::from_value(value.clone()).map_err(|_| session_setting_error("roles"))?;
+    if !selected.config.scope.allows_main()
+        || role_validation_problem(&selected.name, &selected.config).is_some()
+    {
+        return Err(session_setting_error("roles"));
+    }
+    Ok(selected)
+}
+
+fn validate_session_roles(value: &ConfigValue) -> CoreResult<()> {
+    match value {
+        ConfigValue::Null => Ok(()),
+        ConfigValue::Object(_) => validate_selected_role(value).map(|_| ()),
+        _ => Err(session_setting_error("roles")),
+    }
+}
+
+/// Encodes the frozen main role selection (`AGT-API-03`, `CQC-INV-90`).
+///
+/// `None` records explicit absence as `null`; only a selection-projection capture supplies
+/// `Some(name)` and freezes the live configured role value at `agent_runtime.roles`.
+fn encode_session_roles(
+    roles: &BTreeMap<String, AgentRoleConfig>,
+    selection: Option<&str>,
+) -> CoreResult<ConfigValue> {
+    let Some(name) = selection else {
+        return Ok(ConfigValue::Null);
+    };
+    let Some(config) = roles.get(name) else {
+        return Err(CoreError::Config(format!("unknown main role '{name}'")));
+    };
+    if !config.scope.allows_main() {
+        return Err(CoreError::Config(format!(
+            "role '{name}' is not eligible for main sessions"
+        )));
+    }
+    if role_validation_problem(name, config).is_some() {
+        return Err(session_setting_error("roles"));
+    }
+    serde_json::to_value(SelectedRole {
+        name: name.to_string(),
+        config: config.clone(),
+    })
+    .map_err(|_| session_setting_error("roles"))
+}
+
 fn session_setting_string(
     document: &ConfigDocument,
     path: FieldPath,
@@ -472,6 +554,68 @@ pub(crate) fn fallbacks_from_session_settings(
         .collect()
 }
 
+/// Applies frozen role model overrides over captured session defaults (`AGT-API-03`).
+///
+/// A role model replaces the captured primary target; a nonempty role fallback list replaces
+/// the captured fallbacks. Omitted or empty role values keep the captured session defaults.
+pub(crate) fn model_defaults_from_settings(
+    document: &ConfigDocument,
+    selected: Option<&SelectedRole>,
+) -> CoreResult<(ModelSpec, Vec<ModelSpec>)> {
+    let mut primary = primary_from_session_settings(document)?;
+    let mut fallbacks = fallbacks_from_session_settings(document)?;
+    if let Some(selected) = selected {
+        if let Some(model) = selected.config.model.as_deref() {
+            primary = ModelSpec::parse(model)
+                .map_err(|_| session_setting_error("roles"))?;
+        }
+        if !selected.config.fallback_models.is_empty() {
+            fallbacks = selected
+                .config
+                .fallback_models
+                .iter()
+                .map(|model| {
+                    ModelSpec::parse(model).map_err(|_| session_setting_error("roles"))
+                })
+                .collect::<CoreResult<Vec<_>>>()?;
+        }
+    }
+    Ok((primary, fallbacks))
+}
+
+fn selected_role_in_document(document: &ConfigDocument) -> CoreResult<Option<SelectedRole>> {
+    let Some(value) = session_setting(document, roles::PATH) else {
+        return Ok(None);
+    };
+    match value {
+        ConfigValue::Null => Ok(None),
+        ConfigValue::Object(_) => validate_selected_role(value).map(Some),
+        _ => Err(session_setting_error("roles")),
+    }
+}
+
+/// Reads and validates the frozen main role selection independently of the live role catalog
+/// (`AGT-API-03`). Absent settings, an absent key, and an explicit `null` all mean unroled.
+pub(crate) fn selected_role(meta: &SessionMeta) -> CoreResult<Option<SelectedRole>> {
+    let Some(document) = stored_session_settings(meta)? else {
+        return Ok(None);
+    };
+    selected_role_in_document(&document)
+}
+
+/// Returns the frozen role-adjusted model defaults for a session with a selected main role, or
+/// `None` for an unroled session (which resets from the current config snapshot, `AGT-API-03`).
+pub(crate) fn selected_role_model_defaults(
+    meta: &SessionMeta,
+) -> CoreResult<Option<(ModelSpec, Vec<ModelSpec>)>> {
+    let Some(selected) = selected_role(meta)? else {
+        return Ok(None);
+    };
+    let document = stored_session_settings(meta)?
+        .ok_or_else(|| session_setting_error("roles"))?;
+    model_defaults_from_settings(&document, Some(&selected)).map(Some)
+}
+
 /// Parses the runtime-owned settings object from `SessionMeta.extra`, preserving unknown keys.
 pub(crate) fn stored_session_settings(meta: &SessionMeta) -> CoreResult<Option<ConfigDocument>> {
     match meta.extra.get(session_metadata_keys::SESSION_SETTINGS) {
@@ -488,6 +632,7 @@ pub(crate) fn stored_session_settings(meta: &SessionMeta) -> CoreResult<Option<C
 pub(crate) struct SessionSettingsInit {
     graph: BindingGraph,
     snapshot: Arc<ConfigSnapshot>,
+    selection: Option<String>,
 }
 
 impl SessionSettingsInit {
@@ -498,7 +643,16 @@ impl SessionSettingsInit {
         Ok(Self {
             graph: bindings.graph()?,
             snapshot,
+            selection: None,
         })
+    }
+
+    /// Supplies the creation-time main role selection for the frozen `agent_runtime.roles`
+    /// projection (`AGT-API-03`, `CQC-INV-90`). Missing-only initialization never re-resolves a
+    /// present selection, and instances without a selection record explicit absence as `null`.
+    pub(crate) fn with_role(mut self, role: Option<&str>) -> Self {
+        self.selection = role.map(str::to_string);
+        self
     }
 
     pub(crate) fn validate_stored_settings(
@@ -540,18 +694,30 @@ impl SessionSettingsInitializer for SessionSettingsInit {
             self.graph.validate_session_settings(settings)?;
         }
         let existing = existing.unwrap_or_default();
-        let missing = self.graph.capture_missing_session_settings(
-            Arc::clone(&self.snapshot),
-            &existing,
-        )?;
+        // Only an absent selection path may be captured with the creation-time role; a present
+        // value (including explicit null) is preserved and never re-resolved.
+        let captured = match self.selection.as_deref() {
+            Some(role) if session_setting(&existing, roles::PATH).is_none() => self
+                .graph
+                .capture_session_settings_with_selection(
+                    Arc::clone(&self.snapshot),
+                    roles::PATH,
+                    role,
+                )?,
+            _ => self.graph.capture_missing_session_settings(
+                Arc::clone(&self.snapshot),
+                &existing,
+            )?,
+        };
         let mut merged = existing;
-        for (path, value) in missing {
+        for (path, value) in captured {
             merged.entry(path).or_insert(value);
         }
         self.graph.validate_session_settings(&merged)?;
+        let selected = selected_role_in_document(&merged)?;
         SessionModelConfig::from_metadata(&meta.metadata)?;
+        let (primary, fallbacks) = model_defaults_from_settings(&merged, selected.as_ref())?;
         if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
-            let primary = primary_from_session_settings(&merged)?;
             meta.metadata.insert(
                 session_metadata_keys::MODEL.to_string(),
                 primary.to_string(),
@@ -561,7 +727,6 @@ impl SessionSettingsInitializer for SessionSettingsInit {
             .metadata
             .contains_key(session_metadata_keys::MODEL_FALLBACKS)
         {
-            let fallbacks = fallbacks_from_session_settings(&merged)?;
             meta.metadata.insert(
                 session_metadata_keys::MODEL_FALLBACKS.to_string(),
                 ModelSpec::format_list(&fallbacks),
@@ -629,7 +794,7 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(default_model),
             declare_field!(default_thinking_level),
             declare_field!(fallback_models),
-            declare_field!(subagent_roles),
+            declare_field!(roles),
             declare_field!(system_prompt),
             declare_field!(temperature),
             declare_field!(max_tokens),
@@ -717,13 +882,6 @@ impl AgentRuntimeBindings {
             .map_err(|error| CoreError::Config(error.diagnostic(SECTION).to_string()))
     }
 
-    pub(crate) fn capture_session_settings(
-        &self,
-        snapshot: Arc<ConfigSnapshot>,
-    ) -> CoreResult<ConfigDocument> {
-        self.graph()?.capture_session_settings(snapshot)
-    }
-
     pub(crate) fn evaluate(
         &self,
         snapshot: Arc<ConfigSnapshot>,
@@ -748,7 +906,7 @@ impl AgentRuntimeBindings {
                 .as_ref()
                 .clone(),
             fallback_models: evaluation.get(&fallback_models::FINAL)?.as_ref().clone(),
-            subagent_roles: evaluation.get(&subagent_roles::FINAL)?.as_ref().clone(),
+            roles: evaluation.get(&roles::FINAL)?.as_ref().clone(),
             system_prompt: evaluation.get(&system_prompt::FINAL)?.as_ref().clone(),
             temperature: *evaluation.get(&temperature::FINAL)?,
             max_tokens: *evaluation.get(&max_tokens::FINAL)?,
@@ -776,7 +934,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_field!(owner, default_model)?;
     register_field!(owner, default_thinking_level)?;
     register_field!(owner, fallback_models)?;
-    register_field!(owner, subagent_roles)?;
+    register_field!(owner, roles)?;
     register_field!(owner, system_prompt)?;
     register_field!(owner, temperature)?;
     register_field!(owner, max_tokens)?;
@@ -812,12 +970,17 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
         encode_session_string_list,
         validate_session_fallback_models,
     )?;
+    owner.register_session_selection(
+        roles::KEY,
+        encode_session_roles,
+        validate_session_roles,
+    )?;
 
     register_presentation!(owner, default_provider, InputSyntax::String);
     register_presentation!(owner, default_model, InputSyntax::String);
     register_presentation!(owner, default_thinking_level, InputSyntax::String);
     register_presentation!(owner, fallback_models, InputSyntax::StringArray);
-    register_presentation!(owner, subagent_roles, member_schema: SUBAGENT_ROLES_MEMBER_SCHEMA);
+    register_presentation!(owner, roles, member_schema: ROLES_MEMBER_SCHEMA);
     register_presentation!(owner, system_prompt, InputSyntax::String);
     register_presentation!(owner, temperature);
     register_presentation!(owner, max_tokens);
@@ -893,7 +1056,7 @@ fn project_owner_payload(
         project_default_if_requested!(payload, owner, key, default_model);
         project_default_if_requested!(payload, owner, key, default_thinking_level);
         project_default_if_requested!(payload, owner, key, fallback_models);
-        project_default_if_requested!(payload, owner, key, subagent_roles);
+        project_default_if_requested!(payload, owner, key, roles);
         project_default_if_requested!(payload, owner, key, system_prompt);
         project_default_if_requested!(payload, owner, key, temperature);
         project_default_if_requested!(payload, owner, key, max_tokens);
@@ -914,7 +1077,7 @@ fn project_owner_payload(
     project_if_requested!(payload, owner, key, default_model);
     project_if_requested!(payload, owner, key, default_thinking_level);
     project_if_requested!(payload, owner, key, fallback_models);
-    project_if_requested!(payload, owner, key, subagent_roles);
+    project_if_requested!(payload, owner, key, roles);
     project_if_requested!(payload, owner, key, system_prompt);
     project_if_requested!(payload, owner, key, temperature);
     project_if_requested!(payload, owner, key, max_tokens);
@@ -978,7 +1141,7 @@ impl PresentationProjection for Option<String> {
     }
 }
 
-impl PresentationProjection for BTreeMap<String, SubagentRoleConfig> {
+impl PresentationProjection for BTreeMap<String, AgentRoleConfig> {
     fn effective(value: &Self) -> SafeDisplayValue {
         SafeDisplayValue::inline_table(
             value
@@ -993,7 +1156,7 @@ impl PresentationProjection for BTreeMap<String, SubagentRoleConfig> {
     }
 }
 
-fn project_role(role: &SubagentRoleConfig) -> SafeDisplayValue {
+fn project_role(role: &AgentRoleConfig) -> SafeDisplayValue {
     let allowed_tools = match &role.allowed_tools {
         Some(tools) => SafeDisplayValue::array(
             tools
@@ -1004,6 +1167,10 @@ fn project_role(role: &SubagentRoleConfig) -> SafeDisplayValue {
         None => SafeDisplayValue::absent(),
     };
     SafeDisplayValue::inline_table(vec![
+        (
+            "scope".to_string(),
+            SafeDisplayValue::string(role.scope.as_str()),
+        ),
         (
             "description".to_string(),
             SafeDisplayValue::string(role.description.clone()),
@@ -1261,7 +1428,7 @@ mod tests {
                 "default_thinking_level": "high",
                 "request_timeout_ms": "2m",
                 "streaming_timeout_ms": "1h",
-                "subagent_roles": {
+                "roles": {
                     "worker": {
                         "description": "Worker role",
                         "system_prompt": "private role prompt"
@@ -1279,17 +1446,17 @@ mod tests {
         let (_, effective) = register_bindings(later);
 
         let roles_path =
-            ConfigPath::new(["agent_runtime", "subagent_roles"]).expect("static role collection");
+            ConfigPath::new(["agent_runtime", "roles"]).expect("static role collection");
         assert_eq!(
             owner_bindings
                 .registry
                 .persistence_sensitivity(&roles_path)
                 .expect("role collection metadata"),
-            Some(super::PersistenceSensitivity::Sensitive)
+            Some(super::PersistenceSensitivity::Ordinary)
         );
         let dynamic_role_path = ConfigPath::new([
             "agent_runtime",
-            "subagent_roles",
+            "roles",
             "worker",
             "system_prompt",
         ])
@@ -1314,7 +1481,7 @@ mod tests {
         assert_eq!(pinned_config.request_timeout_ms, 120_000);
         assert_eq!(pinned_config.streaming_timeout_ms, 3_600_000);
         assert_eq!(
-            pinned_config.subagent_roles["worker"]
+            pinned_config.roles["worker"]
                 .system_prompt
                 .as_deref(),
             Some("private role prompt")
@@ -1353,15 +1520,23 @@ mod tests {
         let metadata = graph.select_presentation_metadata(&["agent_runtime".to_string()]);
         let dynamic_role_path = ConfigPath::new([
             "agent_runtime",
-            "subagent_roles",
+            "roles",
             "worker",
             "system_prompt",
         ])
         .expect("candidate role path");
         assert!(!graph.is_authorized_public_path(&dynamic_role_path));
-        for (name, field) in [
-            ("agent_runtime.subagent_roles", "subagent_roles"),
-            ("agent_runtime.system_prompt", "system_prompt"),
+        for (name, field, sensitivity) in [
+            (
+                "agent_runtime.roles",
+                "roles",
+                super::PersistenceSensitivity::Ordinary,
+            ),
+            (
+                "agent_runtime.system_prompt",
+                "system_prompt",
+                super::PersistenceSensitivity::Sensitive,
+            ),
         ] {
             let selected = metadata
                 .iter()
@@ -1378,7 +1553,7 @@ mod tests {
                     .registry
                     .persistence_sensitivity(&path)
                     .expect("persistence sensitivity metadata"),
-                Some(super::PersistenceSensitivity::Sensitive)
+                Some(sensitivity)
             );
         }
     }
@@ -1417,7 +1592,7 @@ mod tests {
             syntax("agent_runtime.system_prompt"),
             Some(rcode_config_contract::InputSyntax::String)
         ));
-        assert!(syntax("agent_runtime.subagent_roles").is_none());
+        assert!(syntax("agent_runtime.roles").is_none());
         assert!(matches!(
             syntax("agent_runtime.stream_responses"),
             Some(rcode_config_contract::InputSyntax::Bool)
@@ -1431,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_role_presentation_declares_known_member_schema() {
+    fn role_presentation_declares_known_member_schema() {
         let (bindings, _) = register_bindings(ConfigDocument::new());
         let metadata = bindings
             .registry
@@ -1439,12 +1614,9 @@ mod tests {
             .expect("verified presentation metadata");
         let roles = metadata
             .iter()
-            .find(|item| item.key().name() == "agent_runtime.subagent_roles")
+            .find(|item| item.key().name() == "agent_runtime.roles")
             .expect("role presentation metadata");
-        assert_eq!(
-            roles.member_schema(),
-            Some(&super::SUBAGENT_ROLES_MEMBER_SCHEMA)
-        );
+        assert_eq!(roles.member_schema(), Some(&super::ROLES_MEMBER_SCHEMA));
         assert!(roles.member_selection().is_none());
     }
 
@@ -1457,7 +1629,7 @@ mod tests {
                 "default_provider": "openai",
                 "fallback_models": ["backup-model"],
                 "system_prompt": "Main prompt \"quoted\"\nline",
-                "subagent_roles": {
+                "roles": {
                     "worker": {
                         "description": "Worker role",
                         "model": "openai/gpt-4o:high",
@@ -1469,6 +1641,7 @@ mod tests {
                         "max_tokens": 512
                     },
                     "alpha": {
+                        "scope": "subagent",
                         "description": "Alpha role"
                     }
                 },
@@ -1489,7 +1662,7 @@ mod tests {
             "agent_runtime.default_provider",
             "agent_runtime.fallback_models",
             "agent_runtime.system_prompt",
-            "agent_runtime.subagent_roles",
+            "agent_runtime.roles",
             "agent_runtime.temperature",
             "agent_runtime.max_tokens",
             "agent_runtime.stream_responses",
@@ -1567,6 +1740,10 @@ mod tests {
         );
         let alpha_role = SafeDisplayValue::inline_table(vec![
             (
+                "scope".to_string(),
+                SafeDisplayValue::string("subagent"),
+            ),
+            (
                 "description".to_string(),
                 SafeDisplayValue::string("Alpha role"),
             ),
@@ -1582,6 +1759,10 @@ mod tests {
             ("max_tokens".to_string(), SafeDisplayValue::absent()),
         ]);
         let worker_role = SafeDisplayValue::inline_table(vec![
+            (
+                "scope".to_string(),
+                SafeDisplayValue::string("all"),
+            ),
             (
                 "description".to_string(),
                 SafeDisplayValue::string("Worker role"),
@@ -1628,7 +1809,7 @@ mod tests {
         );
         assert!(rendered.contains("\"Worker prompt\""));
         assert_eq!(
-            row("agent_runtime.subagent_roles").effective,
+            row("agent_runtime.roles").effective,
             Disclosure::Known(roles)
         );
         assert_eq!(
@@ -1674,7 +1855,7 @@ mod tests {
             "agent_runtime.default_thinking_level",
             "agent_runtime.fallback_models",
             "agent_runtime.system_prompt",
-            "agent_runtime.subagent_roles",
+            "agent_runtime.roles",
             "agent_runtime.temperature",
             "agent_runtime.request_timeout_ms",
             "agent_runtime.stream_responses",
@@ -1734,7 +1915,7 @@ mod tests {
             Disclosure::Known(None)
         );
         assert_eq!(
-            row("agent_runtime.subagent_roles").default,
+            row("agent_runtime.roles").default,
             Disclosure::Known(Some(SafeDisplayValue::inline_table(Vec::new())))
         );
         assert_eq!(
@@ -1884,7 +2065,7 @@ mod tests {
             SECTION.to_string(),
             json!({
                 "system_prompt": "visible prompt",
-                "subagent_roles": {
+                "roles": {
                     "worker": {
                         "description": "Worker role",
                         "unexpected_member": "hidden"
@@ -1901,7 +2082,7 @@ mod tests {
             .expect("verified presentation metadata");
         let names = [
             "agent_runtime.system_prompt",
-            "agent_runtime.subagent_roles",
+            "agent_runtime.roles",
         ];
         let entries = names
             .iter()
@@ -1951,5 +2132,353 @@ mod tests {
             .dispatch(&scope)
             .await;
         assert!(result.is_err());
+    }
+
+    fn session_meta(id: &str) -> SessionMeta {
+        SessionMeta {
+            session_id: rcode_protocol::SessionId::new(id),
+            title: None,
+            directory: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn creation_role_selection_freezes_role_and_adjusts_model_defaults() {
+        use crate::config::{RoleScope, SelectedRole};
+        use rcode_protocol::ModelSpec;
+
+        let mut document = ConfigDocument::new();
+        document.insert(
+            SECTION.to_string(),
+            json!({
+                "default_provider": "vendor",
+                "default_model": "base",
+                "default_thinking_level": "low",
+                "fallback_models": ["vendor/base-fallback:default"],
+                "roles": {
+                    "planner": {
+                        "scope": "main",
+                        "description": "Plan work",
+                        "model": "vendor/planner:high",
+                        "fallback_models": ["vendor/planner-fallback:auto"],
+                        "system_prompt": "plan privately",
+                        "allowed_tools": ["read"]
+                    },
+                    "bare": {
+                        "description": "Model only",
+                        "model": "vendor/bare:none"
+                    },
+                    "plain": {
+                        "description": "No overrides"
+                    },
+                    "worker": {
+                        "scope": "subagent",
+                        "description": "Child only"
+                    }
+                }
+            }),
+        );
+        let (bindings, snapshot) = register_bindings(document);
+
+        let mut planned = session_meta("role-planner");
+        SessionSettingsInit::new(&bindings, snapshot.clone())
+            .expect("initializer")
+            .with_role(Some("planner"))
+            .initialize(&mut planned)
+            .expect("initialize with main role");
+        assert_eq!(
+            planned
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("vendor/planner:high")
+        );
+        assert_eq!(
+            planned
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("vendor/planner-fallback:default")
+        );
+        let selected = super::selected_role(&planned)
+            .expect("stored role validates")
+            .expect("frozen role selection");
+        assert_eq!(selected.name, "planner");
+        assert_eq!(selected.config.scope, RoleScope::Main);
+        assert_eq!(selected.config.allowed_tools, Some(vec!["read".to_string()]));
+        assert_eq!(selected.config.system_prompt.as_deref(), Some("plan privately"));
+        let frozen = super::selected_role_model_defaults(&planned)
+            .expect("frozen defaults")
+            .expect("role-adjusted defaults");
+        assert_eq!(
+            frozen,
+            (
+                ModelSpec::parse("vendor/planner:high").unwrap(),
+                vec![ModelSpec::parse("vendor/planner-fallback:auto").unwrap()],
+            )
+        );
+        let settings = super::stored_session_settings(&planned)
+            .expect("settings")
+            .expect("stored settings");
+        assert_eq!(
+            serde_json::from_value::<SelectedRole>(
+                rcode_config_contract::session_setting(&settings, super::roles::PATH)
+                    .cloned()
+                    .expect("roles selection entry")
+            )
+            .expect("serialized SelectedRole"),
+            selected
+        );
+
+        // A role model without fallbacks keeps the captured session fallback list.
+        let mut bare = session_meta("role-bare");
+        SessionSettingsInit::new(&bindings, snapshot.clone())
+            .unwrap()
+            .with_role(Some("bare"))
+            .initialize(&mut bare)
+            .expect("initialize model-only role");
+        assert_eq!(
+            bare.metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("vendor/bare:none")
+        );
+        assert_eq!(
+            bare.metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("vendor/base-fallback:default")
+        );
+
+        // A role with no model or fallback overrides keeps captured session defaults.
+        let mut plain = session_meta("role-plain");
+        SessionSettingsInit::new(&bindings, snapshot.clone())
+            .unwrap()
+            .with_role(Some("plain"))
+            .initialize(&mut plain)
+            .expect("initialize plain role");
+        assert_eq!(
+            plain
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("vendor/base:low")
+        );
+        assert_eq!(
+            plain
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("vendor/base-fallback:default")
+        );
+
+        // Explicit model metadata wins over role defaults.
+        let mut explicit = session_meta("role-explicit");
+        explicit.metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "custom/choice:high".to_string(),
+        );
+        explicit
+            .metadata
+            .insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), String::new());
+        SessionSettingsInit::new(&bindings, snapshot.clone())
+            .unwrap()
+            .with_role(Some("planner"))
+            .initialize(&mut explicit)
+            .expect("initialize explicit models");
+        assert_eq!(
+            explicit
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("custom/choice:high")
+        );
+        assert_eq!(
+            explicit
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
+
+        // No selection records explicit null and keeps unroled defaults.
+        let mut unroled = session_meta("role-unroled");
+        SessionSettingsInit::new(&bindings, snapshot.clone())
+            .unwrap()
+            .initialize(&mut unroled)
+            .expect("initialize unroled");
+        assert!(super::selected_role(&unroled).unwrap().is_none());
+        let settings = super::stored_session_settings(&unroled)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rcode_config_contract::session_setting(&settings, super::roles::PATH),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            unroled
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("vendor/base:low")
+        );
+
+        for invalid in ["missing", "worker"] {
+            let mut rejected = session_meta("role-rejected");
+            assert!(
+                SessionSettingsInit::new(&bindings, snapshot.clone())
+                    .unwrap()
+                    .with_role(Some(invalid))
+                    .initialize(&mut rejected)
+                    .is_err(),
+                "role '{invalid}' must be rejected before creation"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_only_initialization_preserves_selection_and_rejects_malformed_roles() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            SECTION.to_string(),
+            json!({
+                "roles": {
+                    "planner": {
+                        "description": "Plan work",
+                        "allowed_tools": ["read"]
+                    }
+                }
+            }),
+        );
+        let (bindings, snapshot) = register_bindings(document);
+        let valid_role = json!({
+            "name": "planner",
+            "config": {
+                "scope": "all",
+                "description": "Plan work",
+                "model": null,
+                "fallback_models": [],
+                "system_prompt": null,
+                "allowed_tools": ["read"],
+                "max_iterations": null,
+                "temperature": null,
+                "max_tokens": null
+            }
+        });
+        let meta_with_role = |id: &str, role: serde_json::Value| {
+            let mut settings = ConfigDocument::new();
+            settings.insert("agent_runtime.default_provider".to_string(), json!("stored"));
+            settings.insert("agent_runtime.default_model".to_string(), json!("stored-model"));
+            settings.insert(
+                "agent_runtime.default_thinking_level".to_string(),
+                json!("minimal"),
+            );
+            settings.insert("agent_runtime.fallback_models".to_string(), json!([]));
+            settings.insert("agent_runtime.roles".to_string(), role);
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                session_metadata_keys::SESSION_SETTINGS.to_string(),
+                serde_json::Value::Object(settings),
+            );
+            SessionMeta {
+                metadata: BTreeMap::from([
+                    (
+                        session_metadata_keys::MODEL.to_string(),
+                        "custom/current:high".to_string(),
+                    ),
+                    (session_metadata_keys::MODEL_FALLBACKS.to_string(), String::new()),
+                ]),
+                extra,
+                ..session_meta(id)
+            }
+        };
+        let valid = meta_with_role("valid-role", valid_role.clone());
+        assert_eq!(
+            super::selected_role(&valid)
+                .expect("valid stored role")
+                .expect("selected role")
+                .name,
+            "planner"
+        );
+        assert!(super::selected_role_model_defaults(&valid)
+            .expect("defaults")
+            .is_some());
+
+        // Old explicit null selections are preserved and never re-resolved from live config.
+        let mut legacy = meta_with_role("legacy-null", serde_json::Value::Null);
+        let init = SessionSettingsInit::new(&bindings, snapshot.clone())
+            .unwrap()
+            .with_role(Some("planner"));
+        init.initialize(&mut legacy)
+            .expect("existing null selection is preserved");
+        assert!(super::selected_role(&legacy).unwrap().is_none());
+        assert_eq!(
+            legacy
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("custom/current:high")
+        );
+        assert!(!init.needs_initialization(
+            &legacy,
+            init.validate_stored_settings(&legacy).unwrap().as_ref()
+        ));
+
+        // A present stored settings object without the roles key is unroled (absent = null).
+        let mut settings = super::stored_session_settings(&meta_with_role(
+            "roles-absent",
+            serde_json::Value::Null,
+        ))
+        .unwrap()
+        .unwrap();
+        settings.remove("agent_runtime.roles");
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            session_metadata_keys::SESSION_SETTINGS.to_string(),
+            serde_json::Value::Object(settings),
+        );
+        let absent = SessionMeta {
+            extra,
+            ..session_meta("roles-absent")
+        };
+        assert!(super::selected_role(&absent).unwrap().is_none());
+
+        // Malformed stored roles reject independently of the live catalog.
+        let mut missing_allowed_tools = valid_role.clone();
+        missing_allowed_tools["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allowed_tools");
+        let mut ineligible = valid_role.clone();
+        ineligible["config"]["scope"] = json!("subagent");
+        let mut unknown_member = valid_role.clone();
+        unknown_member["config"]["unexpected"] = json!(true);
+        let mut blank_description = valid_role.clone();
+        blank_description["config"]["description"] = json!("   ");
+        let mut invalid_model = valid_role.clone();
+        invalid_model["config"]["model"] = json!("vendor/model-without-level");
+        let table: [(&str, serde_json::Value); 6] = [
+            ("missing field", missing_allowed_tools),
+            ("ineligible scope", ineligible),
+            ("unknown member", unknown_member),
+            ("blank description", blank_description),
+            ("invalid model", invalid_model),
+            ("wrong shape", json!("planner")),
+        ];
+        for (label, role) in table {
+            let meta = meta_with_role("malformed", role);
+            assert!(
+                super::selected_role(&meta).is_err(),
+                "{label} must be rejected"
+            );
+            assert!(
+                init.validate_stored_settings(&meta).is_err(),
+                "{label} must fail stored settings validation"
+            );
+        }
     }
 }

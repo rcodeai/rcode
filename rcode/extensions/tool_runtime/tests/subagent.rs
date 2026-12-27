@@ -16,7 +16,7 @@ use rcode_protocol::{
     hooks, keys, topics, AgentId, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId,
     BgTaskInvocation, BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
     BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ContextMode, ParamType, SubagentResult,
-    SubagentResume, SubagentRoleInfo, SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage,
+    SubagentResume, AgentRoleInfo, SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage,
     ToolCallResult, ToolErrorHookPayload, ToolFeedback, TurnCompletionStatus,
     WorkspacePolicy, BGTASK_RECORD_VERSION,
 };
@@ -343,7 +343,7 @@ impl SubagentSpawner for DelegatedSpawner {
             .await
     }
 
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+    fn available_roles(&self) -> Vec<AgentRoleInfo> {
         self.inner.available_roles()
     }
 }
@@ -364,11 +364,11 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     assert!(no_role_schema["properties"]["role"].get("enum").is_none());
 
     *spawner.roles.lock().expect("spawner roles lock") = vec![
-        SubagentRoleInfo {
+        AgentRoleInfo {
             name: "researcher".to_string(),
             description: "Investigates questions and gathers evidence".to_string(),
         },
-        SubagentRoleInfo {
+        AgentRoleInfo {
             name: "writer".to_string(),
             description: "Writes concise summaries".to_string(),
         },

@@ -846,6 +846,48 @@ fn session_meta_directory_is_optional_and_legacy_json_decodes() {
 }
 
 #[test]
+fn session_meta_main_role_reads_selected_role_name_only() {
+    let mut meta = sample_meta();
+    assert_eq!(meta.main_role(), None, "no session settings means unroled");
+
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        json!("not-an-object"),
+    );
+    assert_eq!(meta.main_role(), None);
+
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        json!({"agent_runtime.roles": null}),
+    );
+    assert_eq!(meta.main_role(), None, "an explicit null selection is unroled");
+
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        json!({"agent_runtime.roles": {"config": {}}}),
+    );
+    assert_eq!(meta.main_role(), None, "a missing name is unreadable");
+
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        json!({"agent_runtime.roles": {"name": 7}}),
+    );
+    assert_eq!(meta.main_role(), None, "a non-string name is unreadable");
+
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        json!({"agent_runtime.roles": {"name": "writer", "config": {"scope": "main"}}}),
+    );
+    let selected = meta.main_role().expect("selected role name is readable");
+    assert_eq!(selected, "writer");
+    let stored = meta.extra[session_metadata_keys::SESSION_SETTINGS]
+        ["agent_runtime.roles"]["name"]
+        .as_str()
+        .expect("stored name is a string");
+    assert!(std::ptr::eq(selected, stored), "main_role borrows the stored name");
+}
+
+#[test]
 fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
     let policy = WorkspacePolicy {
         ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
@@ -1603,7 +1645,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
             .expect("deserialize spec without role or thinking level");
     assert_eq!(decoded_subagent_spec, subagent_spec_without_role_and_thinking);
 
-    assert_roundtrip(SubagentRoleInfo {
+    assert_roundtrip(AgentRoleInfo {
         name: "writer".to_string(),
         description: "Produces concise documentation".to_string(),
     });

@@ -8,6 +8,7 @@
 //! Session metadata selects main-agent models; candidates fall back only before streamed output.
 
 use crate::config::AgentRuntimeConfig;
+use crate::config_bindings::selected_role;
 use crate::execution_metrics::ExecutionMetrics;
 use crate::injection::{ClaimOutcome, InjectionQueue, IterationRace};
 use crate::lease::SESSION_LEASE;
@@ -48,6 +49,32 @@ use std::sync::Arc;
 use std::panic::AssertUnwindSafe;
 use std::task::Poll;
 use std::time::Duration;
+
+/// Applies the frozen main role overrides over the pinned runtime configuration for one root
+/// execution, keeping omitted role fields at their normal behavior (`AGT-API-03`, `AGT-ACC-16`).
+fn root_role_execution_settings(
+    meta: &rcode_protocol::SessionMeta,
+    config: &AgentRuntimeConfig,
+) -> CoreResult<(Option<String>, u32, Option<f32>, Option<u32>)> {
+    let selected = selected_role(meta)?;
+    let system_prompt = selected
+        .as_ref()
+        .and_then(|role| role.config.system_prompt.clone())
+        .or_else(|| config.system_prompt.clone());
+    let max_iterations = selected
+        .as_ref()
+        .and_then(|role| role.config.max_iterations)
+        .unwrap_or(config.max_tool_iterations);
+    let temperature = selected
+        .as_ref()
+        .and_then(|role| role.config.temperature)
+        .or(config.temperature);
+    let max_tokens = selected
+        .as_ref()
+        .and_then(|role| role.config.max_tokens)
+        .or(config.max_tokens);
+    Ok((system_prompt, max_iterations, temperature, max_tokens))
+}
 
 /// Terminal result of one homogeneous agent turn.
 #[derive(Debug, Clone)]
@@ -1218,6 +1245,9 @@ impl RuntimeCore {
             agent.allowed_tools.as_deref(),
             record.ceiling.allowed_tools.as_deref(),
         );
+        // The retry scope must expose the intersected ceiling to discovery, hooks, tools and
+        // child derivation instead of inheriting the root context's wider allowlist.
+        turn_scope.set_local(&keys::AGENT_CONTEXT, effective_agent.clone());
         if let Some(ceiling) = record.ceiling.workspace_policy.as_ref() {
             match turn_scope.get_inherited(&keys::WORKSPACE_POLICY) {
                 Ok(Some(current_policy)) => match crate::subagent::resume_child_workspace_policy(
@@ -1762,11 +1792,17 @@ impl RuntimeCore {
             let temperature = record.settings.temperature.map(|value| value.as_f32());
             let max_tokens = record.settings.max_tokens;
             let limits = recovery::EffectiveExecutionLimits::from_settings(&record.settings);
+            let mut effective_agent = agent.clone();
+            effective_agent.allowed_tools = crate::subagent::intersect_tool_allowlists(
+                agent.allowed_tools.as_deref(),
+                record.ceiling.allowed_tools.as_deref(),
+            );
+            turn_scope.set_local(&keys::AGENT_CONTEXT, effective_agent.clone());
             return self
                 .execute_loop(
                     turn_scope,
                     session,
-                    agent,
+                    &effective_agent,
                     config,
                     &job.turn_id,
                     candidates,
@@ -1802,20 +1838,25 @@ impl RuntimeCore {
         let mut candidates = Vec::with_capacity(1 + fallbacks.len());
         candidates.push(primary);
         candidates.extend(fallbacks);
+        let (system_prompt, max_iterations, temperature, max_tokens) =
+            match root_role_execution_settings(&session_meta, config) {
+                Ok(settings) => settings,
+                Err(error) => return TurnOutcome::failed(error),
+            };
         let recovery_execution = match recovery::prepare_root_turn(
             lease,
             turn_scope,
             &session.session_id,
             agent,
             candidates.clone(),
-            config.system_prompt.clone(),
-            config.temperature,
-            config.max_tokens,
+            system_prompt.clone(),
+            temperature,
+            max_tokens,
             config.request_timeout_ms,
             config.streaming_timeout_ms,
             config.max_retries,
             config.tool_batch_timeout_ms,
-            config.max_tool_iterations,
+            max_iterations,
             root_mailbox,
         )
         .await
@@ -1903,10 +1944,10 @@ impl RuntimeCore {
             config,
             &job.turn_id,
             candidates,
-            config.system_prompt.clone(),
-            config.max_tool_iterations,
-            config.temperature,
-            config.max_tokens,
+            system_prompt,
+            max_iterations,
+            temperature,
+            max_tokens,
             recovery::EffectiveExecutionLimits::from_config(config),
             lease,
             prompt_cache,

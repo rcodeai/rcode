@@ -3240,6 +3240,8 @@ impl Ui {
             model_catalog: Arc::clone(&self.model_catalog),
             #[cfg(feature = "tui")]
             command_inputs: Arc::clone(&self.command_inputs),
+            #[cfg(feature = "tui")]
+            main_roles: &[],
 
             sessions: &[],
             preferred_session_directory: state.preferred_session_directory.as_deref(),
@@ -3292,6 +3294,12 @@ impl Ui {
             BTreeMap::new()
         };
 
+        #[cfg(feature = "tui")]
+        let main_roles = self
+            .scope
+            .service::<dyn SessionController>()
+            .map(|controller| controller.available_main_roles())
+            .unwrap_or_default();
         let state = lock(&self.state);
         #[cfg(feature = "tui")]
         {
@@ -3315,6 +3323,8 @@ impl Ui {
             model_catalog: Arc::clone(&self.model_catalog),
             #[cfg(feature = "tui")]
             command_inputs: Arc::clone(&self.command_inputs),
+            #[cfg(feature = "tui")]
+            main_roles: &main_roles,
 
             sessions: &state.sessions,
             preferred_session_directory: state.preferred_session_directory.as_deref(),
@@ -8528,11 +8538,12 @@ impl Ui {
                 self.finish_command().await
             }
             "/new" => {
-                let (title, directory) =
+                let (title, directory, role) =
                     rcode_command_contract::new_session_arguments(&invocation);
                 self.create_session(
                     title,
                     directory,
+                    role,
                     operation.expect("/new is classified as an action"),
                 )
                 .await
@@ -9185,6 +9196,7 @@ impl Ui {
             Vec::new(),
             BTreeMap::new(),
             None,
+            None,
         );
         let result = self.await_with_events(future).await;
         self.active_operations.remove(&operation_id);
@@ -9201,6 +9213,7 @@ impl Ui {
         &mut self,
         title: Option<String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
         operation: OperationContext,
     ) -> CoreResult<()> {
         let operation_id = operation.operation_id().clone();
@@ -9221,8 +9234,14 @@ impl Ui {
             }
             return self.finish_command().await;
         };
-        let future =
-            controller.create_session(operation, title, Vec::new(), BTreeMap::new(), directory);
+        let future = controller.create_session(
+            operation,
+            title,
+            Vec::new(),
+            BTreeMap::new(),
+            directory,
+            role,
+        );
         let result = self.await_with_events(future).await;
         self.active_operations.remove(&operation_id);
         if self.pending_focus_operation.as_ref() == Some(&operation_id) {
@@ -10357,6 +10376,7 @@ mod transcript_isolation_tests {
             _tags: Vec<String>,
             _metadata: BTreeMap<String, String>,
             _directory: Option<PathBuf>,
+            _role: Option<String>,
         ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
@@ -10473,6 +10493,7 @@ mod transcript_isolation_tests {
                 LiveSessionStatus {
                     scope_id,
                     title: None,
+                    role: None,
                     created_at_ms: 1,
                     busy: false,
                     turn_active: false,
@@ -13889,6 +13910,7 @@ mod thinking_tests {
             _tags: Vec<String>,
             _metadata: BTreeMap<String, String>,
             _directory: Option<PathBuf>,
+            _role: Option<String>,
         ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),

@@ -330,7 +330,7 @@ impl SharedCommand for NewCommand {
         invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
         let operation = require_operation(operation)?;
-        let (title, directory) = new_session_arguments(invocation);
+        let (title, directory, role) = new_session_arguments(invocation);
         let (create_result, scope_slot) =
             match scope.require_service::<dyn SessionController>() {
                 Ok(controller) => {
@@ -342,6 +342,7 @@ impl SharedCommand for NewCommand {
                             Vec::new(),
                             BTreeMap::new(),
                             directory,
+                            role,
                         ),
                     )
                     .await

@@ -70,6 +70,7 @@ fn live_status(scope_id: ScopeId) -> LiveSessionStatus {
     LiveSessionStatus {
         scope_id,
         title: None,
+        role: None,
         created_at_ms: 1,
         busy: false,
         turn_active: false,
@@ -324,6 +325,7 @@ impl SessionController for TestController {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let created = {
@@ -337,6 +339,17 @@ impl SessionController for TestController {
             .unwrap_or_else(|| std::env::current_dir().expect("working directory exists"));
         created_meta.directory = Some(directory.canonicalize().unwrap_or(directory));
         created_meta.metadata = metadata;
+        if let Some(role) = role.as_deref() {
+            created_meta.extra.insert(
+                "session_settings_v1".to_string(),
+                serde_json::json!({
+                    "agent_runtime.roles": {
+                        "name": role,
+                        "config": {}
+                    }
+                }),
+            );
+        }
         self.live.lock().expect("live lock").push(created_meta.clone());
         let store = self.scope.require_service::<dyn SessionStore>()?;
         store.create_session(created_meta.clone()).await?;
@@ -2211,7 +2224,8 @@ impl SharedCommand for TestNewCommand {
         invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
         let operation = operation.ok_or_else(fixture_error)?;
-        let (title, directory) = rcode_command_contract::new_session_arguments(invocation);
+        let (title, directory, role) =
+            rcode_command_contract::new_session_arguments(invocation);
         let controller = scope.require_service::<dyn SessionController>()?;
         let created = controller
             .create_session(
@@ -2220,6 +2234,7 @@ impl SharedCommand for TestNewCommand {
                 Vec::new(),
                 BTreeMap::new(),
                 directory,
+                role,
             )
             .await;
         match created {
@@ -3001,7 +3016,7 @@ async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_sess
         .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
         .expect("operation message topic subscribes");
     let created = SessionId::new("session-created-1");
-    harness.send("/new beta");
+    harness.send("/new beta --role reviewer");
     let view = harness.next_view(|view| {
         view.focused.as_ref() == Some(&created) && view.sessions.contains(&created)
     }).await;
@@ -3014,6 +3029,7 @@ async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_sess
         .await
         .expect("creation event is published")
         .expect("creation event channel is open");
+    assert_eq!(created_event.payload.meta.main_role(), Some("reviewer"));
     assert_eq!(receipt.payload.source.kind(), local_operation_source_kind());
     assert_eq!(receipt.payload.status, ActivityStatus::Succeeded);
     assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_CREATE);

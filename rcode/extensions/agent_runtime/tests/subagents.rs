@@ -7,7 +7,7 @@ use common::{
     as_executor, as_provider, as_store, config_document, subagent_spec, within, FakeExecutor,
     FakeProvider, Gate, Harness, MemoryStore, Respond,
 };
-use rcode_agent_runtime::{AgentRuntimeConfig, SubagentRoleConfig};
+use rcode_agent_runtime::{AgentRoleConfig, AgentRuntimeConfig, RoleScope};
 use rcode_core::{
     BoxFuture, ConfigReloadStatus, CoreError, CoreResult, HookOutcome, Scope,
 };
@@ -3224,6 +3224,7 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
                 Vec::new(),
                 metadata,
                 None,
+                None,
             )
             .await
             .expect("create session with model metadata")
@@ -3342,14 +3343,14 @@ async fn configured_roles_exclude_and_reject_the_implicit_task_role() {
         let mut roles = BTreeMap::new();
         roles.insert(
             "reviewer".to_string(),
-            SubagentRoleConfig {
+            AgentRoleConfig {
                 description: "Reviews code changes".to_string(),
-                ..SubagentRoleConfig::default()
+                ..AgentRoleConfig::default()
             },
         );
         let config = AgentRuntimeConfig {
             default_provider: "parent".to_string(),
-            subagent_roles: roles,
+            roles,
             max_retries: 0,
             ..AgentRuntimeConfig::default()
         };
@@ -3424,7 +3425,8 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         let mut roles = BTreeMap::new();
         roles.insert(
             "reviewer".to_string(),
-            SubagentRoleConfig {
+            AgentRoleConfig {
+                scope: RoleScope::All,
                 description: "Reviews code changes".to_string(),
                 model: Some("role-primary/role-model:default".to_string()),
                 fallback_models: vec!["role-fallback/role-backup:low".to_string()],
@@ -3443,7 +3445,7 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
             max_tokens: Some(999),
             max_tool_iterations: 4,
             max_retries: 0,
-            subagent_roles: roles,
+            roles,
             ..AgentRuntimeConfig::default()
         };
         let parent_responder: Respond = Arc::new(
@@ -3529,6 +3531,7 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
                     "model".to_string(),
                     "parent/parent-model:high".to_string(),
                 )]),
+                None,
                 None,
             )
             .await
@@ -3624,18 +3627,18 @@ async fn configured_roles_and_child_overrides_follow_session_selection_precedenc
         let mut roles = BTreeMap::new();
         roles.insert(
             "worker".to_string(),
-            SubagentRoleConfig {
+            AgentRoleConfig {
                 description: "Inherits the session model selection".to_string(),
-                ..SubagentRoleConfig::default()
+                ..AgentRoleConfig::default()
             },
         );
         roles.insert(
             "reviewer".to_string(),
-            SubagentRoleConfig {
+            AgentRoleConfig {
                 description: "Uses its role model and fallback".to_string(),
                 model: Some("role/role-model:high".to_string()),
                 fallback_models: vec!["role-fallback/role-backup:low".to_string()],
-                ..SubagentRoleConfig::default()
+                ..AgentRoleConfig::default()
             },
         );
         let config = AgentRuntimeConfig {
@@ -3643,7 +3646,7 @@ async fn configured_roles_and_child_overrides_follow_session_selection_precedenc
             default_model: "config-model".to_string(),
             default_thinking_level: "low".to_string(),
             fallback_models: vec!["config-fallback/config-backup:default".to_string()],
-            subagent_roles: roles,
+            roles,
             max_retries: 0,
             ..AgentRuntimeConfig::default()
         };
@@ -3807,6 +3810,7 @@ async fn configured_roles_and_child_overrides_follow_session_selection_precedenc
                 None,
                 Vec::new(),
                 metadata,
+                None,
                 None,
             )
             .await

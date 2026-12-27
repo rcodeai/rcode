@@ -14,7 +14,7 @@ use rcode_core::{
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId, SessionMeta,
-    SubagentResult, SubagentResume, SubagentRoleInfo, SubagentSpec, SubagentSpawner, TokenUsage,
+    SubagentResult, SubagentResume, AgentRoleInfo, SubagentSpec, SubagentSpawner, TokenUsage,
     Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
 };
@@ -485,7 +485,7 @@ pub struct SpawnerMock {
     pub last_spec: Mutex<Option<SubagentSpec>>,
     pub last_resume: Mutex<Option<SubagentResume>>,
     pub last_launch_kind: Mutex<Option<&'static str>>,
-    pub roles: Mutex<Vec<SubagentRoleInfo>>,
+    pub roles: Mutex<Vec<AgentRoleInfo>>,
     pub result: Mutex<Option<SubagentResult>>,
     pub failure: Mutex<Option<String>>,
     pub started: Option<Arc<tokio::sync::Notify>>,
@@ -621,7 +621,7 @@ impl SubagentSpawner for SpawnerMock {
         Ok(results)
     }
 
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+    fn available_roles(&self) -> Vec<AgentRoleInfo> {
         self.roles.lock().unwrap().clone()
     }
 }

@@ -20,6 +20,7 @@ pub(crate) fn project_tui_status(
     let input = StatusDisplayInput {
         session_id: state.focused.as_ref(),
         title: focused_meta.and_then(|meta| meta.title.as_deref()),
+        role: focused_meta.and_then(|meta| meta.main_role()),
         created_at_ms: focused_meta.map(|meta| meta.created_at_ms),
         busy: state
             .focused
@@ -113,6 +114,40 @@ mod tests {
         assert_eq!(display.get("turn_status"), None);
         assert_eq!(display["session_state"], "unknown");
         assert_eq!(display["background_busy"], "2 background session(s) busy");
+    }
+
+    #[test]
+    fn role_projects_frozen_main_role_name_for_focused_session() {
+        let id = SessionId::new("session-roled");
+        let mut focused = meta(&id.0, Some("roled"));
+        focused.extra.insert(
+            "session_settings_v1".to_string(),
+            serde_json::json!({
+                "agent_runtime.roles": {
+                    "name": "reviewer",
+                    "config": {}
+                }
+            }),
+        );
+        let mut state = CliState::default();
+        state.sessions = vec![focused];
+        state.focused = Some(id.clone());
+        let mut items = BTreeMap::new();
+        project_tui_status(&mut items, &state, None, None);
+        assert_eq!(items["role"], "reviewer");
+
+        state.sessions[0].extra.insert(
+            "session_settings_v1".to_string(),
+            serde_json::json!({"agent_runtime.roles": null}),
+        );
+        items.clear();
+        project_tui_status(&mut items, &state, None, None);
+        assert_eq!(items.get("role").map(String::as_str), Some(""));
+
+        state.focused = None;
+        items.clear();
+        project_tui_status(&mut items, &state, None, None);
+        assert_eq!(items.get("role"), None);
     }
 
     #[test]

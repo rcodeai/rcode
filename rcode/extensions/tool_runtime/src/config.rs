@@ -469,8 +469,9 @@ pub(crate) fn validate_stored_edit_rules(value: &Value) -> CoreResult<()> {
 /// Immutable session snapshot lookup and ordered rule matching for the edit tool mode.
 ///
 /// A bound session uses its captured session settings; an unbound or legacy session falls back
-/// to the supplied owner default. Rules match the inherited trusted agent kind, role, and
-/// primary model attributes, and the first conjunctive match wins.
+/// to the supplied owner default. Rules match the inherited trusted agent kind, role (the frozen
+/// main role for root agents and the child's own role for subagents), and primary model
+/// attributes, and the first conjunctive match wins.
 pub(crate) fn effective_edit_mode(scope: &Scope, default: EditMode) -> EditMode {
     let Ok(Some(meta)) = scope.get_inherited::<SessionMeta>(&keys::SESSION_META) else {
         return default;

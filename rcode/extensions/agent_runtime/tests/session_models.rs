@@ -225,7 +225,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
             "backup/backup-model:low".to_string(),
         );
         let initial = harness
-            .controller.create_session(common::operation_context(), Some("session title".to_string()), vec!["tag".to_string()], initial_metadata, None).await.expect("create session").outcome;
+            .controller.create_session(common::operation_context(), Some("session title".to_string()), vec!["tag".to_string()], initial_metadata, None, None).await.expect("create session").outcome;
         assert_eq!(
             initial.metadata.get("model").map(String::as_str),
             Some("defaults/default-model:default")
@@ -876,7 +876,7 @@ async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing()
             "fallback/fallback-model:low".to_string(),
         );
         let mid_session = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), metadata, None).await.expect("create session with mid-stream override").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), metadata, None, None).await.expect("create session with mid-stream override").outcome;
         harness
             .submit(&mid_session.session_id, "mid-stream-turn", "do not switch")
             .await;

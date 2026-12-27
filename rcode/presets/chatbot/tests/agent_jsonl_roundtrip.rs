@@ -59,21 +59,21 @@ fn initial_config(data_dir: &Path) -> ConfigDocument {
 }
 
 fn turn_replay_config(data_dir: &Path) -> ConfigDocument {
-    let mut subagent_roles = std::collections::BTreeMap::new();
-    subagent_roles.insert(
+    let mut roles = std::collections::BTreeMap::new();
+    roles.insert(
         "reviewer".to_string(),
-        rcode_agent_runtime::SubagentRoleConfig {
+        rcode_agent_runtime::AgentRoleConfig {
             description: "Returns a final answer for replay coverage".to_string(),
             model: Some(format!(
                 "{TURN_REPLAY_CHILD_PROVIDER_ID}/chatbot-turn-replay-child-model:default"
             )),
-            ..rcode_agent_runtime::SubagentRoleConfig::default()
+            ..rcode_agent_runtime::AgentRoleConfig::default()
         },
     );
     let agent_runtime = AgentRuntimeConfig {
         default_provider: TURN_REPLAY_ROOT_PROVIDER_ID.to_string(),
         default_model: "chatbot-turn-replay-root-model".to_string(),
-        subagent_roles,
+        roles,
         auto_create_session: true,
         stream_responses: false,
         max_retries: 0,
@@ -1588,21 +1588,21 @@ fn child_resume_find_tool_result<'a>(
 }
 
 fn child_resume_config(data_dir: &Path) -> ConfigDocument {
-    let mut subagent_roles = std::collections::BTreeMap::new();
-    subagent_roles.insert(
+    let mut roles = std::collections::BTreeMap::new();
+    roles.insert(
         "reviewer".to_string(),
-        rcode_agent_runtime::SubagentRoleConfig {
+        rcode_agent_runtime::AgentRoleConfig {
             description: "Resumes persisted child conversations".to_string(),
             model: Some(format!(
                 "{CHILD_RESUME_CHILD_PROVIDER_ID}/{CHILD_RESUME_CHILD_MODEL}:default"
             )),
-            ..rcode_agent_runtime::SubagentRoleConfig::default()
+            ..rcode_agent_runtime::AgentRoleConfig::default()
         },
     );
     let agent_runtime = AgentRuntimeConfig {
         default_provider: CHILD_RESUME_ROOT_PROVIDER_ID.to_string(),
         default_model: CHILD_RESUME_ROOT_MODEL.to_string(),
-        subagent_roles,
+        roles,
         auto_create_session: true,
         stream_responses: false,
         max_retries: 1,

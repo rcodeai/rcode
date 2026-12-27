@@ -1536,6 +1536,7 @@ fn session_store_initialize_settings_is_unsupported_by_default() {
 #[derive(Default)]
 struct RecordingController {
     created: Mutex<u32>,
+    created_roles: Mutex<Vec<Option<String>>>,
     attached: Mutex<Vec<String>>,
     closed: Mutex<Vec<(String, String)>>,
     cancelled: Mutex<Vec<(String, Option<String>)>>,
@@ -1564,8 +1565,10 @@ impl SessionController for RecordingController {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<std::path::PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         *self.created.lock().expect("created lock") += 1;
+        self.created_roles.lock().expect("created roles lock").push(role);
         Ok(operation_result(
             operation,
             SessionMeta {
@@ -1720,6 +1723,7 @@ fn session_controller_creates_closes_and_cancels_turns() {
         vec!["tag".to_string()],
         metadata,
         None,
+        Some("writer".to_string()),
     ))
     .expect("create session");
     assert_eq!(created.operation_id, operation_id);
@@ -1727,6 +1731,18 @@ fn session_controller_creates_closes_and_cancels_turns() {
     assert_eq!(created.session_id, SessionId::new("session-created"));
     assert_eq!(created.title.as_deref(), Some("demo"));
     assert_eq!(*recording.created.lock().expect("created lock"), 1);
+    assert_eq!(
+        recording
+            .created_roles
+            .lock()
+            .expect("created roles lock")
+            .as_slice(),
+        &[Some("writer".to_string())]
+    );
+    assert!(
+        controller.available_main_roles().is_empty(),
+        "the default main-role catalog is empty"
+    );
     assert!(poll_ready(controller.list_active_sessions()).expect("list").is_empty());
 
     let (operation, operation_id) = root_operation(&issuer);

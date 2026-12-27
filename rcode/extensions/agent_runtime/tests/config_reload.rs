@@ -4,7 +4,7 @@
 mod common;
 
 use common::{as_provider, config_document, within, FakeProvider, Gate, Harness, Respond};
-use rcode_agent_runtime::AgentRuntimeConfig;
+use rcode_agent_runtime::{AgentRuntimeConfig, RoleScope};
 use rcode_core::{
     BoxFuture, ConfigDocument, ConfigReloadStatus, CoreError, CoreResult, Scope,
 };
@@ -437,7 +437,7 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
 
 /// Spec: AGT-API-02, AGT-ACC-16
 #[tokio::test]
-async fn subagent_role_configuration_is_validated_on_reload() {
+async fn role_configuration_is_validated_on_reload() {
     within(async {
         let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _providers, _tools| {})
             .await;
@@ -447,7 +447,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
             let mut document = ConfigDocument::new();
             document.insert(
                 "agent_runtime".to_string(),
-                serde_json::json!({ "subagent_roles": roles }),
+                serde_json::json!({ "roles": roles }),
             );
             document
         };
@@ -455,6 +455,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
         let valid = role_document(
             "code-review",
             serde_json::json!({
+                "scope": "main",
                 "description": "Reviews code changes",
                 "model": "openai/gpt-4o:high",
                 "fallback_models": ["anthropic/claude-3-7-sonnet:medium"],
@@ -465,7 +466,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
             .config_source
             .propose_reload(&harness.root, valid)
             .await
-            .expect("valid subagent role configuration must be accepted");
+            .expect("valid role configuration must be accepted");
         assert_eq!(applied.status, ConfigReloadStatus::Applied);
         let active_version = applied.version;
         let active = harness
@@ -473,9 +474,10 @@ async fn subagent_role_configuration_is_validated_on_reload() {
             .config()
             .section_or_default::<AgentRuntimeConfig>("agent_runtime")
             .expect("active agent runtime config");
-        assert_eq!(active.subagent_roles.len(), 1);
+        assert_eq!(active.roles.len(), 1);
+        assert_eq!(active.roles["code-review"].scope, RoleScope::Main);
         assert_eq!(
-            active.subagent_roles["code-review"].description,
+            active.roles["code-review"].description,
             "Reviews code changes"
         );
 
@@ -519,17 +521,25 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                 }),
                 "role_max_iterations",
             ),
+            (
+                "reviewer",
+                serde_json::json!({
+                    "scope": "root",
+                    "description": "Reviews code changes",
+                }),
+                "invalid_type",
+            ),
         ];
         for (name, role, code) in invalid_roles {
             let error = harness
                 .config_source
                 .propose_reload(&harness.root, role_document(name, role))
                 .await
-                .expect_err("invalid subagent role configuration must be rejected");
+                .expect_err("invalid role configuration must be rejected");
             match error {
                 CoreError::ConfigReloadRejected { reason } => {
                     assert_eq!(reason.owner(), "agent_runtime");
-                    assert_eq!(reason.field(), "subagent_roles");
+                    assert_eq!(reason.field(), "roles");
                     assert_eq!(reason.code(), code);
                     if !name.is_empty() {
                         assert!(

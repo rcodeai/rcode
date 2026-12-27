@@ -11,28 +11,29 @@
 use crate::MAX_TURN_METRICS_RECORD_IDS;
 use crate::MAX_SESSION_REPLAY_CHILD_REPLIES;
 use crate::config_bindings::{
-    fallbacks_from_session_settings, primary_from_session_settings, AgentRuntimeBindings,
-    SessionSettingsInit,
+    selected_role, selected_role_model_defaults, AgentRuntimeBindings, SessionSettingsInit,
 };
-use crate::config::AgentRuntimeConfig;
+use crate::config::{AgentRuntimeConfig, SelectedRole};
 use crate::injection::{InjectionCloseGuard, InjectionQueue};
 use crate::memory::InMemorySessionStore;
 use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
 use async_trait::async_trait;
-use rcode_core::{ConfigDocument, ConfigSnapshot, CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
+use rcode_core::{ConfigSnapshot, CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
 use futures_util::FutureExt;
 use rcode_protocol::topics;
 use rcode_protocol::{
     keys, session_metadata_keys, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
-    AgentMailbox, AgentMailboxMessage, AgentRecovery, AgentRetryProvenance, ArtifactStore,
+    AgentMailbox, AgentMailboxMessage, AgentRecovery, AgentRetryProvenance, AgentRoleInfo,
+    ArtifactStore,
     ChildConversation, ContextMode, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
     LiveSessionStatus, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
     OperationResult, PendingInjection,
     SessionCloseOutcome, SessionClosedEvent, SessionController, SessionCreatedEvent,
     SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionLease,
-    SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionModelPatch, SessionReplay,
-    SessionReplayChildReply, SessionReplayRootRetry, SessionStore, ApprovalBroker,
+    SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch, SessionReplay,
+    SessionReplayChildReply, SessionReplayRootRetry, SessionSettingsInitializer, SessionStore,
+    ApprovalBroker,
     StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
     StoreModelPatchOutcome,
     SubagentActivity, SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
@@ -1044,6 +1045,7 @@ enum RuntimeStatusKind {
     TurnStatus,
     Model,
     Session,
+    Role,
     BackgroundBusy,
 }
 
@@ -1053,6 +1055,7 @@ impl RuntimeStatusKind {
             Self::TurnStatus => "turn_status",
             Self::Model => "model",
             Self::Session => "session",
+            Self::Role => "role",
             Self::BackgroundBusy => "background_busy",
         }
     }
@@ -1213,6 +1216,7 @@ pub(crate) fn register_status_providers(
         RuntimeStatusKind::TurnStatus,
         RuntimeStatusKind::Model,
         RuntimeStatusKind::Session,
+        RuntimeStatusKind::Role,
         RuntimeStatusKind::BackgroundBusy,
     ] {
         registry.register(Arc::new(RuntimeStatusProvider {
@@ -1245,6 +1249,11 @@ impl StatusBarItemProvider for RuntimeStatusProvider {
             RuntimeStatusKind::Session => session_id
                 .and_then(|id| live_session(&runtime, id))
                 .map_or_else(String::new, |session| status_session_label(&session)),
+            RuntimeStatusKind::Role => session_id
+                .and_then(|id| live_session(&runtime, id))
+                .map_or_else(String::new, |session| {
+                    session_role(&session).unwrap_or_default()
+                }),
             RuntimeStatusKind::BackgroundBusy => {
                 background_busy_status(&runtime, session_id)
             }
@@ -1410,6 +1419,51 @@ fn refresh_view_presentations(
     }
 }
 
+/// Rejects adopting stored role metadata that does not match the frozen root context or its
+/// tool ceiling; absent and null selections both mean unroled (`AGT-API-03`, `AGT-API-08`).
+fn verify_root_role_context(
+    session: &SessionHandle,
+    selected: Option<&SelectedRole>,
+) -> CoreResult<()> {
+    let context = session
+        .agent_scope
+        .get_local(&keys::AGENT_CONTEXT)?
+        .ok_or_else(|| CoreError::Config("session root agent context is missing".to_string()))?;
+    let expected_role = selected.map(|role| role.name.clone());
+    let expected_tools = selected.and_then(|role| role.config.allowed_tools.clone());
+    if context.role != expected_role || context.allowed_tools != expected_tools {
+        return Err(CoreError::Config(
+            "session role selection does not match the frozen root context".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a store result that changed the full frozen main role selection; absent settings and
+/// explicit `null` both normalize to unroled (`AGT-API-03`, `CQC-INV-90`).
+fn verify_role_selection_unchanged(
+    before: &SessionMeta,
+    after: &SessionMeta,
+) -> CoreResult<()> {
+    if selected_role(before)? != selected_role(after)? {
+        return Err(CoreError::Config(
+            "session role selection changed during session update".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Frozen main role name from the live root agent context, if any (`AGT-API-10`).
+fn session_role(session: &SessionHandle) -> Option<String> {
+    session
+        .agent_scope
+        .get_local(&keys::AGENT_CONTEXT)
+        .ok()
+        .flatten()
+        .and_then(|context| context.role)
+        .filter(|role| !role.is_empty())
+}
+
 fn status_session_label(session: &SessionHandle) -> String {
     let meta = lock_or_recover(&session.meta);
     match meta.title.as_deref().filter(|title| !title.is_empty()) {
@@ -1435,40 +1489,24 @@ fn config_fallback_models(config: &AgentRuntimeConfig) -> CoreResult<Vec<ModelSp
         .collect()
 }
 
-/// Captures `NewSession` settings and fills absent reserved model selections from them
-/// (`AGT-API-03`, `CQC-INV-90`). Present explicit metadata wins.
-fn materialize_creation_session_defaults(
-    meta: &mut SessionMeta,
-    defaults: &ConfigDocument,
-) -> CoreResult<()> {
-    SessionModelConfig::from_metadata(&meta.metadata)?;
-    if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
-        let primary = primary_from_session_settings(defaults)?;
-        meta.metadata.insert(
-            session_metadata_keys::MODEL.to_string(),
-            primary.to_string(),
-        );
+/// Resolves model reset defaults from the frozen main role defaults or, without a role, one
+/// current effective config snapshot (`AGT-API-03`).
+fn model_reset_defaults(
+    runtime: &RuntimeCore,
+    meta: &SessionMeta,
+) -> CoreResult<(ModelSpec, Vec<ModelSpec>)> {
+    if let Some(defaults) = selected_role_model_defaults(meta)? {
+        return Ok(defaults);
     }
-    if !meta
-        .metadata
-        .contains_key(session_metadata_keys::MODEL_FALLBACKS)
-    {
-        let fallbacks = fallbacks_from_session_settings(defaults)?;
-        meta.metadata.insert(
-            session_metadata_keys::MODEL_FALLBACKS.to_string(),
-            ModelSpec::format_list(&fallbacks),
-        );
-    }
-    meta.extra.insert(
-        session_metadata_keys::SESSION_SETTINGS.to_string(),
-        serde_json::Value::Object(defaults.clone()),
-    );
-    Ok(())
+    let config = runtime.read_config_snapshot(&runtime.root.config())?;
+    Ok((config.default_primary()?, config_fallback_models(&config)?))
 }
 
-/// Resolves controller `Clear` resets to `Set` from one effective config snapshot (`AGT-API-03`).
+/// Resolves controller `Clear` resets to `Set` from the frozen role or current defaults
+/// (`AGT-API-03`).
 fn resolve_model_patch(
     runtime: &RuntimeCore,
+    meta: &SessionMeta,
     patch: SessionModelPatch,
 ) -> CoreResult<SessionModelPatch> {
     let primary_clear = matches!(&patch.primary, ModelFieldPatch::Clear);
@@ -1476,13 +1514,13 @@ fn resolve_model_patch(
     if !primary_clear && !fallbacks_clear {
         return Ok(patch);
     }
-    let config = runtime.read_config_snapshot(&runtime.root.config())?;
+    let (primary_default, fallbacks_default) = model_reset_defaults(runtime, meta)?;
     let primary = match patch.primary {
-        ModelFieldPatch::Clear => ModelFieldPatch::Set(config.default_primary()?),
+        ModelFieldPatch::Clear => ModelFieldPatch::Set(primary_default),
         other => other,
     };
     let fallbacks = match patch.fallbacks {
-        ModelFieldPatch::Clear => ModelFieldPatch::Set(config_fallback_models(&config)?),
+        ModelFieldPatch::Clear => ModelFieldPatch::Set(fallbacks_default),
         other => other,
     };
     Ok(SessionModelPatch { primary, fallbacks })
@@ -1498,27 +1536,27 @@ fn validate_metadata_patch(patch: &BTreeMap<String, Option<String>>) -> CoreResu
     Ok(())
 }
 
-/// Resolves null model-key deletions to current defaults from one effective config snapshot.
+/// Resolves null model-key deletions to frozen role or current defaults (`AGT-API-03`).
 fn resolve_metadata_patch(
     runtime: &RuntimeCore,
+    meta: &SessionMeta,
     mut patch: BTreeMap<String, Option<String>>,
 ) -> CoreResult<BTreeMap<String, Option<String>>> {
     let resets_primary = matches!(patch.get(session_metadata_keys::MODEL), Some(None));
     let resets_fallbacks =
         matches!(patch.get(session_metadata_keys::MODEL_FALLBACKS), Some(None));
     if resets_primary || resets_fallbacks {
-        let config = runtime.read_config_snapshot(&runtime.root.config())?;
+        let (primary_default, fallbacks_default) = model_reset_defaults(runtime, meta)?;
         if resets_primary {
             patch.insert(
                 session_metadata_keys::MODEL.to_string(),
-                Some(config.default_primary()?.to_string()),
+                Some(primary_default.to_string()),
             );
         }
         if resets_fallbacks {
-            let fallbacks = config_fallback_models(&config)?;
             patch.insert(
                 session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                Some(ModelSpec::format_list(&fallbacks)),
+                Some(ModelSpec::format_list(&fallbacks_default)),
             );
         }
     }
@@ -1568,6 +1606,9 @@ pub(crate) struct RuntimeCore {
     pub(crate) fallback_store: Arc<InMemorySessionStore>,
     /// Composition-local CQC registration retained for effective and pinned snapshot reads.
     pub(crate) config_bindings: Arc<AgentRuntimeBindings>,
+    /// Main-role discovery cache for one currently validated snapshot, avoiding graph verification
+    /// on every UI status refresh (`AGT-API-02`, `AGT-API-03`).
+    main_roles_cache: Mutex<Option<(Arc<ConfigSnapshot>, Vec<AgentRoleInfo>)>>,
     /// Controller and subagent work remains sealed until validated effective settings activate.
     activated: AtomicBool,
     shutdown_started: AtomicBool,
@@ -1635,6 +1676,7 @@ impl RuntimeCore {
         let runtime = Arc::new(Self {
             root,
             config_bindings,
+            main_roles_cache: Mutex::new(None),
             activated: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
             fallback_store: Arc::new(InMemorySessionStore::new()),
@@ -1677,6 +1719,38 @@ impl RuntimeCore {
         self.config_bindings.evaluate(Arc::clone(snapshot))
     }
 
+    /// Lists configured main-eligible roles from one current startup-validated snapshot
+    /// (`AGT-API-03`). Read-only and available before runtime activation; retains the projected
+    /// names for the same snapshot Arc so repeated UI refreshes avoid graph verification.
+    pub(crate) fn main_roles_snapshot(&self) -> Vec<AgentRoleInfo> {
+        if self.is_shutting_down() || !self.root.config_store().is_startup_frozen() {
+            return Vec::new();
+        }
+        let snapshot = self.root.config();
+        {
+            let cache = lock_or_recover(&self.main_roles_cache);
+            if let Some((cached_snapshot, roles)) = cache.as_ref() {
+                if Arc::ptr_eq(cached_snapshot, &snapshot) {
+                    return roles.clone();
+                }
+            }
+        }
+        match self.read_config_snapshot(&snapshot) {
+            Ok(config) => {
+                let roles = config.main_roles();
+                *lock_or_recover(&self.main_roles_cache) =
+                    Some((Arc::clone(&snapshot), roles.clone()));
+                roles
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = %error.diagnostic(),
+                    "failed to read startup-validated agent runtime config for available main roles"
+                );
+                Vec::new()
+            }
+        }
+    }
 
     pub(crate) fn activate_config(
         &self,
@@ -1739,10 +1813,24 @@ impl RuntimeCore {
             _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
             guard = self.lock_available_session(&session.session_id) => guard?,
         };
+        self.ensure_session_settings_initialized_locked(session, snapshot, scope)
+            .await
+    }
+
+    /// Completes missing session settings while the caller already holds the session gate
+    /// (`AGT-API-08`, `PROTO-API-06`). Sessions with complete settings only update the local
+    /// initialized flag and never acquire a store lease.
+    pub(crate) async fn ensure_session_settings_initialized_locked(
+        &self,
+        session: &Arc<SessionHandle>,
+        snapshot: Arc<ConfigSnapshot>,
+        scope: &Scope,
+    ) -> CoreResult<()> {
         if session.settings_initialized.load(Ordering::Acquire) {
             return Ok(());
         }
         let meta = session.meta();
+        let frozen_role = selected_role(&meta)?;
         let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?;
         let existing = init.validate_stored_settings(&meta)?;
         init.validate_models(&meta)?;
@@ -1764,6 +1852,13 @@ impl RuntimeCore {
             let outcome = outcome?;
             init.validate_stored_settings(&outcome.meta)?;
             init.validate_models(&outcome.meta)?;
+            let adopted_role = selected_role(&outcome.meta)?;
+            if adopted_role != frozen_role {
+                return Err(CoreError::Config(
+                    "session role selection changed during settings initialization".to_string(),
+                ));
+            }
+            verify_root_role_context(session, adopted_role.as_ref())?;
             authoritative = Some(outcome.meta);
         }
         if let Some(meta) = authoritative {
@@ -3567,6 +3662,7 @@ impl RuntimeCore {
         meta: SessionMeta,
         store: Arc<dyn SessionStore>,
         config: &AgentRuntimeConfig,
+        role: Option<&SelectedRole>,
     ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<TurnJob>) {
         let session_id = meta.session_id.clone();
         // Session Scope: session metadata + collaborative artifacts (`CTR-API-03`).
@@ -3587,8 +3683,8 @@ impl RuntimeCore {
                 parent_agent_id: None,
                 depth: 0,
                 context_mode: ContextMode::Isolated,
-                role: None,
-                allowed_tools: None,
+                role: role.map(|selected| selected.name.clone()),
+                allowed_tools: role.and_then(|selected| selected.config.allowed_tools.clone()),
             },
         );
         agent_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&mailbox));
@@ -3629,6 +3725,7 @@ impl RuntimeCore {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
         operation_id: Option<OperationId>,
     ) -> CoreResult<Arc<SessionHandle>> {
         let _gate = self.lock_available_session(&session_id).await?;
@@ -3638,7 +3735,13 @@ impl RuntimeCore {
         }
         let snapshot = self.root.config();
         let config = self.read_config_snapshot(&snapshot)?;
-        let defaults = self.config_bindings.capture_session_settings(snapshot)?;
+        if let Some(role_name) = role.as_deref() {
+            if config.selected_main_role(role_name).is_none() {
+                return Err(CoreError::Config(format!(
+                    "unknown or ineligible main role '{role_name}'"
+                )));
+            }
+        }
         {
             let sessions = lock_or_recover(&self.sessions);
             if sessions.contains_key(&session_id) {
@@ -3665,10 +3768,14 @@ impl RuntimeCore {
             metadata,
             extra: serde_json::Map::new(),
         };
-        materialize_creation_session_defaults(&mut meta, &defaults)?;
+        let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?
+            .with_role(role.as_deref());
+        init.initialize(&mut meta)?;
+        let selected = selected_role(&meta)?;
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
-        let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
+        let (handle, queue_rx) =
+            self.build_live_handle(meta.clone(), store, &config, selected.as_ref());
         {
             let deleting = lock_or_recover(&self.deleting_sessions);
             if deleting.contains(&session_id) {
@@ -3726,13 +3833,21 @@ impl RuntimeCore {
         // Spec: AGT-API-03, PROTO-API-01, PROTO-API-06
         init.validate_models(&meta)?;
         let existing = init.validate_stored_settings(&meta)?;
+        let loaded_role = selected_role(&meta)?;
         if init.needs_initialization(&meta, existing.as_ref()) {
             let outcome = store.initialize_session_settings(session_id, &init).await?;
             init.validate_stored_settings(&outcome.meta)?;
             init.validate_models(&outcome.meta)?;
+            let adopted_role = selected_role(&outcome.meta)?;
+            if adopted_role != loaded_role {
+                return Err(CoreError::Config(
+                    "session role selection changed during settings initialization".to_string(),
+                ));
+            }
             meta = outcome.meta;
         }
-        let (handle, queue_rx) = self.build_live_handle(meta, Arc::clone(&store), &config);
+        let (handle, queue_rx) =
+            self.build_live_handle(meta, Arc::clone(&store), &config, loaded_role.as_ref());
         // Materialize unresolved durable background outcomes from the attached history before the
         // handle joins the live set, using one standalone lease scoped to this attach
         // (`AGT-API-04`, `AGT-API-07`). Recovered rows are `OutcomeUnknown` and never wake.
@@ -3843,6 +3958,7 @@ impl RuntimeCore {
                         None,
                         Vec::new(),
                         BTreeMap::new(),
+                        None,
                         None,
                         operation_id,
                     )
@@ -5527,6 +5643,10 @@ fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf
 
 #[async_trait]
 impl SessionController for RuntimeCore {
+    fn available_main_roles(&self) -> Vec<AgentRoleInfo> {
+        self.main_roles_snapshot()
+    }
+
     async fn create_session(
         &self,
         operation: OperationContext,
@@ -5534,6 +5654,7 @@ impl SessionController for RuntimeCore {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let _admission = self.admit_lifecycle()?;
         let operation_id = operation.operation_id().clone();
@@ -5545,6 +5666,7 @@ impl SessionController for RuntimeCore {
                 tags,
                 metadata,
                 directory,
+                role,
                 Some(operation_id.clone()),
             )
             .await
@@ -5639,12 +5761,25 @@ impl SessionController for RuntimeCore {
                 .cloned()
                 .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
             owner_scope = handle.scope.clone();
-            let resolved = resolve_metadata_patch(self, metadata)?;
+            let resets_model = matches!(
+                metadata.get(session_metadata_keys::MODEL),
+                Some(None)
+            ) || matches!(
+                metadata.get(session_metadata_keys::MODEL_FALLBACKS),
+                Some(None)
+            );
+            if resets_model {
+                let snapshot = handle.scope.config();
+                self.ensure_session_settings_initialized_locked(&handle, snapshot, &handle.scope)
+                    .await?;
+            }
             let previous = handle.meta();
+            let resolved = resolve_metadata_patch(self, &previous, metadata)?;
             let updated = handle
                 .store
                 .update_session_metadata(session_id, resolved)
                 .await?;
+            verify_role_selection_unchanged(&previous, &updated)?;
             changed = previous.metadata != updated.metadata;
             *lock_or_recover(&handle.meta) = updated.clone();
             handle.scope.set_local(&keys::SESSION_META, updated.clone());
@@ -5730,6 +5865,7 @@ impl SessionController for RuntimeCore {
         Ok(Some(LiveSessionStatus {
             scope_id: handle.scope.id(),
             title,
+            role: session_role(&handle),
             created_at_ms,
             busy,
             turn_active,
@@ -5804,12 +5940,21 @@ impl SessionController for RuntimeCore {
             if let Some(slot) = crate::commands::command_scope_slot(&operation_id) {
                 let _ = slot.set(handle.scope.clone());
             }
+            let resets_model = matches!(&patch.primary, ModelFieldPatch::Clear)
+                || matches!(&patch.fallbacks, ModelFieldPatch::Clear);
+            if resets_model {
+                let snapshot = handle.scope.config();
+                self.ensure_session_settings_initialized_locked(&handle, snapshot, &handle.scope)
+                    .await?;
+            }
 
-            let resolved_patch = resolve_model_patch(self, patch)?;
+            let current_meta = handle.meta();
+            let resolved_patch = resolve_model_patch(self, &current_meta, patch)?;
             let outcome = handle
                 .store
                 .patch_session_model(session_id, resolved_patch)
                 .await?;
+            verify_role_selection_unchanged(&current_meta, &outcome.meta)?;
             changed = outcome.changed;
             *lock_or_recover(&handle.meta) = outcome.meta.clone();
             handle
@@ -6915,7 +7060,7 @@ mod tests {
         };
         let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
         let (handle, mut queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         let (retry_job, retry_terminal, _) = queued_test_job(&session_id, "queued-retry", true);
         let (ordinary_job, ordinary_terminal, ordinary_operation_id) =
             queued_test_job(&session_id, "queued-ordinary", false);
@@ -6997,7 +7142,7 @@ mod tests {
             .await
             .expect("seed fallback session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default(), None);
         handle
             .settings_initialized
             .store(false, Ordering::Release);
@@ -7070,6 +7215,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_initialization_rejects_changed_frozen_role_selection() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let session_id = SessionId::new("deferred-role-change");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let selected_role_value = serde_json::to_value(crate::config::SelectedRole {
+            name: "reviewer".to_string(),
+            config: crate::config::AgentRoleConfig {
+                scope: crate::config::RoleScope::All,
+                description: "Frozen reviewer".to_string(),
+                ..crate::config::AgentRoleConfig::default()
+            },
+        })
+        .expect("serialize selected role");
+        let mut stored_meta = meta.clone();
+        stored_meta.extra.insert(
+            session_metadata_keys::SESSION_SETTINGS.to_string(),
+            serde_json::json!({ "agent_runtime.roles": selected_role_value }),
+        );
+        let store = runtime.fallback_store.clone();
+        store
+            .create_session(stored_meta)
+            .await
+            .expect("seed stored session with changed role selection");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta.clone(), store, &AgentRuntimeConfig::default(), None);
+        handle
+            .settings_initialized
+            .store(false, Ordering::Release);
+        let scope = handle.agent_scope.fork();
+        let error = runtime
+            .ensure_session_settings_initialized(&handle, runtime.root.config(), &scope)
+            .await
+            .expect_err("changed role selection must fail deferred initialization");
+        assert!(matches!(error, CoreError::Config(_)), "unexpected error: {error:?}");
+        assert_eq!(handle.meta(), meta);
+        assert!(!handle.settings_initialized.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn drain_producers_waits_for_pending_idle_status_publication() {
         let root = Scope::new_root(rcode_core::ConfigDocument::new());
         let runtime = activated_test_runtime(root.clone());
@@ -7085,7 +7278,7 @@ mod tests {
             extra: serde_json::Map::new(),
         };
         let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
-        let (handle, _queue) = runtime.build_live_handle(meta, store, &config);
+        let (handle, _queue) = runtime.build_live_handle(meta, store, &config, None);
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
         lock_or_recover(&handle.activity).running = true;
 
@@ -7208,7 +7401,7 @@ mod child_inspection_tests {
             .await
             .expect("create lease-backed test session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         let lease = handle
             .store
             .lease_session(&session_id)
@@ -7255,7 +7448,7 @@ mod child_inspection_tests {
             .await
             .expect("create lease-backed test session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
 
         let inspection = runtime
             .acquire_child_inspection_lease(&handle)
@@ -7324,7 +7517,7 @@ mod child_inspection_tests {
             .await
             .expect("create lease-backed test session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         let access = runtime.lock_worker_turn_lease_access(&handle).await;
 
         let inspection = runtime.acquire_child_inspection_lease(&handle);
@@ -7361,7 +7554,7 @@ mod child_inspection_tests {
             .await
             .expect("create shared-lease test session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         let turn_id = TurnId::new(turn);
         runtime.prepare_worker_turn(&handle, &turn_id);
         let lease = handle
@@ -7438,7 +7631,7 @@ mod child_inspection_tests {
             .await
             .expect("create gated-release test session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
         let inner = handle
             .store
@@ -7773,7 +7966,7 @@ mod child_inspection_tests {
             .await
             .expect("create session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default(), None);
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
         let root_agent = root_agent_id(&session_id);
         let retryable_child = AgentId::new("child-retryable");
@@ -9782,7 +9975,7 @@ mod turn_status_tests {
             .await
             .expect("create status test session");
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         lock_or_recover(&runtime.sessions)
             .insert(session_id.clone(), Arc::clone(&handle));
         let agent_id = root_agent_id(&session_id);
@@ -10272,6 +10465,7 @@ mod turn_status_tests {
             closed.meta(),
             store,
             &AgentRuntimeConfig::default(),
+            None,
         );
         lock_or_recover(&runtime.sessions)
             .insert(session_id.clone(), Arc::clone(&reattached));
@@ -11078,6 +11272,13 @@ impl RuntimeServiceBinding {
 }
 #[async_trait]
 impl SessionController for RuntimeServiceBinding {
+    fn available_main_roles(&self) -> Vec<AgentRoleInfo> {
+        let Ok(runtime) = self.upgrade_for_roles() else {
+            return Vec::new();
+        };
+        runtime.main_roles_snapshot()
+    }
+
     async fn create_session(
         &self,
         operation: OperationContext,
@@ -11085,9 +11286,12 @@ impl SessionController for RuntimeServiceBinding {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let runtime = self.upgrade_runtime()?;
-        runtime.create_session(operation, title, tags, metadata, directory).await
+        runtime
+            .create_session(operation, title, tags, metadata, directory, role)
+            .await
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -11404,7 +11608,7 @@ mod runtime_service_lifecycle_tests {
         );
         assert!(matches!(
             controller
-                .create_session(sealed_operation, None, Vec::new(), BTreeMap::new(), None)
+                .create_session(sealed_operation, None, Vec::new(), BTreeMap::new(), None, None)
                 .await,
             Err(CoreError::Cancelled)
         ));
@@ -11422,7 +11626,7 @@ mod runtime_service_lifecycle_tests {
         );
         assert!(matches!(
             controller
-                .create_session(operation, None, Vec::new(), BTreeMap::new(), None)
+                .create_session(operation, None, Vec::new(), BTreeMap::new(), None, None)
                 .await,
             Err(CoreError::Cancelled)
         ));
@@ -11488,7 +11692,7 @@ mod wake_admission_tests {
             .await
             .expect("create wake admission test session");
         let (handle, queue_rx) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
         (session_id, handle, queue_rx)
     }
@@ -11781,7 +11985,7 @@ mod injection_tests {
     ) -> Arc<SessionHandle> {
         let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
         let (handle, _queue) =
-            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default(), None);
         handle
     }
 

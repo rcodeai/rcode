@@ -212,6 +212,8 @@ pub(crate) struct UiView<'a> {
     #[cfg(feature = "tui")]
     pub(crate) model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     #[cfg(feature = "tui")]
+    pub(crate) main_roles: &'a [rcode_protocol::AgentRoleInfo],
+    #[cfg(feature = "tui")]
     pub(crate) tool_summaries: &'a [ToolPresentation],
 
 }

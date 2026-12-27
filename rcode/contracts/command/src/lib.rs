@@ -49,14 +49,29 @@ pub fn new_command_spec() -> CommandSpec {
         },
         repeatable: false,
     });
+    spec.grammar.alternatives[0].options.push(CommandOptionSpec {
+        name: "role".to_string(),
+        long: "role".to_string(),
+        short: Some('r'),
+        description: "Select the main role for the new session".to_string(),
+        arity: CommandOptionArity::Value {
+            kind: CommandArgKind::Token,
+            candidate_source: Some(CommandCandidateSource::Context {
+                key: "session.roles".to_string(),
+            }),
+        },
+        repeatable: false,
+    });
     spec
 }
-/// Projects the decoded title and directory from a strictly parsed `/new` invocation.
+/// Projects the decoded title, directory and main role from a strictly parsed `/new` invocation.
 ///
 /// Spec: CMD-API-01
-pub fn new_session_arguments(invocation: &CommandInvocation) -> (Option<String>, Option<PathBuf>) {
+pub fn new_session_arguments(
+    invocation: &CommandInvocation,
+) -> (Option<String>, Option<PathBuf>, Option<String>) {
     if invocation.command_name != "/new" {
-        return (None, None);
+        return (None, None, None);
     }
 
     let title = invocation
@@ -70,8 +85,13 @@ pub fn new_session_arguments(invocation: &CommandInvocation) -> (Option<String>,
         .find(|option| option.name == "directory")
         .and_then(|option| option.value.as_deref())
         .map(PathBuf::from);
+    let role = invocation
+        .options
+        .iter()
+        .find(|option| option.name == "role")
+        .and_then(|option| option.value.clone());
 
-    (title, directory)
+    (title, directory, role)
 }
 
 
@@ -799,6 +819,19 @@ mod tests {
             },
             repeatable: false,
         });
+        expected_new.grammar.alternatives[0].options.push(CommandOptionSpec {
+            name: "role".to_string(),
+            long: "role".to_string(),
+            short: Some('r'),
+            description: "Select the main role for the new session".to_string(),
+            arity: CommandOptionArity::Value {
+                kind: CommandArgKind::Token,
+                candidate_source: Some(CommandCandidateSource::Context {
+                    key: "session.roles".to_string(),
+                }),
+            },
+            repeatable: false,
+        });
         assert_eq!(new_command_spec(), expected_new);
 
         assert_eq!(
@@ -943,6 +976,11 @@ mod tests {
                     "Set the working directory for the new session",
                 ),
                 ("-d", "Set the working directory for the new session"),
+                (
+                    "--role",
+                    "Select the main role for the new session",
+                ),
+                ("-r", "Select the main role for the new session"),
             ],
         );
         assert_completion_descriptions(
@@ -1179,41 +1217,68 @@ mod tests {
     }
 
     #[test]
-    fn new_session_arguments_project_titles_and_directory_options() {
+    fn new_session_arguments_project_titles_directory_and_role_options() {
         let spec = new_command_spec();
         let cases = [
             (
-                r#"/new quarterly planning --dir "work tree""#,
+                r#"/new quarterly planning --dir "work tree" --role reviewer"#,
                 Some("quarterly planning"),
                 Some("work tree"),
+                Some("reviewer"),
             ),
             (
-                r#"/new --dir "work tree" quarterly planning"#,
+                r#"/new --role reviewer --dir "work tree" quarterly planning"#,
                 Some("quarterly planning"),
                 Some("work tree"),
+                Some("reviewer"),
             ),
             (
-                r#"/new -d "work tree" quarterly planning"#,
+                r#"/new -d "work tree" -r reviewer quarterly planning"#,
                 Some("quarterly planning"),
                 Some("work tree"),
+                Some("reviewer"),
             ),
-            (r#"/new "planning --dir""#, Some("planning --dir"), None),
+            (
+                r#"/new --role reviewer"#,
+                None,
+                None,
+                Some("reviewer"),
+            ),
+            (
+                r#"/new -r reviewer quarterly planning"#,
+                Some("quarterly planning"),
+                None,
+                Some("reviewer"),
+            ),
+            (
+                r#"/new "quarterly planning --dir""#,
+                Some("quarterly planning --dir"),
+                None,
+                None,
+            ),
+            (
+                r#"/new "planning --role""#,
+                Some("planning --role"),
+                None,
+                None,
+            ),
         ];
 
-        for (input, title, directory) in cases {
+        for (input, title, directory, role) in cases {
             let invocation = parse_command(input, std::slice::from_ref(&spec)).unwrap();
             assert_eq!(
                 new_session_arguments(&invocation),
                 (
                     title.map(str::to_owned),
                     directory.map(PathBuf::from),
+                    role.map(str::to_owned),
                 ),
                 "{input}"
             );
         }
 
         let invocation = parse_command("/new", std::slice::from_ref(&spec)).unwrap();
-        assert_eq!(new_session_arguments(&invocation), (None, None));
+        assert_eq!(new_session_arguments(&invocation), (None, None, None));
         let invocation = parse_command(
             "/new quarterly planning",
             std::slice::from_ref(&spec),
@@ -1221,14 +1286,47 @@ mod tests {
         .unwrap();
         assert_eq!(
             new_session_arguments(&invocation),
-            (Some("quarterly planning".to_string()), None)
+            (Some("quarterly planning".to_string()), None, None)
         );
 
-        for input in ["/new --dir", "/new --dir workspace --dir another"] {
+        for input in [
+            "/new --dir",
+            "/new --dir workspace --dir another",
+            "/new --role",
+            "/new --role reviewer --role other",
+            "/new -r",
+            "/new -r reviewer -r other",
+        ] {
             assert!(
                 parse_command(input, std::slice::from_ref(&spec)).is_err(),
                 "invalid option input unexpectedly parsed: {input}"
             );
+        }
+    }
+
+    #[test]
+    fn new_role_option_completes_from_session_roles_context() {
+        let commands = [new_command_spec()];
+        let context = CommandCompletionContext {
+            contextual_candidates: BTreeMap::from([(
+                "session.roles".to_string(),
+                vec![CommandCandidateValue {
+                    value: "reviewer".to_string(),
+                    label: "reviewer".to_string(),
+                    description: "Reviews code changes".to_string(),
+                }],
+            )]),
+            ..CommandCompletionContext::default()
+        };
+        for input in ["/new --role rev", "/new -r rev"] {
+            let result = rcode_protocol::complete_input(input, input.len(), &commands, &context)
+                .expect("the new role option completes from session.roles");
+            let candidate = result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.insert_text == "reviewer")
+                .unwrap_or_else(|| panic!("missing role candidate for {input:?}"));
+            assert_eq!(candidate.description, "Reviews code changes");
         }
     }
 
@@ -1239,7 +1337,7 @@ mod tests {
             std::slice::from_ref(&model_command_spec()),
         )
         .unwrap();
-        assert_eq!(new_session_arguments(&invocation), (None, None));
+        assert_eq!(new_session_arguments(&invocation), (None, None, None));
     }
 
     #[test]

@@ -5985,6 +5985,7 @@ struct TuiModel {
     bindings_source: Option<TuiKeybindings>,
     command_inputs: Arc<CommandInputs>,
     model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
+    main_roles: Vec<rcode_protocol::AgentRoleInfo>,
     completion_context: CommandCompletionContext,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
     registered_caller_spellings: HashSet<String>,
@@ -6073,6 +6074,7 @@ impl TuiModel {
             bindings_source: None,
             command_inputs: Arc::new(CommandInputs::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: Vec::new(),
             completion_context: CommandCompletionContext::default(),
             completion_specs: crate::commands::completion_specs(None, true),
             registered_caller_spellings: HashSet::new(),
@@ -6414,6 +6416,23 @@ impl TuiModel {
         }
         if !Arc::ptr_eq(&self.model_catalog, &view.model_catalog) {
             self.model_catalog = Arc::clone(&view.model_catalog);
+            changed = true;
+        }
+        if self.main_roles.as_slice() != view.main_roles {
+            self.main_roles.clear();
+            self.main_roles.extend_from_slice(view.main_roles);
+            let role_key = crate::commands::SESSION_ROLES_COMPLETION_KEY;
+            if self.main_roles.is_empty() {
+                self.completion_context
+                    .contextual_candidates
+                    .remove(role_key);
+            } else {
+                let role_candidates =
+                    crate::commands::main_role_completion_candidates(&self.main_roles);
+                self.completion_context
+                    .contextual_candidates
+                    .insert(role_key.to_string(), role_candidates);
+            }
             changed = true;
         }
         changed |= self.set_tool_summaries(view.tool_summaries);
@@ -12192,6 +12211,7 @@ mod tests {
             command_inputs: Arc::new(Default::default()),
             registered_caller_spellings: &HashSet::new(),
             model_catalog,
+            main_roles: &[],
             sessions,
             preferred_session_directory: None,
             focused: None,
@@ -12227,6 +12247,7 @@ mod tests {
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
             sessions,
             preferred_session_directory,
@@ -12284,6 +12305,7 @@ mod tests {
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
             sessions,
             preferred_session_directory: None,
@@ -12338,6 +12360,7 @@ mod tests {
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
             sessions,
             focused,
@@ -15751,6 +15774,7 @@ mod tests {
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
             sessions: &sessions,
             preferred_session_directory: None,
@@ -20376,6 +20400,7 @@ mod tests {
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
             sessions: &sessions,
             preferred_session_directory: None,
@@ -20450,6 +20475,7 @@ mod tests {
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             sessions: &sessions,
             registered_caller_spellings: &HashSet::new(),
             preferred_session_directory: None,
@@ -21129,6 +21155,7 @@ mod tests {
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            main_roles: &[],
             sessions: &sessions,
             preferred_session_directory: None,
             registered_caller_spellings: &HashSet::new(),
@@ -21263,6 +21290,7 @@ mod tests {
                 command_specs: &[],
                 command_inputs: Arc::new(Default::default()),
                 model_catalog: Arc::new(Default::default()),
+                main_roles: &[],
                 sessions: &sessions,
                 preferred_session_directory: None,
                 registered_caller_spellings: &HashSet::new(),
@@ -21324,6 +21352,7 @@ mod tests {
                 command_specs: &[],
                 command_inputs: Arc::new(Default::default()),
                 model_catalog: Arc::new(Default::default()),
+                main_roles: &[],
                 sessions: &sessions,
                 preferred_session_directory: None,
                 registered_caller_spellings: &HashSet::new(),

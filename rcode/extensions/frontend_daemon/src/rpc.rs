@@ -21,7 +21,8 @@ use rcode_protocol::{
     classify_command_name, complete_input_with_catalog_and_raw_syntax, operation_message_kinds,
     topics, ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
     CommandCandidateValue, CommandCompletionContext, CommandConfirmation, CommandContext,
-    CommandKind, CommandRegistry, CommandTerminal, FrontendPresentationEvent, InjectionRequest,
+    CommandCandidateSource, CommandKind, CommandOptionArity, CommandRegistry, CommandTerminal,
+    FrontendPresentationEvent, InjectionRequest,
     InjectionRole, InjectionTarget, LlmResponseChunkEvent, LlmResponseCompletedEvent,
     MetricsReader, ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec,
     OperationContext, OperationId, OperationIdIssuer, OperationMessage, OperationReloader,
@@ -1240,7 +1241,7 @@ struct TurnStatusParams {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateParams { #[serde(default)] title: Option<String>, #[serde(default)] metadata: BTreeMap<String, String>, #[serde(default)] directory: Option<String> }
+struct CreateParams { #[serde(default)] title: Option<String>, #[serde(default)] metadata: BTreeMap<String, String>, #[serde(default)] directory: Option<String>, #[serde(default)] role: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CloseParams { session_id: SessionId, #[serde(default)] reason: Option<String> }
@@ -1587,6 +1588,7 @@ async fn dispatch(
                 Vec::new(),
                 params.metadata,
                 params.directory.map(std::path::PathBuf::from),
+                params.role,
             ).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
@@ -1903,7 +1905,8 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
     } = fixed_params(params)?;
     let registry = effective_command_registry(scope);
     let specs = registry.specs();
-    let sessions = if let Some(controller) = scope.service::<dyn SessionController>() {
+    let controller = scope.service::<dyn SessionController>();
+    let sessions = if let Some(controller) = controller.as_ref() {
         controller.list_active_sessions().await.map_err(|_| RpcError::internal())?
     } else if let Some(store) = scope.service::<dyn SessionStore>() {
         store.list_sessions().await.map_err(|_| RpcError::internal())?
@@ -1924,9 +1927,27 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
             .collect(),
         ..CommandCompletionContext::default()
     };
+    if let Some(controller) = controller.as_ref() {
+        if command_uses_context_key(&registry, &input, "session.roles") {
+            let role_candidates = controller
+                .available_main_roles()
+                .into_iter()
+                .map(|role| CommandCandidateValue {
+                    value: role.name.clone(),
+                    label: role.name,
+                    description: role.description,
+                })
+                .collect::<Vec<_>>();
+            if !role_candidates.is_empty() {
+                context
+                    .contextual_candidates
+                    .insert("session.roles".to_string(), role_candidates);
+            }
+        }
+    }
     if let (Some(session_id), Some(controller)) = (
         session_id.as_ref(),
-        scope.service::<dyn SessionController>(),
+        controller.as_ref(),
     ) {
         if let Ok(targets) = controller.list_injection_targets(session_id).await {
             if !targets.is_empty() {
@@ -2000,6 +2021,34 @@ fn registered_caller_command_name(registry: &CommandRegistry, input: &str) -> Op
 
 fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
     registered_caller_command_name(registry, input).is_some()
+}
+
+fn command_uses_context_key(registry: &CommandRegistry, input: &str, key: &str) -> bool {
+    let Some(classification) =
+        classify_command_name(input).filter(|classification| !classification.ambiguous)
+    else {
+        return false;
+    };
+    let Some(command) = registry.get(&classification.decoded_name) else {
+        return false;
+    };
+    command.spec().grammar.alternatives.iter().any(|alternative| {
+        alternative.arguments.iter().any(|argument| {
+            matches!(
+                &argument.candidate_source,
+                Some(CommandCandidateSource::Context { key: candidate_key })
+                    if candidate_key.as_str() == key
+            )
+        }) || alternative.options.iter().any(|option| {
+            matches!(
+                &option.arity,
+                CommandOptionArity::Value {
+                    candidate_source: Some(CommandCandidateSource::Context { key: candidate_key }),
+                    ..
+                } if candidate_key.as_str() == key
+            )
+        })
+    })
 }
 
 async fn command_execute(

@@ -18,10 +18,10 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    session_metadata_keys, topics, ActivityStatus, AgentContextState, AgentId, AgentMetrics, CallerCommand, CallerCommandResult,
+    session_metadata_keys, topics, ActivityStatus, AgentContextState, AgentId, AgentMetrics, AgentRoleInfo, CallerCommand, CallerCommandResult,
     CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
     CommandCandidateSource, CommandCaller, CommandConfirmation, CommandContext, CommandGrammar,
-    CommandInputSource, CommandInvocation, CommandKind, CommandOutput, CommandRawSyntaxSource,
+    CommandInputSource, CommandInvocation, CommandKind, CommandOptionArity, CommandOptionSpec, CommandOutput, CommandRawSyntaxSource,
     CommandRawSyntaxSpec, CommandRegistry, CommandSpec, CommandTerminal, ContextMode,
     DialogMessage, FinishReason, FrontendPresentationEvent, LlmEventStream, LlmProvider,
     LlmRequest, LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent,
@@ -813,6 +813,8 @@ struct MockController {
     injection_sequence: AtomicU64,
     injection_target_queries: Mutex<Vec<String>>,
     injection_action_calls: AtomicU64,
+    main_roles: Mutex<Vec<AgentRoleInfo>>,
+    role_queries: AtomicU64,
 }
 
 impl MockController {
@@ -835,7 +837,17 @@ impl MockController {
             injection_sequence: AtomicU64::new(0),
             injection_target_queries: Mutex::new(Vec::new()),
             injection_action_calls: AtomicU64::new(0),
+            main_roles: Mutex::new(Vec::new()),
+            role_queries: AtomicU64::new(0),
         }
+    }
+
+    fn set_main_roles(&self, roles: Vec<AgentRoleInfo>) {
+        *lock_or_recover(&self.main_roles) = roles;
+    }
+
+    fn role_queries(&self) -> u64 {
+        self.role_queries.load(Ordering::SeqCst)
     }
 
     fn sessions(&self) -> Vec<SessionMeta> {
@@ -990,6 +1002,11 @@ impl MockController {
 
 #[async_trait::async_trait]
 impl SessionController for MockController {
+    fn available_main_roles(&self) -> Vec<AgentRoleInfo> {
+        self.role_queries.fetch_add(1, Ordering::SeqCst);
+        lock_or_recover(&self.main_roles).clone()
+    }
+
     async fn create_session(
         &self,
         operation: OperationContext,
@@ -997,8 +1014,26 @@ impl SessionController for MockController {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
+        if let Some(role) = role.as_deref() {
+            let eligible = lock_or_recover(&self.main_roles)
+                .iter()
+                .any(|info| info.name.as_str() == role);
+            if !eligible {
+                return Err(CoreError::Config(
+                    "unknown or ineligible main role".to_string(),
+                ));
+            }
+        }
         let operation_id = operation.operation_id().clone();
+        let mut extra = serde_json::Map::new();
+        if let Some(role) = role.as_deref() {
+            extra.insert(
+                session_metadata_keys::SESSION_SETTINGS.to_string(),
+                json!({ "agent_runtime.roles": { "name": role } }),
+            );
+        }
         let meta = SessionMeta {
             session_id: SessionId::new(format!(
                 "session-{}",
@@ -1009,7 +1044,7 @@ impl SessionController for MockController {
             tags,
             metadata,
             directory,
-            extra: serde_json::Map::new(),
+            extra,
         };
         let session_scope = self.scope.fork();
         lock_or_recover(&self.created).push(meta.clone());
@@ -1064,9 +1099,11 @@ impl SessionController for MockController {
         let Some(meta) = self.active_meta(session_id) else {
             return Ok(None);
         };
+        let role = meta.main_role().map(str::to_string);
         Ok(Some(LiveSessionStatus {
             scope_id: scope.id(),
             title: meta.title,
+            role,
             created_at_ms: meta.created_at_ms,
             busy: false,
             turn_active: false,
@@ -4078,6 +4115,10 @@ async fn approval_rpc_fences_reattached_session_and_stale_close() {
 async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
     let scope = Scope::new_root(document(&creator_config()));
     let controller = Arc::new(MockController::new(&scope));
+    controller.set_main_roles(vec![AgentRoleInfo {
+        name: "reviewer".to_string(),
+        description: "Reviews changes".to_string(),
+    }]);
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
@@ -4094,8 +4135,9 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
             "session.create",
             json!({
                 "title": "explicit directory",
-                "metadata": { "client": "rpc-test" },
-                "directory": explicit_directory_wire
+                "metadata": { "client": "rpc-test", "ordinary": "visible" },
+                "directory": explicit_directory_wire,
+                "role": "reviewer"
             }),
         )
         .await;
@@ -4108,9 +4150,20 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
         json!(explicit_directory_wire)
     );
     assert_eq!(
+        explicit["result"]["outcome"]["metadata"],
+        json!({ "client": "rpc-test", "ordinary": "visible" })
+    );
+    assert_eq!(
+        explicit["result"]["outcome"]["extra"][session_metadata_keys::SESSION_SETTINGS]
+            ["agent_runtime.roles"],
+        json!({ "name": "reviewer" })
+    );
+    assert_eq!(
         controller.sessions()[0].directory.as_deref(),
         Some(explicit_directory.path())
     );
+    assert_eq!(controller.sessions()[0].main_role(), Some("reviewer"));
+    let explicit_session_id = explicit["result"]["outcome"]["session_id"].clone();
 
     let default_id = client
         .send_request(
@@ -4124,6 +4177,22 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
     assert!(default_notifications.is_empty());
     assert!(default["result"]["outcome"].get("directory").is_none());
     assert!(controller.sessions()[1].directory.is_none());
+    assert!(controller.sessions()[1].main_role().is_none());
+
+    let list_id = client.send_request("session.list", json!({})).await;
+    let (list, list_notifications) = client.read_until_response(list_id).await;
+    assert!(list_notifications.is_empty());
+    let listed = list["result"]
+        .as_array()
+        .expect("session list array")
+        .iter()
+        .find(|meta| meta["session_id"] == explicit_session_id)
+        .expect("created session in full metadata list");
+    assert_eq!(
+        listed["metadata"],
+        explicit["result"]["outcome"]["metadata"]
+    );
+    assert_eq!(listed["extra"], explicit["result"]["outcome"]["extra"]);
 
     let invalid_id = client
         .send_request(
@@ -4135,6 +4204,36 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
     assert_fixed_error(&invalid, -32602, "Invalid params");
     assert!(invalid["error"].get("data").is_none());
     assert!(invalid_notifications.is_empty());
+    assert_eq!(controller.sessions().len(), 2);
+
+    let invalid_role_type_id = client
+        .send_request(
+            "session.create",
+            json!({ "title": "invalid role type", "role": 42 }),
+        )
+        .await;
+    let (invalid_role_type, invalid_role_type_notifications) =
+        client.read_until_response(invalid_role_type_id).await;
+    assert_fixed_error(&invalid_role_type, -32602, "Invalid params");
+    assert!(invalid_role_type_notifications.is_empty());
+    assert_eq!(controller.sessions().len(), 2);
+
+    let invalid_role_id = client
+        .send_request(
+            "session.create",
+            json!({ "title": "invalid role", "role": "not-a-main-role" }),
+        )
+        .await;
+    let (invalid_role, invalid_role_notifications) =
+        client.read_until_response(invalid_role_id).await;
+    assert_eq!(invalid_role["error"]["code"], json!(-32000));
+    assert_eq!(invalid_role["error"]["message"], json!("Operation failed"));
+    assert!(
+        invalid_role["error"]["data"]["operation_id"]
+            .as_str()
+            .is_some_and(|operation_id| !operation_id.is_empty())
+    );
+    assert!(invalid_role_notifications.is_empty());
     assert_eq!(controller.sessions().len(), 2);
 
     scope.request_shutdown();
@@ -8079,6 +8178,12 @@ impl ApiTestController {
         }
     }
 
+    fn set_live_role(&self, session_id: &str, role: Option<&str>) {
+        if let Some(session) = lock_or_recover(&self.live).get_mut(session_id) {
+            session.status.role = role.map(str::to_string);
+        }
+    }
+
     fn remove_live(&self, session_id: &str) {
         lock_or_recover(&self.live).remove(session_id);
     }
@@ -8182,6 +8287,7 @@ fn api_live_status(
     rcode_protocol::LiveSessionStatus {
         scope_id,
         title: meta.title.clone(),
+        role: None,
         created_at_ms: meta.created_at_ms,
         busy,
         turn_active,
@@ -8199,6 +8305,7 @@ impl SessionController for ApiTestController {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
         directory: Option<PathBuf>,
+        _role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         lock_or_recover(&self.calls).create_calls += 1;
@@ -22382,4 +22489,234 @@ async fn injection_command_completion_uses_selected_live_session_targets() {
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: CMD-API-01 / PROTO-API-08 / AGT-API-03.
+struct RpcNewCompletionCommand {
+    spec: CommandSpec,
+}
+
+impl RpcNewCompletionCommand {
+    fn new() -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/new".to_string(),
+                aliases: Vec::new(),
+                summary: "create a new session".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![CommandArgSpec {
+                            name: "title".to_string(),
+                            syntax_label: None,
+                            kind: CommandArgKind::FreeTextRemainder,
+                            cardinality: CommandArgCardinality::Optional,
+                            candidate_source: None,
+                            raw_syntax: None,
+                        }],
+                        options: vec![CommandOptionSpec {
+                            name: "role".to_string(),
+                            long: "role".to_string(),
+                            short: Some('r'),
+                            description: "Select the main role for the new session".to_string(),
+                            arity: CommandOptionArity::Value {
+                                kind: CommandArgKind::Token,
+                                candidate_source: Some(CommandCandidateSource::Context {
+                                    key: "session.roles".to_string(),
+                                }),
+                            },
+                            repeatable: false,
+                        }],
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for RpcNewCompletionCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        Ok(CommandOutput {
+            content: String::new(),
+            is_error: false,
+            extra: serde_json::Map::new(),
+            presentation: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn command_complete_supplies_main_roles_context_independent_of_focus() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    controller.set_main_roles(vec![
+        AgentRoleInfo {
+            name: "reviewer".to_string(),
+            description: "Reviews changes".to_string(),
+        },
+        AgentRoleInfo {
+            name: "planner".to_string(),
+            description: "Plans the work".to_string(),
+        },
+    ]);
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(RpcNewCompletionCommand::new()))
+        .expect("register /new completion fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register /new completion registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let unfocused_id = client
+        .send_request("command.complete", json!({ "input": "/new --role " }))
+        .await;
+    let (unfocused, notifications) = client.read_until_response(unfocused_id).await;
+    assert!(notifications.is_empty());
+    let unfocused_candidates = unfocused["result"]["candidates"]
+        .as_array()
+        .expect("role completion candidates without focus");
+    let unfocused_insertions: BTreeSet<_> = unfocused_candidates
+        .iter()
+        .map(|candidate| candidate["insert_text"].as_str().expect("insert text"))
+        .collect();
+    assert_eq!(
+        unfocused_insertions,
+        BTreeSet::from(["planner", "reviewer"])
+    );
+    let reviewer = unfocused_candidates
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!("reviewer"))
+        .expect("reviewer role candidate");
+    assert_eq!(reviewer["label"], json!("reviewer"));
+    assert_eq!(reviewer["description"], json!("Reviews changes"));
+    assert!(controller.injection_target_queries().is_empty());
+    assert_eq!(controller.role_queries(), 1);
+
+    let unrelated_id = client
+        .send_request("command.complete", json!({ "input": "/help " }))
+        .await;
+    let (_unrelated, notifications) = client.read_until_response(unrelated_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(controller.role_queries(), 1);
+
+    let session_id = client.create_session("role-completion-focus").await;
+    let focused_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/new -r ", "session_id": session_id }),
+        )
+        .await;
+    let (focused, notifications) = client.read_until_response(focused_id).await;
+    assert!(notifications.is_empty());
+    let focused_candidates = focused["result"]["candidates"]
+        .as_array()
+        .expect("role completion candidates with focus");
+    let focused_insertions: BTreeSet<_> = focused_candidates
+        .iter()
+        .map(|candidate| candidate["insert_text"].as_str().expect("insert text"))
+        .collect();
+    assert_eq!(
+        focused_insertions,
+        BTreeSet::from(["planner", "reviewer"])
+    );
+    let planner = focused_candidates
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!("planner"))
+        .expect("planner role candidate");
+    assert_eq!(planner["description"], json!("Plans the work"));
+    assert_eq!(
+        controller.injection_target_queries(),
+        vec![session_id.clone()]
+    );
+    assert_eq!(controller.role_queries(), 2);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_role_projects_live_status_role_name_only() {
+    let session_id = "role-status-session";
+    let unroled_id = "unroled-status-session";
+    let scope = Scope::new_root(root_document(json!({
+        "frontend": { "top_status_bar": ["{role}"] }
+    })));
+    let session_scope = scope.fork();
+    let unroled_scope = scope.fork();
+    let mut meta = session_meta(session_id);
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        json!({ "agent_runtime.roles": { "name": "metadata-role" } }),
+    );
+    let unroled_meta = session_meta(unroled_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        unroled_meta.clone(),
+        api_live_status(&unroled_meta, unroled_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_live_role(session_id, Some("reviewer"));
+    controller.set_live_role(unroled_id, None);
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+
+    let role = crate::status_api::read(
+        &scope,
+        crate::status_api::Bar::Top,
+        &SessionId::new(session_id),
+    )
+    .await
+    .expect("read role status bar");
+    assert_eq!(role["template"], json!(["{role}"]));
+    assert_eq!(role["values"], json!({ "role": "reviewer" }));
+
+    let unroled = crate::status_api::read(
+        &scope,
+        crate::status_api::Bar::Top,
+        &SessionId::new(unroled_id),
+    )
+    .await
+    .expect("read unroled status bar");
+    assert_eq!(unroled["values"], json!({ "role": "" }));
+    assert_eq!(
+        controller.calls().live_status_calls,
+        vec![
+            (session_id.to_string(), false),
+            (unroled_id.to_string(), false)
+        ]
+    );
 }

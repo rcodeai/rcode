@@ -26,8 +26,9 @@ use rcode_protocol::{
     AgentMailbox, AgentMailboxSnapshot, AgentRecovery, AgentRetryBlockReason, ChildConversation,
     ChildDisplayEvent, ContextMode, DialogMessage, ModelSpec, OperationId, OperationMessage,
     OperationSource, SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
-    SubagentResultHookPayload, SubagentRoleInfo, SubagentResume, SubagentSpawnHookPayload,
-    SubagentSpawnHookRequest, SubagentSpawner, SubagentSpec, ToolFeedback, ToolPresentationHandle,
+    SubagentResultHookPayload, SubagentResume, SubagentSpawnHookPayload,
+    AgentRoleInfo, SubagentSpawnHookRequest, SubagentSpawner, SubagentSpec, ToolFeedback,
+    ToolPresentationHandle,
     ToolPresentationHints,
     ToolPresentationStatus, ToolRegistry, TurnCompletionStatus, TurnId, TurnMetricsRecord,
     TurnMetricsView, TurnState, WorkspaceCeiling, WorkspacePolicy,
@@ -132,8 +133,8 @@ impl SubagentSpawner for RuntimeServiceBinding {
         ToolFeedback::Delegated
     }
 
-    /// Lists configured roles only after startup validation has frozen configuration metadata.
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+    /// Lists child-eligible roles only after startup validation has frozen configuration metadata.
+    fn available_roles(&self) -> Vec<AgentRoleInfo> {
         let Ok(runtime) = self.upgrade_for_roles() else {
             return Vec::new();
         };
@@ -298,7 +299,7 @@ impl SubagentSpawner for RuntimeServiceBinding {
 }
 
 impl RuntimeCore {
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+    fn available_roles(&self) -> Vec<AgentRoleInfo> {
         if self.is_shutting_down() || !self.root.config_store().is_startup_frozen() {
             return Vec::new();
         }
@@ -310,21 +311,23 @@ impl RuntimeCore {
                 return Vec::new();
             }
         };
-        if config.subagent_roles.is_empty() {
-            return vec![SubagentRoleInfo {
+        let roles: Vec<AgentRoleInfo> = config
+            .roles
+            .iter()
+            .filter(|(_, role)| role.scope.allows_subagent())
+            .map(|(name, role)| AgentRoleInfo {
+                name: name.clone(),
+                description: role.description.clone(),
+            })
+            .collect();
+        if roles.is_empty() {
+            return vec![AgentRoleInfo {
                 name: "task".to_string(),
                 description: "General-purpose subagent matching the main agent's model and settings"
                     .to_string(),
             }];
         }
-        config
-            .subagent_roles
-            .into_iter()
-            .map(|(name, role)| SubagentRoleInfo {
-                name,
-                description: role.description,
-            })
-            .collect()
+        roles
     }
 }
 
@@ -557,20 +560,16 @@ impl RuntimeCore {
             Err(error) => return Err(error),
         };
         // Spec: AGT-API-05, AGT-ACC-16
-        let role_config = match spec.role.as_deref() {
-            None => None,
-            Some("task") if config.subagent_roles.is_empty() => None,
-            Some(role_name) if config.subagent_roles.is_empty() => {
-                return Err(CoreError::Config(format!(
-                    "unknown subagent role '{role_name}'; only 'task' is available"
-                )))
+        let role_config = match current_role_config(&config, spec.role.as_deref()) {
+            None => {
+                let role_name = spec.role.as_deref().unwrap_or_default();
+                return Err(unknown_child_role_error(&config, role_name));
             }
-            Some(role_name) => Some(config.subagent_roles.get(role_name).ok_or_else(|| {
-                CoreError::Config(format!("unknown subagent role '{role_name}'"))
-            })?),
+            Some(role) => role,
         };
         let registered_title = Some(spec.name.clone());
-        let task_role = spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
+        let task_role =
+            spec.role.as_deref() == Some("task") && !has_configured_child_roles(&config);
         let session_model = SessionModelConfig::from_metadata(&session.meta().metadata)?;
         let session_primary = session_model.primary.ok_or_else(|| {
             CoreError::Config(
@@ -624,13 +623,12 @@ impl RuntimeCore {
             .and_then(|role| role.max_tokens)
             .or(config.max_tokens);
 
-        // Monotonic narrowing: role and request allowlists can only narrow the parent's tools.
-        let mut allowed_tools = match role_config {
-            Some(role) => {
-                narrow_tool_allowlist(parent.allowed_tools.as_deref(), role.allowed_tools.clone())?
-            }
-            None => narrow_tool_allowlist(parent.allowed_tools.as_deref(), None)?,
-        };
+        // Monotonic narrowing: a configured role cap intersects the parent even when the role
+        // cap is larger; only an explicit request beyond that intersection is rejected.
+        let mut allowed_tools = intersect_tool_allowlists(
+            parent.allowed_tools.as_deref(),
+            role_config.and_then(|role| role.allowed_tools.as_deref()),
+        );
         if let Some(requested_tools) = spec.allowed_tools.take() {
             allowed_tools = narrow_tool_allowlist(allowed_tools.as_deref(), Some(requested_tools))?;
         }
@@ -842,17 +840,12 @@ impl RuntimeCore {
         }
 
         // Spec: AGT-API-05, AGT-ACC-16
-        let role_config = match registration.role.as_deref() {
-            None => None,
-            Some("task") if config.subagent_roles.is_empty() => None,
-            Some(role_name) if config.subagent_roles.is_empty() => {
-                return Err(CoreError::Config(format!(
-                    "unknown subagent role '{role_name}'; only 'task' is available"
-                )))
+        let role_config = match current_role_config(&config, registration.role.as_deref()) {
+            None => {
+                let role_name = registration.role.as_deref().unwrap_or_default();
+                return Err(unknown_child_role_error(&config, role_name));
             }
-            Some(role_name) => Some(config.subagent_roles.get(role_name).ok_or_else(|| {
-                CoreError::Config(format!("unknown subagent role '{role_name}'"))
-            })?),
+            Some(role) => role,
         };
 
         let retained_history = lease.load_messages(&resume.agent_id).await?;
@@ -1565,14 +1558,44 @@ fn continuation_denied(
     Ok(None)
 }
 
+fn has_configured_child_roles(config: &crate::config::AgentRuntimeConfig) -> bool {
+    config
+        .roles
+        .values()
+        .any(|role| role.scope.allows_subagent())
+}
+
+fn configured_child_role<'a>(
+    config: &'a crate::config::AgentRuntimeConfig,
+    name: &str,
+) -> Option<&'a crate::config::AgentRoleConfig> {
+    config
+        .roles
+        .get(name)
+        .filter(|role| role.scope.allows_subagent())
+}
+
+fn unknown_child_role_error(
+    config: &crate::config::AgentRuntimeConfig,
+    name: &str,
+) -> CoreError {
+    if has_configured_child_roles(config) {
+        CoreError::Config(format!("unknown subagent role '{name}'"))
+    } else {
+        CoreError::Config(format!(
+            "unknown subagent role '{name}'; only 'task' is available"
+        ))
+    }
+}
+
 fn current_role_config<'a>(
     config: &'a crate::config::AgentRuntimeConfig,
     role: Option<&str>,
-) -> Option<Option<&'a crate::config::SubagentRoleConfig>> {
+) -> Option<Option<&'a crate::config::AgentRoleConfig>> {
     match role {
         None => Some(None),
-        Some("task") if config.subagent_roles.is_empty() => Some(None),
-        Some(name) => config.subagent_roles.get(name).map(Some),
+        Some("task") if !has_configured_child_roles(config) => Some(None),
+        Some(name) => configured_child_role(config, name).map(Some),
     }
 }
 
@@ -2412,7 +2435,7 @@ fn narrow_tool_allowlist(
                 .find(|name| !parent.iter().any(|allowed| allowed == *name))
             {
                 return Err(CoreError::Config(format!(
-                    "subagent allowed_tools must be a subset of the parent allowlist; \
+                    "subagent allowed_tools must be a subset of the parent and role allowlist; \
                      '{widened}' is not permitted"
                 )));
             }
@@ -3070,7 +3093,11 @@ mod startup_readiness_tests {
         document.insert(
             "agent_runtime".to_string(),
             json!({
-                "subagent_roles": {
+                "roles": {
+                    "main_helper": {
+                        "scope": "main",
+                        "description": "Main only"
+                    },
                     "reviewer": {
                         "description": "Review changes"
                     }
@@ -3114,7 +3141,7 @@ mod startup_readiness_tests {
             .expect("freeze validated startup configuration");
         assert_eq!(
             spawner.available_roles(),
-            vec![SubagentRoleInfo {
+            vec![AgentRoleInfo {
                 name: "reviewer".to_string(),
                 description: "Review changes".to_string(),
             }]
@@ -3126,6 +3153,110 @@ mod startup_readiness_tests {
                 .expect_err("spawning remains sealed until post_init"),
             CoreError::InvalidLifecycleState { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod role_routing_tests {
+    use super::*;
+    use crate::config::{AgentRoleConfig, AgentRuntimeConfig, RoleScope};
+
+    #[test]
+    fn child_role_routing_filters_scope_and_only_synthesizes_task_when_empty() {
+        let mut config = AgentRuntimeConfig::default();
+        config.roles.insert(
+            "main_only".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Main,
+                description: "Main only".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(!has_configured_child_roles(&config));
+        assert!(current_role_config(&config, None).unwrap().is_none());
+        assert!(
+            current_role_config(&config, Some("task")).unwrap().is_none(),
+            "task is synthesized only when no child-eligible role exists"
+        );
+        assert!(
+            current_role_config(&config, Some("main_only")).is_none(),
+            "a main-only role is not selectable for a child"
+        );
+        assert!(current_role_config(&config, Some("missing")).is_none());
+
+        config.roles.insert(
+            "worker".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::Subagent,
+                description: "Worker".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(has_configured_child_roles(&config));
+        assert!(
+            current_role_config(&config, Some("task")).is_none(),
+            "configured child roles replace the synthesized task role"
+        );
+        assert_eq!(
+            current_role_config(&config, Some("worker"))
+                .expect("worker is child-eligible")
+                .expect("configured role")
+                .description,
+            "Worker"
+        );
+        assert!(current_role_config(&config, Some("main_only")).is_none());
+
+        config.roles.insert(
+            "task".to_string(),
+            AgentRoleConfig {
+                scope: RoleScope::All,
+                description: "Configured task".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            current_role_config(&config, Some("task"))
+                .expect("configured task role resolves")
+                .expect("configured role")
+                .description,
+            "Configured task"
+        );
+    }
+
+    #[test]
+    fn role_cap_intersection_rejects_only_excess_explicit_requests() {
+        let parent = vec!["read".to_string()];
+        let role_cap = vec!["read".to_string(), "write".to_string()];
+        let effective = intersect_tool_allowlists(Some(&parent), Some(&role_cap));
+        assert_eq!(effective, Some(parent.clone()));
+        assert_eq!(
+            narrow_tool_allowlist(effective.as_deref(), Some(vec!["read".to_string()])).unwrap(),
+            Some(vec!["read".to_string()])
+        );
+        assert!(
+            narrow_tool_allowlist(effective.as_deref(), Some(vec!["write".to_string()])).is_err(),
+            "an explicit request beyond the intersected role ceiling is rejected"
+        );
+        assert!(narrow_tool_allowlist(
+            effective.as_deref(),
+            Some(vec!["read".to_string(), "write".to_string()])
+        )
+        .is_err());
+
+        let unrestricted_parent = intersect_tool_allowlists(None, Some(&role_cap));
+        assert_eq!(unrestricted_parent, Some(role_cap.clone()));
+        assert_eq!(
+            narrow_tool_allowlist(
+                unrestricted_parent.as_deref(),
+                Some(vec!["write".to_string()])
+            )
+            .unwrap(),
+            Some(vec!["write".to_string()])
+        );
+        assert_eq!(
+            intersect_tool_allowlists(Some(&parent), None),
+            Some(parent)
+        );
     }
 }
 

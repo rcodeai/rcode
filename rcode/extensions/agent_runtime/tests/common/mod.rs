@@ -24,9 +24,9 @@ use rcode_protocol::{
     PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
     SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache,
     SessionSettingsInitializer, SessionStore, StoreDeleteOutcome,
-    StoreModelPatchOutcome, SubagentResume, SubagentSpawner, ToolCallRequest, ToolCallResult,
-    ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary,
-    TurnMetricsTotals, TurnSubmittedEvent,
+    StoreModelPatchOutcome, SubagentResume, SubagentSpawner, Tool, ToolCallRequest, ToolCallResult,
+    ToolDefinition, ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord,
+    TurnMetricsSummary, TurnMetricsTotals, TurnSubmittedEvent, WorkspacePolicy,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -138,6 +138,7 @@ pub fn agent_session_settings(config: &AgentRuntimeConfig) -> serde_json::Map<St
                 .collect(),
         ),
     );
+    settings.insert("agent_runtime.roles".to_string(), serde_json::Value::Null);
     settings
 }
 
@@ -601,6 +602,38 @@ pub fn direct_resume(agent_id: AgentId, task: Option<&str>) -> SubagentResume {
 }
 
 // --- Fake tool executor ---
+
+/// Minimal named tool used to observe role tool ceilings in scoped discovery and execution.
+pub struct NamedTool {
+    name: &'static str,
+}
+
+impl NamedTool {
+    pub fn new(name: &'static str) -> Arc<dyn Tool> {
+        Arc::new(Self { name })
+    }
+}
+
+#[async_trait]
+impl Tool for NamedTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: format!("{} test tool", self.name),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> CoreResult<String> {
+        Ok(format!("executed:{}", self.name))
+    }
+}
 
 #[derive(Clone)]
 pub struct CapturedBatch {
@@ -2213,7 +2246,7 @@ impl Harness {
 
     pub async fn create_session(&self) -> SessionMeta {
         self.controller
-            .create_session(operation_context(), None, Vec::new(), BTreeMap::new(), None)
+            .create_session(operation_context(), None, Vec::new(), BTreeMap::new(), None, None)
             .await
             .expect("create session")
             .outcome

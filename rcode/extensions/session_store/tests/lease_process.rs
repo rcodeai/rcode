@@ -84,6 +84,7 @@ impl SessionController for SingleSessionController {
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
         _directory: Option<std::path::PathBuf>,
+        _role: Option<String>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(controller_error())
     }

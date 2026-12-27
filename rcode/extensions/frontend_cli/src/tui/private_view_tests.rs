@@ -43,6 +43,15 @@ fn apply_tui_test_view(
     config: &CliConfig,
     show_thinking: bool,
 ) {
+    apply_tui_test_view_with_roles(surface, config, show_thinking, &[]);
+}
+
+fn apply_tui_test_view_with_roles(
+    surface: &mut TuiSurface<TestBackend>,
+    config: &CliConfig,
+    show_thinking: bool,
+    main_roles: &[rcode_protocol::AgentRoleInfo],
+) {
     let resolved = crate::config::ResolvedFrontendConfig {
         cli: config.clone(),
         shared: SharedFrontendTemplates::default(),
@@ -58,6 +67,7 @@ fn apply_tui_test_view(
         command_inputs: Arc::clone(&command_inputs),
         registered_caller_spellings: &std::collections::HashSet::new(),
         model_catalog: Arc::new(Default::default()),
+        main_roles,
         sessions: &[],
         preferred_session_directory: None,
         history: &[],
@@ -393,6 +403,78 @@ fn retry_command_completes_in_tui_with_description() {
         rows.contains("/retry"),
         "retry completion renders: {rows}"
     );
+}
+
+#[test]
+fn main_role_completion_uses_configured_roles_without_focus() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let roles = vec![
+        rcode_protocol::AgentRoleInfo {
+            name: "reviewer".to_string(),
+            description: "review changes".to_string(),
+        },
+        rcode_protocol::AgentRoleInfo {
+            name: "planner".to_string(),
+            description: "plan work".to_string(),
+        },
+    ];
+    apply_tui_test_view_with_roles(&mut surface, &config, false, &roles);
+    assert!(surface.model.completion_context.session_id.is_none());
+    let candidates = surface
+        .model
+        .completion_context
+        .contextual_candidates
+        .get(crate::commands::SESSION_ROLES_COMPLETION_KEY)
+        .expect("role candidates are present without focus");
+    assert_eq!(
+        candidates,
+        &vec![
+            rcode_protocol::CommandCandidateValue {
+                value: "reviewer".to_string(),
+                label: "reviewer".to_string(),
+                description: "review changes".to_string(),
+            },
+            rcode_protocol::CommandCandidateValue {
+                value: "planner".to_string(),
+                label: "planner".to_string(),
+                description: "plan work".to_string(),
+            },
+        ]
+    );
+
+    for input in ["/new --role rev", "/new -r rev"] {
+        surface.model.input = input.to_string();
+        surface.model.cursor = input.chars().count();
+        let popup = surface
+            .model
+            .completion_popup()
+            .expect("role option completion opens");
+        let candidate = popup
+            .candidates
+            .iter()
+            .find(|candidate| candidate.label == "reviewer")
+            .unwrap_or_else(|| panic!("missing role completion for {input:?}"));
+        assert_eq!(candidate.description, "review changes");
+        assert_eq!(candidate.insert_text, "reviewer");
+        assert!(
+            rendered(&draw_rows(&mut surface)).contains("reviewer"),
+            "role completion renders for {input:?}"
+        );
+    }
+
+    apply_tui_test_view_with_roles(&mut surface, &config, false, &[]);
+    assert!(!surface
+        .model
+        .completion_context
+        .contextual_candidates
+        .contains_key(crate::commands::SESSION_ROLES_COMPLETION_KEY));
+    surface.model.input = "/new --role rev".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    assert!(surface
+        .model
+        .completion_popup()
+        .map_or(true, |popup| popup.candidates.is_empty()));
 }
 
 #[test]

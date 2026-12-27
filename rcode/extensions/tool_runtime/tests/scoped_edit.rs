@@ -115,6 +115,20 @@ fn scoped_caller(root: &Scope, spec: ScopeSpec<'_>) -> Scope {
     scope
 }
 
+fn set_allowed_tools(scope: &Scope, allowed_tools: Option<Vec<String>>) {
+    let agent = scope
+        .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+        .expect("agent context state")
+        .expect("agent context initialized");
+    scope.set_local(
+        &keys::AGENT_CONTEXT,
+        AgentContextState {
+            allowed_tools,
+            ..agent
+        },
+    );
+}
+
 fn parameter_names(definition: &ToolDefinition) -> Vec<&str> {
     definition
         .parameters
@@ -736,6 +750,248 @@ async fn new_session_reload_keeps_old_captured_edit_settings_and_unbound_scope_u
         "created\n"
     );
     run.stop().await;
+}
+
+#[tokio::test]
+async fn frozen_main_role_matches_edit_rules_distinct_from_children_and_unroled_roots() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace_dir(&temp);
+    write(&workspace.join("main.txt"), "one\ntwo\nthree\n");
+    write(&workspace.join("child.txt"), "alpha\nbeta\n");
+    write(&workspace.join("review.txt"), "red\ngreen\n");
+    let rules = json!([
+        { "mode": "hashline", "agent": "main", "role": "architect" },
+        { "mode": "replace", "agent": "subagent", "role": "architect" },
+        { "mode": "apply_patch", "role": "reviewer" }
+    ]);
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "patch", "edit_rules": rules.clone() }),
+    ))
+    .await;
+    let settings = capture_session_settings(&root);
+    let meta = session_meta("session-main-role", &settings);
+
+    // Root agents match their frozen main role and trusted `main` agent kind.
+    let main = scoped_caller(
+        &root,
+        ScopeSpec {
+            session: &meta,
+            agent: "agent-main",
+            parent: None,
+            depth: 0,
+            role: Some("architect"),
+            primary: Some(model("fake", "gpt-5", None)),
+        },
+    );
+    let (main_read, main_edit) = scoped_definitions(&main);
+    assert!(main_read.description.contains("hashline"), "{}", main_read.description);
+    assert_input_definition(&main_edit);
+    let main_read_result = execute(
+        &main,
+        vec![call("read-main-role", "read", json!({ "path": "main.txt" }))],
+    )
+    .await;
+    assert!(!main_read_result[0].is_error, "{}", main_read_result[0].output);
+    let tag = hashline_tag(&main_read_result[0].output);
+    let main_edit_result = execute(
+        &main,
+        vec![call(
+            "edit-main-role",
+            "edit",
+            json!({ "input": format!("[main.txt#{tag}]\nPUT 2.=2:\n+TWO\n") }),
+        )],
+    )
+    .await;
+    assert!(!main_edit_result[0].is_error, "{}", main_edit_result[0].output);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("main.txt")).expect("main role hashline edit"),
+        "one\nTWO\nthree\n"
+    );
+
+    // Children use their own role and `subagent` kind even with the same role name.
+    let child = scoped_caller(
+        &root,
+        ScopeSpec {
+            session: &meta,
+            agent: "agent-child",
+            parent: Some("agent-main"),
+            depth: 1,
+            role: Some("architect"),
+            primary: Some(model("fake", "gpt-5", None)),
+        },
+    );
+    let (child_read, child_edit) = scoped_definitions(&child);
+    assert!(
+        !child_read.description.contains("hashline"),
+        "{}",
+        child_read.description
+    );
+    assert_replace_definition(&child_edit);
+    let child_read_result = execute(
+        &child,
+        vec![call("read-child-role", "read", json!({ "path": "child.txt" }))],
+    )
+    .await;
+    assert!(!child_read_result[0].is_error, "{}", child_read_result[0].output);
+    assert_eq!(child_read_result[0].output, "alpha\nbeta\n");
+    let child_edit_result = execute(
+        &child,
+        vec![call(
+            "edit-child-role",
+            "edit",
+            json!({ "path": "child.txt", "old_string": "beta", "new_string": "BETA" }),
+        )],
+    )
+    .await;
+    assert!(!child_edit_result[0].is_error, "{}", child_edit_result[0].output);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("child.txt")).expect("child role replace edit"),
+        "alpha\nBETA\n"
+    );
+
+    // An unroled root never satisfies a role selector and keeps the captured default.
+    let unroled = scoped_caller(
+        &root,
+        ScopeSpec {
+            session: &meta,
+            agent: "agent-unroled",
+            parent: None,
+            depth: 0,
+            role: None,
+            primary: Some(model("fake", "gpt-5", None)),
+        },
+    );
+    let (unroled_read, unroled_edit) = scoped_definitions(&unroled);
+    assert!(
+        !unroled_read.description.contains("hashline"),
+        "{}",
+        unroled_read.description
+    );
+    assert_patch_definition(&unroled_edit);
+
+    // A root main role can match a role-only rule without an `agent` selector.
+    let reviewer = scoped_caller(
+        &root,
+        ScopeSpec {
+            session: &meta,
+            agent: "agent-reviewer",
+            parent: None,
+            depth: 0,
+            role: Some("reviewer"),
+            primary: Some(model("fake", "gpt-5", None)),
+        },
+    );
+    let (reviewer_read, reviewer_edit) = scoped_definitions(&reviewer);
+    assert!(
+        !reviewer_read.description.contains("hashline"),
+        "{}",
+        reviewer_read.description
+    );
+    assert_input_definition(&reviewer_edit);
+    let reviewer_edit_result = execute(
+        &reviewer,
+        vec![call(
+            "edit-reviewer-role",
+            "edit",
+            json!({
+                "input": "*** Begin Patch\n*** Update File: review.txt\n@@\n-red\n+RED\n*** End Patch\n"
+            }),
+        )],
+    )
+    .await;
+    assert!(!reviewer_edit_result[0].is_error, "{}", reviewer_edit_result[0].output);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("review.txt")).expect("reviewer role edit"),
+        "RED\ngreen\n"
+    );
+}
+
+#[tokio::test]
+async fn main_role_tool_ceiling_filters_discovery_and_authorizes_execution() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace_dir(&temp);
+    write(&workspace.join("allowed.txt"), "allowed\n");
+    let (root, _extension) = initialized(section_with(&workspace, json!({}))).await;
+    let settings = capture_session_settings(&root);
+    let meta = session_meta("session-main-ceiling", &settings);
+    let main = scoped_caller(
+        &root,
+        ScopeSpec {
+            session: &meta,
+            agent: "agent-main",
+            parent: None,
+            depth: 0,
+            role: Some("restricted"),
+            primary: Some(model("fake", "gpt-5", None)),
+        },
+    );
+    set_allowed_tools(&main, Some(vec!["read".to_string()]));
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    let role_ceiling = vec!["read".to_string()];
+    let visible_definitions: Vec<String> = registry
+        .definitions_scoped(&main, Some(role_ceiling.as_slice()))
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    assert_eq!(visible_definitions, vec!["read".to_string()]);
+    assert!(
+        registry.get_with_definition_scoped(&main, "write").is_some(),
+        "a per-agent role ceiling must not mutate shared registry visibility"
+    );
+
+    let results = execute(
+        &main,
+        vec![
+            call("read-allowed", "read", json!({ "path": "allowed.txt" })),
+            call(
+                "write-denied",
+                "write",
+                json!({ "path": "blocked.txt", "content": "blocked" }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "allowed\n");
+    assert!(results[1].is_error);
+    assert!(
+        results[1].output.contains("not allowed for this agent"),
+        "{}",
+        results[1].output
+    );
+    assert!(
+        !workspace.join("blocked.txt").exists(),
+        "a denied role-ceiling call must not mutate the workspace"
+    );
+
+    // An explicitly empty role ceiling denies every tool, including allowed ones.
+    set_allowed_tools(&main, Some(Vec::new()));
+    let denied = execute(
+        &main,
+        vec![call("read-empty-ceiling", "read", json!({ "path": "allowed.txt" }))],
+    )
+    .await;
+    assert!(denied[0].is_error);
+    assert!(
+        denied[0].output.contains("not allowed for this agent"),
+        "{}",
+        denied[0].output
+    );
+
+    // Without a role ceiling the same scope regains normal tool authorization.
+    set_allowed_tools(&main, None);
+    let restored = execute(
+        &main,
+        vec![call("read-unrestricted", "read", json!({ "path": "allowed.txt" }))],
+    )
+    .await;
+    assert!(!restored[0].is_error, "{}", restored[0].output);
+    assert_eq!(restored[0].output, "allowed\n");
 }
 
 const FOREIGN_READ_LOCAL_STATE: StateKey<String> =

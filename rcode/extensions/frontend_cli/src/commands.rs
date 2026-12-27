@@ -15,6 +15,30 @@ use std::collections::HashSet;
 
 /// Contextual completion key for focused-session tool execution identities (`CLI-API-10`).
 pub(crate) const TOOL_EXECUTION_COMPLETION_KEY: &str = "tool_execution_id";
+/// Contextual completion key for configured main-role names (`PROTO-API-08`).
+#[cfg(any(feature = "tui", test))]
+pub(crate) const SESSION_ROLES_COMPLETION_KEY: &str = "session.roles";
+
+/// Projects configured main roles into the shared completion candidate shape.
+///
+/// Candidates are supplied independent of focus from `SessionController::available_main_roles()`.
+#[cfg(any(feature = "tui", test))]
+pub(crate) fn main_role_completion_candidates(
+    roles: &[rcode_protocol::AgentRoleInfo],
+) -> Vec<rcode_protocol::CommandCandidateValue> {
+    roles
+        .iter()
+        .map(|role| {
+            let description = crate::display::single_line_display_text(&role.description)
+                .unwrap_or_else(|| role.name.clone());
+            rcode_protocol::CommandCandidateValue {
+                value: role.name.clone(),
+                label: role.name.clone(),
+                description,
+            }
+        })
+        .collect()
+}
 
 /// A parsed slash command or a normal prompt destined for the focused session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,9 +832,23 @@ mod tests {
         let new = invocation(parse("/new alpha beta --dir /tmp/chats", &specs).unwrap());
         assert_eq!(new.arguments[0].name, "title");
         assert_eq!(new.arguments[0].value, "alpha beta");
-        let (title, directory) = new_session_arguments(&new);
+        let (title, directory, role) = new_session_arguments(&new);
         assert_eq!(title.as_deref(), Some("alpha beta"));
         assert_eq!(directory, Some(std::path::PathBuf::from("/tmp/chats")));
+        assert_eq!(role, None);
+
+        let role_after = invocation(
+            parse("/new alpha beta --dir /tmp/chats --role reviewer", &specs).unwrap(),
+        );
+        let (title, directory, role) = new_session_arguments(&role_after);
+        assert_eq!(title.as_deref(), Some("alpha beta"));
+        assert_eq!(directory, Some(std::path::PathBuf::from("/tmp/chats")));
+        assert_eq!(role.as_deref(), Some("reviewer"));
+        let role_before = invocation(parse("/new -r reviewer alpha beta", &specs).unwrap());
+        let (title, directory, role) = new_session_arguments(&role_before);
+        assert_eq!(title.as_deref(), Some("alpha beta"));
+        assert_eq!(directory, None);
+        assert_eq!(role.as_deref(), Some("reviewer"));
         assert!(invocation(parse("/session ls", &specs).unwrap())
             .arguments
             .iter()
@@ -884,6 +922,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("fallbacks {clear|reset|<provider/model:level,...>}", "fallbacks")]
         );
+
+        let role_context = rcode_protocol::CommandCompletionContext {
+            contextual_candidates: std::collections::BTreeMap::from([(
+                SESSION_ROLES_COMPLETION_KEY.to_string(),
+                main_role_completion_candidates(&[rcode_protocol::AgentRoleInfo {
+                    name: "reviewer".to_string(),
+                    description: "review changes".to_string(),
+                }]),
+            )]),
+            ..Default::default()
+        };
+        for role_input in ["/new --role rev", "/new -r rev"] {
+            let role_completion = rcode_protocol::complete_input(
+                role_input,
+                role_input.len(),
+                &specs,
+                &role_context,
+            )
+            .unwrap();
+            let role_candidate = role_completion
+                .candidates
+                .iter()
+                .find(|candidate| candidate.label == "reviewer")
+                .unwrap_or_else(|| panic!("missing role completion for {role_input:?}"));
+            assert_eq!(role_candidate.description, "review changes");
+            assert_eq!(role_candidate.insert_text, "reviewer");
+        }
 
         let session_input = "/session sw session-";
         let session_context = rcode_protocol::CommandCompletionContext {
