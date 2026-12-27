@@ -4,17 +4,20 @@
 
 use crate::config::{AgentRuntimeConfig, SubagentRoleConfig, SECTION};
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, ConfigPresentationPayload,
-    Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration,
-    FieldKey, FieldNull, FieldPath, InputSyntax, MemberSelection, OwnerDeclaration,
-    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
-    PresentationDeclaration,
-    PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
-    CONFIG_CONTRACT_PRESENTATION,
+    session_setting, ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry,
+    ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey,
+    FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax, MemberSelection,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
+    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    BoxFuture, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult,
-    DurationResolver, DurationUnit, HookOutcome, Scope,
+    BoxFuture, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValue, CoreError,
+    CoreResult, DurationResolver, DurationUnit, HookOutcome, Scope,
+};
+use rcode_protocol::{
+    session_metadata_keys, ModelSpec, SessionMeta, SessionModelConfig, SessionSettingsInitializer,
+    ThinkingLevel,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -249,7 +252,7 @@ define_field!(
     usize,
     defaults::MAX_CONCURRENT_SESSIONS,
     FieldNull::Reject,
-    ApplyTiming::NewSession,
+    ApplyTiming::NextUse,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
     decode_json, "limit live sessions admitted by the runtime"
@@ -347,6 +350,230 @@ fn decode_duration(value: &Value, field: &'static str) -> CoreResult<u64> {
     DurationResolver::new(DurationUnit::Milliseconds)
         .resolve(value, field)
         .map_err(CoreError::from)
+}
+
+fn session_setting_error(field: &'static str) -> CoreError {
+    CoreError::Config(format!("invalid stored session setting '{field}'"))
+}
+
+fn encode_session_string(value: &String) -> CoreResult<ConfigValue> {
+    Ok(ConfigValue::String(value.clone()))
+}
+
+fn encode_session_string_list(value: &Vec<String>) -> CoreResult<ConfigValue> {
+    Ok(ConfigValue::Array(
+        value
+            .iter()
+            .map(|item| ConfigValue::String(item.clone()))
+            .collect(),
+    ))
+}
+
+fn validate_session_provider(value: &ConfigValue) -> CoreResult<()> {
+    let ConfigValue::String(raw) = value else {
+        return Err(session_setting_error("default_provider"));
+    };
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('/')
+    {
+        return Err(session_setting_error("default_provider"));
+    }
+    Ok(())
+}
+
+fn validate_session_model(value: &ConfigValue) -> CoreResult<()> {
+    let ConfigValue::String(raw) = value else {
+        return Err(session_setting_error("default_model"));
+    };
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_whitespace) {
+        return Err(session_setting_error("default_model"));
+    }
+    Ok(())
+}
+
+fn validate_session_thinking_level(value: &ConfigValue) -> CoreResult<()> {
+    let ConfigValue::String(raw) = value else {
+        return Err(session_setting_error("default_thinking_level"));
+    };
+    if !matches!(raw.as_str(), "default" | "auto") && ThinkingLevel::parse(raw).is_none() {
+        return Err(session_setting_error("default_thinking_level"));
+    }
+    Ok(())
+}
+
+fn validate_session_fallback_models(value: &ConfigValue) -> CoreResult<()> {
+    let ConfigValue::Array(items) = value else {
+        return Err(session_setting_error("fallback_models"));
+    };
+    for item in items {
+        let ConfigValue::String(raw) = item else {
+            return Err(session_setting_error("fallback_models"));
+        };
+        if ModelSpec::parse(raw).is_err() {
+            return Err(session_setting_error("fallback_models"));
+        }
+    }
+    Ok(())
+}
+
+fn session_setting_string(
+    document: &ConfigDocument,
+    path: FieldPath,
+    field: &'static str,
+) -> CoreResult<String> {
+    match session_setting(document, path) {
+        Some(ConfigValue::String(value)) => Ok(value.clone()),
+        _ => Err(session_setting_error(field)),
+    }
+}
+
+/// Derives the default primary model target from captured session settings (`AGT-API-03`).
+pub(crate) fn primary_from_session_settings(document: &ConfigDocument) -> CoreResult<ModelSpec> {
+    let provider = session_setting_string(document, default_provider::PATH, "default_provider")?;
+    let model = session_setting_string(document, default_model::PATH, "default_model")?;
+    let level = session_setting_string(
+        document,
+        default_thinking_level::PATH,
+        "default_thinking_level",
+    )?;
+    let thinking_level = match level.as_str() {
+        "default" | "auto" => None,
+        _ => Some(
+            ThinkingLevel::parse(&level)
+                .ok_or_else(|| session_setting_error("default_thinking_level"))?,
+        ),
+    };
+    let spec = ModelSpec::parse(&format!("{provider}/{model}:{level}"))
+        .map_err(|_| CoreError::Config("invalid default session model target".to_string()))?;
+    if spec.provider != provider || spec.model != model || spec.thinking_level != thinking_level {
+        return Err(CoreError::Config(
+            "default session model settings must form one complete model target".to_string(),
+        ));
+    }
+    Ok(spec)
+}
+
+/// Derives the default fallback model list from captured session settings (`AGT-API-03`).
+pub(crate) fn fallbacks_from_session_settings(
+    document: &ConfigDocument,
+) -> CoreResult<Vec<ModelSpec>> {
+    let Some(ConfigValue::Array(items)) = session_setting(document, fallback_models::PATH) else {
+        return Err(session_setting_error("fallback_models"));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            ConfigValue::String(raw) => ModelSpec::parse(raw)
+                .map_err(|_| session_setting_error("fallback_models")),
+            _ => Err(session_setting_error("fallback_models")),
+        })
+        .collect()
+}
+
+/// Parses the runtime-owned settings object from `SessionMeta.extra`, preserving unknown keys.
+pub(crate) fn stored_session_settings(meta: &SessionMeta) -> CoreResult<Option<ConfigDocument>> {
+    match meta.extra.get(session_metadata_keys::SESSION_SETTINGS) {
+        None => Ok(None),
+        Some(ConfigValue::Object(object)) => Ok(Some(object.clone())),
+        Some(_) => Err(CoreError::Config(
+            "reserved session settings must be a JSON object".to_string(),
+        )),
+    }
+}
+
+/// Synchronous missing-only session settings and model initializer for atomic store transactions
+/// (`PROTO-API-06`, `CQC-INV-90`). Current defaults are evaluated only for absent projections.
+pub(crate) struct SessionSettingsInit {
+    graph: BindingGraph,
+    snapshot: Arc<ConfigSnapshot>,
+}
+
+impl SessionSettingsInit {
+    pub(crate) fn new(
+        bindings: &AgentRuntimeBindings,
+        snapshot: Arc<ConfigSnapshot>,
+    ) -> CoreResult<Self> {
+        Ok(Self {
+            graph: bindings.graph()?,
+            snapshot,
+        })
+    }
+
+    pub(crate) fn validate_stored_settings(
+        &self,
+        meta: &SessionMeta,
+    ) -> CoreResult<Option<ConfigDocument>> {
+        let existing = stored_session_settings(meta)?;
+        if let Some(settings) = existing.as_ref() {
+            self.graph.validate_session_settings(settings)?;
+        }
+        Ok(existing)
+    }
+
+    pub(crate) fn validate_models(&self, meta: &SessionMeta) -> CoreResult<()> {
+        SessionModelConfig::from_metadata(&meta.metadata).map(|_| ())
+    }
+
+    pub(crate) fn needs_initialization(
+        &self,
+        meta: &SessionMeta,
+        existing: Option<&ConfigDocument>,
+    ) -> bool {
+        let settings_complete = match existing {
+            Some(settings) => self.graph.session_settings_complete(settings),
+            None => self.graph.session_settings_complete(&ConfigDocument::new()),
+        };
+        !settings_complete
+            || !meta.metadata.contains_key(session_metadata_keys::MODEL)
+            || !meta
+                .metadata
+                .contains_key(session_metadata_keys::MODEL_FALLBACKS)
+    }
+}
+
+impl SessionSettingsInitializer for SessionSettingsInit {
+    fn initialize(&self, meta: &mut SessionMeta) -> CoreResult<()> {
+        let existing = stored_session_settings(meta)?;
+        if let Some(settings) = existing.as_ref() {
+            self.graph.validate_session_settings(settings)?;
+        }
+        let existing = existing.unwrap_or_default();
+        let missing = self.graph.capture_missing_session_settings(
+            Arc::clone(&self.snapshot),
+            &existing,
+        )?;
+        let mut merged = existing;
+        for (path, value) in missing {
+            merged.entry(path).or_insert(value);
+        }
+        self.graph.validate_session_settings(&merged)?;
+        SessionModelConfig::from_metadata(&meta.metadata)?;
+        if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+            let primary = primary_from_session_settings(&merged)?;
+            meta.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                primary.to_string(),
+            );
+        }
+        if !meta
+            .metadata
+            .contains_key(session_metadata_keys::MODEL_FALLBACKS)
+        {
+            let fallbacks = fallbacks_from_session_settings(&merged)?;
+            meta.metadata.insert(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                ModelSpec::format_list(&fallbacks),
+            );
+        }
+        SessionModelConfig::from_metadata(&meta.metadata)?;
+        meta.extra.insert(
+            session_metadata_keys::SESSION_SETTINGS.to_string(),
+            ConfigValue::Object(merged),
+        );
+        Ok(())
+    }
 }
 
 fn field_declaration(
@@ -485,6 +712,18 @@ impl AgentRuntimeBindings {
         self.registry.verify()
     }
 
+    pub(crate) fn graph(&self) -> CoreResult<BindingGraph> {
+        self.verify()
+            .map_err(|error| CoreError::Config(error.diagnostic(SECTION).to_string()))
+    }
+
+    pub(crate) fn capture_session_settings(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+    ) -> CoreResult<ConfigDocument> {
+        self.graph()?.capture_session_settings(snapshot)
+    }
+
     pub(crate) fn evaluate(
         &self,
         snapshot: Arc<ConfigSnapshot>,
@@ -552,6 +791,27 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_field!(owner, tool_batch_timeout_ms)?;
     register_field!(owner, auto_create_session)?;
     register_field!(owner, mailbox_capacity)?;
+
+    owner.register_session_field(
+        default_provider::KEY,
+        encode_session_string,
+        validate_session_provider,
+    )?;
+    owner.register_session_field(
+        default_model::KEY,
+        encode_session_string,
+        validate_session_model,
+    )?;
+    owner.register_session_field(
+        default_thinking_level::KEY,
+        encode_session_string,
+        validate_session_thinking_level,
+    )?;
+    owner.register_session_field(
+        fallback_models::KEY,
+        encode_session_string_list,
+        validate_session_fallback_models,
+    )?;
 
     register_presentation!(owner, default_provider, InputSyntax::String);
     register_presentation!(owner, default_model, InputSyntax::String);
@@ -902,14 +1162,18 @@ fn push_row<T: PresentationProjection + Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{defaults, register, AgentRuntimeBindings, SECTION};
+    use super::{defaults, register, AgentRuntimeBindings, SessionSettingsInit, SECTION};
     use rcode_config_contract::{
         ApplyTiming, Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation,
         PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
         PresentationView, SafeDisplayValue, SourceFlags,
     };
     use rcode_core::{ConfigDocument, ConfigPath, Scope};
+    use rcode_protocol::{
+        session_metadata_keys, SessionMeta, SessionSettingsInitializer,
+    };
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     fn register_bindings(
@@ -918,6 +1182,73 @@ mod tests {
         let scope = Scope::new_root(document);
         let bindings = register(&scope).expect("register agent runtime CQC owner");
         (bindings, scope.config())
+    }
+
+    #[test]
+    fn complete_stored_settings_ignore_failing_current_session_defaults() {
+        let mut current = ConfigDocument::new();
+        current.insert(
+            SECTION.to_string(),
+            json!({
+                "default_provider": "invalid/provider",
+                "default_model": "bad-model",
+                "default_thinking_level": "high",
+                "fallback_models": []
+            }),
+        );
+        let (bindings, snapshot) = register_bindings(current);
+        let init = SessionSettingsInit::new(&bindings, snapshot)
+            .expect("session settings initializer binds the verified graph");
+        let mut settings = ConfigDocument::new();
+        settings.insert(
+            "agent_runtime.default_provider".to_string(),
+            json!("stored-provider"),
+        );
+        settings.insert(
+            "agent_runtime.default_model".to_string(),
+            json!("stored-model"),
+        );
+        settings.insert(
+            "agent_runtime.default_thinking_level".to_string(),
+            json!("minimal"),
+        );
+        settings.insert(
+            "agent_runtime.fallback_models".to_string(),
+            json!([]),
+        );
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            session_metadata_keys::SESSION_SETTINGS.to_string(),
+            serde_json::Value::Object(settings),
+        );
+        let mut meta = SessionMeta {
+            session_id: rcode_protocol::SessionId::new("complete-settings"),
+            title: None,
+            directory: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::from([(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                String::new(),
+            )]),
+            extra,
+        };
+        let existing = init
+            .validate_stored_settings(&meta)
+            .expect("existing stored settings validate");
+        assert!(init.needs_initialization(&meta, existing.as_ref()));
+        init.initialize(&mut meta)
+            .expect("missing model derives from captured settings without current defaults");
+        assert_eq!(
+            meta.metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("stored-provider/stored-model:minimal")
+        );
+        let existing = init
+            .validate_stored_settings(&meta)
+            .expect("merged stored settings validate");
+        assert!(!init.needs_initialization(&meta, existing.as_ref()));
     }
 
     #[test]

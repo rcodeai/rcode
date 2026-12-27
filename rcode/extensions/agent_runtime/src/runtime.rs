@@ -10,14 +10,17 @@
 
 use crate::MAX_TURN_METRICS_RECORD_IDS;
 use crate::MAX_SESSION_REPLAY_CHILD_REPLIES;
-use crate::config_bindings::AgentRuntimeBindings;
+use crate::config_bindings::{
+    fallbacks_from_session_settings, primary_from_session_settings, AgentRuntimeBindings,
+    SessionSettingsInit,
+};
 use crate::config::AgentRuntimeConfig;
 use crate::injection::{InjectionCloseGuard, InjectionQueue};
 use crate::memory::InMemorySessionStore;
 use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
 use async_trait::async_trait;
-use rcode_core::{ConfigSnapshot, CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
+use rcode_core::{ConfigDocument, ConfigSnapshot, CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
 use futures_util::FutureExt;
 use rcode_protocol::topics;
 use rcode_protocol::{
@@ -545,6 +548,8 @@ pub(crate) struct SessionHandle {
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
     /// Restored-session hydration state; also serializes root mailbox replacement with routing.
     pub(crate) hydration: Mutex<SessionHydration>,
+    /// Whether missing-only session settings/model initialization has completed for this handle.
+    pub(crate) settings_initialized: AtomicBool,
     /// Weak live execution injection queues for this exact session incarnation.
     pub(crate) injections: SessionInjections,
 }
@@ -1430,48 +1435,35 @@ fn config_fallback_models(config: &AgentRuntimeConfig) -> CoreResult<Vec<ModelSp
         .collect()
 }
 
-/// Fills only absent reserved model selections so present values stay exact (`AGT-API-03`).
-fn materialize_missing_session_model(
-    metadata: &mut BTreeMap<String, String>,
-    config: &AgentRuntimeConfig,
+/// Captures `NewSession` settings and fills absent reserved model selections from them
+/// (`AGT-API-03`, `CQC-INV-90`). Present explicit metadata wins.
+fn materialize_creation_session_defaults(
+    meta: &mut SessionMeta,
+    defaults: &ConfigDocument,
 ) -> CoreResult<()> {
-    if !metadata.contains_key(session_metadata_keys::MODEL) {
-        metadata.insert(
+    SessionModelConfig::from_metadata(&meta.metadata)?;
+    if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+        let primary = primary_from_session_settings(defaults)?;
+        meta.metadata.insert(
             session_metadata_keys::MODEL.to_string(),
-            config.default_primary()?.to_string(),
+            primary.to_string(),
         );
     }
-    if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
-        let fallbacks = config_fallback_models(config)?;
-        metadata.insert(
+    if !meta
+        .metadata
+        .contains_key(session_metadata_keys::MODEL_FALLBACKS)
+    {
+        let fallbacks = fallbacks_from_session_settings(defaults)?;
+        meta.metadata.insert(
             session_metadata_keys::MODEL_FALLBACKS.to_string(),
             ModelSpec::format_list(&fallbacks),
         );
     }
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        serde_json::Value::Object(defaults.clone()),
+    );
     Ok(())
-}
-
-/// Missing-only conditional migration patch for attach of stored legacy sessions.
-fn conditional_model_migration_patch(
-    metadata: &BTreeMap<String, String>,
-    config: &AgentRuntimeConfig,
-) -> CoreResult<Option<SessionModelPatch>> {
-    let primary_missing = !metadata.contains_key(session_metadata_keys::MODEL);
-    let fallbacks_missing = !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS);
-    if !primary_missing && !fallbacks_missing {
-        return Ok(None);
-    }
-    let primary = if primary_missing {
-        ModelFieldPatch::SetIfAbsent(config.default_primary()?)
-    } else {
-        ModelFieldPatch::Preserve
-    };
-    let fallbacks = if fallbacks_missing {
-        ModelFieldPatch::SetIfAbsent(config_fallback_models(config)?)
-    } else {
-        ModelFieldPatch::Preserve
-    };
-    Ok(Some(SessionModelPatch { primary, fallbacks }))
 }
 
 /// Resolves controller `Clear` resets to `Set` from one effective config snapshot (`AGT-API-03`).
@@ -1723,6 +1715,65 @@ impl RuntimeCore {
 
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutdown_started.load(Ordering::Acquire)
+    }
+
+    /// Completes missing runtime-owned session settings and model selections once before the
+    /// first executable use of a restored session, before any execution lease is acquired
+    /// (`AGT-API-08`, `PROTO-API-06`). Serializes the store operation and live metadata
+    /// publication with metadata/model updates through the session gate; cancellation stops
+    /// admission without losing reconciliation of an already-committed store result.
+    pub(crate) async fn ensure_session_settings_initialized(
+        &self,
+        session: &Arc<SessionHandle>,
+        snapshot: Arc<ConfigSnapshot>,
+        scope: &Scope,
+    ) -> CoreResult<()> {
+        if session.settings_initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let _gate = tokio::select! {
+            biased;
+            _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            guard = self.lock_available_session(&session.session_id) => guard?,
+        };
+        if session.settings_initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let meta = session.meta();
+        let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?;
+        let existing = init.validate_stored_settings(&meta)?;
+        init.validate_models(&meta)?;
+        let mut authoritative = None;
+        if init.needs_initialization(&meta, existing.as_ref()) {
+            if scope.cancellation().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let outcome = tokio::select! {
+                biased;
+                result = session
+                    .store
+                    .initialize_session_settings(&session.session_id, &init) => Some(result),
+                _ = scope.cancellation().cancelled() => None,
+            };
+            let Some(outcome) = outcome else {
+                return Err(CoreError::Cancelled);
+            };
+            let outcome = outcome?;
+            init.validate_stored_settings(&outcome.meta)?;
+            init.validate_models(&outcome.meta)?;
+            authoritative = Some(outcome.meta);
+        }
+        if let Some(meta) = authoritative {
+            *lock_or_recover(&session.meta) = meta.clone();
+            session
+                .scope
+                .set_local(&keys::SESSION_META, meta);
+        }
+        session.settings_initialized.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn admit_subagent_work(&self) -> CoreResult<AdmissionGuard> {
@@ -2730,6 +2781,18 @@ impl RuntimeCore {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
+    /// Cancels an already-live restored handle waiting to finish deferred settings initialization
+    /// so its session gate cannot block close/delete while the store lease is unavailable.
+    fn cancel_pending_restored_session(&self, session_id: &SessionId) {
+        let pending = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .filter(|handle| !handle.settings_initialized.load(Ordering::Acquire))
+            .map(|handle| handle.scope.clone());
+        if let Some(scope) = pending {
+            scope.cancel();
+        }
+    }
+
     fn begin_deletion(&self, session_id: &SessionId) -> Option<DeletionGuard> {
         if !lock_or_recover(&self.deleting_sessions).insert(session_id.clone()) {
             return None;
@@ -2823,6 +2886,7 @@ impl RuntimeCore {
             .get(session_id)
             .map(|handle| handle.scope.clone())
             .unwrap_or_else(|| self.root.clone());
+        self.cancel_pending_restored_session(session_id);
         let mut gate = None;
         let result = match self.lock_available_session(session_id).await {
             Err(error) => Err(error),
@@ -2875,6 +2939,7 @@ impl RuntimeCore {
         owner_scope: &mut Scope,
         scope_slot: Option<Arc<OnceLock<Scope>>>,
     ) -> CoreResult<SessionDeleteOutcome> {
+        self.cancel_pending_restored_session(session_id);
         let _gate = self.lock_session(session_id).await;
         let handle = self.begin_close_session(session_id);
         let was_live = handle.is_some();
@@ -3550,6 +3615,7 @@ impl RuntimeCore {
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
             hydration: Mutex::new(SessionHydration::default()),
+            settings_initialized: AtomicBool::new(true),
             injections: SessionInjections::new(),
         });
 
@@ -3570,7 +3636,9 @@ impl RuntimeCore {
         if self.session_is_deleting(&session_id) {
             return Err(deleting_session_error());
         }
-        let config = self.read_config_snapshot(&self.root.config())?;
+        let snapshot = self.root.config();
+        let config = self.read_config_snapshot(&snapshot)?;
+        let defaults = self.config_bindings.capture_session_settings(snapshot)?;
         {
             let sessions = lock_or_recover(&self.sessions);
             if sessions.contains_key(&session_id) {
@@ -3597,8 +3665,7 @@ impl RuntimeCore {
             metadata,
             extra: serde_json::Map::new(),
         };
-        SessionModelConfig::from_metadata(&meta.metadata)?;
-        materialize_missing_session_model(&mut meta.metadata, &config)?;
+        materialize_creation_session_defaults(&mut meta, &defaults)?;
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
         let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
@@ -3651,14 +3718,18 @@ impl RuntimeCore {
             return Ok((handle, false));
         }
 
-        let config = self.read_config_snapshot(&self.root.config())?;
+        let snapshot = self.root.config();
+        let config = self.read_config_snapshot(&snapshot)?;
+        let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?;
         let store = self.resolve_store();
         let mut meta = store.load_session(session_id).await?;
-        // Spec: AGT-API-03, PROTO-API-01
-        SessionModelConfig::from_metadata(&meta.metadata)?;
-        if let Some(patch) = conditional_model_migration_patch(&meta.metadata, &config)? {
-            let outcome = store.patch_session_model(session_id, patch).await?;
-            SessionModelConfig::from_metadata(&outcome.meta.metadata)?;
+        // Spec: AGT-API-03, PROTO-API-01, PROTO-API-06
+        init.validate_models(&meta)?;
+        let existing = init.validate_stored_settings(&meta)?;
+        if init.needs_initialization(&meta, existing.as_ref()) {
+            let outcome = store.initialize_session_settings(session_id, &init).await?;
+            init.validate_stored_settings(&outcome.meta)?;
+            init.validate_models(&outcome.meta)?;
             meta = outcome.meta;
         }
         let (handle, queue_rx) = self.build_live_handle(meta, Arc::clone(&store), &config);
@@ -6904,6 +6975,98 @@ mod tests {
         assert_eq!(activity.queued, 0);
         assert!(!activity.running);
         assert!(!activity.idle_publication_pending);
+    }
+
+    #[tokio::test]
+    async fn restored_settings_initialization_cancels_before_lease_and_retries() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let session_id = SessionId::new("restored-init-cancel");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("seed fallback session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default());
+        handle
+            .settings_initialized
+            .store(false, Ordering::Release);
+        let held_lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("hold the session lease");
+        let cancelled_scope = handle.agent_scope.fork();
+        let ensure = {
+            let runtime = Arc::clone(&runtime);
+            let handle = Arc::clone(&handle);
+            let scope = cancelled_scope.clone();
+            tokio::spawn(async move {
+                runtime
+                    .ensure_session_settings_initialized(
+                        &handle,
+                        runtime.root.config(),
+                        &scope,
+                    )
+                    .await
+            })
+        };
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        cancelled_scope.cancel();
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ensure,
+        )
+        .await
+        .expect("initialization cancellation must interrupt the lease wait")
+        .expect("initialization task joins");
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+        assert!(!handle.settings_initialized.load(Ordering::Acquire));
+        assert!(handle
+            .meta()
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS)
+            .is_none());
+
+        held_lease.release().await.expect("release held lease");
+        let retry_scope = handle.agent_scope.fork();
+        runtime
+            .ensure_session_settings_initialized(
+                &handle,
+                runtime.root.config(),
+                &retry_scope,
+            )
+            .await
+            .expect("retry completes deferred initialization");
+        assert!(handle.settings_initialized.load(Ordering::Acquire));
+        let authoritative = store
+            .load_session(&session_id)
+            .await
+            .expect("authoritative initialized metadata");
+        assert_eq!(handle.meta(), authoritative);
+        assert!(authoritative
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS)
+            .is_some());
+        assert_eq!(
+            handle
+                .scope
+                .get_local(&keys::SESSION_META)
+                .expect("session meta lookup")
+                .expect("session meta present"),
+            authoritative
+        );
     }
 
     #[tokio::test]

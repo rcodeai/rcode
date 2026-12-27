@@ -1181,6 +1181,9 @@ impl RuntimeCore {
 
         let child_scope = parent_scope.fork();
         child_scope.set_local(&keys::AGENT_CONTEXT, child_context.clone());
+        if let Some(primary) = candidates.first() {
+            child_scope.set_local(&keys::TOOL_PRIMARY_MODEL, primary.clone());
+        }
         child_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&child_mailbox));
         // Carry the same handle explicitly into the child scope; the child never re-acquires it.
         child_scope.set_local(&SESSION_LEASE, Arc::clone(lease));
@@ -1888,6 +1891,14 @@ async fn run_continuation_with_lease(
     scope: &Scope,
     claim: ChildExecutionClaim<'_>,
 ) -> CoreResult<ReportContinuationOutcome> {
+    match runtime
+        .ensure_session_settings_initialized(handle, scope.config(), scope)
+        .await
+    {
+        Ok(()) => {}
+        Err(CoreError::Cancelled) => return Ok(ReportContinuationOutcome::Skipped),
+        Err(error) => return Err(error),
+    }
     let participant = match runtime
         .acquire_autonomous_lease_participant(handle, scope)
         .await
@@ -3309,6 +3320,7 @@ mod report_continuation_quota_tests {
             activity: StdMutex::new(WorkerActivity::new_accepting()),
             active_turn: StdMutex::new(None),
             hydration: StdMutex::new(SessionHydration::default()),
+            settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
         });
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));

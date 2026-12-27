@@ -926,8 +926,11 @@ impl RuntimeCore {
             .agent_scope
             .get_local(&keys::AGENT_CONTEXT)?
             .ok_or_else(|| CoreError::Config("agent context state is missing".to_string()))?;
-        let config = self.read_config_snapshot(&turn_scope.config())?;
+        let snapshot = turn_scope.config();
+        let config = self.read_config_snapshot(&snapshot)?;
         session.quota.set_limit(config.max_concurrent_subagents);
+        self.ensure_session_settings_initialized(session, snapshot, &turn_scope)
+            .await?;
 
         let lease = match self.acquire_turn_lease(&turn_scope, session, &job.turn_id).await {
             LeaseAcquisition::Acquired(lease) => lease,
@@ -1336,7 +1339,8 @@ impl RuntimeCore {
             }
         };
 
-        let config = match self.read_config_snapshot(&turn_scope.config()) {
+        let snapshot = turn_scope.config();
+        let config = match self.read_config_snapshot(&snapshot) {
             Ok(config) => config,
             Err(error) => {
                 active_turn_guard.clear();
@@ -1345,6 +1349,30 @@ impl RuntimeCore {
                     .await;
             }
         };
+        match self
+            .ensure_session_settings_initialized(session, snapshot, &turn_scope)
+            .await
+        {
+            Ok(()) => {}
+            Err(CoreError::Cancelled) => {
+                active_turn_guard.clear();
+                return self
+                    .reject_session_turn(
+                        session,
+                        job,
+                        operation_id,
+                        TurnCompletionStatus::Cancelled,
+                        None,
+                    )
+                    .await;
+            }
+            Err(error) => {
+                active_turn_guard.clear();
+                return self
+                    .fail_session_turn(session, job, operation_id, error.to_string())
+                    .await;
+            }
+        }
 
         // Apply the new turn's pinned quota to the one shared session pool. The limit changes in
         // place; permits held by already-running subagents remain counted (`AGT-ACC-05`).
@@ -1624,13 +1652,31 @@ impl RuntimeCore {
         operation_id: Option<&OperationId>,
         error: String,
     ) -> rcode_protocol::TurnCompletedEvent {
+        self.reject_session_turn(
+            session,
+            job,
+            operation_id,
+            TurnCompletionStatus::Failed,
+            Some(error),
+        )
+        .await
+    }
+
+    async fn reject_session_turn(
+        &self,
+        session: &SessionHandle,
+        job: &TurnSubmittedEvent,
+        operation_id: Option<&OperationId>,
+        status: TurnCompletionStatus,
+        error: Option<String>,
+    ) -> rcode_protocol::TurnCompletedEvent {
         let payload = rcode_protocol::TurnCompletedEvent {
             session_id: session.session_id.clone(),
             agent_id: session.agent_id.clone(),
             turn_id: job.turn_id.clone(),
-            status: TurnCompletionStatus::Failed,
+            status,
             final_content: None,
-            error: Some(error),
+            error,
             total_usage: TokenUsage::default(),
             turn_metrics: None,
             operation_id: operation_id.cloned(),
@@ -2216,6 +2262,9 @@ impl RuntimeCore {
         if max_iterations == 0 {
             return TurnOutcome::failed("agent execution has no remaining logical iterations");
         }
+        // The primary tool identity is the first ordered candidate, independent of hooks,
+        // provider resolution, retries, fallbacks, and availability (`PROTO-API-04`).
+        turn_scope.set_local(&keys::TOOL_PRIMARY_MODEL, initial_candidate.clone());
         if let Err(error) = session
             .background
             .persistence
@@ -2365,7 +2414,8 @@ impl RuntimeCore {
             }
 
             let tools: Vec<ToolDefinition> = match turn_scope.service::<ToolRegistry>() {
-                Some(registry) => registry.definitions(agent.allowed_tools.as_deref()),
+                Some(registry) => registry
+                    .definitions_scoped(&turn_scope, agent.allowed_tools.as_deref()),
                 None => Vec::new(),
             };
             let mut response = None;

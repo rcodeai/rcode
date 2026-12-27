@@ -4,7 +4,8 @@
 mod common;
 
 use common::{
-    as_provider, as_store, text_response, within, FakeProvider, Harness, MemoryStore, Respond,
+    as_provider, as_store, text_response, with_agent_session_settings, within, FakeProvider,
+    Harness, MemoryStore, Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::Scope;
@@ -147,6 +148,8 @@ async fn attach_without_submit_materializes_root_and_registered_descendants_with
 
         let session_id = SessionId::new("attached-history");
         let meta = stored_meta(&session_id);
+        let mut expected_meta = meta.clone();
+        with_agent_session_settings(&mut expected_meta, &config);
         store
             .create_session(meta.clone())
             .await
@@ -225,7 +228,7 @@ async fn attach_without_submit_materializes_root_and_registered_descendants_with
             .await
             .expect("attach stored session")
             .outcome;
-        assert_eq!(attached, meta);
+        assert_eq!(attached, expected_meta);
         assert_eq!(store.load_session_calls(), load_before + 1);
         assert_eq!(
             store.lease_session_calls(),
@@ -354,6 +357,8 @@ async fn duplicate_reattach_keeps_one_materialized_unknown_report() {
 
         let session_id = SessionId::new("reattached-history");
         let meta = stored_meta(&session_id);
+        let mut expected_meta = meta.clone();
+        with_agent_session_settings(&mut expected_meta, &config);
         store
             .create_session(meta.clone())
             .await
@@ -370,7 +375,7 @@ async fn duplicate_reattach_keeps_one_materialized_unknown_report() {
             .await
             .expect("first attach")
             .outcome;
-        assert_eq!(first, meta);
+        assert_eq!(first, expected_meta);
         assert_eq!(store.load_session_calls(), loads_before_first + 1);
         assert_eq!(store.lease_session_calls(), leases_before_first + 1);
         let after_first = store.messages(&session_id, &root_agent);
@@ -388,7 +393,7 @@ async fn duplicate_reattach_keeps_one_materialized_unknown_report() {
             .await
             .expect("live attach no-op")
             .outcome;
-        assert_eq!(noop, meta);
+        assert_eq!(noop, expected_meta);
         assert_eq!(store.load_session_calls(), loads_before_noop);
         assert_eq!(store.lease_session_calls(), leases_before_noop);
         assert_eq!(store.messages(&session_id, &root_agent), after_first);
@@ -416,7 +421,7 @@ async fn duplicate_reattach_keeps_one_materialized_unknown_report() {
             .await
             .expect("duplicate reattach")
             .outcome;
-        assert_eq!(reattached, meta);
+        assert_eq!(reattached, expected_meta);
         assert_eq!(store.load_session_calls(), loads_before_second + 1);
         assert_eq!(
             store.lease_session_calls(),

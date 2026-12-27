@@ -915,6 +915,7 @@ impl RuntimeCore {
                 pending: true,
                 routed: Vec::new(),
             }),
+            settings_initialized: std::sync::atomic::AtomicBool::new(false),
             injections: SessionInjections::new(),
         });
         (handle, queue_rx)

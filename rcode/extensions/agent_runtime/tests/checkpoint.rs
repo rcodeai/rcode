@@ -7,6 +7,7 @@
 mod common;
 
 use common::{
+    with_agent_session_settings,
     as_cache_provider, as_executor, as_provider, as_store, config_document, ok_results,
     subagent_spec, text_response, tool_call, tool_response, within, FakeExecutor, FakeProvider,
     Gate, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
@@ -826,6 +827,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
         expected_attached
             .metadata
             .insert("model_fallbacks".to_string(), String::new());
+        with_agent_session_settings(&mut expected_attached, &config);
         assert_eq!(attached, expected_attached);
         assert_eq!(
             store

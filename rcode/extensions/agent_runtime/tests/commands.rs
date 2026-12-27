@@ -851,6 +851,16 @@ impl SessionStore for ObservedStore {
         self.inner.patch_session_model(session_id, patch).await
     }
 
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn rcode_protocol::SessionSettingsInitializer,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        self.inner
+            .initialize_session_settings(session_id, initializer)
+            .await
+    }
+
     async fn delete_session(
         &self,
         session_id: &SessionId,

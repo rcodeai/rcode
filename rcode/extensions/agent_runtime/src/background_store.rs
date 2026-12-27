@@ -842,6 +842,7 @@ mod tests {
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
             hydration: Mutex::new(SessionHydration::default()),
+            settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
         });
         crate::settlement::install_root_state(

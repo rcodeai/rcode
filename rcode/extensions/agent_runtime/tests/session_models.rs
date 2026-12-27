@@ -5,8 +5,9 @@
 mod common;
 
 use common::{
-    as_cache_provider, as_provider, as_store, config_document, text_response, within, FakeProvider,
-    Gate, Harness, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
+    as_cache_provider, as_provider, as_store, config_document, text_response,
+    with_agent_session_settings, within, FakeProvider, Gate, Harness, MemoryStore,
+    PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
@@ -681,9 +682,11 @@ async fn attach_materializes_missing_legacy_model_metadata_and_reports_status() 
             .await
             .expect("attach present legacy session")
             .outcome;
+        let mut expected_present = present.clone();
+        with_agent_session_settings(&mut expected_present, &config);
         assert_eq!(
-            attached_present, present,
-            "present selections and the explicit empty fallback list stay exact"
+            attached_present, expected_present,
+            "present selections, the explicit empty fallback list, and captured settings stay exact"
         );
 
         let attached_partial = harness
@@ -700,6 +703,7 @@ async fn attach_materializes_missing_legacy_model_metadata_and_reports_status() 
             "model_fallbacks".to_string(),
             "config-fallback/config-backup:high".to_string(),
         );
+        with_agent_session_settings(&mut expected_partial, &config);
         assert_eq!(attached_partial, expected_partial);
         assert_eq!(
             store

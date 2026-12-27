@@ -22,8 +22,8 @@ use rcode_protocol::{
     LlmRequest, LlmResponse, LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext,
     OperationId, OperationIdIssuer, OperationSource, PluginProviderOwner, PromptCacheCandidate,
     PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
-    SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache, SessionStore,
-    StoreDeleteOutcome,
+    SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache,
+    SessionSettingsInitializer, SessionStore, StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentResume, SubagentSpawner, ToolCallRequest, ToolCallResult,
     ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary,
     TurnMetricsTotals, TurnSubmittedEvent,
@@ -109,6 +109,44 @@ pub fn config_document(config: &AgentRuntimeConfig) -> ConfigDocument {
         serde_json::to_value(config).expect("agent runtime config must serialize"),
     );
     document
+}
+
+/// Captured runtime-owned session settings for one effective agent runtime configuration,
+/// keyed by canonical qualified path (`CQC-INV-90`).
+pub fn agent_session_settings(config: &AgentRuntimeConfig) -> serde_json::Map<String, serde_json::Value> {
+    let mut settings = serde_json::Map::new();
+    settings.insert(
+        "agent_runtime.default_provider".to_string(),
+        serde_json::Value::String(config.default_provider.clone()),
+    );
+    settings.insert(
+        "agent_runtime.default_model".to_string(),
+        serde_json::Value::String(config.default_model.clone()),
+    );
+    settings.insert(
+        "agent_runtime.default_thinking_level".to_string(),
+        serde_json::Value::String(config.default_thinking_level.clone()),
+    );
+    settings.insert(
+        "agent_runtime.fallback_models".to_string(),
+        serde_json::Value::Array(
+            config
+                .fallback_models
+                .iter()
+                .cloned()
+                .map(serde_json::Value::String)
+                .collect(),
+        ),
+    );
+    settings
+}
+
+/// Inserts the captured agent session settings into a stored metadata fixture's `extra`.
+pub fn with_agent_session_settings(meta: &mut SessionMeta, config: &AgentRuntimeConfig) {
+    meta.extra.insert(
+        session_metadata_keys::SESSION_SETTINGS.to_string(),
+        serde_json::Value::Object(agent_session_settings(config)),
+    );
 }
 
 /// Bounded cooperative wait (no sleeps): yields until `condition` holds.
@@ -642,6 +680,89 @@ fn duplicate_session(session_id: &SessionId) -> CoreError {
     store_external(format!("session '{}' already exists", session_id.0))
 }
 
+/// Runs one missing-only session settings initialization on a private candidate under the
+/// already-held lease (`PROTO-API-06`, `CQC-INV-90`), mirroring the runtime fallback store.
+fn initialize_session_settings_meta(
+    authoritative: &SessionMeta,
+    initializer: &dyn SessionSettingsInitializer,
+) -> CoreResult<Option<SessionMeta>> {
+    match authoritative
+        .extra
+        .get(session_metadata_keys::SESSION_SETTINGS)
+    {
+        None | Some(serde_json::Value::Object(_)) => {}
+        Some(_) => {
+            return Err(store_external(
+                "reserved session settings must be a JSON object".to_string(),
+            ))
+        }
+    }
+    SessionModelConfig::from_metadata(&authoritative.metadata)?;
+
+    let mut candidate = authoritative.clone();
+    initializer.initialize(&mut candidate)?;
+
+    match candidate.extra.get(session_metadata_keys::SESSION_SETTINGS) {
+        None | Some(serde_json::Value::Object(_)) => {}
+        Some(_) => {
+            return Err(store_external(
+                "reserved session settings must be a JSON object".to_string(),
+            ))
+        }
+    }
+    SessionModelConfig::from_metadata(&candidate.metadata)?;
+
+    let mut merged = authoritative.clone();
+    let mut changed = false;
+    if let Some(serde_json::Value::Object(candidate_settings)) =
+        candidate.extra.get(session_metadata_keys::SESSION_SETTINGS)
+    {
+        match merged
+            .extra
+            .get_mut(session_metadata_keys::SESSION_SETTINGS)
+        {
+            Some(serde_json::Value::Object(existing)) => {
+                for (key, value) in candidate_settings {
+                    if !existing.contains_key(key) {
+                        existing.insert(key.clone(), value.clone());
+                        changed = true;
+                    }
+                }
+            }
+            None => {
+                if !candidate_settings.is_empty() {
+                    merged.extra.insert(
+                        session_metadata_keys::SESSION_SETTINGS.to_string(),
+                        serde_json::Value::Object(candidate_settings.clone()),
+                    );
+                    changed = true;
+                }
+            }
+            Some(_) => {
+                return Err(store_external(
+                    "reserved session settings must be a JSON object".to_string(),
+                ))
+            }
+        }
+    }
+    for key in [
+        session_metadata_keys::MODEL,
+        session_metadata_keys::MODEL_FALLBACKS,
+    ] {
+        if !merged.metadata.contains_key(key) {
+            if let Some(value) = candidate.metadata.get(key) {
+                merged.metadata.insert(key.to_string(), value.clone());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    SessionModelConfig::from_metadata(&merged.metadata)?;
+    Ok(Some(merged))
+}
+
 /// One lease-bound operation observed by [`MemoryStore`], used to prove handle propagation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseOp {
@@ -675,6 +796,7 @@ struct StoreInner {
     active_leases: AtomicUsize,
     load_session_calls: AtomicUsize,
     create_session_calls: AtomicUsize,
+    initialize_session_settings_calls: AtomicUsize,
     internal_lease_acquisitions: AtomicUsize,
     internal_lease_releases: AtomicUsize,
     lease_handles: Mutex<Vec<usize>>,
@@ -852,6 +974,12 @@ impl MemoryStore {
 
     pub fn create_session_calls(&self) -> usize {
         self.inner.create_session_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn initialize_session_settings_calls(&self) -> usize {
+        self.inner
+            .initialize_session_settings_calls
+            .load(Ordering::SeqCst)
     }
 
     pub fn internal_lease_acquisitions(&self) -> usize {
@@ -1216,6 +1344,60 @@ impl SessionStore for MemoryStore {
         drop(sessions);
         self.release_internal(permit);
         Ok(StoreModelPatchOutcome { meta, changed })
+    }
+
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        self.inner
+            .initialize_session_settings_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let lock = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| missing_session(session_id))?;
+        let permit = self.acquire_internal(&lock).await?;
+        let current = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(false, |current| Arc::ptr_eq(current, &lock));
+        if !current {
+            self.release_internal(permit);
+            return Err(missing_session(session_id));
+        }
+        let outcome = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            let Some(meta) = sessions.get_mut(session_id) else {
+                drop(sessions);
+                self.release_internal(permit);
+                return Err(missing_session(session_id));
+            };
+            match initialize_session_settings_meta(meta, initializer) {
+                Ok(Some(merged)) => {
+                    *meta = merged.clone();
+                    Ok(StoreModelPatchOutcome {
+                        meta: merged,
+                        changed: true,
+                    })
+                }
+                Ok(None) => Ok(StoreModelPatchOutcome {
+                    meta: meta.clone(),
+                    changed: false,
+                }),
+                Err(error) => Err(error),
+            }
+        };
+        self.release_internal(permit);
+        outcome
     }
 
     async fn delete_session(

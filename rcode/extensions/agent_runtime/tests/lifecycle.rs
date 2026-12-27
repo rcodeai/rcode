@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    as_provider, as_store, config_document, text_response, within, FakeProvider, Gate, Harness,
-    MemoryStore, Respond, TestProviderPlugin, STORE_IDENTITY,
+    as_provider, as_store, config_document, text_response, with_agent_session_settings, within,
+    FakeProvider, Gate, Harness, MemoryStore, Respond, TestProviderPlugin, STORE_IDENTITY,
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
@@ -771,6 +771,8 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         .await;
 
         let stored = stored_meta("stored-session");
+        let mut expected_stored = stored.clone();
+        with_agent_session_settings(&mut expected_stored, &config);
         store
             .create_session(stored.clone())
             .await
@@ -794,6 +796,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
 
         let created_before = store.create_session_calls();
         let load_before = store.load_session_calls();
+        let initialize_before = store.initialize_session_settings_calls();
         let acquired_before = store.internal_lease_acquisitions();
         let released_before = store.internal_lease_releases();
         let lease_calls_before = store.lease_session_calls();
@@ -802,7 +805,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
 
         let attached = harness
             .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("attach stored session").outcome;
-        assert_eq!(attached, stored);
+        assert_eq!(attached, expected_stored);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         let attached_update = status_updates.recv().await.expect("scoped attach invalidation");
         let attached_status = harness
@@ -821,14 +824,19 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         assert_eq!(store.create_session_calls(), created_before);
         assert_eq!(store.load_session_calls(), load_before + 1);
         assert_eq!(
+            store.initialize_session_settings_calls(),
+            initialize_before + 1,
+            "attach initializes missing legacy session settings through one atomic store call"
+        );
+        assert_eq!(
             store.internal_lease_acquisitions(),
-            acquired_before + 1,
-            "load_session must acquire the session lease internally"
+            acquired_before + 2,
+            "load_session and initialize_session_settings each acquire the internal lease"
         );
         assert_eq!(
             store.internal_lease_releases(),
-            released_before + 1,
-            "load_session must release its internal lease before returning"
+            released_before + 2,
+            "load_session and initialize_session_settings each release the internal lease"
         );
         assert_eq!(
             store.lease_session_calls(),
@@ -867,7 +875,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         let lease_calls_before = store.lease_session_calls();
         let again = harness
             .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("second attach").outcome;
-        assert_eq!(again, stored);
+        assert_eq!(again, expected_stored);
         assert_eq!(store.load_session_calls(), load_before);
         assert_eq!(store.internal_lease_acquisitions(), acquired_before);
         assert_eq!(store.lease_session_calls(), lease_calls_before);
@@ -913,7 +921,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         let load_before = store.load_session_calls();
         let reattached = harness
             .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("reattach the same stored session").outcome;
-        assert_eq!(reattached, stored);
+        assert_eq!(reattached, expected_stored);
         assert_eq!(store.load_session_calls(), load_before + 1);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         let reattached_update = status_updates
@@ -1087,12 +1095,15 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
         })
         .await;
         let stored = stored_meta("stored-concurrent");
+        let mut expected_stored = stored.clone();
+        with_agent_session_settings(&mut expected_stored, &config);
         store
             .create_session(stored.clone())
             .await
             .expect("store session");
 
         let load_before = store.load_session_calls();
+        let initialize_before = store.initialize_session_settings_calls();
         let acquired_before = store.internal_lease_acquisitions();
         let released_before = store.internal_lease_releases();
         let lease_calls_before = store.lease_session_calls();
@@ -1110,8 +1121,8 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
             harness.controller.attach_session(common::operation_context(), &stored.session_id),
         );
         opener.await.expect("opener task joins");
-        assert_eq!(first.expect("first attach").outcome, stored);
-        assert_eq!(second.expect("second attach").outcome, stored);
+        assert_eq!(first.expect("first attach").outcome, expected_stored);
+        assert_eq!(second.expect("second attach").outcome, expected_stored);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         let scoped_update = status_updates.recv().await.expect("scoped attach invalidation");
         let live_status = harness
@@ -1133,8 +1144,13 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
             load_before + 1,
             "the per-session attach gate must serialize the standalone read"
         );
-        assert_eq!(store.internal_lease_acquisitions(), acquired_before + 1);
-        assert_eq!(store.internal_lease_releases(), released_before + 1);
+        assert_eq!(
+            store.initialize_session_settings_calls(),
+            initialize_before + 1,
+            "only the winning attach initializes missing legacy session settings"
+        );
+        assert_eq!(store.internal_lease_acquisitions(), acquired_before + 2);
+        assert_eq!(store.internal_lease_releases(), released_before + 2);
         assert_eq!(
             store.lease_session_calls(),
             lease_calls_before + 1,
