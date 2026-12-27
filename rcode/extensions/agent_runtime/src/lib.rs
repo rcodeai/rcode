@@ -249,7 +249,7 @@ impl Extension for AgentRuntimeExtension {
                 IngressStep::Mailbox(GatedIngress::Event(envelope, admission)) => {
                     // The admission guard spans routing so the final drain waits for it.
                     if let Err(error) = runtime.route_mailbox((*envelope.payload).clone()).await {
-                        tracing::error!(%error, "agent mailbox routing failed");
+                        tracing::error!(error = %error.diagnostic(), "agent mailbox routing failed");
                     }
                     drop(admission);
                 }

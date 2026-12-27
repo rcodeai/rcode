@@ -467,7 +467,10 @@ impl ToolRuntimeExtension {
         let owners = match self.config_owners() {
             Ok(owners) => owners,
             Err(error) => {
-                tracing::warn!(%error, "ignoring tool_runtime reload without owner bindings");
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "ignoring tool_runtime reload without owner bindings"
+                );
                 return;
             }
         };
@@ -475,14 +478,20 @@ impl ToolRuntimeExtension {
         let configuration = match config::load(&owners.tool_runtime, Arc::clone(&snapshot)) {
             Ok(configuration) => configuration,
             Err(error) => {
-                tracing::warn!(%error, "ignoring unreadable tool_runtime configuration");
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "ignoring unreadable tool_runtime configuration"
+                );
                 return;
             }
         };
         let shell_configuration = match shell_bindings::load(&owners.shell, snapshot) {
             Ok(configuration) => configuration,
             Err(error) => {
-                tracing::warn!(%error, "ignoring unreadable shell configuration");
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "ignoring unreadable shell configuration"
+                );
                 return;
             }
         };
@@ -516,7 +525,10 @@ impl ToolRuntimeExtension {
             );
             drop(updates);
             if let Err(error) = commit {
-                tracing::warn!(%error, "failed to commit tool_runtime built-in visibility batch");
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "failed to commit tool_runtime built-in visibility batch"
+                );
                 return;
             }
             if bindings.spawner_bound {
@@ -565,7 +577,7 @@ where
                         .remove_local::<rcode_protocol::WorkspacePolicy>(&keys::WORKSPACE_POLICY)
                     {
                         tracing::warn!(
-                            %restore_error,
+                            restore_error = %restore_error.diagnostic(),
                             "failed to restore absent workspace policy after reload failure"
                         );
                     }

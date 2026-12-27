@@ -405,7 +405,7 @@ pub(crate) async fn publish_completed(scope: &Scope, presentation: ToolPresentat
     {
         tracing::warn!(
             topic = topics::TOOL_PRESENTATION_COMPLETED.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish tool presentation completion"
         );
     }
@@ -433,7 +433,7 @@ pub(crate) async fn publish_updated(scope: &Scope, presentation: ToolPresentatio
     {
         tracing::warn!(
             topic = topics::TOOL_PRESENTATION_UPDATED.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish tool presentation update"
         );
     }

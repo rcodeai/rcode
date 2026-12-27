@@ -122,7 +122,13 @@ impl HookRegistry {
                     match CatchUnwind::new(hook.call(scope, erased_payload)).await {
                         Ok(Ok(HookOutcome::Continue)) => {}
                         Ok(Ok(HookOutcome::ShortCircuit)) => return Ok(HookOutcome::ShortCircuit),
-                        Ok(Err(error)) => tracing::error!(hook = key.name(), %error, "isolated hook error"),
+                        Ok(Err(error)) => {
+                            tracing::error!(
+                                hook = key.name(),
+                                error = %error.diagnostic(),
+                                "isolated hook error"
+                            )
+                        }
                         Err(panic) => tracing::error!(
                             hook = key.name(),
                             panic_message = %panic_message(&*panic),

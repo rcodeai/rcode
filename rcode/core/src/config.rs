@@ -500,7 +500,11 @@ impl ConfigStore {
     ) {
         if let Err(error) = scope.event_bus().publish(topic, scope, CONFIG_SOURCE, None, payload).await
         {
-            tracing::warn!(topic = topic.name(), %error, "failed to publish configuration event");
+            tracing::warn!(
+                topic = topic.name(),
+                error = %error.diagnostic(),
+                "failed to publish configuration event"
+            );
         }
     }
 }

@@ -152,7 +152,7 @@ async fn complete_model_catalog_refresh(
     if let Err(error) = message.publish(owner_scope).await {
         tracing::warn!(
             topic = rcode_protocol::topics::OPERATION_MESSAGE.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish agent runtime model catalog refresh message"
         );
     }
@@ -169,7 +169,7 @@ async fn complete_model_catalog_refresh(
     {
         tracing::warn!(
             topic = rcode_protocol::topics::ACTIVITY_COMPLETED.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish agent runtime model catalog activity completion"
         );
     }
@@ -809,7 +809,7 @@ async fn complete_inject_action(
     {
         tracing::warn!(
             topic = rcode_protocol::topics::ACTIVITY_COMPLETED.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish agent runtime injection activity completion"
         );
     }

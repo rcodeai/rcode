@@ -144,7 +144,7 @@ impl TransportStream {
                 if let Err(error) =
                     rpc::serve_connection_with_root(inner, scope, root_scope, reader, writer, setup_work).await
                 {
-                    tracing::debug!(%error, "daemon TCP client ended with an error");
+                    tracing::debug!(error = %error.diagnostic(), "daemon TCP client ended with an error");
                 }
             }
             #[cfg(unix)]
@@ -153,7 +153,7 @@ impl TransportStream {
                 if let Err(error) =
                     rpc::serve_connection_with_root(inner, scope, root_scope, reader, writer, setup_work).await
                 {
-                    tracing::debug!(%error, "daemon Unix client ended with an error");
+                    tracing::debug!(error = %error.diagnostic(), "daemon Unix client ended with an error");
                 }
             }
         }

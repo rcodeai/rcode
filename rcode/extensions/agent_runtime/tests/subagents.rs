@@ -4880,7 +4880,7 @@ async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
                 assert!(message.contains("already executing"), "{message}");
                 assert!(message.contains("wait"), "{message}");
                 assert!(
-                    format!("configuration error: {message}").len() <= 256,
+                    message.len() <= 256,
                     "busy diagnostic must fit the minimum output cap: {message}"
                 );
             }

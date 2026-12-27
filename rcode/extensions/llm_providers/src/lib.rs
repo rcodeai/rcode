@@ -1063,7 +1063,7 @@ impl Extension for LlmProvidersExtension {
         {
             Ok(()) => catalog.schedule_automatic(&scope),
             Err(error) => tracing::warn!(
-                %error,
+                error = %error.diagnostic(),
                 "llm_providers: failed to reconcile providers after run started"
             ),
         }
@@ -1099,7 +1099,7 @@ impl Extension for LlmProvidersExtension {
                         match self.refresh_with_retry(&scope, retry_pending, false).await {
                             Ok(()) => catalog.schedule_automatic(&scope),
                             Err(error) => tracing::warn!(
-                                %error,
+                                error = %error.diagnostic(),
                                 "llm_providers: failed to refresh providers after config reload"
                             ),
                         }

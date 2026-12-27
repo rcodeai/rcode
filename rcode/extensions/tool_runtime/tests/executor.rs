@@ -813,7 +813,7 @@ impl Tool for ShadowSubagentErrorTool {
 }
 
 #[tokio::test]
-async fn shadowed_subagent_names_keep_foreign_tool_error_wrappers() {
+async fn shadowed_subagent_names_surface_foreign_tool_failure_reason() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
@@ -851,12 +851,6 @@ async fn shadowed_subagent_names_keep_foreign_tool_error_wrappers() {
     assert_eq!(results.len(), 3);
     for result in results {
         assert!(result.is_error, "{}", result.output);
-        assert!(
-            result
-                .output
-                .starts_with("extension 'foreign-tool' error: ordinary tool failure"),
-            "{}",
-            result.output
-        );
+        assert_eq!(result.output, "ordinary tool failure", "{}", result.output);
     }
 }

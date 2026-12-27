@@ -19060,7 +19060,7 @@ async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
         api_live_status(&meta, session_scope.id(), false, false, Some(0)),
         None,
     );
-    let reason = "configuration error: subagent is not registered";
+    let reason = "subagent is not registered";
     let stored_error = format!(
         "{reason}\n{}\nEND-FAILED-REFERENCE-DETAIL",
         "e".repeat(6000)

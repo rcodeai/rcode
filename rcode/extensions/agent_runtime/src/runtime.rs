@@ -761,7 +761,7 @@ impl SessionLeaseParticipant {
         let outcome = match AssertUnwindSafe(completion.lease().release()).catch_unwind().await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
-                tracing::warn!(%error, "failed to release the shared session lease");
+                tracing::warn!(error = %error.diagnostic(), "failed to release the shared session lease");
                 lock_or_recover(&self.handle.activity).worker_failed = true;
                 Err(error)
             }
@@ -1170,7 +1170,7 @@ pub(crate) async fn complete_session_operation(
         if let Err(error) = message.publish(root_scope).await {
             tracing::warn!(
                 topic = topics::OPERATION_MESSAGE.name(),
-                %error,
+                error = %error.diagnostic(),
                 "failed to publish agent runtime operation message"
             );
         }
@@ -1188,7 +1188,7 @@ pub(crate) async fn complete_session_operation(
     {
         tracing::warn!(
             topic = topics::ACTIVITY_COMPLETED.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish agent runtime activity completion"
         );
     }
@@ -1739,7 +1739,7 @@ impl RuntimeCore {
         payload: T,
     ) {
         if let Err(error) = self.publish(scope, topic, payload).await {
-            tracing::warn!(topic = topic.name(), %error, "failed to publish agent runtime event");
+            tracing::warn!(topic = topic.name(), error = %error.diagnostic(), "failed to publish agent runtime event");
         }
     }
 
@@ -2171,7 +2171,7 @@ impl RuntimeCore {
             };
             if lease.session_id() != &handle.session_id {
                 if let Err(error) = lease.release().await {
-                    tracing::warn!(%error, "failed to release a mismatched child-inspection lease");
+                    tracing::warn!(error = %error.diagnostic(), "failed to release a mismatched child-inspection lease");
                 }
                 return Err(CoreError::External {
                     extension: SOURCE.to_string(),
@@ -3391,7 +3391,7 @@ impl RuntimeCore {
         let mut report = DrainReport::default();
         while let Some(envelope) = poll_buffered(&mut receivers.mailbox_events).await {
             if let Err(error) = self.route_mailbox((*envelope.payload).clone()).await {
-                tracing::error!(%error, "agent mailbox routing failed");
+                tracing::error!(error = %error.diagnostic(), "agent mailbox routing failed");
             }
         }
         while let Some(envelope) = poll_buffered(&mut receivers.turn_events).await {
@@ -3715,7 +3715,7 @@ impl RuntimeCore {
                     Ok(config) => config,
                     Err(error) => {
                         let event_error = if job.event_origin {
-                            "configuration error".to_string()
+                            error.to_string()
                         } else {
                             String::new()
                         };
@@ -4053,10 +4053,10 @@ impl RuntimeCore {
         lock_or_recover(&self.agent_mailboxes).clear();
 
         if let Err(error) = self.shutdown_admission.wait_settled().await {
-            tracing::warn!(%error, "failed to drain subagent service calls during shutdown");
+            tracing::warn!(error = %error.diagnostic(), "failed to drain subagent service calls during shutdown");
         }
         if let Err(error) = self.admission.wait_settled().await {
-            tracing::warn!(%error, "failed to drain agent lifecycle calls during shutdown");
+            tracing::warn!(error = %error.diagnostic(), "failed to drain agent lifecycle calls during shutdown");
         }
 
         let sessions: Vec<Arc<SessionHandle>> = {
@@ -4076,7 +4076,7 @@ impl RuntimeCore {
             let settled = self.settle_closed_session(&handle).await;
             self.active_turn_intervals.retire_session(&handle.session_id);
             if let Err(error) = settled {
-                tracing::warn!(%error, "failed to settle session during shutdown");
+                tracing::warn!(error = %error.diagnostic(), "failed to settle session during shutdown");
                 continue;
             }
             self.publish_session_closed(

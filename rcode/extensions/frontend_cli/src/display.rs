@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn plain_failed_reference_detail_shows_stored_error_alongside_references() {
-        let reason = "configuration error: subagent is not registered";
+        let reason = "subagent is not registered";
         let mut without_links = test_presentation(
             "exec-fail-reference-nolinks",
             ToolPresentationMode::Reference,

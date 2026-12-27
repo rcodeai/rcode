@@ -733,7 +733,7 @@ async fn failed_reference_captured_owner_terminal_without_start_writes_tui_once(
         session_id.clone(),
         LiveSessionScope::new(session_scope.id(), 0),
     );
-    let reason = "configuration error: subagent is not registered";
+    let reason = "subagent is not registered";
     let mut failed = tool_presentation(
         &session_id,
         &agent_id,

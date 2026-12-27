@@ -61,7 +61,10 @@ fn sample_tracking(scope: &Scope, owner: &OwnerBindings) -> TrackingConfig {
     match owner.tracking(scope.config()) {
         Ok(tracking) => tracking,
         Err(error) => {
-            tracing::warn!(%error, "failed to sample observability tracking configuration");
+            tracing::warn!(
+                error = %error.diagnostic(),
+                "failed to sample observability tracking configuration"
+            );
             TrackingConfig::default()
         }
     }
@@ -471,7 +474,7 @@ impl ObservabilityExtension {
                         match owner_bindings.evaluate(scope.config()) {
                             Ok(config) => live.apply(&config),
                             Err(error) => tracing::warn!(
-                                %error,
+                                error = %error.diagnostic(),
                                 "failed to read the reloaded observability configuration"
                             ),
                         }

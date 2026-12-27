@@ -922,7 +922,7 @@ impl InjectionQueue {
             Some(Err(error)) => {
                 tracing::warn!(
                     topic = topics::TURN_INJECTION_UPDATED.name(),
-                    %error,
+                    error = %error.diagnostic(),
                     "failed to publish turn injection lifecycle event"
                 );
             }

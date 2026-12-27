@@ -99,7 +99,7 @@ pub(crate) async fn publish_presentation(
     {
         tracing::warn!(
             topic = topic.name(),
-            %error,
+            error = %error.diagnostic(),
             "failed to publish tool presentation event"
         );
     }
@@ -155,7 +155,7 @@ pub(crate) async fn publish_output_chunk(
         tracing::warn!(
             call_id,
             stream,
-            %error,
+            error = %error.diagnostic(),
             "failed to publish tool output chunk event"
         );
     }

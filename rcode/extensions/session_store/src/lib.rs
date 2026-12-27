@@ -412,12 +412,18 @@ fn refresh_hot_settings(
             return;
         }
         Err(error) => {
-            tracing::warn!(%error, "ignoring invalid session_store configuration snapshot");
+            tracing::warn!(
+                error = %error.diagnostic(),
+                "ignoring invalid session_store configuration snapshot"
+            );
             return;
         }
     };
     if let Err(error) = validate_config(&config, context) {
-        tracing::warn!(%error, "ignoring invalid session_store configuration snapshot");
+        tracing::warn!(
+            error = %error.diagnostic(),
+            "ignoring invalid session_store configuration snapshot"
+        );
         return;
     }
     runtime.apply(&config);

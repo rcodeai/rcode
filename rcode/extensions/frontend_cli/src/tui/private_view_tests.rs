@@ -3130,7 +3130,7 @@ async fn cli_api_10_failed_reference_live_terminal_without_start_renders_once_co
         "Resume subagent",
         ToolPresentationMode::Reference,
         ToolPresentationStatus::Failed,
-        "configuration error: subagent is not registered",
+        "subagent is not registered",
         Vec::new(),
         None,
     );
@@ -3148,7 +3148,7 @@ async fn cli_api_10_failed_reference_live_terminal_without_start_renders_once_co
         .await
         .expect("failed reference terminal writes");
     let frame = rendered(&draw_rows(&mut surface));
-    let reason = "configuration error: subagent is not registered";
+    let reason = "subagent is not registered";
     assert!(frame.contains("Resume subagent"), "{frame}");
     assert!(frame.contains("failed"), "{frame}");
     assert!(frame.contains(reason), "{frame}");
@@ -3264,7 +3264,7 @@ async fn cli_api_10_failed_reference_replay_renders_header_reason_once() {
     let agent_id = rcode_protocol::AgentId::new(format!("{}.agent-0", session_id.0));
     let turn_id = rcode_protocol::TurnId::new("failed-reference-replay-turn");
     let call_id = "call-failed-reference-replay";
-    let reason = "configuration error: subagent is not registered";
+    let reason = "subagent is not registered";
     let stored_error = format!("{reason} {}RAW-BODY-TAIL", "x".repeat(6000));
 
     let mut presentation = tool_presentation(
@@ -3347,7 +3347,7 @@ async fn cli_api_10_failed_reference_replay_renders_header_reason_once() {
 async fn cli_api_10_failed_reference_detail_shows_error_and_links_even_when_collapsed() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 120, 24);
-    let reason = "configuration error: subagent is not registered";
+    let reason = "subagent is not registered";
     let stored_error = format!("{reason}\nstored failure detail line");
 
     let mut with_link = tool_presentation(

@@ -121,7 +121,7 @@ pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope, publish
                 let operation_id = match issuer.issue() {
                     Ok(operation_id) => operation_id,
                     Err(error) => {
-                        tracing::warn!(%error, "scheduled trigger could not issue an operation ID");
+                        tracing::warn!(error = %error.diagnostic(), "scheduled trigger could not issue an operation ID");
                         continue;
                     }
                 };
@@ -146,7 +146,7 @@ pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope, publish
                     ) => result,
                 };
                 if let Err(error) = published {
-                    tracing::warn!(%error, "scheduled turn submission failed");
+                    tracing::warn!(error = %error.diagnostic(), "scheduled turn submission failed");
                 }
             }
         }

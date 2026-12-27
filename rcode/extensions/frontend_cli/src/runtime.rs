@@ -939,7 +939,7 @@ async fn run_summary_hydration_worker(
                                 Ok(summary) => summary,
                                 Err(error) => {
                                     tracing::debug!(
-                                        %error,
+                                        error = %error.diagnostic(),
                                         "unable to load TUI turn metrics summary"
                                     );
                                     None
@@ -1878,7 +1878,7 @@ impl Ui {
     /// Adopts active and persisted sessions that existed before this frontend subscribed (`CLI-API-03`).
     async fn seed_sessions(&mut self, saved_focus: Option<SessionId>) -> CoreResult<()> {
         if let Err(error) = self.refresh_sessions(true, false).await {
-            tracing::debug!(%error, "unable to seed sessions at CLI startup");
+            tracing::debug!(error = %error.diagnostic(), "unable to seed sessions at CLI startup");
         }
         let first_active = {
             let state = lock(&self.state);
@@ -1901,7 +1901,7 @@ impl Ui {
         if !restored_saved_focus && lock(&self.state).focused.is_none() {
             if let Some(session_id) = first_active {
                 if let Err(error) = self.seed_and_commit_focus(&session_id).await {
-                    tracing::debug!(%error, "unable to seed sessions at CLI startup");
+                    tracing::debug!(error = %error.diagnostic(), "unable to seed sessions at CLI startup");
                 }
             }
         }
@@ -1947,7 +1947,7 @@ impl Ui {
                     }
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "unable to list active sessions");
+                    tracing::debug!(error = %error.diagnostic(), "unable to list active sessions");
                     list_error = Some(error);
                 }
             }
@@ -1974,7 +1974,7 @@ impl Ui {
                         }
                     }
                     Err(error) => {
-                        tracing::debug!(%error, "unable to list stored sessions");
+                        tracing::debug!(error = %error.diagnostic(), "unable to list stored sessions");
                         if list_error.is_none() {
                             list_error = Some(error);
                         }
@@ -2021,7 +2021,7 @@ impl Ui {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::debug!(
-                        %error,
+                        error = %error.diagnostic(),
                         session = %session_id.0,
                         "live session status unavailable while deciding replay deferral"
                     );
@@ -2068,7 +2068,7 @@ impl Ui {
                                             .await
                                         {
                                             tracing::debug!(
-                                                %error,
+                                                error = %error.diagnostic(),
                                                 "unable to hydrate replayed turn footers"
                                             );
                                         }
@@ -2077,7 +2077,7 @@ impl Ui {
                                 Ok(None) => {}
                                 Err(error) => {
                                     tracing::debug!(
-                                        %error,
+                                        error = %error.diagnostic(),
                                         "unable to load exact replay turn metrics"
                                     );
                                 }
@@ -2138,7 +2138,7 @@ impl Ui {
                 }
                 Err(error) => {
                     tracing::debug!(
-                        %error,
+                        error = %error.diagnostic(),
                         session = %session_id.0,
                         "unable to seed deferred session history"
                     );
@@ -2198,7 +2198,7 @@ impl Ui {
                     .await
                 {
                     tracing::debug!(
-                        %error,
+                        error = %error.diagnostic(),
                         "unable to hydrate active replayed tool intervals"
                     );
                 }
@@ -2206,7 +2206,7 @@ impl Ui {
             Ok(None) => {}
             Err(error) => {
                 tracing::debug!(
-                    %error,
+                    error = %error.diagnostic(),
                     "unable to load active replayed tool presentations"
                 );
             }
@@ -2326,7 +2326,7 @@ impl Ui {
             Ok(Some(rows)) => rows,
             Ok(None) => Vec::new(),
             Err(error) => {
-                tracing::debug!(%error, "unable to load tool presentation summaries");
+                tracing::debug!(error = %error.diagnostic(), "unable to load tool presentation summaries");
                 Vec::new()
             }
         };
@@ -3040,7 +3040,7 @@ impl Ui {
                 Some(controller) => match controller.list_active_sessions().await {
                     Ok(sessions) => Some(sessions.len()),
                     Err(error) => {
-                        tracing::debug!(%error, "unable to count live TUI sessions");
+                        tracing::debug!(error = %error.diagnostic(), "unable to count live TUI sessions");
                         None
                     }
                 },
@@ -3325,7 +3325,7 @@ impl Ui {
             Ok(targets) => targets,
             Err(error) => {
                 tracing::debug!(
-                    %error,
+                    error = %error.diagnostic(),
                     session_id = %session_id.0,
                     "unable to list live injection targets"
                 );
@@ -3344,7 +3344,7 @@ impl Ui {
                     .collect::<Vec<_>>(),
                 Err(error) => {
                     tracing::debug!(
-                        %error,
+                        error = %error.diagnostic(),
                         session_id = %session_id.0,
                         "unable to list pending injections"
                     );
@@ -3487,7 +3487,7 @@ impl Ui {
                 .trigger(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, &self.scope, &mut payload)
                 .await
             {
-                tracing::warn!(%error, "frontend.on_output_display hook failed");
+                tracing::warn!(error = %error.diagnostic(), "frontend.on_output_display hook failed");
             }
             if payload.content.is_empty() {
                 return Ok(());
@@ -3533,7 +3533,7 @@ impl Ui {
             Ok(Some(_)) | Ok(None) => OwnerPromptReadiness::Ready,
             Err(error) => {
                 tracing::debug!(
-                    %error,
+                    error = %error.diagnostic(),
                     session = %session_id.0,
                     "live session status unavailable for prompt readiness"
                 );
@@ -4057,7 +4057,7 @@ impl Ui {
         let generation_fence = match session_generation_fence(&self.scope).await {
             Ok(fence) => fence,
             Err(error) => {
-                tracing::debug!(%error, "unable to fence live session scope lookup");
+                tracing::debug!(error = %error.diagnostic(), "unable to fence live session scope lookup");
                 return Ok(());
             }
         };
@@ -4073,7 +4073,7 @@ impl Ui {
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::debug!(%error, session_id = %session_id.0, "unable to read live session scope");
+                tracing::debug!(error = %error.diagnostic(), session_id = %session_id.0, "unable to read live session scope");
             }
         }
         Ok(())
@@ -4108,7 +4108,7 @@ impl Ui {
                 let generation_fence = match session_generation_fence(&self.scope).await {
                     Ok(fence) => fence,
                     Err(error) => {
-                        tracing::debug!(%error, "unable to fence live session scope lookup");
+                        tracing::debug!(error = %error.diagnostic(), "unable to fence live session scope lookup");
                         return Ok(());
                     }
                 };
@@ -4117,7 +4117,7 @@ impl Ui {
             }
             Ok(Some(_)) | Ok(None) => {}
             Err(error) => {
-                tracing::debug!(%error, session_id = %session_id.0, "unable to read live session scope");
+                tracing::debug!(error = %error.diagnostic(), session_id = %session_id.0, "unable to read live session scope");
             }
         }
         Ok(())
@@ -4582,7 +4582,7 @@ impl Ui {
             .hydrate_turn_footer_metrics(&key.0, vec![metrics])
             .await
         {
-            tracing::debug!(%error, "unable to hydrate live turn footer metrics");
+            tracing::debug!(error = %error.diagnostic(), "unable to hydrate live turn footer metrics");
         }
         self.pending_turn_footer_records.remove(key);
         self.pending_turn_footer_record_order
@@ -4999,7 +4999,7 @@ impl Ui {
             .trigger(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, &self.scope, &mut payload)
             .await
         {
-            tracing::warn!(%error, "frontend.on_output_display hook failed");
+            tracing::warn!(error = %error.diagnostic(), "frontend.on_output_display hook failed");
         }
         if payload.content.is_empty() {
             return Ok(closed_stream);
@@ -5220,7 +5220,7 @@ impl Ui {
                 Ok(Some(_)) | Ok(None) => return Ok(false),
                 Err(error) => {
                     tracing::debug!(
-                        %error,
+                        error = %error.diagnostic(),
                         session_id = %session_id.0,
                         "unable to revalidate frontend presentation target"
                     );
@@ -5478,7 +5478,7 @@ impl Ui {
                                 }
                             }
                             Err(error) => {
-                                tracing::debug!(%error, "unable to confirm stored session after close");
+                                tracing::debug!(error = %error.diagnostic(), "unable to confirm stored session after close");
                             }
                         }
                     }
@@ -6993,7 +6993,7 @@ impl Ui {
             Ok(targets) => targets,
             Err(error) => {
                 tracing::debug!(
-                    %error,
+                    error = %error.diagnostic(),
                     session_id = %session_id.0,
                     "unable to list live injection targets"
                 );
@@ -8089,7 +8089,7 @@ impl Ui {
                     .await?;
             }
             Err(error) => {
-                tracing::debug!(%error, "tool presentation detail query failed");
+                tracing::debug!(error = %error.diagnostic(), "tool presentation detail query failed");
                 self.surface
                     .write_private("unable to inspect tool presentation")
                     .await?;
@@ -8150,7 +8150,7 @@ impl Ui {
                             .await?;
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "tool presentation list query failed");
+                            tracing::debug!(error = %error.diagnostic(), "tool presentation list query failed");
                             self.write_private_popup_message(
                                 "unable to list tool presentations",
                                 true,
@@ -8184,7 +8184,7 @@ impl Ui {
                             .await?;
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "tool presentation detail query failed");
+                            tracing::debug!(error = %error.diagnostic(), "tool presentation detail query failed");
                             self.write_private_popup_message(
                                 "unable to inspect tool presentation",
                                 true,
@@ -9528,7 +9528,7 @@ async fn publish_display(
     {
         tracing::warn!(
             topic = "frontend.output.display",
-            %error,
+            error = %error.diagnostic(),
             "failed to publish CLI output"
         );
     }
@@ -11771,7 +11771,7 @@ mod transcript_isolation_tests {
             session.clone(),
             LiveSessionScope::new(session_scope.id(), 0),
         );
-        let reason = "configuration error: subagent is not registered";
+        let reason = "subagent is not registered";
         let mut failed = tool_presentation(
             &session,
             &turn,

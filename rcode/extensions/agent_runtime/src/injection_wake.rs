@@ -693,7 +693,7 @@ fn dispatch_owner(
                     tracing::warn!(
                         session = %task_handle.session_id.0,
                         agent = %task_agent.0,
-                        %error,
+                        error = %error.diagnostic(),
                         "child report continuation failed"
                     );
                     crate::subagent::ReportContinuationOutcome::Skipped

@@ -99,7 +99,7 @@ pub(crate) fn apply_settlement_failure(
     error: &mut Option<String>,
     settlement_error: CoreError,
 ) {
-    tracing::error!(%settlement_error, "failed to settle an abandoned tool batch");
+    tracing::error!(settlement_error = %settlement_error.diagnostic(), "failed to settle an abandoned tool batch");
     if *status != TurnCompletionStatus::Cancelled {
         *status = TurnCompletionStatus::Failed;
         *final_content = None;
@@ -117,7 +117,7 @@ fn apply_recovery_failure(
     error: &mut Option<String>,
     recovery_error: CoreError,
 ) {
-    tracing::error!(%recovery_error, "failed to persist agent recovery state");
+    tracing::error!(recovery_error = %recovery_error.diagnostic(), "failed to persist agent recovery state");
     if *status != TurnCompletionStatus::Cancelled {
         *status = TurnCompletionStatus::Failed;
         *final_content = None;
@@ -866,7 +866,7 @@ impl RuntimeCore {
             match AssertUnwindSafe(lease.release()).catch_unwind().await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "failed to release the turn session lease");
+                    tracing::warn!(error = %error.diagnostic(), "failed to release the turn session lease");
                     self.mark_worker_failed(session);
                 }
                 Err(_) => {
@@ -1083,7 +1083,7 @@ impl RuntimeCore {
             .trigger(&hooks::SESSION_AFTER_TURN, &turn_scope, &mut payload)
             .await
         {
-            tracing::warn!(%error, "session.after_turn hook chain failed");
+            tracing::warn!(error = %error.diagnostic(), "session.after_turn hook chain failed");
         }
         payload.event.turn_metrics = None;
         if let Some(record) = metrics_record {
@@ -1470,7 +1470,7 @@ impl RuntimeCore {
             .trigger(&hooks::SESSION_AFTER_TURN, &turn_scope, &mut payload)
             .await
         {
-            tracing::warn!(%error, "session.after_turn hook chain failed");
+            tracing::warn!(error = %error.diagnostic(), "session.after_turn hook chain failed");
         }
         payload.event.turn_metrics = None;
         if let Some(record) = metrics_record {
@@ -1581,7 +1581,7 @@ impl RuntimeCore {
             Ok(lease) => {
                 if lease.session_id() != &session.session_id {
                     if let Err(error) = lease.release().await {
-                        tracing::warn!(%error, "failed to release a mismatched turn session lease");
+                        tracing::warn!(error = %error.diagnostic(), "failed to release a mismatched turn session lease");
                     }
                     return LeaseAcquisition::Failed(
                         "acquired turn lease belongs to a different session".to_string(),
@@ -2390,7 +2390,7 @@ impl RuntimeCore {
                                 tracing::warn!(
                                     provider = %request_payload.request.provider,
                                     model = %request_payload.request.model,
-                                    %error,
+                                    error = %error.diagnostic(),
                                     "synthetic response candidate cannot pin or match active native continuation history"
                                 );
                             }
@@ -2446,7 +2446,7 @@ impl RuntimeCore {
                             tracing::warn!(
                                 provider = %request.provider,
                                 model = %request.model,
-                                %error,
+                                error = %error.diagnostic(),
                                 "candidate does not match the turn-pinned native continuation target"
                             );
                         }
@@ -2617,7 +2617,7 @@ impl RuntimeCore {
                             tracing::warn!(
                                 provider = %request.provider,
                                 model = %request.model,
-                                %error,
+                                error = %error.diagnostic(),
                                 "candidate request failed pre-dispatch validation; trying the next candidate"
                             );
                         }
@@ -2646,7 +2646,7 @@ impl RuntimeCore {
                             tracing::warn!(
                                 provider = %request.provider,
                                 model = %request.model,
-                                %error,
+                                error = %error.diagnostic(),
                                 "LLM provider became unavailable before dispatch; trying the next candidate"
                             );
                             continue;
@@ -2687,7 +2687,7 @@ impl RuntimeCore {
                             tracing::warn!(
                                 provider = %request.provider,
                                 model = %request.model,
-                                %error,
+                                error = %error.diagnostic(),
                                 "LLM candidate failed before emitting stream output; trying the next candidate"
                             );
                             continue;
@@ -3385,7 +3385,7 @@ impl RuntimeCore {
                     .await
                 {
                     tracing::error!(
-                        %barrier,
+                        barrier = %barrier.diagnostic(),
                         "failed to persist interrupted tool-batch uncertainty"
                     );
                 }
@@ -3402,7 +3402,7 @@ impl RuntimeCore {
                     .await
                 {
                     tracing::error!(
-                        %barrier,
+                        barrier = %barrier.diagnostic(),
                         "failed to persist failed interruption debit uncertainty"
                     );
                 }
@@ -3844,7 +3844,7 @@ impl RuntimeCore {
                         });
                     }
                     attempt += 1;
-                    tracing::debug!(attempt, %error, "retrying LLM call");
+                    tracing::debug!(attempt, error = %error.diagnostic(), "retrying LLM call");
                 }
             }
         }
@@ -4138,7 +4138,7 @@ impl RuntimeCore {
             .trigger(&hooks::LLM_ON_ERROR, turn_scope, &mut payload)
             .await
         {
-            tracing::warn!(%error, "llm.on_error hook chain failed");
+            tracing::warn!(error = %error.diagnostic(), "llm.on_error hook chain failed");
         }
     }
 }

@@ -852,7 +852,7 @@ impl SettlementRegistry {
                 )
                 .await
             {
-                tracing::error!(%error, "failed to settle an abandoned child recovery barrier");
+                tracing::error!(error = %error.diagnostic(), "failed to settle an abandoned child recovery barrier");
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -925,7 +925,7 @@ impl SettlementRegistry {
         if outcome.needs_ancestor_uncertainty() {
             if let Some(ancestor) = entry.ancestor.as_ref() {
                 if let Err(error) = ancestor.mark_descendant_uncertainty().await {
-                    tracing::error!(%error, "failed to propagate child recovery uncertainty");
+                    tracing::error!(error = %error.diagnostic(), "failed to propagate child recovery uncertainty");
                     if failure.is_none() {
                         failure = Some(Arc::new(error));
                     }
@@ -986,7 +986,7 @@ impl SettlementRegistry {
         };
         if let Some(message) = message {
             if let Err(error) = message.publish(root_scope).await {
-                tracing::warn!(%error, "failed to publish child operation message");
+                tracing::warn!(error = %error.diagnostic(), "failed to publish child operation message");
             }
         }
         *lock_or_recover(&entry.state) = ChildDiagnosticState::Settled;

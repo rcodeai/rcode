@@ -1026,7 +1026,7 @@ async fn run_post_capture_after_hook_error(
     let results = batch.await.expect("in-flight batch");
     assert_eq!(results.len(), 1);
     let expected = format!(
-        "tool.after_execute hook failed: hook 'tool.after_execute' execution failed: {}",
+        "tool.after_execute hook failed: {}",
         after_hook_failure()
     );
     let expected_output = if expect_truncated {

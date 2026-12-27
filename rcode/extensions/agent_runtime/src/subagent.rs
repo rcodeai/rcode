@@ -305,7 +305,7 @@ impl RuntimeCore {
         let config = match self.read_config_snapshot(&snapshot) {
             Ok(config) => config,
             Err(error) => {
-                tracing::error!(%error, "failed to read startup-validated agent runtime config for available roles");
+                tracing::error!(error = %error.diagnostic(), "failed to read startup-validated agent runtime config for available roles");
                 return Vec::new();
             }
         };
@@ -1453,7 +1453,7 @@ impl RuntimeCore {
             .await
             .err();
         if let Some(error) = recovery_failure {
-            tracing::error!(%error, "failed to persist agent recovery state");
+            tracing::error!(error = %error.diagnostic(), "failed to persist agent recovery state");
             if outcome.status != TurnCompletionStatus::Cancelled {
                 outcome.status = TurnCompletionStatus::Failed;
                 outcome.final_content = None;
@@ -1510,7 +1510,7 @@ impl RuntimeCore {
             )
             .await
         {
-            tracing::warn!(%error, "agent.after_subagent_complete hook chain failed");
+            tracing::warn!(error = %error.diagnostic(), "agent.after_subagent_complete hook chain failed");
         }
         result = payload.result;
         result.child_agent_id = actual_child_agent_id.clone();

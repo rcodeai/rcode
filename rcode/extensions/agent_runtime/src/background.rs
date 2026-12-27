@@ -668,7 +668,7 @@ async fn execute_transferred(run: BackgroundRun) {
         Ok(Err(error)) => {
             tracing::warn!(
                 task = %task_id,
-                %error,
+                error = %error.diagnostic(),
                 "failed to settle background task nested writes"
             );
         }
@@ -714,7 +714,7 @@ async fn execute_transferred(run: BackgroundRun) {
         }
         Ok(Err(error)) => {
             rcode_protocol::release_bgtask_wait_receipt(&scope, &execution_id);
-            tracing::warn!(task = %task_id, %error, "failed to persist background task report");
+            tracing::warn!(task = %task_id, error = %error.diagnostic(), "failed to persist background task report");
         }
         Err(_) => {
             rcode_protocol::release_bgtask_wait_receipt(&scope, &execution_id);

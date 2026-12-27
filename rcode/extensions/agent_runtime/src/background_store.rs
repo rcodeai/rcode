@@ -209,7 +209,7 @@ impl MandatoryReportCommit for ReportDeliveryCommit {
             {
                 tracing::warn!(
                     task = %self.report.task_id.0,
-                    %error,
+                    error = %error.diagnostic(),
                     "failed to rebind committed background report recovery boundary"
                 );
             }

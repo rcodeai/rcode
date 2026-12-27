@@ -203,7 +203,7 @@ impl Extension for CheckpointSupport {
             *self.backend.lock().await = None;
             if let Err(release_error) = release_result {
                 tracing::warn!(
-                    %release_error,
+                    release_error = %release_error.diagnostic(),
                     "failed to release the checkpoint namespace lock after service registration failed"
                 );
             }

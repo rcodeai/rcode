@@ -807,7 +807,7 @@ fn admit_frame(
     match admission {
         Ok(Ok(result)) => result,
         Ok(Err(error)) | Err(error) => {
-            tracing::debug!(%error, "daemon frame admission failed");
+            tracing::debug!(error = %error.diagnostic(), "daemon frame admission failed");
             FrameAdmission::RateLimited
         }
     }
@@ -1167,10 +1167,10 @@ async fn publish_model_catalog_refresh_completion(
         )
         .await
     {
-        tracing::warn!(%error, "daemon model catalog refresh activity publication failed");
+        tracing::warn!(error = %error.diagnostic(), "daemon model catalog refresh activity publication failed");
     }
     if let Err(error) = message.publish(root_scope).await {
-        tracing::warn!(%error, "daemon model catalog refresh message publication failed");
+        tracing::warn!(error = %error.diagnostic(), "daemon model catalog refresh message publication failed");
     }
 }
 

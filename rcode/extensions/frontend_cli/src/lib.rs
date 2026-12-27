@@ -414,7 +414,7 @@ fn interrupt_hook<'a>(
             Ok(Some(state)) => state,
             Ok(None) => return Ok(HookOutcome::Continue),
             Err(error) => {
-                tracing::warn!(%error, "frontend_cli interrupt state unavailable");
+                tracing::warn!(error = %error.diagnostic(), "frontend_cli interrupt state unavailable");
                 return Ok(HookOutcome::Continue);
             }
         };
@@ -449,7 +449,7 @@ fn interrupt_hook<'a>(
         let operation_id = match issuer.issue() {
             Ok(operation_id) => operation_id,
             Err(error) => {
-                tracing::warn!(%error, "frontend_cli cannot issue a cancel operation ID");
+                tracing::warn!(error = %error.diagnostic(), "frontend_cli cannot issue a cancel operation ID");
                 return Ok(HookOutcome::Continue);
             }
         };
@@ -469,7 +469,7 @@ fn interrupt_hook<'a>(
             Err(error) => {
                 tracing::warn!(
                     session = %session_id.0,
-                    %error,
+                    error = %error.diagnostic(),
                     "frontend_cli failed to cancel the active turn"
                 );
                 handled_or_carried(&state, turn_id.as_ref())

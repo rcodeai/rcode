@@ -3,7 +3,8 @@
 //!
 //! CTR-INV-07: each test builds an isolated `Scope`/`HookRegistry`; hooks are plain functions.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use rcode_core::{
     BoxFuture, ConfigDocument, CoreError, CoreResult, HookErrorPolicy, HookKey, HookOutcome,
     HookRegistry, Scope,
@@ -90,6 +91,18 @@ fn explode<'a>(
     _payload: &'a mut RecordingPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move { panic!("hook exploded") })
+}
+
+fn external_failure<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut RecordingPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        Err(CoreError::External {
+            extension: "rcode-tool-runtime".to_string(),
+            message: "tool failed".to_string(),
+        })
+    })
 }
 
 fn note<'a>(
@@ -373,4 +386,96 @@ async fn handler_presence_observes_controlled_registration_order_without_a_lease
         HookOutcome::Continue
     );
     assert_eq!(payload, 6);
+}
+
+struct CaptureSubscriber {
+    events: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    next_span: AtomicU64,
+}
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = CaptureVisitor::default();
+        event.record(&mut visitor);
+        self.events
+            .lock()
+            .expect("trace capture poisoned")
+            .push(visitor.fields);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[derive(Default)]
+struct CaptureVisitor {
+    fields: Vec<(String, String)>,
+}
+
+impl tracing::field::Visit for CaptureVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields
+            .push((field.name().to_string(), format!("{value:?}")));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields.push((field.name().to_string(), value.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn isolated_hook_logs_structured_error_with_original_extension_diagnostic_prefix() {
+    let scope = scope();
+    let registry = scope.hooks();
+    registry
+        .register(&ISOLATED_KEY, 0, external_failure)
+        .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = CaptureSubscriber {
+        events: Arc::clone(&captured),
+        next_span: AtomicU64::new(1),
+    };
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    let mut payload = RecordingPayload::default();
+    let outcome = registry
+        .trigger(&ISOLATED_KEY, &scope, &mut payload)
+        .await
+        .unwrap();
+    drop(guard);
+
+    assert_eq!(outcome, HookOutcome::Continue);
+    let events = captured.lock().expect("trace capture poisoned");
+    let error_fields: Vec<&str> = events
+        .iter()
+        .filter(|fields| {
+            fields
+                .iter()
+                .any(|(name, value)| name == "hook" && value == "test.isolated")
+        })
+        .filter_map(|fields| {
+            fields
+                .iter()
+                .find(|(name, _)| name == "error")
+                .map(|(_, value)| value.as_str())
+        })
+        .collect();
+    assert_eq!(
+        error_fields,
+        vec!["extension 'rcode-tool-runtime' error: tool failed"]
+    );
 }

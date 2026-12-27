@@ -2440,7 +2440,7 @@ async fn tools_detail_keeps_failed_reference_error_and_links_but_hides_succeeded
     let scope = Scope::new_root(ConfigDocument::new());
     let session = SessionId::new("tool-detail-reference-session");
     let controller = replay_controller(&scope, None, Vec::new());
-    let reason = "configuration error: subagent is not registered";
+    let reason = "subagent is not registered";
     let full_error = format!("{reason}\n{}\nEND-STORED-ERROR", "d".repeat(17_000));
     let build = |execution_id: &str,
                  mode: rcode_protocol::ToolPresentationMode,
@@ -5947,7 +5947,7 @@ async fn retry_rejection_stays_with_the_initiating_session_after_focus_switch() 
     assert!(
         notice
             .content
-            .contains("failed to retry turn: configuration error: agent retry rejected: unsafe phase"),
+            .contains("failed to retry turn: agent retry rejected: unsafe phase"),
         "{:?}",
         notice.content
     );

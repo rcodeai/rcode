@@ -252,8 +252,11 @@ impl Engine {
                 self.clear_startup_source_inputs();
                 for index in initialized.iter().rev() {
                     if let Err(shutdown_error) = self.extensions[*index].shutdown(&self.root).await {
-                        tracing::warn!(extension = self.extensions[*index].name(), %shutdown_error,
-                            "extension shutdown failed during init rollback");
+                        tracing::warn!(
+                            extension = self.extensions[*index].name(),
+                            shutdown_error = %shutdown_error.diagnostic(),
+                            "extension shutdown failed during init rollback"
+                        );
                     }
                 }
                 self.root.cancel();
@@ -323,7 +326,10 @@ impl Engine {
         let shutdown_result = self.cancel_and_shutdown().await;
         let terminal = self.root.config_store().terminal_error();
         if let (Err(_), Err(shutdown_error)) = (&run_result, &shutdown_result) {
-            tracing::warn!(%shutdown_error, "shutdown after run failure also failed");
+            tracing::warn!(
+                shutdown_error = %shutdown_error.diagnostic(),
+                "shutdown after run failure also failed"
+            );
         }
         shutdown_result?;
         terminal.map_or(run_result, Err)
@@ -467,8 +473,11 @@ impl Engine {
         if *state != LifecycleState::Created {
             for index in self.order.iter().rev() {
                 if let Err(error) = self.extensions[*index].shutdown(&self.root).await {
-                    tracing::warn!(extension = self.extensions[*index].name(), %error,
-                        "extension shutdown failed");
+                    tracing::warn!(
+                        extension = self.extensions[*index].name(),
+                        error = %error.diagnostic(),
+                        "extension shutdown failed"
+                    );
                     first_error.get_or_insert(error);
                 }
             }

@@ -2914,7 +2914,7 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("warning: /session rm"), "{output}");
     assert!(output.contains("no focused session"), "{output}");
     assert!(!output.contains("configuration reload failed"), "{output}");
-    assert!(output.contains("extension 'protocol' error: unknown command"), "{output}");
+    assert!(!output.contains("extension 'protocol' error"), "{output}");
     assert!(output.matches("unknown command").count() >= 2, "{output}");
     assert!(!output.contains("inspect or edit configuration"), "{output}");
     assert!(!output.contains("/reload"), "{output}");
@@ -5549,7 +5549,7 @@ async fn retry_command_surfaces_controller_rejection_and_restores_the_prompt() {
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/retry").await;
     terminal
-        .wait_for("failed to retry turn: configuration error: latest request is not retryable")
+        .wait_for("failed to retry turn: latest request is not retryable")
         .await;
     terminal.wait_for_occurrences(PROMPT, 2).await;
 
@@ -5717,14 +5717,14 @@ async fn retry_rejection_after_focus_switch_respects_the_focused_plain_session()
     let prompts = terminal.occurrences(PROMPT);
     release.notify_one();
     terminal
-        .wait_for("failed to retry turn: configuration error: agent retry rejected: unsafe phase")
+        .wait_for("failed to retry turn: agent retry rejected: unsafe phase")
         .await;
     terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
     terminal.drain_available();
     assert_eq!(
         terminal
             .output
-            .matches("failed to retry turn: configuration error: agent retry rejected: unsafe phase")
+            .matches("failed to retry turn: agent retry rejected: unsafe phase")
             .count(),
         1,
         "the rejected retry is shown once in plain text when its session is focused: {}",
