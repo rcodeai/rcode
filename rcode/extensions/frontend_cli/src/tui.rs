@@ -10256,6 +10256,32 @@ impl TuiModel {
 
 }
 
+/// Converts ratatui backend failures into the frontend's error surfaces.
+pub(crate) trait TuiBackendError: Sized {
+    fn into_core_error(self) -> CoreError;
+    fn into_io_error(self) -> std::io::Error;
+}
+
+impl TuiBackendError for std::io::Error {
+    fn into_core_error(self) -> CoreError {
+        CoreError::Io(self)
+    }
+
+    fn into_io_error(self) -> std::io::Error {
+        self
+    }
+}
+
+impl TuiBackendError for std::convert::Infallible {
+    fn into_core_error(self) -> CoreError {
+        match self {}
+    }
+
+    fn into_io_error(self) -> std::io::Error {
+        match self {}
+    }
+}
+
 pub(crate) struct TuiSurface<B: Backend + Send = CrosstermBackend<std::io::Stdout>> {
     terminal: Terminal<B>,
     model: TuiModel,
@@ -10304,7 +10330,11 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
     }
 }
 
-impl<B: Backend + Send> TuiSurface<B> {
+impl<B> TuiSurface<B>
+where
+    B: Backend + Send,
+    B::Error: TuiBackendError,
+{
     fn arm_approval_input(&mut self) {
         let generation = self.model.next_approval_generation;
         self.model.next_approval_generation = generation.checked_add(1).expect("approval generation exhausted");
@@ -10621,11 +10651,11 @@ impl<B: Backend + Send> TuiSurface<B> {
         Ok(None)
     }
     fn draw(&mut self) -> CoreResult<()> {
-        self.draw_io()?;
+        self.draw_io().map_err(TuiBackendError::into_core_error)?;
         Ok(())
     }
 
-    fn draw_io(&mut self) -> std::io::Result<()> {
+    fn draw_io(&mut self) -> Result<(), B::Error> {
         let terminal = &mut self.terminal;
         let model = &mut self.model;
         let result = terminal.draw(|frame| model.render(frame)).map(|_| ());
@@ -10647,7 +10677,11 @@ impl<B: Backend + Send> Drop for TuiSurface<B> {
 }
 
 #[async_trait]
-impl<B: Backend + Send> Surface for TuiSurface<B> {
+impl<B> Surface for TuiSurface<B>
+where
+    B: Backend + Send,
+    B::Error: TuiBackendError,
+{
     fn accepts_input_while_busy(&self) -> bool {
         true
     }
@@ -10679,7 +10713,7 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
         self.model.echo_submitted(input);
         if self.model.transcript_overlay_clear() {
-            self.draw_io()
+            self.draw_io().map_err(TuiBackendError::into_io_error)
         } else {
             Ok(())
         }

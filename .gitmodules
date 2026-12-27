@@ -4,3 +4,4 @@
 [submodule "rcode/vendor/omp-edit"]
 	path = rcode/vendor/omp-edit
 	url = https://github.com/rcodeai/omp-edit.git
+	shallow = true

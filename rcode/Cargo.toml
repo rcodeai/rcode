@@ -1,5 +1,6 @@
 # Root workspace topology (CTR-INV-05) and shared dependency versions.
 # Presets are standalone Cargo projects outside this workspace (CTR-INV-05, PRE-EXC-01).
+# Workspace exclusions are literal directory prefixes; each excludes that directory recursively.
 [workspace]
 resolver = "2"
 members = [
@@ -8,7 +9,7 @@ members = [
     "extensions/*",
     "user_extensions/*",
 ]
-exclude = ["presets/*", "vendor/rubash"]
+exclude = ["presets", "vendor"]
 
 [workspace.package]
 edition = "2021"
@@ -60,14 +61,18 @@ winapi-util = "=0.1.11"
 
 # Approved pinned Bash-compatible shell fork used by the managed shell worker.
 rubash = { path = "vendor/rubash" }
+# Approved pinned edit engine fork implementing the edit tool grammar modes and its
+# semantic hunk builder for bounded edit display metadata (TOOL-API-04, PROTO-API-13).
+omp-edit = { path = "vendor/omp-edit/crates/edit" }
+omp-diff = { path = "vendor/omp-edit/crates/diff" }
 notify = "7"
 
 # Observability; only rcode-observability installs a global subscriber (CTR-INV-06).
 tracing-subscriber = "0.3"
 
 # Opt-in TUI crates, gated behind rcode-frontend-cli's `tui` feature (CLI-EXC-03).
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30.2"
+crossterm = "0.29"
 
 # TUI Markdown/GFM rendering and fenced-code highlighting, enabled only by the same
 # `tui` feature (CLI-API-07, CLI-ACC-04). `regex-fancy` keeps highlighting pure Rust
