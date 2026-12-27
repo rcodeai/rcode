@@ -301,13 +301,15 @@ Interrupting input, exiting the client, closing the session, disconnecting, unsu
 
 Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; any other nonempty token without whitespace, control characters, `:`, or `,` is passed through verbatim as a custom level. `auto` and `default` canonicalize to `:default` (unspecified upstream thinking) and are not aliases for `none`.
 
-New sessions copy both selections from the current `agent_runtime` defaults: `default_provider/default_model:default_thinking_level` and `fallback_models`. Existing sessions keep their stored `model` and `model_fallbacks`; reloading configuration changes only future sessions and explicit resets.
+New sessions capture `agent_runtime` defaults (`default_provider/default_model:default_thinking_level` and `fallback_models`) and other `NewSession` settings from one effective snapshot into immutable settings (`CQC-INV-90`). Existing sessions keep captured settings and stored `model` and `model_fallbacks`; reloads affect only future sessions and explicit resets.
 
-When an older stored non-live session is missing either reserved key, attach fills only the missing keys from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting.
+When an older stored non-live session is missing either reserved key or its session settings, attach initializes only missing values from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`).
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session metadata, including `session_settings_v1`, verbatim (`CQC-INV-90`).
 
-`/model reset` copies both current global values (default primary and fallback list) into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list; `/model fallbacks clear` stores a present empty fallback list. `/model <provider/model:level>` with no fallback arguments also stores an empty fallback list. Reset copies current values, so later reloads do not change the session until reset again. Catalog rows help find model names but are not a whitelist.
+`/model reset` copies both current global values (default primary and fallback list) into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list; `/model fallbacks clear` stores a present empty fallback list. `/model <provider/model:level>` with no fallback arguments also stores an empty fallback list. Resets never change captured session settings.
+
+Reset copies current values, so later reloads do not change the session until reset again. Catalog rows help find model names but are not a whitelist.
 
 ```text
 /model ls --all

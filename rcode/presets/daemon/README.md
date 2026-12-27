@@ -82,6 +82,10 @@ Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordi
 
 Restoring a checkpoint never automatically retries interrupted turns or resumes children. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
 
+Model defaults and edit mode/rules use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected, hot reload affects future captures only, and resets never change captured settings. Older stored sessions initialize missing settings on attach, and checkpoints preserve metadata verbatim (`PROTO-API-06`).
+
+The settings object contains no credentials, is not conversation content, and never enters model requests.
+
 Child conversations, including legacy unnamed children, continue only through the model's `resume_subagent` tool under its original launch-kind switch; fresh spawns require a nonblank unique name and resume never renames a child. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
 
 ## Background tool tasks

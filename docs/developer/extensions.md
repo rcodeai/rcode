@@ -291,6 +291,26 @@ Private `/config show` renders tables and arrays of tables as unnumbered `<table
 
 `Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false. Dynamic collection members are never enumerated for completion or callback lookup, and `/config status` expands no hidden or dynamic names.
 
+## Session settings and scoped tools
+
+Owners can declare configuration fields with `ApplyTiming::NewSession`. `OwnerRegistration::register_session_field` binds a declared final fact to a safe encoder and stored-value validator. `BindingGraph::capture_session_settings(Arc<ConfigSnapshot>) -> CoreResult<ConfigDocument>` captures one effective snapshot, and `BindingGraph::validate_session_settings(&ConfigDocument) -> CoreResult<()>` checks registered stored values while preserving unknown paths. `session_setting(&ConfigDocument, FieldPath) -> Option<&ConfigValue>` reads a qualified path and distinguishes absence from null. Segment encoding is collision-free; no Protocol or editor dependency is required (`CQC-API-01`, `CQC-INV-90`).
+
+Only ordinary fields with safe declared dependencies, including transitive sensitivity, may participate. Trust the owner's persistence classification independently of presentation visibility; resolved `!command` inputs follow the same rules as literals without source inspection. Reject unclassified, sensitive, credential-bearing, incomplete, or conflicting registrations and malformed stored values without disclosing contents.
+
+Distinguish missing keys from present empty or null values. Capture failure must not publish partial settings. Project only validated domain values; never persist a raw configuration document, credentials, or extension internals. Capture uses the admitted effective snapshot after normal resolution (`CQC-INV-90`, `CFG-API-02`, `CTR-INV-06`).
+
+Sessions store captured settings in the reserved `SessionMeta.extra["session_settings_v1"]` JSON object (`PROTO-API-01`). Caller injection is rejected, and metadata and model edits preserve the object. It contains no credentials, is not conversation content, and must not enter model requests. Session-bound readers use immutable captured settings rather than current root defaults; reloads affect only future captures, and explicit model resets update current selections without mutating captured settings.
+
+Store implementations implement `SessionStore::initialize_session_settings` (`PROTO-API-06`). Under one exclusive lease they invoke the synchronous `SessionSettingsInitializer::initialize` on a private candidate of the latest metadata, without I/O or reentry. It may supply only missing settings and missing model selections. Stores validate before committing, merge only absent paths, preserve unknown entries and unrelated metadata, skip unchanged writes, and reject invalid input without changes. Missing sessions fail, and the default implementation is unsupported for stores without atomic initialization.
+
+Older stored sessions initialize missing settings and model keys atomically when attached; present values win. Checkpoints preserve stored metadata verbatim, and startup performs no migration for live handles (`PROTO-API-06`).
+
+Tools may vary definitions by caller context with `Tool::definition_scoped`, which defaults to `definition()` and never retains the caller scope. `ToolRegistry::definitions_scoped` and `get_with_definition_scoped` sample it once and omit invalid definitions (`PROTO-API-04`). Discovery does not pin a definition, and unscoped registration and lookup remain available (`PROTO-INV-03`).
+
+`keys::TOOL_PRIMARY_MODEL` (`tool.primary_model`, type `ModelSpec`) carries the first ordered candidate before request hooks, retries, and fallback. Use it with inherited agent identity and session settings for scoped discovery and execution; never retain the caller scope or mutate shared definitions.
+
+The built-in `edit` tool uses `TOOL_PRIMARY_MODEL`, agent identity, and captured `NewSession` edit settings to select one grammar per call and advertise only that definition (`TOOL-API-02`, `TOOL-API-03`).
+
 ## Status bar providers
 
 In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Provider strings are returned as raw values; display formats and timezone choices apply only in a rendering client to built-in placeholders and never to provider-supplied markup.

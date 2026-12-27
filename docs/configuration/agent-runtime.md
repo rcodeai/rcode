@@ -15,10 +15,10 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 
 | Field | Default | What it changes and constraints |
 | --- | --- | --- |
-| `default_provider` | `"openai"` | Provider **ID** used with `default_model` and `default_thinking_level` to build the default primary target for new sessions and explicit resets. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
+| `default_provider` | `"openai"` | Provider **ID** used with `default_model` and `default_thinking_level` to build the default primary target captured at `NewSession` and sampled by explicit resets. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
 | `default_model` | `"gpt-4o-mini"` | Model name used with `default_provider` and `default_thinking_level`. This remains separate and is not a complete `provider/model:level` target. |
-| `default_thinking_level` | `"default"` | Thinking level appended to the default primary as `provider/model:level`. Uses the [level syntax](#model-target-syntax-and-thinking-levels): a built-in level, a custom token, `auto` or `default` for unspecified upstream thinking (canonicalized as `:default`), or explicit `none`. The default preserves previous behavior by leaving upstream thinking unspecified; invalid level tokens reject configuration. Changes affect new sessions and explicit resets, not existing selections. |
-| `fallback_models` | `[]` | Ordered default fallback targets copied into new sessions and used by explicit fallback resets. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model; an empty list means no default fallbacks. Existing sessions retain their stored fallback selection. The runtime tries the next candidate only if the current candidate fails before emitting nonempty text or thinking; a failure after streaming begins ends the turn without switching. Hot-reloadable for new sessions and resets only (`AGT-API-02`, `AGT-ACC-15`). |
+| `default_thinking_level` | `"default"` | Thinking level appended to the default primary as `provider/model:level`. Uses the [level syntax](#model-target-syntax-and-thinking-levels): a built-in level, a custom token, `auto` or `default` for unspecified upstream thinking (canonicalized as `:default`), or explicit `none`. The default preserves previous behavior by leaving upstream thinking unspecified; invalid level tokens reject configuration. Changes affect future session captures and explicit resets, not existing stored selections. |
+| `fallback_models` | `[]` | Ordered default fallback targets captured at `NewSession` and sampled by explicit fallback resets. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model; an empty list means no default fallbacks. Existing sessions retain their stored fallback selection. The runtime tries the next candidate only if the current candidate fails before emitting nonempty text or thinking; a failure after streaming begins ends the turn without switching. Hot-reloadable for future captures and resets only (`AGT-API-02`, `AGT-ACC-15`). |
 | `system_prompt` | `None` | Optional system instruction sent with model requests. Omit it to add no agent-level system prompt. |
 | `temperature` | `None` | Optional sampling temperature sent to the provider. Omit it to leave the parameter unset and let provider behavior apply; accepted numeric range is provider-specific. |
 | `max_tokens` | `None` | Optional output-token limit sent to the provider. Omit it to leave the parameter unset; any provider-specific fallback or maximum still applies. |
@@ -36,6 +36,8 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 | `subagent_roles` | `{}` | Map of named subagent roles (`[agent_runtime.subagent_roles.<name>]`) with `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`. When empty, `spawn_subagent` exposes a default `task` role matching the main agent's active model and settings; when non-empty, `task` is omitted (`AGT-API-02`, `AGT-API-05`). |
 
 Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `streaming_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits. With the built-in defaults, the combined default primary target is `openai/gpt-4o-mini:default` (unspecified upstream thinking, not `none`).
+
+`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` apply at `NewSession`: creation captures them into the session's immutable settings object, and explicit resets sample current values without changing that object (`AGT-API-03`, `CQC-INV-90`).
 
 ## Complete TOML example
 
@@ -108,19 +110,23 @@ Model catalog rows can help discover names but do not authorize or reject target
 
 ## Session model selections and defaults
 
+Some configuration fields use `NewSession` timing: `agent_runtime` contributes `default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` (`CQC-INV-90`). At session creation, including auto-creation, rcode captures all registered `NewSession` settings from one effective snapshot before persistence (`AGT-API-03`). Captured defaults live in `SessionMeta.extra["session_settings_v1"]`; current model selections stay in `model` and `model_fallbacks`.
+
+The settings object holds qualified, validated values only. It contains no credentials, is not conversation content, and never enters model requests. Caller injection is rejected, and metadata or model edits preserve it. Session-bound readers use these immutable settings, not current root defaults (`PROTO-API-01`, `CQC-INV-90`). Capture safety comes only from owner ordinary classification and safe transitive dependencies, independently of presentation visibility; resolved `!command` inputs follow literal rules.
+
 Each session stores its current selections in the reserved `model` and `model_fallbacks` metadata keys as canonical complete targets. An empty fallback list is stored as the present empty string `""`; absence is not used to mean no fallbacks. Sessions carry current values, not a live defaults layer, so normal turns do not re-merge global defaults.
 
-When a session is created, including auto-creation, rcode materializes both keys from one effective configuration snapshot before persistence: `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. Valid present selections supplied on creation are kept exactly.
+Creation materializes both keys from the same effective snapshot: `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. Valid present selections supplied on creation are kept exactly.
 
-Configuration reloads do not rewrite existing selections; they affect only future sessions and explicit resets.
+Configuration reloads do not rewrite existing selections or captured settings; they affect only future session captures and explicit resets.
 
-For stored non-live sessions missing either reserved key, attaching initializes only the missing keys from one current effective configuration snapshot before admitting work. Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`.
+For stored non-live sessions missing either reserved key or missing session settings, attaching atomically initializes only missing values from one current effective configuration snapshot before admitting work (`PROTO-API-06`). Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`.
 
 Present suffixless or otherwise invalid model metadata is rejected on attach without changing stored data or the live set; rcode does not treat it as absent, replace it with defaults, migrate it, or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
 
-Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions.
+Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions. Checkpoints preserve stored session settings as part of session metadata.
 
-`/model reset` copies both current global values — the default primary and `fallback_models` — into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary.
+`/model reset` copies both current global values — the default primary and `fallback_models` — into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary. Resets never change captured session settings.
 
 `/model <provider/model:level>` without fallback arguments sets the primary and stores a present empty fallback list; supplying fallbacks sets both. Reset copies the values current at that moment: a later configuration reload changes only new sessions and later resets. For example:
 
@@ -134,11 +140,13 @@ Checkpoint capture and restore preparation require both reserved keys on every l
 
 On the daemon, `session.update_model` follows the same rules: omitted fields preserve their selections, `null` resets a named field to the corresponding current global value, and `[]` stores a present empty fallback list (`AGT-API-03`, `PROTO-API-06`).
 
+Each execution binds `keys::TOOL_PRIMARY_MODEL` to the first ordered candidate before tool discovery, request hooks, retries, and fallback (`PROTO-API-04`). Scoped tool definitions and role-based edit rules follow manual model changes on the next turn; fallback does not change the binding.
+
 ## Reload behavior
 
 All `agent_runtime` fields are hot-reloadable; none require a process restart. A turn uses one pinned configuration snapshot, so a reload affects subsequent turns rather than changing a request or tool loop already in progress.
 
-`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` are also hot-reloadable, but are consulted only for future session creation and explicit resets; existing and reattached sessions retain their stored `model` and `model_fallbacks` selections.
+`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` are hot-reloadable, but apply at `NewSession`: reloads affect future session captures and samples taken by explicit resets. Existing and reattached sessions keep their captured settings and stored `model` and `model_fallbacks` selections; resets update current selections only.
 
 New session creation and subagent work use the newly effective limits. Existing live sessions are not terminated just because a limit is lowered.
 

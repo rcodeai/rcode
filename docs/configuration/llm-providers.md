@@ -114,7 +114,7 @@ Catalog snapshots and notifications contain only safe known model metadata; they
 
 ## How provider routing and credentials work
 
-The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in `[agent_runtime]`. For new sessions and explicit resets, `default_model` and `default_thinking_level` complete that provider ID into the default `provider/model:level` target.
+The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in `[agent_runtime]`. For new sessions (captured at `NewSession`) and explicit resets, `default_model` and `default_thinking_level` complete that provider ID into the default `provider/model:level` target.
 
 HTTP failures show the provider ID, API operation, and HTTP status with its standard reason when available. For `401` or `403`, a recognized, status-compatible JSON `error.code` or `error.type` can add a fixed local hint; unrecognized or incompatible values are not copied.
 

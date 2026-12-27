@@ -149,13 +149,13 @@ It can reach a configured custom endpoint, so expose the daemon only to trusted 
 
 ## Session model updates
 
-Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot; existing sessions retain stored selections across reloads.
+Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot and capture `NewSession` settings into `SessionMeta.extra["session_settings_v1"]`; existing sessions retain captured settings and stored selections across reloads (`CQC-INV-90`).
 
-Attaching an older stored non-live session missing a reserved key fills only missing keys, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting.
+Attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting (`PROTO-API-06`).
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, and checkpoints preserve stored session settings verbatim with no startup migration or deferred initialization (`PROTO-API-06`).
 
-`session.update_model` preserves omitted fields, copies the corresponding current global value for `null`, and stores `[]` as a present empty fallback list. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
+`session.update_model` preserves omitted fields, copies the corresponding current global value for `null`, and stores `[]` as a present empty fallback list; resets never change captured session settings. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
 
 ## Turn injection
 

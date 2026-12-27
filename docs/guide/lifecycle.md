@@ -31,6 +31,8 @@ If there is no checkpoint yet, the preset starts without restored state. Startup
 - Another process holds the lock for the same checkpoint directory and preset namespace. The new process fails to start rather than using the same checkpoint store concurrently.
 - The latest checkpoint is corrupt or incompatible with the running preset. Startup fails instead of silently starting with empty state or falling back to an older checkpoint.
 
+Checkpoint generations preserve stored session metadata, including captured `NewSession` settings, verbatim; restore does not migrate or initialize live handles. Older stored sessions initialize missing settings and model selections only on explicit attach (`CQC-INV-90`, `PROTO-API-06`).
+
 ## Recovery and explicit retry
 
 Startup restore rebuilds persisted state; it never re-runs an interrupted turn or resumes a child conversation automatically. A crash that happens before a new checkpoint commit leaves the previous complete checkpoint authoritative, and a restart does not infer retry eligibility from stored metrics or history shape.
@@ -84,6 +86,8 @@ The standard presets handle signals as follows:
 For chatbot and daemon, `SIGHUP` is a reload request, not the normal shutdown signal. You can also request an explicit reload with `/config reload` in the chatbot (or through daemon `command.execute`) or the daemon's direct `config.reload` JSON-RPC method; `/config reload` is the shared action and `/reload` is not an alias or command.
 
 A reload with invalid TOML or invalid settings is rejected, leaving the active configuration in place. Some settings are restart-required and do not take effect until the next start; see the [configuration overview](/configuration/).
+
+`NewSession` settings are captured when a session is created; hot reload changes future captures only, and explicit model resets sample current defaults without changing captured settings (`CQC-INV-90`).
 
 The minimal preset does not include the configuration loader, so `SIGHUP` does not reload its configuration. See the [minimal template guide](/presets/minimal) for what the preset includes and how to compose additional functionality.
 

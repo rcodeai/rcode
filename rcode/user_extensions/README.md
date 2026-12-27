@@ -91,6 +91,14 @@ The existing `post_init` callback runs after successful startup validation and r
 
 For owner-scoped typed config, register declarations and facts through `rcode-config-contract`'s `OwnerRegistration` during `init`; the existing validation callback calls `BindingRegistry::verify()` before evaluating its candidate. `BindingGraphError::diagnostic(owner)` supplies a `ConfigDiagnostic` for a graph failure, which sets `rejection_reason` and returns `HookOutcome::ShortCircuit` like any validator rejection. This uses the existing lifecycle and does not add a Core phase.
 
+### Session settings and scoped tools
+
+Fields declared with `ApplyTiming::NewSession` are captured into a session's immutable settings when it is created (`CQC-INV-90`). Your owner registration binds them with `register_session_field`, and session-bound code reads validated values with `session_setting`. Only ordinary fields with safe declared dependencies, including transitive sensitivity, may participate: never capture credentials, raw configuration documents, or extension internals. Presentation visibility does not change classification, and resolved `!command` inputs follow the same rules as literals (`PROTO-API-01`).
+
+Captured settings live in reserved `SessionMeta.extra["session_settings_v1"]`, reject caller injection, and never enter model requests (`PROTO-API-01`).
+
+`SessionStore::initialize_session_settings` and `SessionSettingsInitializer` fill only missing settings and model selections under one lease (`PROTO-API-06`). For context-dependent tools, override `Tool::definition_scoped`; `definitions_scoped` and `get_with_definition_scoped` sample it once, and `keys::TOOL_PRIMARY_MODEL` carries the current primary target (`PROTO-API-04`). See the [extension guide](../../docs/developer/extensions.md#session-settings-and-scoped-tools).
+
 Extension configuration contributions through `ConfigOverrides` are plain data merged by `rcode-config-loader`; they are never persisted to TOML or checkpoints and cannot change restart-required configuration.
 
 A runtime batch that would alter a restart-required raw subtree is rejected without partial installation. On a repeat preparation pass, only the offending owner's contribution for that pass is discarded while its prior accepted contribution is kept and other owners continue.

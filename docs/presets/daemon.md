@@ -160,7 +160,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
-| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the corresponding current global `agent_runtime` value; `[]` stores a present empty fallback list. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
+| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the corresponding current global `agent_runtime` value; `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
 | `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
 | `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
 | `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
@@ -962,13 +962,15 @@ A successful provider snapshot is committed before `models.updated` is attempted
 
 **Update a session's model**
 
-New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. An empty fallback list is stored as the present empty string `""`.
+New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. An empty fallback list is stored as the present empty string `""`. Creation also captures `NewSession` settings into `SessionMeta.extra["session_settings_v1"]` (`CQC-INV-90`).
 
-Existing sessions retain their stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key fills only the missing keys, while present suffixless or invalid values are rejected without migration or rewriting.
+Existing sessions retain captured settings and stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, while present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`).
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session settings verbatim.
 
-Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the corresponding current global value into the session; `[]` stores a present empty fallback list. `null` copies the value current at that moment rather than creating a live link to later reloads.
+Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the corresponding current global value into the session; `[]` stores a present empty fallback list.
+
+Resets never change captured `NewSession` settings. `null` copies the value current at that moment rather than creating a live link to later reloads.
 
 The reset result below is illustrative and assumes the configured global defaults are `openai/gpt-4o-mini:default` with fallback `openai/gpt-4o:default`.
 

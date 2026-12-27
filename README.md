@@ -91,6 +91,12 @@ With the command extension but no configuration loader, `/config show` can displ
 
 See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuration) for show examples, path quoting, temporary edits, save confirmation, and privacy limits.
 
+## Session Settings
+
+Model defaults (`agent_runtime.default_provider`, `default_model`, `default_thinking_level`, `fallback_models`) and edit selection (`tool_runtime.edit_mode`, `edit_rules`) apply at `NewSession` (`CQC-INV-90`). Each session captures them into immutable settings stored at `SessionMeta.extra["session_settings_v1"]`; reloads affect future captures only. `/model reset` updates current model selections from current defaults without changing captured settings.
+
+Older stored sessions initialize missing settings on attach, and checkpoints preserve stored metadata verbatim. The settings object contains no credentials, is not conversation content, and never enters model requests.
+
 ## Presets
 
 - [`rcode-chatbot`](rcode/presets/chatbot/README.md) — Interactive CLI with an optional TUI.

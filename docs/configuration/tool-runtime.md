@@ -12,7 +12,8 @@ description: Configure workspace access, built-in tools, file policy, edit modes
 | Field | Default | Behavior and constraints |
 | --- | --- | --- |
 | `workspace_root` | `"."` | Effective workspace boundary for file tools and the allowed working-directory boundary for commands. Only a leading `~` or `~/` (or `~\` on Windows) expands against the injected home directory; `~user` is not expanded. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. It must be a non-empty path without an interior NUL byte. |
-| `edit_mode` | `"sloppy"` | Selects the `edit` tool grammar: `replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`. Unknown values are rejected. Restart-required. |
+| `edit_mode` | `"sloppy"` | Default `edit` grammar for new sessions: `replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`. Unknown values are rejected. Applies at `NewSession`; `edit_rules` can select another mode per agent, role, or model. Hot-reloadable for future captures; no restart is required. |
+| `edit_rules` | `[]` | Ordered role-based `edit` mode rules. Each rule requires `mode` and accepts optional `agent`, `role`, `provider`, `model`, and `thinking_level` selectors. Applies at `NewSession`; first conjunctive match wins, otherwise the captured `edit_mode` default applies. Hot-reloadable for future captures. |
 | `file_policy` | `[]` | Ordered rules for `read`, `write`, and `edit`; first match wins. Each rule has nonempty `path`, optional `operation` (`read`, `write`, or `edit`), `recursive` (default `false`), and required `action` (`allow`, `deny`, or `ask`). Hot-reloadable; see [File policy and authorization](#file-policy-and-authorization). |
 | `default_timeout_ms` | `1800000` | Maximum duration for a tool call, in milliseconds (30 minutes by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`); the resulting duration must be at least 50 ms. A call already in progress keeps its captured timeout after a reload. |
 | `bgtask_auto_after_ms` | `120000` | Threshold after which an `auto` background-capable call transfers the same running invocation, in milliseconds (120 seconds by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`). This is a transfer threshold, not a hard execution deadline; each invocation captures it at admission. |
@@ -23,7 +24,9 @@ description: Configure workspace access, built-in tools, file policy, edit modes
 | `enable_builtin_subagent_tool` | `true` | Makes `spawn_subagent` visible and allows resuming children originally launched by `spawn_subagent` through `resume_subagent`. Subagent depth and per-session concurrency are configured separately in [Agent runtime](/configuration/agent-runtime). |
 | `enable_custom_subagent` | `false` | Makes `spawn_custom_subagent` visible (allowing ad-hoc `model`, `system_prompt`, and `max_iterations` overrides) and allows resuming children originally launched by that tool. Keep `false` to restrict the model to configured roles via `spawn_subagent` and to reject custom-launched resume targets. |
 
-The runtime rejects values below the numeric minimums above and rejects removed command settings such as `allowed_commands` and `enable_builtin_command`. `edit_mode` is selected at startup and requires a restart. Workspace policy, file policy, shell policy, and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing policy does not cancel work already in progress.
+The runtime rejects values below the numeric minimums above and rejects removed command settings such as `allowed_commands` and `enable_builtin_command`. `edit_mode` and `edit_rules` apply at `NewSession` and hot-reload for future captures only; no restart is required (`TOOL-API-02`, `CQC-INV-90`).
+
+Workspace policy, file policy, shell policy, and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing policy does not cancel work already in progress.
 
 ## Session-relative workspaces
 
@@ -43,7 +46,7 @@ This is per-call path resolution only: rcode never changes the process working d
 | --- | --- | --- | --- |
 | `read` | `path: string` | `offset: integer`, `limit: integer` | Reads a bounded UTF-8 text file after workspace and file policy authorization. `path` can be relative to the workspace root or absolute; unmatched outside paths ask unless a narrowed workspace ceiling denies them. Truncation is reported. In `hashline` mode, output includes per-file snapshot tags and line numbers. |
 | `write` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes complete UTF-8 content atomically through a same-directory temporary file and rename after authorization. Missing parent directories are created by default; set `create_parents = false` to require them. Never reads the old file. |
-| `edit` | `path` (`replace`), `path` + `edits` (`patch`), or `input`/`_input` (`apply_patch`, `hashline`, `sloppy`) | `old_string`, `new_string`, `replace_all` (default `false`), `edits` (`replace`) | Edits files with the configured `tool_runtime.edit_mode` grammar. Authorizes each affected file before effects, associates snapshots with the calling session and agent, rejects stale pre-images, and returns a bounded diff with explicit partial failures. See [File editing and hashline](#file-editing-and-hashline). |
+| `edit` | `path` (`replace`), `path` + `edits` (`patch`), or `input`/`_input` (`apply_patch`, `hashline`, `sloppy`) | `old_string`, `new_string`, `replace_all` (default `false`), `edits` (`replace`) | Edits files with the selected edit grammar for the calling session and agent. Authorizes each affected file before effects, associates snapshots with the calling session and agent, rejects stale pre-images, and returns a bounded diff with explicit partial failures. See [File editing and hashline](#file-editing-and-hashline). |
 | `shell` | `command: string`, required framework `description` | `cwd: string` (defaults to the workspace root) | Runs Bash-compatible commands in a fresh noninteractive managed Rubash interpreter in a dedicated worker process. The parent authorizes every operation before effects; matching operations may ask for approval. `description` is a short single-line intent phrase of at most 32 Unicode scalar values. `cwd` must resolve to a directory inside the workspace. Output is bounded, and a non-zero exit is reported as a tool error. |
 | `spawn_subagent` | `role: string`, `task: string`, `name: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings` | Spawns a new child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). `name` is the required nonblank public display title and must be unique after trimming among registered descendants. Omit `allowed_tools` to inherit the effective parent and role permissions, pass `[]` to disable all tools, or supply a subset to restrict tools further. The tool is create-only and accepts no resume target. |
 | `spawn_custom_subagent` | `task: string`, `name: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. `name` is the required nonblank public display title and must be unique after trimming among registered descendants. `allowed_tools` follows the same rules as `spawn_subagent`. The tool is create-only and accepts no resume target. |
@@ -194,7 +197,37 @@ File approval requests use the shared broker and carry `action`, `workspace_root
 
 ## File editing and hashline
 
-`tool_runtime.edit_mode` selects one `edit` grammar at startup and requires a restart to change. The default is `sloppy`. Only the selected mode's description and argument schema are advertised, while `enable_builtin_fs` controls visibility of `read`, `write`, and `edit` together.
+`tool_runtime.edit_mode` (default `sloppy`) and `edit_rules` (default `[]`) apply at `NewSession`: the session captures them into its settings snapshot, not from startup-only configuration (`TOOL-API-02`, `CQC-INV-90`). Hot reload affects future captures only; no restart is required. An existing session keeps its captured default and rules.
+
+Each ordered rule requires `mode` and accepts only the optional nonempty string selectors `agent` (`main` or `subagent`), `role`, `provider`, `model`, and `thinking_level`. Agent kind derives from trusted parent identity and matches `main` or `subagent` exactly. The other selectors (`role`, `provider`, `model`, `thinking_level`) match case-sensitively against whole strings, with `*` matching zero or more characters; omitted selectors impose no constraint. Missing attributes never satisfy a selector.
+
+Use canonical thinking tokens: `default` means no explicit level and is distinct from `none`. Unknown keys, invalid modes, types, and selectors are rejected.
+
+Rules are conjunctive, and the first match wins; otherwise the captured `edit_mode` applies. Children use their own effective role and primary model, including on resume. The primary model bound before tool discovery, request hooks, and fallback drives matching, so a manual model change rematches the same session rules on the next turn and fallback does not change the selection (`TOOL-API-03`, `AGT-API-04`). Without a session binding, one owner default is pinned for the invocation.
+
+The `edit` tool advertises and accepts only the selected grammar through scoped definitions (`Tool::definition_scoped`, `definitions_scoped`, and `get_with_definition_scoped`). `keys::TOOL_PRIMARY_MODEL` (`tool.primary_model`) carries the current primary target for that discovery. `read` output, hashline snapshots and credit settlement use the same selected mode; agent-local snapshots and clipboard survive mode changes, and replay uses recorded observations, never the current mode (`PROTO-API-04`, `TOOL-API-04`).
+
+For example, this configuration selects `hashline` for main-agent calls on `openai` models matching `gpt-4o*`, `replace` for the `scout` subagent role, and `apply_patch` for other subagents with no explicit thinking level. Remaining calls use the captured `sloppy` default.
+
+```toml
+[tool_runtime]
+edit_mode = "sloppy"
+
+[[tool_runtime.edit_rules]]
+agent = "main"
+provider = "openai"
+model = "gpt-4o*"
+mode = "hashline"
+
+[[tool_runtime.edit_rules]]
+role = "scout"
+mode = "replace"
+
+[[tool_runtime.edit_rules]]
+agent = "subagent"
+thinking_level = "default"
+mode = "apply_patch"
+```
 
 | Mode | Arguments | Behavior |
 | --- | --- | --- |
@@ -302,6 +335,7 @@ A complete `[tool_runtime]` table showing every field and its default:
 [tool_runtime]
 workspace_root = "."
 edit_mode = "sloppy"
+edit_rules = []
 file_policy = []
 default_timeout_ms = 1800000
 bgtask_auto_after_ms = 120000
@@ -386,6 +420,6 @@ In this example, `git status` matches the first exact rule and runs without a pr
 
 ## Reload behavior
 
-`tool_runtime.edit_mode` is restart-required; every other `tool_runtime` and `shell` field is hot-reloadable. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, file policy, shell policy, timeout, output limit, and captured background-transfer timing. A rejected candidate, including `backend = "native"`, leaves the active policy, edit mode, and built-in visibility unchanged.
+All `tool_runtime` and `shell` fields are hot-reloadable; no tool runtime setting requires a restart. `edit_mode` and `edit_rules` affect future session captures only, while other changes apply to calls and batches that capture policy after the reload commits (`TOOL-API-02`). A call already running keeps its original workspace boundary, file policy, shell policy, timeout, output limit, and captured background-transfer timing. A rejected candidate, including `backend = "native"`, leaves the active policy, edit selection, and built-in visibility unchanged.
 
 The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent.

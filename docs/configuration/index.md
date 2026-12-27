@@ -116,6 +116,16 @@ These sections support partial TOML tables: include only the values you want to 
 
 A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 
+## NewSession settings
+
+Some settings apply at `NewSession`: the session captures them once into an immutable settings snapshot when created, including auto-creation (`CQC-INV-90`, `AGT-API-03`). Session-bound readers use those captured values rather than current root defaults.
+
+The snapshot is stored as the reserved `SessionMeta.extra["session_settings_v1"]` JSON object (`PROTO-API-01`). It contains no credentials, is not conversation content, and never enters model requests; caller injection is rejected and metadata or model edits preserve it. Only owner-classified ordinary fields with safe declared dependencies, including transitive sensitivity, are captured; presentation visibility and input provenance do not change classification, and resolved `!command` values follow literal rules.
+
+Hot reload affects future session captures only. Explicit model resets sample current global defaults for the session's current selections without changing captured settings.
+
+Older stored sessions missing settings are initialized missing-only on attach from one current effective snapshot (`PROTO-API-06`); checkpoints preserve stored metadata verbatim. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults), [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline), [Session store](/configuration/session-store#session-settings), and [Checkpoint](/configuration/checkpoint).
+
 ## Reloading and restart requirements
 
 When file watching is enabled, changes to the selected TOML file can reload automatically. You can also request a reload with `SIGHUP` on supported Unix systems, `/config reload` in the chatbot CLI, or the daemon's direct `config.reload` JSON-RPC request.
@@ -124,14 +134,13 @@ When file watching is enabled, changes to the selected TOML file can reload auto
 
 Disabling file watching does not remove these manual reload options.
 
-A reload candidate that fails to parse or validate is rejected, leaving the last valid configuration active. Reloadable settings generally affect new work; an in-progress turn or operation may finish with the settings it already captured.
+A reload candidate that fails to parse or validate is rejected, leaving the last valid configuration active. Reloadable settings generally affect new work; an in-progress turn or operation may finish with the settings it already captured. Settings with `NewSession` timing affect only future session captures.
 
 These settings require a process restart to take effect:
 
 | Setting | Why a restart is needed |
 | --- | --- |
 | `config_loader.path` | The process already selected which file to load and watch. |
-| `tool_runtime.edit_mode` | The `edit` tool's selected grammar and argument schema are fixed at startup. |
 | `checkpoint.directory` | The checkpoint storage location is fixed for the running process. |
 | `session_store.backend` | Changing the persistence implementation cannot replace the active store safely. |
 | `session_store.data_dir` | Existing sessions and the active store keep using the current storage location. |

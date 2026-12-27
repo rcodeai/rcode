@@ -23,6 +23,16 @@ For JSONL, the default session directory contains `meta.json`, `turns.jsonl`, an
 
 Both official backends preserve complete per-agent histories and report no removals through the append receipt; no count-based pruning or compaction rewrites stored messages. A custom `SessionStore` implementation that removes history messages must report its exact removals through that receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
 
+## Session settings
+
+`SessionMeta.extra["session_settings_v1"]` is the reserved runtime-owned JSON object of qualified `NewSession` settings (`PROTO-API-01`, `CQC-INV-90`). Caller injection is rejected, and metadata and model edits preserve it. It contains no credentials, is not conversation content, and must not enter model requests.
+
+Both official backends persist metadata, including this object, losslessly (`PROTO-API-01`). Both implement `SessionStore::initialize_session_settings` under one exclusive lease (`PROTO-API-06`). It validates existing values, fills only missing setting paths and model metadata from the initializer, preserves unknown entries and concurrent winners, and skips unchanged writes; JSONL replaces metadata atomically.
+
+Missing values on an older stored session are initialized only when that session is attached, and present values including empty ones are preserved exactly. Checkpoint capture and restore preserve stored metadata verbatim; see [Checkpoint configuration](/configuration/checkpoint). Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
+
+Owner ordinary classification, including transitive sensitivity, decides capture safety independently of presentation visibility and input provenance; resolved `!command` values pass the same validation as literals (`CQC-INV-90`).
+
 ## Execution journal
 
 Each session keeps an append-only execution journal separate from per-agent message history and forks. JSONL stores it in `turns.jsonl` beside `meta.json`, one record per line; memory keeps it in the live session. A store without a supported journal reports unsupported rather than zero recorded turns.

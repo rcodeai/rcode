@@ -43,7 +43,9 @@ See [session store recovery and crash durability](/configuration/session-store#r
 
 Restore accepts compatible older checkpoint generations, but they carry no recovery records and cannot make an interrupted request retryable. Missing legacy fields are not inferred as zero measurements or registrations.
 
-Checkpoint capture and restore preparation require both reserved model keys on every live handle. Incomplete or invalid live model metadata is rejected before apply, without changing checkpoint or session data, and startup performs no migration or deferred initialization for live sessions. Stored non-live sessions remain subject to the ordinary attach rules: missing model keys are conditionally initialized on explicit attach, while present suffixless or invalid values are rejected.
+Checkpoint capture and restore preparation require both reserved model keys on every live handle. Incomplete or invalid live model metadata is rejected before apply, without changing checkpoint or session data, and startup performs no migration or deferred initialization for live sessions. Stored non-live sessions remain subject to the ordinary attach rules: missing settings and model keys are conditionally initialized on explicit attach, while present suffixless or invalid values are rejected.
+
+Checkpoints preserve stored session metadata, including `SessionMeta.extra["session_settings_v1"]`, verbatim (`CQC-INV-90`). Restore never rewrites or resets captured settings; restored live handles keep stored settings unchanged (`PROTO-API-01`, `PROTO-API-06`).
 
 Older recovery records without `streaming_timeout_ms` inherit the recorded request timeout; preserved retry links continue authenticating replay provenance, and missing links are not invented.
 

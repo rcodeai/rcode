@@ -36,7 +36,7 @@ Source archives such as GitHub zip or tarball downloads omit submodule contents;
 
 ## Configure `~/.rcode/shared/config.toml`
 
-`rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent primary target is `openai/gpt-4o-mini:default` (provider `"openai"`, model `"gpt-4o-mini"`, thinking level `"default"`, meaning unspecified upstream thinking); overriding it via `[agent_runtime]` defaults applies to new sessions and explicit resets.
+`rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent primary target is `openai/gpt-4o-mini:default` (provider `"openai"`, model `"gpt-4o-mini"`, thinking level `"default"`, meaning unspecified upstream thinking); overriding it via `[agent_runtime]` defaults affects future session captures and explicit resets; reloads do not change settings already captured by a session.
 
 By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
 
@@ -119,7 +119,7 @@ Selecting `Reject & Send what to do instead` immediately focuses an independent 
 
 With multiple pending TUI approvals, the upper right shows the active position and count, and `Ctrl+Left` and `Ctrl+Right` cycle between them, including while editing feedback or viewing details; each request keeps its own draft and scroll state. Plain handles approvals sequentially. Only explicit rejection counts as manual denial; interruption or missing responders refuse automatically as unavailable.
 
-Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Add `[[tool_runtime.file_policy]]` rules and choose `tool_runtime.edit_mode` (`replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`); see [File policy](/configuration/tool-runtime#file-policy-and-authorization) and [File editing and hashline](/configuration/tool-runtime#file-editing-and-hashline). Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `approval.*` for each live session.
+Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Add `[[tool_runtime.file_policy]]` rules and choose `tool_runtime.edit_mode` (`replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`) and optional `[[tool_runtime.edit_rules]]`; edit selection applies at `NewSession` without a restart. Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `approval.*` for each live session.
 
 ## Default data locations
 

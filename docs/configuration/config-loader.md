@@ -128,6 +128,12 @@ For `/config set`, completion offers only owner-approved static syntax hints—b
 
 See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) and [daemon guide](/presets/daemon) for details.
 
+## NewSession capture
+
+`NewSession` fields are captured from the admitted effective snapshot after normal resolution, including preset, TOML, environment, extension, temporary-overlay, and resolved `!command` inputs (`CQC-INV-90`, `CFG-API-02`). Owner ordinary classification, including transitive sensitivity, alone decides capture safety independently of presentation visibility; resolved `!command` values follow the same validation rules as literals. Capture never inspects provenance, persists a raw configuration document, or enumerates extension internals.
+
+No restart is required to change these fields for future sessions. Reloads and runtime overrides do not rewrite settings already captured by a session; explicit model resets sample current defaults for current selections only. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults) and [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline).
+
 For the complete file discovery order, environment override syntax, and configuration-layer precedence, see the [configuration overview](/configuration/).
 
 ## Private configuration inspection

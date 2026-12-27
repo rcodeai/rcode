@@ -77,6 +77,10 @@ Checkpoint preparation has a 30,000 ms timeout, separate from the 5,000 ms ordin
 
 Restoring a checkpoint never automatically retries interrupted turns or resumes children. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work.
 
+Model defaults and edit mode/rules use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields from one effective snapshot into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected, reloads affect future captures only, and resets never change captured settings. Older stored sessions initialize missing settings on attach, and checkpoints preserve metadata verbatim (`PROTO-API-06`).
+
+The settings object contains no credentials, is not conversation content, and never enters model requests.
+
 Child conversations, including legacy unnamed children, continue only through the model's `resume_subagent` tool under its original launch-kind switch; fresh spawns require a nonblank unique name and resume never renames a child. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [chatbot preset guide](../../../docs/presets/chatbot.md), and [tool runtime documentation](../../../docs/configuration/tool-runtime.md#resuming-a-child).
 
 ## Background tool tasks
