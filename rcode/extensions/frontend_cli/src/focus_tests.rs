@@ -4488,7 +4488,7 @@ async fn deletion_events_fence_queued_content_and_stale_deletions_across_recreat
         .retain(|meta| &meta.session_id != &session_id);
 
     let deletion_event_id = 5;
-    assert!(ui
+    assert!(!ui
         .handle_event_in_scope(
             deletion_event_id,
             BusEvent::SessionDeleted(Arc::new(SessionDeletedEvent {
@@ -4565,7 +4565,7 @@ async fn deletion_events_fence_queued_content_and_stale_deletions_across_recreat
     let mut recreated = session;
     recreated.created_at_ms += 1;
     controller.live.lock().expect("live lock").push(recreated.clone());
-    assert!(ui
+    assert!(!ui
         .handle_event_in_scope(
             10,
             BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {

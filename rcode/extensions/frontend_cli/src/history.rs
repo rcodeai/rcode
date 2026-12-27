@@ -434,7 +434,12 @@ mod tests {
         let contents = std::fs::read_to_string(&path).expect("history file exists");
         assert_eq!(contents, "/help\nhello world\n");
 
-        let loaded = History::load(&path, &[]).expect("history loads");
+        let commands = [descriptor(
+            "/help",
+            policy(CommandHistory::Persistent, true),
+            None,
+        )];
+        let loaded = History::load(&path, &commands).expect("history loads");
         assert_eq!(text(loaded.entries()), vec!["/help", "hello world"]);
         assert_eq!(text(loaded.persistent_entries()), vec!["/help", "hello world"]);
     }
@@ -497,8 +502,8 @@ mod tests {
             text(history.entries()),
             vec![
                 "ordinary prompt",
-                "\"/config status\"",
-                "\\/config status"
+                "\"/unregistered command\"",
+                "\\/unregistered command"
             ]
         );
     }

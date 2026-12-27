@@ -14899,13 +14899,14 @@ mod tests {
             "retry-original-record",
             TurnDisplayAnchorKind::ExecutionInput,
         );
-        let retry_final = root_anchor(
+        let mut retry_final = root_anchor(
             &session_id,
             &root_agent,
             &attempt_turn,
             "retry-attempt-record",
             TurnDisplayAnchorKind::FinalReply,
         );
+        retry_final.interval_index = Some(1);
         let retry_tool = footer_tool_presentation(
             &session_id,
             &root_agent,
@@ -14973,24 +14974,56 @@ mod tests {
             .iter()
             .any(|line| line.contains("child retry history must stay out")));
 
-        model.hydrate_turn_footer_metrics(
-            &session_id,
+        let mut retry_metrics = interval_metrics(
+            &retry_final.record_id,
+            None,
+            &root_agent,
+            &attempt_turn,
             vec![
-                footer_metrics(&retry_final, 77),
-                interval_metrics(
-                    &retry_final.record_id,
-                    None,
-                    &root_agent,
-                    &attempt_turn,
-                    vec![turn_interval(&retry_final.record_id, 0, Some("retry-exec"), 33, 400)],
-                    99,
-                ),
+                turn_interval(&retry_final.record_id, 0, Some("retry-exec"), 33, 400),
+                turn_interval(&retry_final.record_id, 1, None, 77, 500),
             ],
+            99,
         );
+        retry_metrics.record.response_ledger = true;
+        model.hydrate_turn_footer_metrics(&session_id, vec![retry_metrics]);
         let projected = transcript_text(&model, 80);
-        assert!(projected.iter().any(|line| line == "out 77"), "{projected:?}");
-        assert!(projected.iter().any(|line| line == "out 33"), "{projected:?}");
+        let tool_row = projected
+            .iter()
+            .position(|line| line == "✓ Retry tool · retry-tool · succeeded")
+            .expect("retry tool row remains visible");
+        let tool_footer = projected
+            .iter()
+            .position(|line| line == "out 33")
+            .expect("tool interval footer is associated with the retry tool");
+        let answer_row = projected
+            .iter()
+            .position(|line| line == "retry final answer")
+            .expect("retry final answer remains visible");
+        let answer_footer = projected
+            .iter()
+            .position(|line| line == "out 77")
+            .expect("reply interval footer is associated with the retry answer");
+        assert!(tool_row < tool_footer, "{projected:?}");
+        assert!(tool_footer < answer_row, "{projected:?}");
+        assert!(answer_row < answer_footer, "{projected:?}");
+        assert_eq!(
+            projected.iter().filter(|line| *line == "out 33").count(),
+            1,
+            "{projected:?}"
+        );
+        assert_eq!(
+            projected.iter().filter(|line| *line == "out 77").count(),
+            1,
+            "{projected:?}"
+        );
         assert!(!projected.iter().any(|line| line == "out 99"), "{projected:?}");
+        assert!(
+            !projected
+                .iter()
+                .any(|line| line.contains("child retry history must stay out")),
+            "{projected:?}"
+        );
     }
 
     #[test]
@@ -20613,6 +20646,7 @@ mod tests {
         let existing_history = vec![Arc::<str>::from("previous prompt")];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &existing_history);
+        model.registered_caller_spellings.insert("/config".to_string());
         let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
         let (sender, keys) = mpsc::unbounded_channel();
         let mut surface = TuiSurface {
@@ -20680,7 +20714,7 @@ mod tests {
             .map(|row| buffer_row_text(buffer, row))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered.contains("**literal**\\u001B[2J"));
+        assert!(rendered.contains("**literal**\\u{1B}[2J"));
         assert!(rendered.contains("second line"));
         assert!(!rendered.contains('\u{001b}'));
         assert!(surface.model.lines.is_empty());
@@ -22716,7 +22750,7 @@ mod tests {
             .expect("slash command completion popup");
         assert_eq!(
             popup.candidates.len(),
-            9,
+            10,
             "slash branch includes every local and fallback command"
         );
         for command in [
@@ -22726,6 +22760,7 @@ mod tests {
             "/retry",
             "/exit",
             "/thinking",
+            "/toolresult",
             "/help",
             "/new",
             "/model",

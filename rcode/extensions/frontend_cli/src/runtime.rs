@@ -3902,6 +3902,16 @@ impl Ui {
     }
 
     #[cfg(feature = "tui")]
+    fn status_event_may_bind_scope(&self, event: &BusEvent) -> bool {
+        matches!(event, BusEvent::StatusBarUpdated { .. }) && self.surface.supports_status_bar()
+    }
+
+    #[cfg(not(feature = "tui"))]
+    fn status_event_may_bind_scope(&self, _event: &BusEvent) -> bool {
+        false
+    }
+
+    #[cfg(feature = "tui")]
     fn footer_scope_probe_session(event: &BusEvent) -> Option<&SessionId> {
         match event {
             BusEvent::TurnStarted(payload) => Some(&payload.session_id),
@@ -5592,7 +5602,9 @@ impl Ui {
             // Without a live binding, require this CLI's active turn and submission fence.
             // Subagent events lack turn IDs, so their parent agent is anchored to that turn
             // (`CLI-API-03`).
-            if !matches!(&event, BusEvent::OutputDisplay(_, _)) {
+            if !matches!(&event, BusEvent::OutputDisplay(_, _))
+                && !self.status_event_may_bind_scope(&event)
+            {
                 if let Some(live) = self.live_session_scopes.get(session_id) {
                     if !scope_lineage.contains(&live.scope_id) {
                         return Ok(false);

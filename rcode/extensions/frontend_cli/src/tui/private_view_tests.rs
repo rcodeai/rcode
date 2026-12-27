@@ -171,7 +171,8 @@ fn visible_cell_width(symbol: &str, remaining: u16) -> u16 {
         .min(usize::from(remaining)) as u16
 }
 
-// TestBackend may retain symbols in wide-glyph continuation cells; terminals do not render them.
+// TestBackend may retain symbols in wide-glyph continuation cells across frames because
+// ratatui skips diff cells covered by the current wide grapheme; terminals do not render them.
 
 fn raw_buffer_rows(buffer: &Buffer) -> Vec<String> {
     (0..buffer.area.height)
@@ -203,8 +204,23 @@ fn buffer_rows(buffer: &Buffer) -> Vec<String> {
 }
 
 fn draw_rows(surface: &mut TuiSurface<TestBackend>) -> Vec<String> {
-    surface.draw().expect("draws to TestBackend");
-    buffer_rows(surface.terminal.backend().buffer())
+    let receipt = *surface
+        .model
+        .approval_receipt
+        .lock()
+        .expect("approval receipt lock is not poisoned");
+    surface.model.approval_receipt_draws.push(receipt);
+    let terminal = &mut surface.terminal;
+    let model = &mut surface.model;
+    let mut rows = Vec::new();
+    terminal
+        .draw(|frame| {
+            model.render(frame);
+            rows = buffer_rows(frame.buffer_mut());
+        })
+        .expect("draws to TestBackend");
+    model.has_rendered = true;
+    rows
 }
 
 fn assert_selected_item_row(surface: &TuiSurface<TestBackend>, token: &str) {
