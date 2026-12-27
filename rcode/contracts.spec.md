@@ -12,6 +12,10 @@ All cross-cutting contracts below MUST conform to `core.spec.md` (`DIR-INV-01..0
 
 `rcode-core` defines the canonical structured error enum using `thiserror` and result alias shared across `rcode-protocol`, all extensions, and presets:
 
+`Display` presents the actual reason without framework wrappers. Preserve diagnostic identities and error chains in the structured variants and `Debug`. Keep actionable context such as missing dependencies, limits, paths and upstream causes. Do not parse or strip user-provided text or rewrite stored messages to implement this rule.
+
+`CoreError::diagnostic(&self) -> impl std::fmt::Display + '_` is the structured logging projection. When recording an error field, retain its diagnostic context, including `extension '<name>' error: <message>`, `hook '<hook>' execution failed: <source>`, `event publish failed on topic '<topic>': <reason>`, `configuration error:`, `configuration reload rejected:`, `checkpoint error:` and `I/O error:` as applicable. Render structured nested causes diagnostically. Keep existing log disclosure bounds and redaction rules; never forward the diagnostic projection to user messages.
+
 ```rust
 // Spec: CTR-ERR-01
 pub type CoreResult<T> = Result<T, CoreError>;
@@ -39,7 +43,7 @@ pub enum CoreError {
     #[error("required service not registered: {0}")]
     ServiceMissing(&'static str),
 
-    #[error("hook '{hook}' execution failed: {source}")]
+    #[error("{source}")]
     HookExecutionFailed {
         hook: String,
         #[source]
@@ -49,7 +53,7 @@ pub enum CoreError {
     #[error("hook payload type mismatch for '{hook}': expected {expected}")]
     HookTypeMismatch { hook: String, expected: &'static str },
 
-    #[error("event publish failed on topic '{topic}': {reason}")]
+    #[error("{reason}")]
     EventPublishFailed { topic: String, reason: String },
 
     #[error("event topic type mismatch for '{topic}': expected {expected}")]
@@ -61,10 +65,10 @@ pub enum CoreError {
     #[error("state type mismatch for key '{key}': expected {expected}")]
     StateTypeMismatch { key: String, expected: &'static str },
 
-    #[error("configuration error: {0}")]
+    #[error("{0}")]
     Config(String),
 
-    #[error("configuration reload rejected: {reason}")]
+    #[error("{reason}")]
     ConfigReloadRejected { reason: ConfigDiagnostic },
 
     #[error("config store startup is not frozen; hot reload is not ready")]
@@ -76,7 +80,7 @@ pub enum CoreError {
     #[error("config store is terminal after observer '{observer_id}' panicked while committing configuration version {version}")]
     ConfigObserverPanicked { observer_id: &'static str, version: u64 },
 
-    #[error("checkpoint error: {0}")]
+    #[error("{0}")]
     Checkpoint(String),
 
     #[error("resource limit exceeded: {resource} (limit: {limit})")]
@@ -88,10 +92,10 @@ pub enum CoreError {
     #[error("operation cancelled")]
     Cancelled,
 
-    #[error("I/O error: {0}")]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 
-    #[error("extension '{extension}' error: {message}")]
+    #[error("{message}")]
     External { extension: String, message: String },
 }
 ```
@@ -424,6 +428,7 @@ Canonical `EventTopic<T>` constants and payload DTOs live in `rcode-protocol` (`
 | `session.turn.completed` | `Reliable` | `TurnCompletedEvent` | `rcode-agent-runtime` | Turn finished (completed, cancelled, max-iterations, or error); carries optional producer-owned `operation_id` when associated with an identified outer operation |
 | `turn.injection.updated` | `Broadcast` | `TurnInjectionUpdatedEvent` | `rcode-agent-runtime` | Execution-scoped, value-free injection lifecycle (`PROTO-API-03/06`). |
 | `turn.injection.user_committed` | `Reliable` | `UserInjectionCommittedEvent` | `rcode-agent-runtime` | One user injection committed under the execution lease (`PROTO-API-03`). Never publish system content. |
+| `turn.injection.system_committed` | `Reliable` | `SystemInjectionCommittedEvent` | `rcode-agent-runtime` | One ordinary system injection committed under the execution lease (`PROTO-API-03`), excluding background reports. |
 | `agent.subagent.spawned` | `Reliable` | `SubagentSpawnedEvent` | `rcode-agent-runtime` | Child subagent forked under parent `AgentContext Scope`; carries optional producer-owned `operation_id` when associated with an identified outer operation |
 | `agent.subagent.completed` | `Reliable` | `SubagentCompletedEvent` | `rcode-agent-runtime` | Subagent finished with final output, status, and token summary; carries optional producer-owned `operation_id` when associated with an identified outer operation |
 | `agent.mailbox.message` | `Reliable` | `AgentMailboxMessage` | `rcode-agent-runtime`, user extensions | Scoped asynchronous coordination message between parent/child or sibling agents |
@@ -479,6 +484,8 @@ An admitted explicit model-catalog refresh is also message-worthy and receives e
 Owners preserve the established order of in-process event publications, including ordered `Reliable` sends and their backpressure; a direct action result may follow the owner-side publication attempts. The `operation.message` attempt is best-effort `Broadcast`: no owner waits for subscriber processing, daemon forwarding, or wire delivery to produce its direct result. Result independence is not permission to reorder or omit an actual source event, and a message or activity failure never rewrites the typed direct result.
 
 Event payload visibility is not authorization. Lifecycle topics may contain session metadata, prompts, messages, tool output, or other user data; consumers MUST verify the producing scope and explicit delivery entitlement and scope each disclosure to authorized recipients. `operation_id` and `source_id` create no creator/issuer bypass or authorization. `session.created` is the runtime's actual creation fact; a frontend may apply focus policy only after observing that real event under authorized delivery and correlating it to the operation. `session.deleted` and other lifecycle topics are likewise forwarded only under explicit delivery rules, never from command output. The global safe summary topic does not disclose lifecycle payloads or change these rules.
+
+Under `DIR-INV-07`, present relevant user and operation content to its authorized user by default. Do not omit, mask or withhold it on speculation that it might be sensitive. Apply only explicit disclosure restrictions such as `CTR-INV-06` and owner-declared redaction. Layout limits may shorten a preview but must not discard the accessible detail.
 
 For explicit CLI `/config reload`, the initiating frontend reserves its private terminal route before admission; the reloader makes one non-blocking terminal-status delivery attempt on that route for every admitted terminal path. This private signal is retained solely for CLI recovery, is not user-visible status or a second operation notice, and does not attest a config commit. The one public safe summary, when required, is the outer owner's `operation.message`; Core config events remain actual facts. This handoff belongs to the registered caller-bound reload alternative, independent of editor mutation admission.
 

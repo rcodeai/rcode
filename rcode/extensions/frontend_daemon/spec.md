@@ -114,6 +114,7 @@ Defaults (`DMN-API-02`): `DaemonConfig::default()` uses `DaemonTransport::defaul
 ### `DMN-API-03`: JSON-RPC Methods, Operations, & Explicit Event Delivery
 
 Shell approvals (`PROTO-API-04`) require explicit connection opt-in via `shell.approval.subscribe` for a live `session_id`. The owning connection retrieves its outstanding requests via `shell.approval.list` and answers via `shell.approval.respond` with `request_id` and `allow: bool`. Reject unknown, stale and foreign responses. `shell.approval.unsubscribe` or disconnect cancels ownership and denies pending requests. Use reliable RPC replies, independent of lossy events and command confirmations. Approval RPCs remain serviceable during a pending turn, including background and child work.
+`shell.approval.list` returns the complete `PROTO-API-04` approval request, including the short invocation description, original command and executing shell type, without truncating it for a particular display.
 `shell.approval.respond` accepts an optional nonblank `what_to_do_instead` string only with `allow: false` (`PROTO-API-04`).
 
 The daemon exposes one JSON-RPC 2.0 request object per NDJSON frame over its configured stdio, Unix-socket, or loopback-TCP transport; batch arrays are unsupported. Method names below are canonical and case-sensitive; there are no aliases. A JSON-RPC ID is echoed unchanged and is never an `OperationId`: an absent `id` is a notification, while `id: null` is an ID-bearing request and receives a response with `id: null`. A notification has no response. An ID-less read may perform its read and discard the result; an ID-less business action is still admitted and runs with a server-issued operation ID, but has no direct result. ID-less watch and event subscription controls are ignored and do not change connection state. A valid notification with invalid method/params is dropped without response. Parse or invalid-envelope errors use the recognized valid request ID, or `null` if no valid ID can be determined; malformed ID-less notifications are dropped.
@@ -219,9 +220,9 @@ Their strict selector object has exactly one scope selector and a nonempty `even
 
 Injection methods use strict `PROTO-API-06` fields including nested requests. Flat targets require `session_id`, `agent_id`, `execution_id`. Mutations follow outer operation completion without `operation.message`. Shared `/inject` target completion uses the selected live session only. No implicit attach, subscription or transport-specific privileges. `turn.injection.updated` is a session-scoped value-free lifecycle hint, never a queue snapshot.
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.injection.updated`, `turn.injection.user_committed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.injection.updated`, `turn.injection.user_committed`, `turn.injection.system_committed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
 
-`turn.injection.user_committed` carries committed user input per `PROTO-API-03` only on explicit session subscription. Subscribing solely to queue invalidations never includes this content.
+`turn.injection.user_committed` and `turn.injection.system_committed` carry ordinary committed user and system input respectively per `PROTO-API-03` only on explicit session subscription. Subscribing solely to queue invalidations never includes this content.
 
 `GlobalEventName` is exactly:
 
@@ -265,6 +266,8 @@ Every event notification is a JSON-RPC 2.0 object with no `id`: `{"jsonrpc":"2.0
 | `operation.message` | The typed Protocol `operation.message` payload: exactly `{ operation_id?, source_id, kind, status, content }`; `kind` is required and its complete stable ID list is owned by `PROTO-API-12`. Global selector only. `source_id` is a stable opaque trusted source-instance identifier, never caller supplied. `content` is the safe owner-authored summary; it contains no private input/values, raw errors, or capabilities. |
 | `models.updated` | Exactly `{ provider_id: String, generation: u64, count: usize }` from the committed Protocol catalog snapshot (`PROTO-API-05`); explicit global selector only. It is emitted after the new snapshot is visible and before the corresponding explicit refresh `operation.message`; failed refreshes never emit it. |
 
+
+`status.turn.get` selects the exact `PROTO-API-06` response (latest by default). Never substitute execution totals for missing new intervals. Preserve record and interval identity and distinguish completed responses from execution outcome.
 `turn.call.completed` may be projected from an accepted real non-streaming `LlmResponseCompletedEvent` without any `turn.chunk`; no notification is fabricated for an absent ID or failed call. Tool/subagent frames are projections of actual owner DTOs. The daemon never forwards raw LLM completion/thinking/error, output-display, mailbox, or tool-batch events. Owner `Reliable` publications preserve their in-process order and are attempted before their operation result; public notification delivery remains best-effort, with no cross-topic total-order or replay guarantee. `status.updated` is forwarded only from a real owner-published `StatusBarUpdatedEvent`, never synthesized from lifecycle, config, operation result or command output; status-bar watch hints remain separate bounded notifications.
 
 #### Existing read-only status and metrics contracts
@@ -336,6 +339,7 @@ Every current `DaemonConfig` and `ScheduledTrigger` field is declared under `CQC
 ### `DMN-API-06` — Tool presentation
 
 Forward `backgrounded` acknowledgements and independent report projections under existing session subscription, owner and incarnation fences. Include reports in tool list/detail and authorized child inspection. Match `PROTO-API-13` live and persisted presentation; never attach report Markdown to the acknowledgement or expose private provenance.
+Forward ordered `PROTO-API-13` consumption links in live presentations, list/detail and child inspection for the same grouping before the response footer as in CLI. Keep canonical invocation order and never infer consumption from delivery order.
 
 
 Child inspection returns the optional typed tool presentation from `PROTO-API-06`, never nested bridge bodies. Presentation event delivery requires actual root invocation ancestry as well as root payload identity.
