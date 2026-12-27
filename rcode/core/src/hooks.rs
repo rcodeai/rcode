@@ -37,7 +37,7 @@ where
         }
     }
 }
-struct Entry { priority: i32, order: u64, hook: Arc<dyn ErasedHook> }
+struct Entry { priority: i32, hook: Arc<dyn ErasedHook> }
 struct Slot { type_id: TypeId, type_name: &'static str, entries: Vec<Entry> }
 impl Slot {
     fn ensure_payload_type<P: Send + 'static>(&self, hook: &str) -> CoreResult<()> {
@@ -46,7 +46,7 @@ impl Slot {
     }
 }
 #[derive(Default)]
-struct RegistryInner { slots: HashMap<&'static str, Slot>, next_order: u64 }
+struct RegistryInner { slots: HashMap<&'static str, Slot> }
 /// Registry of typed async hook chains keyed by `HookKey<P>` (`CORE-API-05`).
 #[derive(Clone)]
 pub struct HookRegistry { inner: Arc<Mutex<RegistryInner>> }
@@ -65,19 +65,18 @@ impl HookRegistry {
             + Send + Sync + 'static,
     {
         let mut inner = lock_or_recover(&self.inner);
-        let order = inner.next_order;
-        inner.next_order += 1;
         let typed = TypedHook::<P, F> { hook_name: key.name(), callback, _marker: std::marker::PhantomData };
         let hook: Arc<dyn ErasedHook> = Arc::new(typed);
+        let entry = Entry { priority, hook };
         match inner.slots.get_mut(key.name()) {
             Some(slot) => {
                 slot.ensure_payload_type::<P>(key.name())?;
-                slot.entries.push(Entry { priority, order, hook });
+                let next = slot.entries.partition_point(|existing| existing.priority <= priority);
+                slot.entries.insert(next, entry);
             }
             None => {
                 let slot = Slot {
-                    type_id: TypeId::of::<P>(), type_name: type_name::<P>(),
-                    entries: vec![Entry { priority, order, hook }],
+                    type_id: TypeId::of::<P>(), type_name: type_name::<P>(), entries: vec![entry],
                 };
                 inner.slots.insert(key.name(), slot);
             }
@@ -100,42 +99,32 @@ impl HookRegistry {
                 return Ok(HookOutcome::Continue);
             };
             slot.ensure_payload_type::<P>(key.name())?;
-            let mut hooks = slot.entries.iter()
-                .map(|entry| (entry.priority, entry.order, Arc::clone(&entry.hook)))
-                .collect::<Vec<_>>();
-            hooks.sort_by_key(|(priority, order, _)| (*priority, *order));
-            hooks
+            slot.entries.iter().map(|entry| Arc::clone(&entry.hook)).collect::<Vec<_>>()
         };
-        for (_, _, hook) in hooks {
+        for hook in hooks {
             let erased_payload: &mut dyn Any = &mut *payload;
-            match key.error_policy() {
-                HookErrorPolicy::FailFast => match hook.call(scope, erased_payload).await {
-                    Ok(HookOutcome::Continue) => {}
-                    Ok(HookOutcome::ShortCircuit) => return Ok(HookOutcome::ShortCircuit),
-                    Err(source) => return Err(CoreError::HookExecutionFailed {
-                        hook: key.name().to_string(),
-                        source: Box::new(source),
-                    }),
-                },
+            let outcome = match key.error_policy() {
+                HookErrorPolicy::FailFast => hook.call(scope, erased_payload).await
+                    .map_err(|source| CoreError::HookExecutionFailed {
+                        hook: key.name().to_string(), source: Box::new(source),
+                    })?,
                 HookErrorPolicy::IsolateAndLog => {
                     // Zero-dependency panic isolation around future polling (CORE-API-05).
                     match CatchUnwind::new(hook.call(scope, erased_payload)).await {
-                        Ok(Ok(HookOutcome::Continue)) => {}
-                        Ok(Ok(HookOutcome::ShortCircuit)) => return Ok(HookOutcome::ShortCircuit),
+                        Ok(Ok(outcome)) => outcome,
                         Ok(Err(error)) => {
-                            tracing::error!(
-                                hook = key.name(),
-                                error = %error.diagnostic(),
-                                "isolated hook error"
-                            )
+                            tracing::error!(hook = key.name(), error = %error.diagnostic(), "isolated hook error");
+                            HookOutcome::Continue
                         }
-                        Err(panic) => tracing::error!(
-                            hook = key.name(),
-                            panic_message = %panic_message(&*panic),
-                            "isolated hook panic"
-                        ),
+                        Err(panic) => {
+                            tracing::error!(hook = key.name(), panic_message = %panic_message(&*panic), "isolated hook panic");
+                            HookOutcome::Continue
+                        }
                     }
                 }
+            };
+            if matches!(outcome, HookOutcome::ShortCircuit) {
+                return Ok(HookOutcome::ShortCircuit);
             }
         }
         Ok(HookOutcome::Continue)

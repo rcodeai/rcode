@@ -62,9 +62,6 @@ pub struct PreparedSources {
     entries: Mutex<Vec<SourceEntry>>,
 }
 impl PreparedSources {
-    fn new(inputs: SourceInputs) -> Self {
-        Self { inputs, entries: Mutex::new(Vec::new()) }
-    }
     fn push<T: Send + Sync + 'static>(&self, owner: &str, value: T) {
         lock_or_recover(&self.entries).push(SourceEntry {
             owner: owner.to_string(), type_id: TypeId::of::<T>(), value: Some(Box::new(value)),
@@ -117,7 +114,7 @@ impl SourcePass {
         &self, scope: &Scope, mut inputs: SourceInputs,
     ) -> CoreResult<PreparedSources> {
         inputs.clear_failure();
-        let prepared = PreparedSources::new(inputs);
+        let prepared = PreparedSources { inputs, entries: Mutex::new(Vec::new()) };
         for source in &self.extensions {
             let Some(extension) = source.extension.upgrade() else {
                 return Err(CoreError::ExtensionNotFound(source.owner.clone()));
@@ -131,3 +128,7 @@ impl SourcePass {
         Ok(prepared)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/sources.rs"]
+mod tests;

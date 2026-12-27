@@ -117,7 +117,7 @@ impl EngineBuilder {
                 "extension name '{ROOT_PARTICIPANT_ID}' is reserved for the root checkpoint participant"
             )));
         }
-        let order = validate_graph(&extensions)?;
+        let order = topological_order(&extensions)?;
         let mut participants = Vec::new();
         for index in &order {
             let extension = &extensions[*index];
@@ -154,7 +154,7 @@ impl EngineBuilder {
     }
 }
 struct ParticipantBinding { id: String, participant: Arc<dyn CheckpointParticipant> }
-fn validate_graph(extensions: &[Arc<dyn Extension>]) -> CoreResult<Vec<usize>> {
+fn topological_order(extensions: &[Arc<dyn Extension>]) -> CoreResult<Vec<usize>> {
     let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); extensions.len()];
     for (index, extension) in extensions.iter().enumerate() {
         for dependency in extension.depends_on() {
@@ -167,12 +167,9 @@ fn validate_graph(extensions: &[Arc<dyn Extension>]) -> CoreResult<Vec<usize>> {
             if let Some(prerequisite) = position(extensions, hint) { edges[prerequisite].insert(index); }
         }
     }
-    topological_order(extensions, &edges)
-}
-fn topological_order(extensions: &[Arc<dyn Extension>], edges: &[HashSet<usize>]) -> CoreResult<Vec<usize>> {
     let count = extensions.len();
     let mut indegree = vec![0usize; count];
-    for targets in edges { for target in targets { indegree[*target] += 1; } }
+    for targets in &edges { for target in targets { indegree[*target] += 1; } }
     let mut ready: BinaryHeap<std::cmp::Reverse<usize>> = (0..count)
         .filter(|index| indegree[*index] == 0).map(std::cmp::Reverse).collect();
     let mut order = Vec::with_capacity(count);
@@ -250,15 +247,7 @@ impl Engine {
             Ok(()) => { *state = LifecycleState::Initialized; Ok(()) }
             Err(error) => {
                 self.clear_startup_source_inputs();
-                for index in initialized.iter().rev() {
-                    if let Err(shutdown_error) = self.extensions[*index].shutdown(&self.root).await {
-                        tracing::warn!(
-                            extension = self.extensions[*index].name(),
-                            shutdown_error = %shutdown_error.diagnostic(),
-                            "extension shutdown failed during init rollback"
-                        );
-                    }
-                }
+                let _ = self.shutdown_extensions(&initialized).await;
                 self.root.cancel();
                 *state = LifecycleState::ShutDown;
                 Err(error)
@@ -400,12 +389,9 @@ impl Engine {
             }
         };
         while let Some(joined) = tasks.try_join_next() {
-            if !absorb_join_result(joined, first_error) {
-                let _ = staging.abort().await;
-                return;
-            }
+            if !absorb_join_result(joined, first_error) { break; }
         }
-        if self.root.cancellation().is_cancelled() {
+        if first_error.is_some() || self.root.cancellation().is_cancelled() {
             let _ = staging.abort().await;
             return;
         }
@@ -420,26 +406,22 @@ impl Engine {
         }
         let mut first_error: Option<CoreError> = None;
         enum Trigger { Graceful, Fatal, Forced }
-        let trigger = if tasks.is_empty() {
-            Trigger::Graceful
-        } else {
-            let cancellation = self.root.cancellation().cancelled();
-            tokio::pin!(cancellation);
-            let shutdown = self.root.shutdown_signal().cancelled();
-            tokio::pin!(shutdown);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut cancellation => break Trigger::Forced,
-                    joined = tasks.join_next() => match joined {
-                        None => break Trigger::Graceful,
-                        Some(joined) => {
-                            if !absorb_join_result(joined, &mut first_error) { break Trigger::Fatal; }
-                            if tasks.is_empty() { break Trigger::Graceful; }
-                        }
-                    },
-                    _ = &mut shutdown => break Trigger::Graceful,
-                }
+        let cancellation = self.root.cancellation().cancelled();
+        tokio::pin!(cancellation);
+        let shutdown = self.root.shutdown_signal().cancelled();
+        tokio::pin!(shutdown);
+        let trigger = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancellation => break Trigger::Forced,
+                joined = tasks.join_next() => match joined {
+                    None => break Trigger::Graceful,
+                    Some(joined) => {
+                        if !absorb_join_result(joined, &mut first_error) { break Trigger::Fatal; }
+                        if tasks.is_empty() { break Trigger::Graceful; }
+                    }
+                },
+                _ = &mut shutdown => break Trigger::Graceful,
             }
         };
         if matches!(trigger, Trigger::Graceful) {
@@ -465,23 +447,29 @@ impl Engine {
         self.cancel_and_shutdown().await?;
         self.root.config_store().terminal_error().map_or(Ok(()), Err)
     }
+    async fn shutdown_extensions(&self, indices: &[usize]) -> Option<CoreError> {
+        let mut first_error = None;
+        for &index in indices.iter().rev() {
+            if let Err(error) = self.extensions[index].shutdown(&self.root).await {
+                tracing::warn!(
+                    extension = self.extensions[index].name(),
+                    error = %error.diagnostic(),
+                    "extension shutdown failed"
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error
+    }
     async fn cancel_and_shutdown(&self) -> CoreResult<()> {
         self.root.cancel();
         let mut state = self.lifecycle.lock().await;
         if *state == LifecycleState::ShutDown { return Ok(()); }
-        let mut first_error = None;
-        if *state != LifecycleState::Created {
-            for index in self.order.iter().rev() {
-                if let Err(error) = self.extensions[*index].shutdown(&self.root).await {
-                    tracing::warn!(
-                        extension = self.extensions[*index].name(),
-                        error = %error.diagnostic(),
-                        "extension shutdown failed"
-                    );
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
+        let first_error = if *state != LifecycleState::Created {
+            self.shutdown_extensions(&self.order).await
+        } else {
+            None
+        };
         *state = LifecycleState::ShutDown;
         first_error.map_or(Ok(()), Err)
     }

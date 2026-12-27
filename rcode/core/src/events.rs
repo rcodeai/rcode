@@ -56,26 +56,19 @@ impl TopicEntry {
         let capture_conflict = match (self.owner_capture_at, topic.owner_capture_at()) {
             (None, None) => false,
             (Some(registered), Some(requested)) => {
-                registered.file() != requested.file()
-                    || registered.line() != requested.line()
+                registered.file() != requested.file() || registered.line() != requested.line()
                     || registered.column() != requested.column()
             }
             _ => true,
         };
         let reason = if self.delivery != topic.delivery() {
-            Some(format!(
-                "delivery policy {:?} conflicts with registered {:?}",
-                topic.delivery(), self.delivery
-            ))
+            format!("delivery policy {:?} conflicts with registered {:?}", topic.delivery(), self.delivery)
         } else if capture_conflict {
-            Some("owner capture policy conflicts with registered policy".to_string())
+            "owner capture policy conflicts with registered policy".to_string()
         } else {
-            None
+            return Ok(());
         };
-        match reason {
-            Some(reason) => Err(CoreError::EventPublishFailed { topic: self.name.to_string(), reason }),
-            None => Ok(()),
-        }
+        Err(CoreError::EventPublishFailed { topic: self.name.to_string(), reason })
     }
 }
 struct EventBusInner {
@@ -151,25 +144,23 @@ impl EventBus {
     ) -> CoreResult<EventReceiver<T>> {
         let entry = self.topic_entry(topic)?;
         let channels = entry.typed::<T>()?;
-        match entry.delivery {
-            DeliveryMode::Broadcast => Ok(EventReceiver {
-                filter, lagged: 0, inner: ReceiverKind::Observers(channels.observers.subscribe()),
-            }),
+        let inner = match entry.delivery {
+            DeliveryMode::Broadcast => ReceiverKind::Observers(channels.observers.subscribe()),
             DeliveryMode::Reliable => {
                 let (sender, receiver) = mpsc::channel(RELIABLE_CHANNEL_CAPACITY);
                 let id = self.inner.next_subscription_id.fetch_add(1, Ordering::Relaxed);
                 lock_or_recover(&channels.reliable).push(ReliableSub { id, filter, sender });
-                Ok(EventReceiver { filter, lagged: 0, inner: ReceiverKind::Reliable(receiver) })
+                ReceiverKind::Reliable(receiver)
             }
-        }
+        };
+        Ok(EventReceiver { filter, lagged: 0, inner })
     }
     /// Read-only, lag-tracking subscription that never backpressures producers (`CTR-DEC-09`).
     pub fn subscribe_observer<T: Send + Sync + 'static>(
         &self, topic: &EventTopic<T>, filter: ScopeFilter,
     ) -> CoreResult<EventReceiver<T>> {
         let channels = self.topic_entry(topic)?.typed::<T>()?;
-        let inner = ReceiverKind::Observers(channels.observers.subscribe());
-        Ok(EventReceiver { filter, lagged: 0, inner })
+        Ok(EventReceiver { filter, lagged: 0, inner: ReceiverKind::Observers(channels.observers.subscribe()) })
     }
 }
 enum ReceiverKind<T: Send + Sync + 'static> {

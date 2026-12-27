@@ -95,15 +95,13 @@ pub(crate) fn validate_checkpoint_data(data: &CheckpointData, staging: bool) -> 
     if !staging && data.generation == 0 {
         return Err(CoreError::Checkpoint("loaded checkpoint generation must be at least one".into()));
     }
-    for participant in &data.participants {
+    for (index, participant) in data.participants.iter().enumerate() {
         if !participant_id_is_valid(&participant.participant_id) {
             return Err(CoreError::Checkpoint(format!(
                 "checkpoint participant ID is not path-safe: {}", participant.participant_id
             )));
         }
-    }
-    for pair in data.participants.windows(2) {
-        if pair[0].participant_id >= pair[1].participant_id {
+        if index > 0 && data.participants[index - 1].participant_id >= participant.participant_id {
             return Err(CoreError::Checkpoint("checkpoint participants must be sorted by unique ID".into()));
         }
     }
@@ -194,17 +192,15 @@ impl CheckpointBackend for InMemoryCheckpointBackend {
                 "checkpoint participant set does not match the expected set".into(),
             ));
         }
-        {
-            let mut state = lock_or_recover(&self.state);
-            if state.staging {
-                return Err(CoreError::Checkpoint("checkpoint staging slot is busy".into()));
-            }
-            state.staging = true;
+        let mut state = lock_or_recover(&self.state);
+        if state.staging {
+            return Err(CoreError::Checkpoint("checkpoint staging slot is busy".into()));
         }
         if deadline_elapsed(deadline) {
-            lock_or_recover(&self.state).staging = false;
             return Err(deadline_error());
         }
+        state.staging = true;
+        drop(state);
         Ok(Box::new(InMemoryStaging {
             state: Arc::clone(&self.state), data: Some(data), deadline, held: true,
         }))

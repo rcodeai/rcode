@@ -50,10 +50,7 @@ pub struct EventTopic<T: Send + Sync + 'static> {
 }
 impl<T: Send + Sync + 'static> EventTopic<T> {
     pub const fn new(name: &'static str, delivery: DeliveryMode) -> Self {
-        Self {
-            name, delivery, owner_capture: None, owner_capture_at: None,
-            _marker: PhantomData,
-        }
+        Self { name, delivery, owner_capture: None, owner_capture_at: None, _marker: PhantomData }
     }
     /// Opts this topic into publish-time owner capture (`CTR-EVT-01`).
     ///
@@ -63,10 +60,8 @@ impl<T: Send + Sync + 'static> EventTopic<T> {
     #[track_caller]
     pub const fn with_owner_capture(self, capture: fn(&Scope) -> Option<EventOwner>) -> Self {
         Self {
-            name: self.name, delivery: self.delivery,
-            owner_capture: Some(capture),
-            owner_capture_at: Some(std::panic::Location::caller()),
-            _marker: PhantomData,
+            name: self.name, delivery: self.delivery, owner_capture: Some(capture),
+            owner_capture_at: Some(std::panic::Location::caller()), _marker: PhantomData,
         }
     }
     pub const fn name(&self) -> &'static str { self.name }
@@ -92,17 +87,12 @@ pub struct EventEnvelope<T: Send + Sync + 'static> {
 }
 impl<T: std::fmt::Debug + Send + Sync + 'static> std::fmt::Debug for EventEnvelope<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EventEnvelope")
-            .field("id", &self.id)
-            .field("correlation_id", &self.correlation_id)
-            .field("scope_id", &self.scope_id)
+        f.debug_struct("EventEnvelope").field("id", &self.id)
+            .field("correlation_id", &self.correlation_id).field("scope_id", &self.scope_id)
             .field("scope_lineage", &self.scope_lineage)
             .field("owner", &self.owner.as_ref().map(|_| "<opaque>"))
-            .field("topic", &self.topic)
-            .field("source", &self.source)
-            .field("timestamp_ms", &self.timestamp_ms)
-            .field("payload", &self.payload)
-            .finish()
+            .field("topic", &self.topic).field("source", &self.source)
+            .field("timestamp_ms", &self.timestamp_ms).field("payload", &self.payload).finish()
     }
 }
 // Payloads and owners are shared, not cloned: `T` itself never needs `Clone` to fan out.

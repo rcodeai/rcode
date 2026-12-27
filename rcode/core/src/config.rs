@@ -50,12 +50,11 @@ impl ConfigSnapshot {
     pub fn version(&self) -> u64 { self.version }
     pub fn document(&self) -> &ConfigDocument { &self.document }
     pub fn section<T: DeserializeOwned>(&self, namespace: &str) -> CoreResult<Option<T>> {
-        match self.document.get(namespace) {
-            None => Ok(None),
-            Some(value) => serde_json::from_value(value.clone()).map(Some).map_err(|error| {
+        self.document.get(namespace).map(|value| {
+            serde_json::from_value(value.clone()).map_err(|error| {
                 CoreError::Config(format!("invalid configuration section '{namespace}': {error}"))
-            }),
-        }
+            })
+        }).transpose()
     }
     pub fn section_or_default<T: DeserializeOwned + Default>(&self, namespace: &str) -> CoreResult<T> {
         Ok(self.section(namespace)?.unwrap_or_default())
@@ -105,10 +104,17 @@ impl fmt::Display for ConfigDiagnostic {
         Ok(())
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConfigValidationPayload {
     pub current: Arc<ConfigSnapshot>, pub candidate: Arc<ConfigSnapshot>,
     pub changed_sections: Vec<String>, pub rejection_reason: Option<ConfigDiagnostic>,
+}
+impl fmt::Debug for ConfigValidationPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigValidationPayload").field("current", &self.current)
+            .field("candidate", &self.candidate).field("changed_sections", &self.changed_sections)
+            .field("rejection_reason", &self.rejection_reason.is_some()).finish()
+    }
 }
 #[derive(Debug, Clone)]
 pub struct ConfigReloadedEvent {
@@ -261,23 +267,17 @@ impl ConfigSourceAuthority {
         desired: ConfigDocument,
     ) -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>, Vec<ConfigPath>)> {
         self.ensure_bound_to(scope)?;
-        scope.config_store().propose_authorized(scope, desired).await
+        scope.config_store().submit(scope, desired).await
     }
 }
 impl ConfigStore {
     /// Creates a startup-open store at version `1` (`CORE-API-07`).
     pub fn new(initial: ConfigDocument) -> Self {
         let (active, _) = watch::channel(Arc::new(ConfigSnapshot::new(1, initial)));
-        Self {
-            inner: Arc::new(ConfigStoreInner {
-                active,
-                reload: Mutex::new(()),
-                registry: StdMutex::new(StartupRegistry::default()),
-                pending: StdMutex::new(Vec::new()),
-                gate: StdRwLock::new(()),
-                terminal: StdMutex::new(None),
-            }),
-        }
+        Self { inner: Arc::new(ConfigStoreInner {
+            active, reload: Mutex::new(()), registry: StdMutex::new(StartupRegistry::default()),
+            pending: StdMutex::new(Vec::new()), gate: StdRwLock::new(()), terminal: StdMutex::new(None),
+        }) }
     }
     pub(crate) fn new_with_source_authority(initial: ConfigDocument) -> (Self, ConfigSourceAuthority) {
         let store = Self::new(initial);
@@ -391,13 +391,6 @@ impl ConfigStore {
         let latch = *lock_or_recover(&self.inner.terminal);
         latch
             .map(|(observer_id, version)| CoreError::ConfigObserverPanicked { observer_id, version })
-    }
-    async fn propose_authorized(
-        &self,
-        scope: &Scope,
-        desired: ConfigDocument,
-    ) -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>, Vec<ConfigPath>)> {
-        self.submit(scope, desired).await
     }
     async fn submit(&self, scope: &Scope, desired: ConfigDocument)
         -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>, Vec<ConfigPath>)> {
@@ -545,7 +538,7 @@ fn revert_pending(
     for path in pending {
         match value_at(active, path.segments()) {
             Some(value) => set_value(&mut effective, path.segments(), value.clone()),
-            None => remove_value(&mut effective, path.segments(), active),
+            None => { remove_in_map(&mut effective, path.segments(), 0, active); }
         }
     }
     effective
@@ -564,9 +557,6 @@ fn set_value(document: &mut ConfigDocument, segments: &[String], value: serde_js
         .and_then(serde_json::Value::as_object_mut)
         .expect("intermediate config path segment is an object");
     set_value(child, rest, value);
-}
-fn remove_value(document: &mut ConfigDocument, segments: &[String], active: &ConfigDocument) {
-    remove_in_map(document, segments, 0, active);
 }
 /// Removes the value at `segments[..]` and prunes emptied ancestors that are absent in `active`.
 /// Returns whether `map` itself became empty.
@@ -591,17 +581,11 @@ fn remove_in_map(
     map.is_empty()
 }
 fn changed_sections(current: &ConfigDocument, candidate: &ConfigDocument) -> Vec<String> {
-    let mut changed = Vec::new();
-    for (key, value) in current {
-        if candidate.get(key.as_str()) != Some(value) {
-            changed.push(key.clone());
-        }
-    }
-    for key in candidate.keys() {
-        if !current.contains_key(key.as_str()) {
-            changed.push(key.clone());
-        }
-    }
+    let mut changed: Vec<String> = current.iter()
+        .filter(|(key, value)| candidate.get(key.as_str()) != Some(*value))
+        .map(|(key, _)| key.clone())
+        .chain(candidate.keys().filter(|key| !current.contains_key(key.as_str())).cloned())
+        .collect();
     changed.sort();
     changed.dedup();
     changed

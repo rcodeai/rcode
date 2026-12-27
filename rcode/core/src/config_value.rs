@@ -15,8 +15,7 @@ impl ConfigResolutionContext {
 impl fmt::Debug for ConfigResolutionContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConfigResolutionContext")
-            .field("home_dir", &self.home_dir.as_ref().map(|_| "<redacted>"))
-            .finish()
+            .field("home_dir", &self.home_dir.as_ref().map(|_| "<redacted>")).finish()
     }
 }
 /// Closed, core-owned failure classes for configuration value resolution.
