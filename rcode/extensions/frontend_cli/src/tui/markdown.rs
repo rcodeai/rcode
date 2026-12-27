@@ -3311,7 +3311,18 @@ mod tests {
     #[test]
     fn diff_fence_highlights_added_and_removed_lines() {
         let block = render_block(
-            &["```diff", "@@ -1 +1 @@", "-old line", "+new line", "```"],
+            &[
+                "```diff",
+                "@@ -1,3 +1,3 @@",
+                " 1|a",
+                "-2|old",
+                "+2|new",
+                " 3|c",
+                "@@ -1 +1 @@",
+                "-old line",
+                "+new line",
+                "```",
+            ],
             Style::default(),
             &Carry::default(),
             true,
@@ -3335,6 +3346,24 @@ mod tests {
         assert_eq!(removed_style.fg, Some(Color::Red));
         assert!(added_style.bg.is_none());
         assert!(removed_style.bg.is_none());
+        let numbered_added = rows
+            .iter()
+            .find(|row| row.text.contains("+2|new"))
+            .expect("numbered added diff row");
+        let numbered_removed = rows
+            .iter()
+            .find(|row| row.text.contains("-2|old"))
+            .expect("numbered removed diff row");
+        let numbered_added_style = span(numbered_added, "+2|new")
+            .and_then(|span| span.highlighted)
+            .expect("numbered added diff line style");
+        let numbered_removed_style = span(numbered_removed, "-2|old")
+            .and_then(|span| span.highlighted)
+            .expect("numbered removed diff line style");
+        assert_eq!(numbered_added_style.fg, Some(Color::Green));
+        assert_eq!(numbered_removed_style.fg, Some(Color::Red));
+        assert!(numbered_added_style.bg.is_none());
+        assert!(numbered_removed_style.bg.is_none());
     }
 
     #[test]
