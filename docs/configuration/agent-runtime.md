@@ -108,11 +108,19 @@ Model catalog rows can help discover names but do not authorize or reject target
 
 Each session stores its current selections in the reserved `model` and `model_fallbacks` metadata keys as canonical complete targets. An empty fallback list is stored as the present empty string `""`; absence is not used to mean no fallbacks. Sessions carry current values, not a live defaults layer, so normal turns do not re-merge global defaults.
 
-When a session is created, including auto-creation, rcode materializes both keys from one effective configuration snapshot before persistence: `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. Valid present selections supplied on creation are kept exactly. Configuration reloads do not rewrite existing selections; they affect only future sessions and explicit resets.
+When a session is created, including auto-creation, rcode materializes both keys from one effective configuration snapshot before persistence: `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. Valid present selections supplied on creation are kept exactly.
 
-For stored non-live sessions missing either reserved key, attaching initializes only the missing keys from one current effective configuration snapshot before admitting work. Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`. Present suffixless or otherwise invalid model metadata is rejected on attach without changing stored data or the live set; rcode does not treat it as absent, replace it with defaults, migrate it, or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`). Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions.
+Configuration reloads do not rewrite existing selections; they affect only future sessions and explicit resets.
 
-`/model reset` copies both current global values — the default primary and `fallback_models` — into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary. `/model <provider/model:level>` without fallback arguments sets the primary and stores a present empty fallback list; supplying fallbacks sets both. Reset copies the values current at that moment: a later configuration reload changes only new sessions and later resets. For example:
+For stored non-live sessions missing either reserved key, attaching initializes only the missing keys from one current effective configuration snapshot before admitting work. Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`.
+
+Present suffixless or otherwise invalid model metadata is rejected on attach without changing stored data or the live set; rcode does not treat it as absent, replace it with defaults, migrate it, or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
+
+Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions.
+
+`/model reset` copies both current global values — the default primary and `fallback_models` — into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary.
+
+`/model <provider/model:level>` without fallback arguments sets the primary and stores a present empty fallback list; supplying fallbacks sets both. Reset copies the values current at that moment: a later configuration reload changes only new sessions and later resets. For example:
 
 ```text
 /model openai/gpt-4o:max openai/gpt-4o-mini:minimal
@@ -140,6 +148,8 @@ Every live root or child execution owns a fresh injection target: `session_id`, 
 
 After the model response and all its ordered tools settle, the runtime claims both queues together, system FIFO before user FIFO, and continues even when the response was a final answer. Claimed messages are appended under the execution's original lease with their requested role and provenance. Insertion is reported only after the commit. A final tool-free response with no pending entries completes the execution. Messages are never inserted mid-tool-batch.
 
+After an ordinary durable append, before the next model request, the runtime publishes `turn.injection.user_committed` or `turn.injection.system_committed` once for the committed role. Pending, withdrawn, failed, and mandatory background report entries never publish; deduplicate by exact target and injection ID.
+
 Each entry may carry an unsigned millisecond `timeout_ms`, measured monotonically from admission. An omitted timeout adds no deadline; `0` interrupts immediately. The earliest pending deadline across both roles interrupts only the current iteration, including provider waits, tools, and descendants, never siblings or the enclosing execution. Explicit cancellation wins.
 
 The runtime drops incomplete output, settles retained writes, tool batches, and descendants, and preserves unknown outcomes before continuing; it never rewrites history or replays side effects. An interrupted iteration consumes the iteration budget.
@@ -154,6 +164,8 @@ Canonical committed messages retain the requested role and carry `extra.turn_inj
 
 Background task execution is session-owned and scoped to the calling agent's context. Each task keeps a control ID unique within that context, independent of tool call IDs. An omitted ID becomes `toolname-count`; explicit collisions fail before side effects. Child tasks retain their own context and never route reports to a parent agent. Background-capable calls use the reserved `bgtask` control described under [Tool runtime](/configuration/tool-runtime#background-tool-calls).
 
+Background task descriptions resolve from the original top-level invocation `description`, otherwise the invocation's nonblank presentation summary, otherwise the tool name. Stored tasks, acknowledgements, and durable reports retain that resolved description, and a background report uses it as its presentation title. The model-facing `bgtask` control accepts only `mode`, `policy`, and optional `id`; nested `description` is rejected.
+
 After handoff, transferred work survives ordinary turn completion and cancellation. Explicit stop or session closure cancels and drains it, and a crash or restart never re-runs it. Unresolved acknowledgements become `outcome_unknown` on admission, persist once as a report without a result, and do not re-execute tools.
 
 Every terminal outcome saves one distinct `Role::System` report in the owning agent context under every policy. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback. Private task provenance and display metadata never enter model input, hooks, cache identity, or public wire fields. Rendered Markdown is never persisted.
@@ -167,6 +179,10 @@ Reports deliver through the shared owner-context injection path and are not pend
 Eligible completions for one agent context share a trailing-edge quiet window set by `tool_runtime.bgtask_wake_delay_ms` (default 5 seconds). Each new eligible completion restarts the window; after quiet, one continuation processes the group. Busy agents consume reports at their next settled boundary without a duplicate wake, while idle root agents and completed children continue in their original context.
 
 The quiet window does not hold the session lease or block later turns or closure. A terminal result observed through `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, but never its report. A wait consumes terminal results in its returned snapshots even on timeout, including snapshots from incomplete groups. An in-flight wait does not cause duplicate continuations for the same eligible completion. See [grouped waits](/configuration/tool-runtime#background-tool-calls).
+
+A wait result records ordered report presentation identities only on durable acceptance, for returned terminal snapshots with results in returned order. Within the same session and agent, the earliest committed matching wait owns each report's display once; missing or ambiguous identity never establishes ownership.
+
+A wait transferred to background retains its receipt and ordering across transfer; later batch cleanup never releases or duplicates those links.
 
 ## Recovery and explicit retry
 
@@ -201,13 +217,15 @@ No retry runs automatically on startup, checkpoint restore, cancellation, or pro
 
 Those links are retained across later attempts, continuation tasks, checkpoints, and replay without duplicating user input, and each attempt keeps its own display anchors and metric identity.
 
+Retries and resumes start a new execution with a fresh `turn_id` and journal record; every execution has a unique `record_id`, while legacy or repeated caller turn IDs remain valid. Each displayed turn keeps its own response anchors and interval metrics.
+
 Replay authenticates retried attempts and their descendants from those links or a validated current provenance; missing, ambiguous, or untrusted provenance is rejected.
 
 Root retry is explicit through `/retry` in the CLI or `turn.retry` on the daemon and requires an idle live session; it never creates or attaches a session, queues behind active work, or fabricates a prompt or turn event on rejection.
 
 Child retry or continuation is explicit through `resume_subagent`: omitting `task` requests the input-free retry contract, while supplying a nonblank `task` appends that task once and continues the same registered child conversation even after a completed turn.
 
-Each newly spawned child receives a fresh canonical random-word ID (`agent-<word>-<word>-<word>`) unique within its session; legacy stored and explicit caller-supplied child IDs remain valid unchanged. Resume keeps the child's identity, original role and context mode, effective settings, ceilings, inbox, title, and shared artifact access, and never forks or recopies parent history. Current authorization, an available role, and current parent/workspace constraints still apply and can only narrow the original ceilings.
+Each newly spawned child receives a fresh canonical random-word ID (`agent-<word>-<word>-<word>`) unique within its session; legacy stored and explicit caller-supplied child IDs remain valid unchanged. Resume keeps the child's identity, original role and context mode, effective settings, ceilings, inbox, title (absent for legacy unnamed children), and shared artifact access, and never forks or recopies parent history. Current authorization, an available role, and current parent/workspace constraints still apply and can only narrow the original ceilings.
 
 The `resume_subagent` tool is visible while either `tool_runtime.enable_builtin_subagent_tool` or `tool_runtime.enable_custom_subagent` is enabled.
 
@@ -215,8 +233,10 @@ The original launch kind selects the required switch: a child launched by `spawn
 
 Both switches are sampled together at resume admission, and the original launch kind is kept from the first launch. `spawn_subagent` and `spawn_custom_subagent` are create-only and accept no resume target.
 
-A nonblank spawn `name` is stored as the child's immutable public title. Fresh named child registration is atomic and compares titles after trimming, case-sensitively, across all registered descendants of the session, including stopped and restored children; a conflicting name is rejected without replacing an existing registration.
+Each fresh spawn requires a nonblank `name`, validated before admission and again after the spawn hook. The name becomes the child's immutable public title; missing, blank, or conflicting names fail without registering a child or writing child history.
 
-Resume preserves the registered title and never accepts a replacement. Existing or legacy duplicate titles remain readable, and names confer no authority (`PROTO-API-06`).
+Fresh registration is atomic and compares titles after trimming, case-sensitively, across all registered descendants of the session, including stopped and restored children. A conflict never replaces an existing registration, and a lease without atomic named admission rejects fresh spawns as unsupported.
+
+Resume preserves the registered title and never accepts a replacement; a hook cannot rename the child. Legacy unnamed children keep an absent title and remain resumable, with no name in their spawn-hook request, and use a generic target in failure diagnostics. Legacy or directly registered duplicate titles remain readable; names confer no authority (`PROTO-API-06`).
 
 For restart behavior, see the durability limits in [Session store](/configuration/session-store#recovery-state-and-crash-durability) and the compatibility rules in [Checkpoint configuration](/configuration/checkpoint).

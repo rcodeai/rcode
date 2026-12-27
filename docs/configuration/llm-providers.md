@@ -208,7 +208,7 @@ The upstream provider decides whether it accepts an unfamiliar token; rcode does
 
 ## Tool schema projection
 
-Every tool-capable provider dialect receives the shared Protocol-projected tool schema. This keeps each tool's non-framework constraints and adds the optional reserved `bgtask` object; adapters preserve framework arguments during complete and streamed decoding, and only the executor strips and interprets them.
+Every tool-capable provider dialect receives the shared Protocol-projected tool schema. It keeps each tool's non-framework constraints and reserves the top-level `description` field (required only for tools that declare it, currently `shell`) and the optional `bgtask` object. Adapters preserve framework fields during complete and streamed decoding; only the executor strips and interprets them. Provider instructions ask the model for a very short intent phrase without explanation or command repetition.
 
 ## Turn injection projection
 

@@ -127,13 +127,15 @@ Daemon clients must explicitly subscribe to the global notification scope before
 
 Shell approvals are separate from command confirmations and daemon events. A connection explicitly opts in for one live session with `shell.approval.subscribe` and its `session_id`. Only the owning connection can read pending requests with `shell.approval.list` and answer one with `shell.approval.respond`.
 
-`shell.approval.list` requires `session_id` and returns the owning connection's outstanding `ShellApprovalRequest` objects in arrival order. Each carries `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, and `cwd`. Clients render those values as inert data and ask for an explicit allow-once or deny decision.
+`shell.approval.list` requires `session_id` and returns the owning connection's outstanding `ShellApprovalRequest` objects in arrival order. Each carries `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, `cwd`, `command`, `shell_type`, and `description`. The response is complete and is not truncated for display.
+
+`command` is the complete original shell source submitted before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields are display context only, never substitute for the command or expanded operation, and authorize no other operation. Clients render all request values as inert data and ask for an explicit allow-once or deny decision.
 
 `shell.approval.respond` requires `request_id` and boolean `allow`. It accepts an optional nonblank `what_to_do_instead` string only when `allow` is `false`; blank strings, `null`, and advice with an allow decision are rejected. Responses are single-use, and unknown, stale, or foreign responses fail without changing pending state.
 
-Approval uses reliable RPC replies, independent of lossy events, so the owning connection can answer while its turn is pending, including background and child work. `shell.approval.unsubscribe` or disconnect cancels ownership and denies pending requests. Missing subscribers, closed sessions, and delivery failures fail closed; approvals never appear as conversation messages or model input.
+Approval uses reliable RPC replies, independent of lossy events, so the owning connection can answer while its turn is pending, including background and child work. `shell.approval.unsubscribe` or disconnect ends ownership and automatically refuses its pending requests as unavailable, preserving the specific cause rather than treating them as manual denials. Missing subscribers, closed sessions, shutdown, and delivery failures also refuse automatically; approvals never appear as conversation messages or model input.
 
-When a denial includes feedback, the canonical `shell` tool result is an error labelled `User denied. What to do instead:` with the supplied text, including in background reports. The feedback is never separately injected or sent to the worker.
+When an explicit responder denial includes feedback, the canonical `shell` tool result is an error labelled `User denied. What to do instead:` with the supplied text, including in background reports. Automatic unavailability never carries advice. The feedback is never separately injected or sent to the worker.
 
 ## Model catalog RPC
 
@@ -143,12 +145,18 @@ It can reach a configured custom endpoint, so expose the daemon only to trusted 
 
 ## Session model updates
 
-Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot; existing sessions retain stored selections across reloads. Attaching an older stored non-live session missing a reserved key fills only missing keys, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting. Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot; existing sessions retain stored selections across reloads.
+
+Attaching an older stored non-live session missing a reserved key fills only missing keys, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting.
+
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
 
 `session.update_model` preserves omitted fields, copies the corresponding current global value for `null`, and stores `[]` as a present empty fallback list. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
 
 ## Turn injection
 
-Turn injection adds no `[frontend.daemon]` settings. Clients use the `turn.injection.*` methods and shared `/inject` command documented in the [daemon guide](/presets/daemon#turn-injection), with explicit live-session subscriptions for `turn.injection.updated` and `turn.injection.user_committed`.
+Turn injection adds no `[frontend.daemon]` settings. Clients use the `turn.injection.*` methods and shared `/inject` command documented in the [daemon guide](/presets/daemon#turn-injection), with explicit live-session subscriptions for `turn.injection.updated`, `turn.injection.user_committed`, and `turn.injection.system_committed`.
+
+`turn.injection.updated` carries no content. The two committed events carry ordinary committed root user or system input once after durable append and exclude mandatory background reports; deduplicate by exact target and ID.
 
 Background task reports are not pending injections: they are durable owner-context records, are never affected by `turn.injection.*`, and can deliver without a live execution.

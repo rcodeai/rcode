@@ -39,20 +39,20 @@ This is per-call path resolution only: rcode never changes the process working d
 | --- | --- | --- | --- |
 | `read_file` | `path: string` | — | Reads a UTF-8 text file. `path` can be relative to `workspace_root` or absolute inside it. A path or symlink that escapes the workspace is rejected. |
 | `write_file` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes the complete UTF-8 content atomically to a file inside the workspace. Missing parent directories are created by default; set `create_parents = false` to require them to exist. |
-| `shell` | `command: string` | `cwd: string` (defaults to the workspace root) | Runs Bash-compatible commands in a fresh noninteractive managed Rubash interpreter in a dedicated worker process. The parent authorizes every operation before effects; matching operations may ask for approval. `cwd` must resolve to a directory inside the workspace. Output is bounded, and a non-zero exit is reported as a tool error. |
-| `spawn_subagent` | `role: string`, `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` (public display title; must be unique after trimming among registered children) | Spawns a new child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). Omit `allowed_tools` to inherit the effective parent and role permissions, pass `[]` to disable all tools, or supply a subset to restrict tools further. The tool is create-only and accepts no resume target. |
-| `spawn_custom_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` (public display title; must be unique after trimming among registered children), `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. `allowed_tools` follows the same rules as `spawn_subagent`. The tool is create-only and accepts no resume target. |
-| `resume_subagent` | `agent_id: string` | `task: string` | Resumes one directly owned, registered child of the current session. Supplying a nonblank `task` appends it once and continues the existing child conversation, including after a completed turn; omitting `task` requests a safe input-free retry of the child's latest proven interrupted request. Visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled; the child's original launch kind must match an enabled switch. See [Resuming a child](#resuming-a-child). |
+| `shell` | `command: string`, required framework `description` | `cwd: string` (defaults to the workspace root) | Runs Bash-compatible commands in a fresh noninteractive managed Rubash interpreter in a dedicated worker process. The parent authorizes every operation before effects; matching operations may ask for approval. `description` is a short single-line intent phrase of at most 32 Unicode scalar values. `cwd` must resolve to a directory inside the workspace. Output is bounded, and a non-zero exit is reported as a tool error. |
+| `spawn_subagent` | `role: string`, `task: string`, `name: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings` | Spawns a new child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). `name` is the required nonblank public display title and must be unique after trimming among registered descendants. Omit `allowed_tools` to inherit the effective parent and role permissions, pass `[]` to disable all tools, or supply a subset to restrict tools further. The tool is create-only and accepts no resume target. |
+| `spawn_custom_subagent` | `task: string`, `name: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. `name` is the required nonblank public display title and must be unique after trimming among registered descendants. `allowed_tools` follows the same rules as `spawn_subagent`. The tool is create-only and accepts no resume target. |
+| `resume_subagent` | `agent_id: string` | `task: string` | Resumes one directly owned, registered child of the current session by ID; it never accepts or changes a name. Supplying a nonblank `task` appends it once and continues the existing child conversation, including after a completed turn; omitting `task` requests a safe input-free retry of the child's latest proven interrupted request. Visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled; the child's original launch kind must match an enabled switch. See [Resuming a child](#resuming-a-child). |
 
 `spawn_custom_subagent.model` requires a nonempty provider, model, and final level suffix; suffixless legacy targets are rejected before spawning. `:default` and `:auto` mean unspecified upstream thinking and clear inherited thinking, while `:none` is an explicit level.
 
 Catalog entries are suggestions only: this tool does not discover models, enforce a model whitelist, or depend on a provider extension (`TOOL-API-03`, `TOOL-API-12`). See [Agent runtime model target syntax](/configuration/agent-runtime#model-target-syntax-and-thinking-levels).
 
-A supplied nonblank `name` is the child's immutable public display title. A new child launch uses it as the initial tool presentation title; `resume_subagent` uses the registered name at admission and never accepts or changes it.
+Both spawn tools require a nonblank `name` after trimming and reject a missing or blank name before dispatch. The name is the child's immutable public display title and the initial tool presentation title. Fresh launches require a nonblank name before and after the spawn hook.
 
-Fresh named spawns are admitted atomically and compared case-sensitively after trimming against every registered descendant of the session, including stopped and restored children; a conflict fails as a tool error without replacing an existing registration.
+Fresh child registration is admitted atomically and compares titles case-sensitively after trimming against every registered descendant of the session, including stopped and restored children. A conflict fails as a tool error without replacing an existing registration or creating child history. A lease without atomic named admission rejects fresh spawns as unsupported.
 
-Names confer no authority, and legacy or directly registered duplicate titles remain readable (`PROTO-API-06`).
+`resume_subagent` is ID-only and never accepts or changes a name. It preserves the registered title; a legacy unnamed child keeps an absent title and remains resumable, with no name in its spawn-hook request. Spawn hooks cannot rename a resumed child. Names confer no authority; legacy or directly registered duplicate titles remain readable (`PROTO-API-06`). Legacy unnamed children use a generic target in child failure diagnostics.
 
 `spawn_subagent.context_mode` accepts exactly:
 
@@ -83,7 +83,7 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
   - unsafe phases
   - unverified freshness after restore
 - Input-free retry never reruns input hooks, replays committed history without re-executing previously dispatched tool calls, never replays a call with unknown effects, and consumes its budget before any new attempt or side effect. A rejected resume changes no conversation history and adds no user message.
-- Resume never forks or recopies parent history. The child keeps its ID, original role and context mode, title, effective model and settings, limits, ceilings, inbox, and shared artifact access. `shared_workspace` access is reconciled with the session-wide artifact store rather than overwriting newer shared data.
+- Resume never forks or recopies parent history. The child keeps its ID, original role and context mode, title (absent for legacy unnamed children), effective model and settings, limits, ceilings, inbox, and shared artifact access. `shared_workspace` access is reconciled with the session-wide artifact store rather than overwriting newer shared data.
 - Current authorization, an available role, and current parent/workspace restrictions are intersected with the original ceilings; hooks cannot retarget or elevate the child. A supplied task passes through the before-spawn gate again and may be denied; an input-free retry does not rerun input hooks.
 - The tool is visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled. The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and a child launched by `spawn_custom_subagent` requires `enable_custom_subagent`.
 - Both switches are sampled together when a resume is admitted; enabling only the other switch rejects the resume, and a later switch change does not change a child's original launch kind. Children launched directly through the runtime service, not through either tool bridge, are not resumable by this tool.
@@ -93,6 +93,8 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
 Tools may return display-only results through `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`, called once after hooks, limits, and batch validation; the default is `None`. `ToolResultDisplay` carries `markdown`, an optional `max_lines` visual-row hint, and an optional `header_suffix`; `ToolResultDisplay::markdown(text)` sets only Markdown.
 
 `max_lines` is advisory for `brief` mode (default 4 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 64 KiB including `[truncated]` at a UTF-8 boundary.
+
+When a tool declares no distinct presentation title, the original invocation `description` becomes the presentation title. Meaningful provider titles are retained, and provider modes, summaries, and failure reasons stay unchanged. The original description is kept for presentation, background identity, and replay.
 
 Exact built-in choices: `shell` renders canonical output as literal Markdown code; `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use reference links; other built-ins use generic `collapsible`.
 
@@ -104,18 +106,19 @@ Removing or disabling a tool does not rewrite stored calls or results; later req
 
 ## Background tool calls
 
-Every exposed tool accepts the optional reserved `bgtask` object: built-ins, background management tools, subagent bridges, and user extensions share the same control surface. The framework removes `bgtask` before original argument validation, hooks, or execution, so it is never an ordinary tool argument or a model-visible payload.
+Every exposed tool accepts the optional reserved `bgtask` object, and every provider schema reserves a top-level `description` framework field. Built-ins, background management tools, subagent bridges, and user extensions share the same control surface.
 
-An explicit object requires a nonblank `description` and accepts optional `mode`, `policy`, and `id`; unknown fields and blank values are rejected:
+The framework removes `bgtask` before original argument validation, hooks, or execution, so it is never an ordinary tool argument. A supplied `description` must be a nonblank single-line phrase without control characters and of at most 32 Unicode scalar values; invalid input is rejected before effects with actionable guidance.
+
+An explicit `bgtask` object accepts only optional `mode`, `policy`, and `id`; unknown fields, including a nested `description`, and blank IDs are rejected:
 
 | Field | Required | Values |
 | --- | --- | --- |
-| `description` | Yes | Nonblank string saved in the acknowledgement and report. |
 | `mode` | No | `"auto"` (default), `"foreground"`, or `"background"`. |
 | `policy` | No | `"always"` (default), `"on_failure"`, or `"never"`. |
 | `id` | No | Nonblank explicit control ID, unique within the calling agent context. |
 
-Omitting `bgtask` uses `auto` with policy `always` and a description from the tool presentation summary, falling back to the tool name. Without an explicit `id`, rcode generates `toolname-count`; control IDs are independent of tool call IDs, and collisions fail before side effects.
+Omitting `bgtask` uses `auto` with policy `always`. The background task description resolves from the top-level invocation `description`, otherwise the nonblank presentation summary, falling back to the tool name; stored tasks, acknowledgements, and reports retain it. Without an explicit `id`, rcode generates `toolname-count`; control IDs are independent of tool call IDs, and collisions fail before side effects.
 
 | Mode | Behavior |
 | --- | --- |
@@ -150,11 +153,17 @@ Omitting `timeout_ms` waits until the condition is met; a timeout bounds only th
 
 A terminal result consumed from any returned snapshot by `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, including on a timed-out wait, but never its durable report. Management reads omit other contexts and private report display provenance. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for report and continuation rules.
 
+A wait receipt links only returned terminal snapshots with results, in returned order, by original task and invocation identity. Links attach on durable acceptance; rewritten, abandoned, and failed waits attach none. Both flat and grouped waits use these same consumption, wake, and presentation-link rules.
+
+The consuming wait's presentation carries these links in ordered `consumed_report_execution_ids`. Clients render matching reports immediately after that wait and before the batch footer, in live, replay, and child views.
+
 ### Strict schema projection
 
-Every provider-facing tool schema includes the optional `bgtask` object for built-in, management, subagent-bridge, and user-extension tools alike, whether generated from parameters or supplied as a raw JSON Schema override. All tool-capable provider dialects receive the same projected schema, and non-framework constraints are preserved.
+Every provider-facing tool schema reserves the top-level `description` field and the optional `bgtask` object for built-in, management, subagent-bridge, and user-extension tools alike, whether generated from parameters or supplied as a raw JSON Schema override. `description` is required only for tools that declare it, currently `shell`, and optional elsewhere; the model is instructed to state intent in a very short phrase without explanation or repeating the command. All tool-capable dialects receive the same projection, preserving non-framework constraints.
 
-A definition must not declare or require a reserved `bgtask` parameter or property; registration and dynamic resampling reject conflicts. For an executable raw schema, adding optional `bgtask` must be proved to leave every otherwise valid argument map valid. Compatible per-property constraints and safe local references remain intact; an unsafe schema is rejected with a diagnostic naming the offending keyword and location.
+A definition must not declare or require `description` or `bgtask` as a parameter or schema property; registration and dynamic resampling reject conflicts. For an executable raw schema, adding the projected framework fields must be proved to leave every otherwise valid argument map valid. Compatible per-property constraints and safe local references remain intact; an unsafe schema is rejected with a diagnostic naming the offending keyword and location.
+
+Validation covers framework fields separately from tool arguments, including after hook rewrites. Only tools declaring a required description receive the validated top-level `description` alongside normalized arguments; `bgtask` is never forwarded. Original calls retain their description for presentation, background identity, and replay, while approval pairs the effective post-hook description with the command.
 
 ## Shell configuration
 
@@ -192,9 +201,31 @@ With `load_profile` or `load_bashrc` enabled, the worker loads trusted system an
 
 ### Approvals, denials, and limitations
 
-An `ask` decision sends the expanded operation to a frontend through the approval broker. The request identifies the session, agent, turn, call, operation kind, target, arguments, and working directory. The responder grants or denies that one operation only. An approval never covers a whole script or later operations. Missing responders, delivery failure, cancellation, timeout, disconnect, or shutdown fail closed as denial.
+An `ask` decision sends the expanded operation to a frontend through the approval broker. The request identifies the session, agent, turn, call, operation kind, expanded target, arguments, and working directory, plus the original command source and executing shell type (`bash` for managed Rubash).
 
-An explicit denial may carry nonblank `what_to_do_instead` text; an allow decision cannot carry advice. With feedback, the tool returns an error labelled `User denied. What to do instead:` followed by the supplied text. Feedback appears only in that canonical bounded tool result, including background reports, and is never separately injected or sent to the worker.
+The request also carries the shell call's required `description` of intent; approval pairs the effective call's post-hook description with the executed command. These fields are display context only and never substitute for the command source or expanded operation.
+
+The responder grants or denies that one operation only. An approval never covers a whole script or later operations, and the original command does not grant other operations in the same input. Missing responders, delivery failure, cancellation, timeout, disconnect, session close, unsubscribe, shutdown, and missing approval context all fail closed without claiming the user rejected anything.
+
+Every refusal reports its provenance through a distinct canonical shell error:
+
+| Cause | Canonical shell error |
+| --- | --- |
+| Explicit responder denial without feedback | `User explicitly denied this shell operation.` |
+| Explicit responder denial with feedback | `User denied. What to do instead: <supplied text>` |
+| Direct rule denial or `default_action = "deny"` | `Shell operation denied by execution policy.` |
+| Working directory outside the workspace boundary | `workspace policy violation: ...` naming the target or directory and boundary, such as `workspace policy violation: execute shell target '...' is outside the workspace root '...'` for `shell.cwd` or `workspace policy violation: shell working directory '...' is outside the workspace root '...'` for an in-shell directory change |
+| Missing approval context (no approval broker or caller identity) | `Shell approval unavailable: missing approval context.` |
+| No eligible live responder | `Shell approval unavailable: no approval responder.` |
+| Approval responder disconnected | `Shell approval unavailable: approval responder disconnected.` |
+| Approval responder explicitly unsubscribed | `Shell approval unavailable: approval responder unsubscribed.` |
+| Session closed while awaiting approval | `Shell approval unavailable: session closed.` |
+| Approval broker shut down | `Shell approval unavailable: approval broker shut down.` |
+| Approval request delivery failed | `Shell approval unavailable: approval delivery failed.` |
+
+An explicit denial with feedback returns an error labelled `User denied. What to do instead:` followed by the supplied text. Only an explicit denial may carry nonblank `what_to_do_instead` text; an allow decision cannot carry advice. Feedback appears only in that canonical bounded tool result, including background reports, and is never separately injected or sent to the worker.
+
+The refusal result takes precedence over any captured command output, and explicit feedback is retained over a concurrent automatic refusal. Direct policy and workspace denials never prompt. Each automatic refusal reports its concrete cause from the first terminal transition and is never attributed to user intent; caller cancellation and timeout remain distinct from approval decisions.
 
 Shell policy authorizes operations, not everything an allowed program can do. An approved external program runs with the operating system permissions of the rcode process; its internal filesystem access, network activity, and child processes are not sandboxed. Workspace checks constrain `cwd` but do not restrict approved program internals.
 

@@ -43,7 +43,9 @@ A timeout is not proof by itself if a model or tool effect remains in flight or 
 
 Completed or short-circuited turns, turns that reached the iteration ceiling, exhausted retry budgets, requests with unknown tool effects or uncertain descendant work, unsafe phases, mismatched history, and unverified state are rejected before any new work is dispatched.
 
-A retry is input-free: it appends no duplicate user message, replays committed history without re-executing previously dispatched tool calls, never replays a dispatched call with unknown effects, preserves pending mailbox and shared artifact state, and uses a fresh turn ID with the normal turn lifecycle, cancellation, and correlation.
+A retry is input-free: it appends no duplicate user message, replays committed history without re-executing previously dispatched tool calls, never replays a dispatched call with unknown effects, preserves pending mailbox and shared artifact state, and starts a new execution with a fresh turn ID and journal record under the normal turn lifecycle, cancellation, and correlation.
+
+Each execution has a unique journal `record_id`; `turn_id` is the caller correlation label, including legacy and repeated values. Each displayed turn keeps its own response anchor and interval metrics under its execution.
 
 Each input-free retry retains trusted provenance to the original input anchor and its own attempt anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay.
 
@@ -55,7 +57,9 @@ Use `/retry` in the chatbot CLI for the focused live session, or `turn.retry` on
 
 A child conversation is continued explicitly with `resume_subagent`: supplying a task continues the same registered child, including after a completed turn, while omitting the task requests the same safe retry of its latest interrupted request.
 
-Newly spawned children receive a fresh canonical random-word ID (`agent-<word>-<word>-<word>`) unique within their session; stored or caller-supplied legacy child IDs remain valid unchanged. Resume keeps the child's original identity, role, context mode, title, settings, ceilings, inbox, and shared artifact access, and never forks or recopies parent history; current authorization and parent/workspace restrictions can only narrow the original ceilings.
+Newly spawned children receive a fresh canonical random-word ID (`agent-<word>-<word>-<word>`) unique within their session; stored or caller-supplied legacy child IDs remain valid unchanged. Fresh spawns also require a nonblank name, admitted uniquely per session after trimming.
+
+Resume keeps the child's original identity, role, context mode, title, settings, ceilings, inbox, and shared artifact access, and never forks or recopies parent history. Legacy unnamed children keep an absent title and remain resumable; current authorization and parent/workspace restrictions can only narrow the original ceilings.
 
 It is gated by the original launch kind's tool switch: a child launched by `spawn_subagent` needs `enable_builtin_subagent_tool`, and one launched by `spawn_custom_subagent` needs `enable_custom_subagent`. See [Agent runtime](/configuration/agent-runtime) and [Tool runtime](/configuration/tool-runtime) for details.
 

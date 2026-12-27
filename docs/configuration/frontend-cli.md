@@ -147,7 +147,9 @@ Rejected reloads and reloads that apply no new effective version (an `Unchanged`
 
 Tool activity in the focused session is rendered from display-only `ToolPresentation` snapshots (`PROTO-API-13`), both while a turn runs and when a stored session is reopened (`CLI-API-10`).
 
-Background tool calls produce two independent presentations. The original invocation row settles as a terminal `backgrounded` acknowledgement with no final result or callback. Its terminal report renders once as a separate tool block with its own execution identity, original call, true result, and callback frame; replay does not add a duplicate `[system]` row.
+Background tool calls produce two independent presentations. The original invocation row settles as a terminal `backgrounded` acknowledgement with no final result or callback. Its terminal report renders once as a separate tool block with its own execution identity, original call, true result, and callback frame, using the resolved background description as its title; replay does not add a duplicate `[system]` row.
+
+When a settled wait consumes terminal background reports, render each matching report once immediately after that wait in persisted `consumed_report_execution_ids` order and before the batch footer, in live, replay, and child views. Late arrivals reproject into that group without delaying the footer; unmatched reports remain independent, and history and metrics stay unchanged.
 
 Each invocation has a stable `execution_id`; updates replace its single TUI row or block in place by increasing `revision`, and a terminal snapshot seals it. Presentation state is display-only: it never changes tool execution, model-facing results, hooks, or feedback ownership.
 
@@ -164,13 +166,15 @@ Raw canonical tool output is never inserted into the transcript by a presentatio
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
 
-Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
+Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It is shown once per block: the TUI omits the duplicate from the header only when the same reason is present in the rendered visible result body, while hidden or unavailable results, a clipped-away brief reason, and a missing start preserve the header reason.
+
+Plain prints it once in the terminal summary; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
 `truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix; elapsed time is subdued. In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals. The animation timer advances only while at least one running marker is visible; replay and terminal rows are static.
 
 Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), `↪` (`backgrounded`), and `?` (`outcome_unknown`); non-success statuses retain explicit text.
 
-Each header shows the distinct nonblank presentation title immediately after the marker, then the actual tool name separated by ` · `; identical names appear once, and a blank title falls back to the tool name alone.
+Each header shows the tool name once: a missing title or one equivalent to the tool name ignoring case adds no separate title, while a distinct nonblank provider title appears immediately after the marker followed by the actual tool name separated by ` · `. When a tool declares no distinct provider title, the original invocation description becomes the title. Redundant summaries equal to the tool name, title, or status, or duplicating a visible failure reason, are omitted.
 
 The marker, bold title and tool name, and bold status use state colors: accent for running, blue for `backgrounded`, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued.
 
@@ -216,7 +220,7 @@ In TUI builds, `/toolresult [hidden|brief|full]` selects a mode explicitly or cy
 
 A provider returns `ToolResultDisplay { markdown, max_lines, header_suffix }`; `ToolResultDisplay::markdown(text)` sets only Markdown. `result_max_lines` is an advisory visual-row hint preserved only with Markdown. `result_header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, kept at the very end of the header, and may stand alone with empty Markdown.
 
-Clients show a separate rewrite notice once when `hook_rewritten` is true, even when frames are hidden, without replacing failure reasons. Confirmed failures still show their bounded reason once in the terminal header, and `/tools` detail exposes the full stored error. `hook_rewritten` is retained in compact metadata and background report provenance for replay without extra payload copies.
+Clients show a separate rewrite notice once when `hook_rewritten` is true, even when frames are hidden, without replacing failure reasons. Confirmed failures still show their bounded reason once in the block, in the header only when not visible in the rendered result body, and `/tools` detail exposes the full stored error. `hook_rewritten` is retained in compact metadata and background report provenance for replay without extra payload copies.
 
 ### Provider display extra, identity, and replay
 
@@ -256,13 +260,31 @@ Tool presentation titles, summaries, previews, references, and bodies are inert 
 
 ## Shell approvals
 
-When the `[shell]` policy decides `ask`, TUI and Plain prompt for the pending operation before the worker performs it. The prompt identifies the session, agent, and operation, and shows the escaped expanded target, arguments, and working directory as inert text; terminal control sequences and markup are never evaluated. The default `default_action = "ask"` prompts only for unmatched operations; user `allow` rules and built-in allows skip the prompt.
+When the `[shell]` policy decides `ask`, TUI and Plain prompt for the pending operation before the worker performs it. The prompt shows enough source context to distinguish the session and agent without raw identifiers, and shows the original command, executing dialect, working directory, and expanded rule-blocked operation as inert text. Terminal control sequences and markup are never evaluated. The default `default_action = "ask"` prompts only unmatched operations; user `allow` rules and built-in allows skip the prompt.
 
-Each prompt requires an explicit allow-once or deny choice. TUI and Plain offer Allow, Deny, and Deny with feedback. Deny with feedback opens the separate prompt `What to do instead?`; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history while preserving the draft and focus.
+The request's required `description` expresses intent only and never substitutes for the original command or expanded operation; approval pairs the effective call's post-hook description with the effective command.
 
-Interrupting input, exiting the client, or closing the session cancels or denies outstanding requests. Noninteractive input never grants permission and must not answer a pending request. Approvals are not conversation messages, input history, model input, or generic output.
+Each prompt requires an explicit allow-once or deny choice. Plain offers Allow, Deny, and Deny with feedback (`What to do instead?`) and handles pending requests sequentially. Plain displays the short description as an escaped `Description:` line. Allow grants only the displayed operation once. Deny with feedback opens the separate feedback prompt; editing it preserves the pending request identity and the current draft and focus.
 
-When a denial carries feedback, the canonical `shell` tool result is an error labelled `User denied. What to do instead:` with the supplied text. That feedback appears only in the bounded tool result, including background reports, and is never separately injected or duplicated.
+The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar, leaving the conversation visible. It keeps that status bar and the configured prompt in place, and uses the real input bar for both the original draft and the feedback draft.
+
+The panel's top border title shows the short invocation description, clipped with an ellipsis when the border cannot fit it. The inner header row carries the executing dialect and working directory, and the framed choices sit above the status bar.
+
+Inside, divider lines separate the shell and directory header, the original command, and the rule-blocked operation, which appear as inert text; another divider precedes the choices. Source highlighting uses the executing dialect, falling back to the default shell grammar for unknown types. Routine turn and call identifiers and debug fields are omitted.
+
+Collapsed details are limited to eight wrapped rows and at most half the screen. `F2` opens the complete scrollable fullscreen popup, whose details begin with the full `Description:` line; `Esc` returns to the same decision. Reading to the end is not required before approval.
+
+The TUI offers `Approve` (grants only the displayed operation once) and `Reject & Send what to do instead`. Arrow keys and `Tab` select; `Enter` activates `Approve`. Selecting `Reject & Send what to do instead` immediately focuses an independent feedback draft in the real input bar, with no second `Enter`; the `Approve` label then reads `Esc to Approve`.
+
+In the draft, empty `Enter` denies without advice and nonblank input submits rejection with that advice. `Esc` returns to the action selection with `Approve` selected, without making a decision, and restores the original draft. `Ctrl-C` rejects only the current request. The previous editor and focus are restored when the request ends.
+
+The TUI queues concurrent approvals in arrival order and shows the active position and pending count (for example `1/3`) at the upper right when more than one is pending. `Ctrl+Left` and `Ctrl+Right` cycle through pending requests, including while editing feedback or viewing fullscreen details. Plain remains sequential.
+
+Each request retains its own selection, feedback draft, cursor, detail expansion, and scroll state. The active request stays stable as others arrive or retire; retired state is removed immediately, and if the active request retires, the next remaining request is selected. Buffered input or a response never applies to a different request.
+
+Interrupting input, exiting the client, closing the session, disconnecting, unsubscribing, shutdown, delivery failure, or a missing responder refuses outstanding requests automatically as unavailable, preserving the actual cause rather than reporting a manual denial. Noninteractive input never grants permission and must not answer a pending request. Approvals stay separate from command confirmations and input history; they are not conversation messages, input history, model input, or generic output.
+
+When an explicit responder denial carries feedback, the canonical `shell` tool result is an error labelled `User denied. What to do instead:` with the supplied text. That feedback appears only in the bounded tool result, including background reports, and is never separately injected or duplicated.
 
 ## TUI layout
 
@@ -274,9 +296,15 @@ In live output, replay, and the subagent inspector, ordinary user messages rende
 
 During a live root execution of the focused session, including one started by another frontend, ordinary Plain and TUI input enqueues one user injection on that execution. Idle input submits a normal turn. Stale or unavailable busy targets are rejected visibly without silently submitting another turn, and the draft is preserved.
 
-The TUI pins a sticky block to the bottom of the message area showing the latest three pending root user entries and total count. It hides the block when empty and never shows system entries. Plain and TUI never echo pending entries as committed messages, and show committed root user input once, even while busy, including when committed by a daemon. Child injection content never leaks into the parent transcript.
+The TUI pins a sticky block to the bottom of the message area showing the latest three pending root user entries and total count. It hides the block when empty and never shows system entries.
 
-Scoped injection events are invalidations only. Refresh pending entries from the authoritative live target and pending list after a missed invalidation. With an empty editor draft, `pop_injection` (`Ctrl+P` by default) withdraws the latest pending root user entry into the editor. With a non-empty draft, it prompts you to clear it first without withdrawing. Modal input precedence is preserved, and a withdrawal never overwrites a draft or redirects after a focus change.
+Plain and TUI never echo pending entries as committed messages. Render each committed ordinary root user or system injection once with its original role and content in live and replay commit order, including daemon commits, deduplicated by exact target and injection identity. Child injection content never leaks into the parent transcript.
+
+Background reports retain their own tool projection rather than appearing as committed injection rows.
+
+`turn.injection.updated` events are invalidations only. Refresh pending entries from the authoritative live target and pending list after a missed invalidation; committed user and system display uses their committed events in commit order.
+
+With an empty editor draft, `pop_injection` (`Ctrl+P` by default) withdraws the latest pending root user entry into the editor. With a non-empty draft, it prompts you to clear it first without withdrawing. Modal input precedence is preserved, and a withdrawal never overwrites a draft or redirects after a focus change.
 
 The shared global `/inject` command manages pending entries for the focused live session root or an exact live execution; see the [chatbot guide](/presets/chatbot#turn-injection) for grammar and examples. Delivery ordering, timeouts, scope, and provider projection are described under [agent runtime](/configuration/agent-runtime#turn-injection-queue).
 
@@ -344,19 +372,21 @@ The full input total remains available as the optional custom placeholder `turn_
 turn_footer = ["in {turn_input_tokens}", "total {turn_total_tokens}"]
 ```
 
-The footer is ordinary transcript text beneath each accepted final root or registered child reply, and it also appears once after each fully settled tool batch on the last invocation in request order, not completion order. There is exactly one blank line before and after a visible footer.
+The footer is ordinary transcript text for each displayed turn: one accepted real provider response plus its settled tool batch. It appears beneath an accepted final root or registered child reply and once after each fully settled tool batch on the last invocation in request order, not completion order. There is exactly one blank line before and after a visible footer.
 
-A final reply uses only its own final interval, and a batch footer uses only its matching settled-batch interval; render no duplicate when answer text precedes tool calls.
+A final reply uses only its own final interval, and a batch footer uses only its matching settled-batch interval; render no duplicate when answer text precedes tool calls. A final-reply interval belongs to that exact accepted response even when a later injection continues the execution. When a settled wait consumed reports, its batch footer follows that wait and those reports in persisted order.
 
-Partial streams, partial batches, tool-call intermediates, failed replies, and replies without an exact accepted anchor and matching execution/interval identity do not get a footer. Correlate by exact execution identity, never by tool name, call ID, or display position alone.
+Error or cancelled replies, synthetic completions, injected messages, partial streams, partial batches, tool-call intermediates, and replies without an exact accepted anchor and matching execution/interval identity do not get a footer. A real tool-free `MaxTokens` reply with persisted visible text is accepted and gets its own indexed footer.
 
-A live batch interval is carried on the last ordered live `ToolPresentation` as the live-only `turn_interval`; replay and footer hydration use the ordered `intervals` from the durable journal record.
+Correlate by exact execution identity, never by tool name, call ID, or display position alone. One execution (`record_id`) may contain several displayed turns; `turn_id` remains the caller correlation label, including legacy or repeated values.
+
+A live batch interval is carried on the last ordered live `ToolPresentation` as the live-only `turn_interval`; replay and footer hydration use the ordered `intervals` from the durable execution journal record.
 
 When a stored session is reopened, registered child final replies are replayed under their exact originating root input, before that root turn's final answer when one exists.
 
-Each root retry attempt keeps its own display anchor and metric identity and is associated with the original input through trusted retry provenance rather than a duplicated user message.
+Each root retry starts a new execution with a fresh turn ID and journal record, keeps its own display anchor and metric identity, and is associated with the original input through trusted retry provenance rather than a duplicated user message.
 
-A footer is restored only for the exact anchored reply or batch with its matching execution record and interval; legacy answers may use whole-execution fallback, while legacy or unanchored replies are never guessed into place.
+A footer is restored only for the exact anchored reply or batch with its matching execution record and interval. Legacy records may use whole-execution fallback only when the interval selector is omitted; records with `response_ledger: true` never fall back, even when `intervals` is empty. Legacy or unanchored replies are never guessed into place.
 
 If a metric record, interval, or identity match is missing, unsupported, or malformed, the answer remains and only its footer is omitted.
 
@@ -392,7 +422,7 @@ Plain discovery uses the same title preference and retains full IDs. Candidates 
 
 Candidates, Plain discovery, and inspector cycling use a stable descending sort by the single key `resumed_at.or(created_at)`; summaries with neither timestamp sort last, and ties keep their input order.
 
-The child inspector leads its pinned header with the registered child title when present, followed by role and child ID.
+The child inspector leads its pinned header with the registered child title when present, followed by role and child ID; legacy unnamed children have no title.
 
 Its observed status uses the same `running`, then `failed` for confirmed failure, otherwise `not running` projection, with confirmed input-free retry eligibility shown separately when known; historical projection is not retry authority and admission rechecks it.
 

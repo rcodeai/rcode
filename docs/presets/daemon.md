@@ -152,7 +152,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
-| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages, live tool activities, and terminal background reports may carry optional typed `presentation` snapshots with `preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, and `hook_rewritten`; absent fields are omitted. |
+| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages, live tool activities, and terminal background reports may carry optional typed `presentation` snapshots with `preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, `hook_rewritten`, and ordered `consumed_report_execution_ids`; absent fields are omitted. |
 | `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` `{ items, next_cursor }` of ordered root tool-invocation summaries for the current live session, including in-flight work, settled history, background acknowledgements, and independent terminal reports; summaries omit `content`, `preview`, and callback display fields (`result_markdown`, `result_max_lines`, `result_header_suffix`), retain `hook_rewritten` when true, and `next_cursor` is `null` when no more rows exist. |
 | `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail` `{ presentation, next_offset }`: the snapshot with the requested `content` slice and current or final display fields (`preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, and `hook_rewritten`); `content` is omitted when absent, for a `backgrounded` acknowledgement, or for a `reference` unless it is a confirmed failure, which exposes its full stored error through `content` paging; `result_markdown` is omitted for `reference`, and `next_offset` is `null` when complete. |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
@@ -172,7 +172,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `turn.injection.pop` | Strict flat target plus `role`. | `OperationResult<PendingInjection \| null>`; withdraws the newest pending entry of that role. |
 | `turn.injection.remove` | Strict flat target plus `id`. | `OperationResult<PendingInjection \| null>`; withdraws only the matching pending entry; a claimed or unknown entry returns `null`. |
 | `turn.metrics.list` | Required `session_id`; optional `after_record_id` (string) and `limit` (integer, default `32`). | Append-ordered `TurnMetricsPage`; `limit` must be in `1..=64`. Totals preserve the additive `cache_usage` field wherever exposed. |
-| `status.turn.get` | Strict `{ session_id: string, record_id: string, interval_index?: integer }`; `interval_index` is zero-based and omitted selects the latest interval. | `{ template: string[], values: map<string, string> }` for the latest or selected interval of the exact execution; the template is unchanged, values are raw per base key (both duration keys in milliseconds), and legacy whole-execution projection applies only when `interval_index` is omitted. `turn_cache_rate` is a raw decimal fraction string when available. |
+| `status.turn.get` | Strict `{ session_id: string, record_id: string, interval_index?: integer }`; `interval_index` is zero-based and omitted selects the latest interval. | `{ template: string[], values: map<string, string> }` for the latest or selected interval of the exact execution; the template is unchanged, values are raw per base key (both duration keys in milliseconds), and legacy whole-execution projection applies only to legacy records without intervals when `interval_index` is omitted. `turn_cache_rate` is a raw decimal fraction string when available. |
 | `status.top.get`, `status.bottom.get` | Required `session_id` (string). | `{ template: string[], values: map<string, string> }` for the selected bar; the template is unchanged and values are raw per base key, including `cache_rate` as a raw decimal fraction string when available. |
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing a connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
@@ -181,7 +181,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution.<br>For `/config`, completion offers only verified static path metadata plus owner-approved `set` syntax hints (booleans, quotes, quoted enum choices, and array brackets/elements), never actual configured values or dynamically enumerated collection members; a candidate may carry `cursor_offset` to place the cursor inside its insertion.<br>`/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O.<br>Completion labels and hints use compact grammar-generated syntax with descriptor descriptions and no ANSI styling. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation or `/config reload` returns an operation result with the exact Loader-issued ID. Confirmation is ordinary command input and uses no client-supplied proof. |
 | `shell.approval.subscribe` | Required `session_id` (string) for a live session. | `{}` acknowledgement. The calling connection becomes the sole approval owner for that session. |
-| `shell.approval.list` | Required `session_id` (string). | `ShellApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, and `cwd`. |
+| `shell.approval.list` | Required `session_id` (string). | `ShellApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, `cwd`, `command`, `shell_type`, and `description`, complete and untruncated. |
 | `shell.approval.respond` | `request_id` (string), `allow` (boolean), and optional nonblank `what_to_do_instead` (string, only with `allow: false`). | `{}` acknowledgement. Unknown, stale, and foreign responses fail without changing pending state. |
 | `shell.approval.unsubscribe` | Required `session_id` (string). | `{}` acknowledgement. Closes ownership and denies pending requests for that session. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
@@ -204,11 +204,13 @@ The message content omits private input, titles, raw configuration paths/values,
 
 If explicitly subscribed, a client may separately receive the actual `session.turn.completed` owner event.
 
+`turn.submit` and `session.turn.completed` correlate by the caller `turn_id`; the execution journal assigns each execution its own unique `record_id`. One execution may contain multiple displayed turns, each represented by a response interval and footer.
+
 `turn.retry` returns the same direct terminal result using a fresh turn ID and no new input, and rejects ineligible requests without creating, attaching, queueing, or dispatching work. It is never invoked automatically on startup, checkpoint restore, cancellation, or process loss.
 
 Like `/retry` in the CLI, it appends no duplicate user input, replays committed history without re-executing previously dispatched tool calls, and preserves pending mailbox and shared artifact state.
 
-Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay.
+Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay. Caller `turn_id` values, including legacy and repeated labels, remain valid; `record_id` identifies each new retry or resume execution, and each displayed turn keeps its own response interval and anchor.
 
 Retries are rejected before dispatch with a normal action error and no fabricated `session.turn.started` or `session.turn.completed` events for any of these:
 
@@ -221,7 +223,7 @@ Retries are rejected before dispatch with a normal action error and no fabricate
 - busy or stored-only sessions; or
 - unverified restore state.
 
-Child conversations are not resumed by a daemon RPC; a turn can continue one with the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) for the shared safe retry contract.
+Child conversations, including legacy unnamed children, are not resumed by a daemon RPC; a turn can continue one with the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) for the shared safe retry contract.
 
 `turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
 
@@ -234,11 +236,13 @@ The `shell` tool asks for approval when `[shell]` policy chooses `ask`. A daemon
 {"jsonrpc":"2.0","id":2,"method":"shell.approval.list","params":{"session_id":"sess-1"}}
 ```
 
-`shell.approval.list` returns pending requests owned by that connection. Each request identifies the session, agent, turn, call, operation kind, expanded target, arguments, and working directory:
+`shell.approval.list` returns pending requests owned by that connection without truncating them for display. Each request identifies the session, agent, turn, call, operation kind, expanded target, arguments, and working directory, plus the original command, executing shell type, and short invocation description:
 
 ```json
-[{"request_id":"req-1","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-1","kind":"external","target":"/usr/bin/git","args":["push"],"cwd":"/repo"}]
+[{"request_id":"req-1","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-1","kind":"external","target":"/usr/bin/git","args":["push"],"cwd":"/repo","command":"git push origin main","shell_type":"bash","description":"Push current branch"}]
 ```
+
+`command` is the complete original shell source before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields are display context only, never substitute for the command or expanded operation, and do not grant other operations in the same command.
 
 Answer one pending request with `allow: true` or `allow: false`. Include `what_to_do_instead` only with a denial:
 
@@ -248,9 +252,9 @@ Answer one pending request with `allow: true` or `allow: false`. Include `what_t
 
 `allow: true` grants only that one operation. Unknown, stale, duplicate, or foreign responses are rejected; another connection cannot answer for the owner. Clients must display request fields as inert data and ask the user for an explicit allow-once or deny decision.
 
-A denial with feedback becomes a canonical `shell` tool error labelled `User denied. What to do instead:` with the supplied text. The same result feeds background reports; the feedback is never executed, separately injected, or sent to the worker.
+An explicit responder denial with feedback becomes a canonical `shell` tool error labelled `User denied. What to do instead:` with the supplied text. The same result feeds background reports; the feedback is never executed, separately injected, or sent to the worker.
 
-Unsubscribing or disconnecting cancels ownership and denies that session's pending requests. A missing owner, closed session, or delivery failure fails closed as denial. Approvals are not conversation messages, model input, or generic output. See [daemon frontend configuration](/configuration/frontend-daemon#shell-approvals) for the parameter rules.
+Unsubscribing or disconnecting ends ownership and automatically refuses that session's pending requests as unavailable. A missing owner, closed session, shutdown, or delivery failure also refuses automatically with its actual cause, not as manual user denial. Approvals are not conversation messages, model input, or generic output. See [daemon frontend configuration](/configuration/frontend-daemon#shell-approvals) for the parameter rules.
 
 #### Model catalog methods
 
@@ -289,6 +293,8 @@ A stored-only target cannot acquire a new live-session subscription; use the dir
 `session.subagents.list` and `session.subagents.view` are explicit `Read` methods for a live session. They do not use a daemon focus: each request names its `session_id`.
 
 The list returns `SubagentSummary` rows, including nested children; summaries may carry the registered `title` and optional `created_at`, `resumed_at`, `failed`, and `retryable` values. Timestamps are Unix milliseconds, and absent optional values are omitted from wire JSON.
+
+Fresh spawns require a nonblank name that becomes the registered title; legacy unnamed children keep an absent title and remain readable and resumable. Resume never accepts or changes a name.
 
 Active execution takes precedence when projecting child status; for inactive children, `failed` comes from the latest authoritative terminal recovery outcome and input-free retry eligibility is reported independently from current recovery evidence. Unknown evidence is omitted rather than guessed, and retry admission always rechecks.
 
@@ -344,6 +350,8 @@ The view returns a display-only `SubagentView` as a direct read result (not an `
 
 A `SubagentMessage` has `role` and `content`, with optional `tool_call_names` (omitted when empty), `thinking` (`{ turn_id, text }`), `anchor` (validated `TurnDisplayAnchor`), and `presentation`. `presentation` appears on tool messages and terminal background reports and is omitted when absent. Tool arguments, timestamps, and arbitrary metadata are excluded.
 
+An `anchor` carries exact session, agent, turn, execution `record_id`, root `record_id`, and kind (`execution_input` or `final_reply`), plus direct child parent IDs and ordinal where applicable. New real accepted replies add zero-based `interval_index`; legacy anchors and inputs omit it.
+
 A child's terminal background report appears as its own message row with a presentation; the original invocation row remains a `backgrounded` acknowledgement. Private report provenance is excluded from returned child data and size accounting.
 
 Live `SubagentActivity` entries are `{"kind": ..., "data": ...}`. `message` carries a `SubagentMessage`; `thinking`, `answer`, and `error` carry a string. The three tool kinds carry these objects:
@@ -379,6 +387,10 @@ Any peer accepted by the daemon can call these methods and read this user-visibl
 
 The list returns ordered root tool-invocation summaries from live state plus settled history, including background acknowledgements and independent terminal reports as separate rows; the view returns one bounded detail. Both recheck the same live session incarnation before delivery.
 
+Managed invocation execution IDs use `tool:<UTF-8 byte length>:<record_id>:<iteration>:<zero-based position>` with canonical unsigned decimal numbers. `record_id` is nonempty, may contain colons, and its byte length is UTF-8 bytes.
+
+Daemon clients decode this codec and, within the same owner and execution, order an iteration's invocations by position before grouping reports and placing its batch footer. The decoder rejects malformed, overflowing, noncanonical, and unrelated IDs; preserve existing order for opaque IDs, and forward IDs unchanged.
+
 Unknown fields, wrong types, or an out-of-range `limit` are rejected as invalid parameters. Any of these fails closed with a fixed RPC error:
 
 - the session closes or is replaced during the read;
@@ -392,7 +404,7 @@ A stored-only session must be explicitly attached with `session.attach` first.
 
 These reads do not attach, create an operation ID, publish feedback, or subscribe the connection. Results omit tool arguments, arbitrary message metadata, private provider display objects, and callback storage metadata.
 
-List summaries omit `content`, `preview`, and callback display fields (`result_markdown`, `result_max_lines`, `result_header_suffix`); `hook_rewritten` remains when true, and `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist.
+List summaries omit `content`, `preview`, and callback display fields (`result_markdown`, `result_max_lines`, `result_header_suffix`); `hook_rewritten` remains when true, and `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist. Consumption links remain in live, list, detail, and child presentation snapshots; never infer them from delivery order.
 
 Detail reads return only the requested UTF-8 byte range in `presentation.content`, with `next_offset` when more content remains (`null` when complete). They also expose the same live or final display fields as events: a running invocation may carry `preview`, and a confirmed finalized invocation may carry `result_markdown` (at most 64 KiB bytes including its explicit `[truncated]` omission marker), `result_max_lines`, and `result_header_suffix`.
 
@@ -411,6 +423,10 @@ Only snapshots verified as current root-agent invocations are forwarded: `is_roo
 These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
 
 A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`. Optional `parent_execution_id`, `content`, `duration_ms`, `preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, `hook_rewritten`, and live-only `turn_interval` are omitted when absent or false.
+
+`consumed_report_execution_ids` is an ordered list of report presentation identities from a successfully settled wait, including transferred waits; it is omitted when empty and missing defaults empty. Preserve it in compact presentation metadata on replay. Never accept provider-authored links or use it for model input or request identity.
+
+When a tool declares no distinct provider title, `title` is the original invocation description; meaningful provider titles such as child names are retained.
 
 `mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, or `backgrounded`; each reference is `{"kind":"subagent","child_agent_id":"..."}`. A `backgrounded` acknowledgement settles a transferred invocation without final content or callback.
 
@@ -438,13 +454,13 @@ The list returns summary snapshots without `content`, `preview`, or `result_mark
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"session.tools.list","params":{"session_id":"sess-1","limit":2}}
-{"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
+{"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Show example output","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
 ```
 
 The view returns the requested `content` slice, `next_offset` when more content remains, and the applicable live `preview` or final `result_markdown`. A `reference` omits canonical bridge body content and `result_markdown`, though a live `preview` may still appear and the child ID is read through `session.subagents.view`. A confirmed failed `reference` returns its full stored error through `content` paging, including when no child link was established.
 ```json
 {"jsonrpc":"2.0","id":43,"method":"session.tools.view","params":{"session_id":"sess-1","execution_id":"tool:5:rec-1:0:0"}}
-{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"},"next_offset":null}}
+{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Show example output","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"},"next_offset":null}}
 ```
 
 **Subscribe to live presentation updates**
@@ -454,16 +470,18 @@ Subscribe with a live-session selector for the presentation topics you need. The
 ```json
 {"jsonrpc":"2.0","id":44,"method":"events.subscribe","params":{"session_id":"sess-1","events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
 {"jsonrpc":"2.0","id":44,"result":{"scope":{"session_id":"sess-1"},"events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
-{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[],"preview":{"title":"Shell","message":"example","max_lines":8,"kind":"tool"}}}
-{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"preview":{"title":"Shell","message":"example output","max_lines":8,"kind":"tool"}}}
-{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"}}
+{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Show example output","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[],"preview":{"title":"Shell","message":"example","max_lines":8,"kind":"tool"}}}
+{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Show example output","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"preview":{"title":"Shell","message":"example output","max_lines":8,"kind":"tool"}}}
+{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Show example output","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"}}
 ```
 
 **Rendering tool presentations in clients**
 
 Daemon clients receive display-only presentation data and must render it using the shared `PROTO-API-13` rules at their own width. Clients never substitute canonical `content` for an absent callback result and never parse tool names or result text to infer identity, status, or references.
 
-Clients render a `backgrounded` acknowledgement once without final result. A terminal background report renders separately as its own tool block using the same preview, frame, visibility, and sanitization rules; replay does not also emit a system notice for the report.
+Clients render a `backgrounded` acknowledgement once without final result. A terminal background report renders separately as its own tool block using the same preview, frame, visibility, and sanitization rules; its `title` is the resolved background task description, and replay does not also emit a system notice for the report.
+
+In live, replay, and child views, group matching reports immediately after their consuming wait in `consumed_report_execution_ids` order and before the batch footer. Reproject late arrivals without delaying the footer; keep one copy per exact report, preserve invocation order, leave unmatched reports independent, and never change history or transfer metrics.
 
 Preview rendering uses distinct colors for the single-line title and message. Prioritize the title, truncating only its end with an ellipsis if necessary. Wrap the message and keep the latest visual rows within `max_lines` (1–32), marking a clipped beginning with an ellipsis.
 
@@ -580,7 +598,9 @@ Titles have control characters replaced, and a title exposing the full session I
 
 Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it.
 
-`get` returns the current effective `frontend.top_status_bar` or `frontend.status_bar` template unchanged, including format and zone directives, and returns only recognized safe projection values selected by that template in `values`. Values are resolved once per base placeholder key (`PROTO-API-09`); directives are not applied and are not part of a key. The daemon returns raw unformatted strings—Unix milliseconds for timestamps and elapsed milliseconds for durations—and all display formats and timezone choices belong to the receiving client. Unsupported or unavailable values are omitted rather than guessed as zero.
+`get` returns the current effective `frontend.top_status_bar` or `frontend.status_bar` template unchanged, including format and zone directives, and returns only recognized safe projection values selected by that template in `values`. Values are resolved once per base placeholder key (`PROTO-API-09`); directives are not applied and are not part of a key.
+
+The daemon returns raw unformatted strings—Unix milliseconds for timestamps and elapsed milliseconds for durations—and all display formats and timezone choices belong to the receiving client. Unsupported or unavailable values are omitted rather than guessed as zero.
 
 `cache_rate` is returned as a raw decimal fraction string such as `"0.125"` (paired cache-read tokens divided by paired input tokens from the focused session's committed `totals`, including nested children), never as a preformatted percentage.
 
@@ -602,7 +622,9 @@ Every accepted daemon stream has the same method access and semantics, regardles
 
 Any peer that can connect to a listener or drive an injected stream can use the available methods. Expose the daemon only to clients you trust.
 
-`turn.metrics.list` reads an explicitly live session's committed journal in append order, including child records. Its strict parameters accept only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`).
+`turn.metrics.list` reads an explicitly live session's committed execution journal in append order, including child records. Its strict parameters accept only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`).
+
+An execution is one lease lifetime and may contain several displayed turns, where a displayed turn is one accepted real provider response plus its settled tool batch. `record_id` identifies the exact execution; `turn_id` remains the caller correlation label, preserving legacy and repeated values. Retries and resumes start a new execution with a fresh `turn_id` and journal record.
 
 `next_cursor` is present only when more records exist; pass its exact value as `after_record_id` for the next page.
 
@@ -617,17 +639,23 @@ This standalone controller read never attaches or subscribes. These cases return
 - a changed scope; or
 - a read failure.
 
-Each record also preserves its ordered optional `intervals` (missing or empty on legacy data). Each `TurnInterval` carries its exact `record_id`, zero-based `index`, optional last-invocation `tool_execution_id` (absent for the final reply), `duration_ms`, `completed_at_ms`, and exclusive `totals`.
+Each record also preserves ordered optional `intervals` and the `response_ledger: bool` marker. `response_ledger` is true on new executions, even when `intervals` is empty; absence or false marks legacy data. Each `TurnInterval` carries its exact `record_id`, zero-based `index`, optional last-invocation `tool_execution_id` (absent for the final reply), `duration_ms`, `completed_at_ms`, and exclusive `totals`.
 
-Intervals freeze once per fully settled tool batch and once for the final reply, with the shared boundary and duration rules documented under [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
+Intervals freeze one per accepted real provider response: once per fully settled tool batch attached to its last invocation, and once for each tool-free final reply, with the shared boundary and duration rules documented under [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
 
-Whole-execution fields, `totals`, and `total_tokens` remain unchanged; intervals are additive and never summed into them. The journal is the only durable source for these intervals.
+Each new interval carries exactly one accepted real provider response, including a real tool-free `MaxTokens` reply with persisted visible text; synthetic completions, injected messages, and failed attempts create no interval or usage. A completed response remains a completed displayed turn even if the execution later fails or is cancelled.
+
+Whole-execution fields, `totals`, and `total_tokens` remain unchanged; intervals are additive and never summed into them. The durable execution journal is the only source for these intervals.
 
 Each record's optional `totals.request_output` contains raw paired request-output totals: `output_tokens`, `duration_ns`, `reported_responses`, and `overflowed`; it is omitted when there are no pairs.
 
 Historical `totals.stream_output` retains its existing shape and data, but new observations do not populate it and it is never converted or backfilled into `request_output`.
 
-Each totals projection preserves the additive `cache_usage` field when available: `input_tokens`, `cache_read_input_tokens`, and `reported_responses` are paired `u64` sums with a common `overflowed` flag. It is omitted when absent and must not be interpreted as zero. A response contributes a pair only when the same accepted response reports both normalized input and cache-read input tokens and cache reads do not exceed input; unpaired responses are excluded from both sums. Legacy totals without pairs may use the provable-aggregate fallback documented under [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders); unverifiable records are skipped. Interval totals never fold into execution totals.
+Each totals projection preserves the additive `cache_usage` field when available: `input_tokens`, `cache_read_input_tokens`, and `reported_responses` are paired `u64` sums with a common `overflowed` flag. It is omitted when absent and must not be interpreted as zero.
+
+A response contributes a pair only when the same accepted response reports both normalized input and cache-read input tokens and cache reads do not exceed input; unpaired responses are excluded from both sums.
+
+Legacy totals without pairs may use the provable-aggregate fallback documented under [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders); unverifiable records are skipped. Interval totals never fold into execution totals.
 
 `status.turn.get` requires an explicit live `session_id` and exact `record_id`; its strict parameter object accepts only those fields plus optional zero-based `interval_index` and no others. Omitting `interval_index` selects the latest interval; supplying it selects that exact interval.
 
@@ -637,7 +665,7 @@ It returns that template unchanged, including any format and zone directives, an
 
 It reads one exact same-session interval, preferring a matching active frozen snapshot without lease reacquisition and otherwise the committed journal row, fenced by the same live scope before and after the controller read; it never attaches, reads history, borrows an in-flight lease, or watches.
 
-For legacy records without intervals, an omitted `interval_index` projects the whole execution, while an explicit index is unavailable.
+For legacy records without intervals, an omitted `interval_index` projects the whole execution, while an explicit index is unavailable. Records with `response_ledger: true` never fall back to whole-execution totals, even when `intervals` is empty.
 
 These conditions return a fixed value-free error:
 
@@ -651,7 +679,7 @@ The shared default applies `|compact` to `turn_uncached_input_tokens` and the ot
 
 `status.turn.get` returns raw projected values (for example, `3.1`, without `~`, for `turn_estimated_output_tokens_per_second`, and raw milliseconds for both duration keys); the shared default template contains `~{turn_estimated_output_tokens_per_second} tps` and `{turn_duration_seconds} s` for the rendering client.
 
-`turn_cache_rate` is returned as a raw decimal fraction string such as `"0.125"` for the selected interval's paired cache-read tokens over paired input tokens, or legacy whole-execution totals when `interval_index` is omitted; the daemon never applies `percent` or `fixed.N`. Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow omit the value; measured zero hits with positive paired input yield `"0"`. Eligibility, exclusions, and legacy fallback follow [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
+`turn_cache_rate` is returned as a raw decimal fraction string such as `"0.125"` for the selected interval's paired cache-read tokens over paired input tokens, or legacy whole-execution totals only for legacy records when `interval_index` is omitted; the daemon never applies `percent` or `fixed.N`. Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow omit the value; measured zero hits with positive paired input yield `"0"`. Eligibility, exclusions, and legacy fallback follow [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
 
 `{turn_output_tokens_per_second}` is obsolete, is not an alias, and is omitted from `values`; custom templates must use `{turn_estimated_output_tokens_per_second}`.
 
@@ -690,16 +718,21 @@ Values below are illustrative; the server issues actual IDs, sequences, timestam
 
 `turn.injection.updated` is a session-scoped `Broadcast` lifecycle hint, never a queue snapshot. Its payload is `{ target, id?, source_id?, status }`. Entry transitions include `id` and `source_id`; `opened` and `closed` omit them. `status` is `opened`, `queued`, `interrupting`, `inserting`, `inserted`, `removed`, `failed`, or `closed`. It never contains message text. Broadcast loss is possible, so refresh from `turn.injection.targets` and `turn.injection.list` after a missed invalidation.
 
-`turn.injection.user_committed` is a session-scoped `Reliable` event published once after a successful user injection append, before the next model request. Its payload is `{ target, id, source_id, content }`. Only committed user input appears; pending, withdrawn, failed, and system content never do. Deduplicate by target and `id`. Subscribing only to `turn.injection.updated` never includes content; subscribe explicitly to `turn.injection.user_committed` to receive it.
+`turn.injection.user_committed` is a session-scoped `Reliable` event published once after a successful user injection append, before the next model request. Its payload is `{ target, id, source_id, content }`. Only committed ordinary user input appears; pending, withdrawn, failed, system, and mandatory report content never do.
 
-Neither topic is globally subscribable. Install an explicit live-session selector with `events.subscribe`; no method call, command result, or queue event subscribes the connection. Delivery has no replay and is best-effort at the client boundary, so subscribe before work starts and recover state from reads after reconnect. Client display shows committed root user input once, even while busy, and never exposes child injection content.
+`turn.injection.system_committed` has the same payload and timing for ordinary committed system input. Only ordinary system injections appear; pending, withdrawn, failed, user, and mandatory background report entries never do. Deduplicate either committed event by exact target and `id`; subscribing only to `turn.injection.updated` never includes content.
+
+None of these topics is globally subscribable. Install an explicit live-session selector with `events.subscribe`; no method call, command result, or queue event subscribes the connection. Delivery has no replay and is best-effort at the client boundary, so subscribe before work starts and recover state from reads after reconnect.
+
+Client display shows each committed root user or system injection once with its original role and content in live and replay commit order, even while busy, and never exposes child injection content. Background reports keep their own tool projection rather than appearing as committed injection rows.
 
 ```json
-{"jsonrpc":"2.0","id":60,"method":"events.subscribe","params":{"session_id":"sess-1","events":["turn.injection.updated","turn.injection.user_committed"]}}
-{"jsonrpc":"2.0","id":60,"result":{"scope":{"session_id":"sess-1"},"events":["turn.injection.updated","turn.injection.user_committed"]}}
+{"jsonrpc":"2.0","id":60,"method":"events.subscribe","params":{"session_id":"sess-1","events":["turn.injection.updated","turn.injection.user_committed","turn.injection.system_committed"]}}
+{"jsonrpc":"2.0","id":60,"result":{"scope":{"session_id":"sess-1"},"events":["turn.injection.updated","turn.injection.user_committed","turn.injection.system_committed"]}}
 {"jsonrpc":"2.0","method":"turn.injection.updated","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"status":"opened"}}
 {"jsonrpc":"2.0","method":"turn.injection.updated","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"id":"injection-1","source_id":"rpc:connection-51","status":"queued"}}
 {"jsonrpc":"2.0","method":"turn.injection.user_committed","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"id":"injection-1","source_id":"rpc:connection-51","content":"Run the tests after this answer."}}
+{"jsonrpc":"2.0","method":"turn.injection.system_committed","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"id":"injection-4","source_id":"rpc:connection-56","content":"Wrap up after this tool settles."}}
 ```
 
 #### Shared `/config` command and private presentations
@@ -917,7 +950,11 @@ A successful provider snapshot is committed before `models.updated` is attempted
 
 **Update a session's model**
 
-New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. Existing sessions retain their stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key fills only the missing keys, while present suffixless or invalid values are rejected without migration or rewriting. An empty fallback list is stored as the present empty string `""`. Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. An empty fallback list is stored as the present empty string `""`.
+
+Existing sessions retain their stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key fills only the missing keys, while present suffixless or invalid values are rejected without migration or rewriting.
+
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
 
 Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the corresponding current global value into the session; `[]` stores a present empty fallback list. `null` copies the value current at that moment rather than creating a live link to later reloads.
 
@@ -980,7 +1017,7 @@ The default page size is 32. When `next_cursor` is present, send its exact value
 
 ```json
 {"jsonrpc":"2.0","id":12,"method":"turn.metrics.list","params":{"session_id":"sess-1","limit":1}}
-{"jsonrpc":"2.0","id":12,"result":{"records":[{"record_id":"record-1","parent_record_id":null,"agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","completed_at_ms":1764806400000,"duration_ms":1000,"totals":{"completed_responses":1,"tool_successes":0,"tool_failures":0,"input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"output_tokens":{"known_sum":2,"reported_responses":1,"overflowed":false},"cache_read_input_tokens":{"known_sum":0,"reported_responses":1,"overflowed":false},"cache_write_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false},"uncached_input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"cache_usage":{"input_tokens":5,"cache_read_input_tokens":0,"reported_responses":1,"overflowed":false},"request_output":{"output_tokens":2,"duration_ns":650000000,"reported_responses":1,"overflowed":false}},"total_tokens":7}],"next_cursor":"record-1"}}
+{"jsonrpc":"2.0","id":12,"result":{"records":[{"record_id":"record-1","parent_record_id":null,"agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","completed_at_ms":1764806400000,"duration_ms":1000,"response_ledger":true,"totals":{"completed_responses":1,"tool_successes":0,"tool_failures":0,"input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"output_tokens":{"known_sum":2,"reported_responses":1,"overflowed":false},"cache_read_input_tokens":{"known_sum":0,"reported_responses":1,"overflowed":false},"cache_write_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false},"uncached_input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"cache_usage":{"input_tokens":5,"cache_read_input_tokens":0,"reported_responses":1,"overflowed":false},"request_output":{"output_tokens":2,"duration_ns":650000000,"reported_responses":1,"overflowed":false}},"total_tokens":7}],"next_cursor":"record-1"}}
 ```
 
 **Get a turn footer**
@@ -1025,9 +1062,9 @@ When it closes, ordinary session routes retire; only an explicitly installed `se
 
 The exact event names accepted by a session selector are:
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.injection.updated`, `turn.injection.user_committed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.injection.updated`, `turn.injection.user_committed`, `turn.injection.system_committed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
 
-`turn.injection.updated` is a queue lifecycle hint, never a snapshot, and carries no message text. `turn.injection.user_committed` carries committed user input only on an explicit session subscription; subscribing only to `turn.injection.updated` never includes content.
+`turn.injection.updated` is a queue lifecycle hint, never a snapshot, and carries no message text. `turn.injection.user_committed` and `turn.injection.system_committed` carry ordinary committed user and system input respectively only on an explicit session subscription; subscribing only to `turn.injection.updated` never includes content.
 
 Global event selectors do not accept `frontend.presentation` or the tool presentation topics; presentations and tool presentation snapshots are never routed to a global audience.
 
@@ -1070,7 +1107,8 @@ A direct result, command output, error, receipt, or another event never fabricat
 | `session.turn.started` | `{ session_id, agent_id, turn_id, config_version, operation_id? }`. |
 | `session.turn.completed` | The actual terminal event: `{ session_id, agent_id, turn_id, status: "completed" \| "short_circuited" \| "cancelled" \| "max_iterations_reached" \| "failed", final_content: string \| null, error: string \| null, total_usage, turn_metrics?, operation_id? }`. |
 | `turn.injection.updated` | `{ target: { session_id, agent_id, execution_id }, id?, source_id?, status }`; entry transitions include `id` and `source_id`, `opened` and `closed` omit them; `status` is `opened`, `queued`, `interrupting`, `inserting`, `inserted`, `removed`, `failed`, or `closed`; no message text. |
-| `turn.injection.user_committed` | `{ target: { session_id, agent_id, execution_id }, id, source_id, content }`; only committed user injection content, never pending, withdrawn, failed, or system content. |
+| `turn.injection.user_committed` | `{ target: { session_id, agent_id, execution_id }, id, source_id, content }`; only committed ordinary user injection content, never pending, withdrawn, failed, system, or mandatory report content. |
+| `turn.injection.system_committed` | `{ target: { session_id, agent_id, execution_id }, id, source_id, content }`; only committed ordinary system injection content, never pending, withdrawn, failed, user, or mandatory background report content. |
 | `turn.chunk` | `{ session_id, agent_id, turn_id, delta, llm_call_id? }`; `llm_call_id` is a JSON integer when present. |
 | `turn.call.completed` | `{ session_id, agent_id, turn_id, llm_call_id }` for an accepted real completion with a call ID; no message or usage data. |
 | `tool.event` | `{ topic, payload }` for an actual `tool.call.started` or `tool.call.completed` event. |

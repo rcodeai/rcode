@@ -35,7 +35,7 @@ Restore fails closed: if the latest complete checkpoint is corrupt or incompatib
 
 ## Recovery state and compatibility
 
-New checkpoint generations include per-agent recovery state in addition to session metadata, histories, terminal journals, and child registrations.
+New checkpoint generations include per-agent recovery state in addition to session metadata, histories, execution journals, and child registrations.
 
 For JSONL sessions, restore validates the captured files and their recorded contents read-only under leases; disk remains authoritative, newer data is never overwritten, and unexplained drift or an unresolved history append marker fails startup.
 
@@ -49,7 +49,7 @@ Older recovery records without `streaming_timeout_ms` inherit the recorded reque
 
 Memory and fallback checkpoint restore reconstructs stored conversation, child registrations, effective behavioral settings, inbox, and shared artifact state where captured, but cannot prove retry freshness across restart. Input-free retry is rejected as unverified until a new request supplies fresh evidence.
 
-Child conversations with intact history can still be continued by an explicit task through `resume_subagent`.
+Child conversations with intact history can still be continued by an explicit task through `resume_subagent`, including legacy unnamed children whose absent title and registration remain readable. Restore never fabricates a title or renames a child.
 
 A checkpoint restores data, not execution. It does not recreate active turns, live handles, worker queues, leases, or subagent quota permits, and it does not automatically resume or retry anything.
 

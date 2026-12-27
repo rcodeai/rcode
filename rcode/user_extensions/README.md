@@ -111,7 +111,7 @@ For tools and other shared capabilities, use the public protocol registry/servic
 
 ### Tool presentation
 
-Tool providers control only display hints and projections, never execution, model input, hooks, or feedback. Override `Tool::presentation` to return `ToolPresentationHints` (`mode`, optional `title` and `summary`); the default is the generic `collapsible` mode with no live body. Network and streaming tools should declare `stream`, and subagent bridge tools should declare `reference` with typed child links.
+Tool providers control only display hints and projections, never execution, model input, hooks, or feedback. Override `Tool::presentation` to return `ToolPresentationHints` (`mode`, optional `title` and `summary`); the default is the generic `collapsible` mode with no live body. Network and streaming tools should declare `stream`, and subagent bridge tools should declare `reference` with typed child links. When no distinct `title` is declared, the original invocation description becomes the presentation title.
 
 For live updates, override `Tool::execute_presented` and use the supplied `ToolPresentationHandle::set_preview(Some(ToolPreview))` (or `None` to clear). `ToolPreview` carries plain-text `title` and `message`, `kind` (`status`, `thinking`, `answer`, or `tool`), and `max_lines` (normalized to 1–32 visual rows); title plus message tail stay within 4096 UTF-8 bytes. Previews are revisioned replacements, cleared on settlement, cancellation, or ownership loss, and never stored or replayed.
 
@@ -125,7 +125,11 @@ Built-ins include literal code for `shell`, reference links for subagent tools, 
 
 Use `ToolPresentationHandle::submit_extra` to supply one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored under `DialogMessage.extra.tool_presentation.provider_extra` and excluded from model input, hooks, raw events, DTOs, token accounting, fingerprints, and cache identity. Return a stable `Tool::display_id` so replay can verify the provider before passing saved extra; unmatched or unknown cases produce no frame. See the [provider guide](../../docs/developer/extensions.md#tool-presentation-providers) and [CLI renderer rules](../../docs/configuration/frontend-cli.md#tool-presentation).
 
-Every exposed tool, including user extensions, receives the reserved optional `bgtask` object in its provider schema. A definition must not declare or require `bgtask`, and executable raw schemas must be provably safe to extend with it; the framework argument is stripped before original validation and execution. Background task report results use the same display callback rules as ordinary results.
+Every exposed tool, including user extensions, receives the reserved top-level `description` field (required only when `Tool::requires_description` returns true; default false) and the optional reserved `bgtask` object in its provider schema. A supplied description is a nonblank single-line phrase without control characters of at most 32 Unicode scalar values.
+
+A definition must not declare or require `description` or `bgtask`, and executable raw schemas must be provably safe to extend with both. The framework strips `bgtask` before original validation and execution, forwards the validated `description` only to tools requiring it, and revalidates hook rewrites. Background task descriptions resolve from the top-level description, otherwise the invocation summary or tool name, and persist in stored tasks, acknowledgements, and reports.
+
+Background task report results use the same display callback rules as ordinary results, with the resolved background description as the report title.
 
 ### Provider Ownership
 

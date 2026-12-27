@@ -82,11 +82,13 @@ Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordi
 
 Restoring a checkpoint never automatically retries interrupted turns or resumes children. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
 
-Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
+Child conversations, including legacy unnamed children, continue only through the model's `resume_subagent` tool under its original launch-kind switch; fresh spawns require a nonblank unique name and resume never renames a child. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
 
 ## Background tool tasks
 
 The agent runtime provides session-owned background tool tasks over the daemon's live sessions. `[tool_runtime]` accepts partial tables; omitted fields use defaults, unknown keys are rejected, and `bgtask_auto_after_ms` (default `120000`) and `bgtask_wake_delay_ms` (default `5000`) accept integer milliseconds or strict duration strings. See [Tool runtime](../../../docs/configuration/tool-runtime.md#background-tool-calls) and [Agent runtime](../../../docs/configuration/agent-runtime.md#background-tool-tasks).
+
+The model-facing `bgtask` control accepts only optional `mode`, `policy`, and `id`; nested `description` is rejected. Background descriptions resolve from the original top-level description, otherwise the invocation summary or tool name, and persist in stored tasks, acknowledgements, and reports.
 
 Transferred tasks survive ordinary turn completion and cancellation; explicit stop or session close cancels and drains them. Unresolved work after restart becomes `outcome_unknown` and is never re-run. Daemon clients receive independent `tool.presentation.completed` snapshots for terminal reports and `backgrounded` acknowledgements without private provenance.
 
@@ -94,7 +96,13 @@ Transferred tasks survive ordinary turn completion and cancellation; explicit st
 
 Daemon clients receive `ToolPresentation` snapshots with optional `result_max_lines` (advisory visual-row hint for `brief`), `result_header_suffix` (single-line plain text of at most 256 UTF-8 bytes at the header end), and `hook_rewritten`. Clients show one separate rewrite notice when `hook_rewritten` is true, even when frames are hidden, and apply the same framing rules as the CLI.
 
+Managed execution IDs encode `tool:<UTF-8 byte length>:<record_id>:<iteration>:<zero-based position>` with canonical decimal numbers; `record_id` may contain colons. Decode them to order each iteration's invocations by position before grouping reports and placing the batch footer. Reject malformed, overflowing, noncanonical, or unrelated IDs, preserve existing order for opaque IDs, and forward IDs unchanged.
+
 List summaries omit body and callback display fields; `session.tools.view` exposes `result_markdown`, `result_max_lines`, and `result_header_suffix`; rendered Markdown is capped at 64 KiB bytes including `[truncated]`.
+
+A settled wait's presentation carries ordered `consumed_report_execution_ids` links from durable receipt acceptance. Clients group matching reports immediately after that wait in persisted order and before the batch footer, reprojecting late arrivals; unmatched reports remain independent.
+
+When a tool declares no distinct provider title, `title` is the original invocation description; meaningful provider titles are retained. A terminal background report uses the resolved background description as its title.
 
 ## Local encrypted vault
 

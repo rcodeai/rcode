@@ -149,7 +149,11 @@ Top and bottom bars resolve the built-in values below. The focused session means
 
 Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow project as `≥<known_sum>`; saturated counters project as `≥<value>`.
 
-Pairwise cache usage is additive on totals projections as `cache_usage`: `input_tokens`, `cache_read_input_tokens`, and `reported_responses` are `u64` sums with a common `overflowed` flag. `cache_rate` uses the focused session's committed `totals`, including nested children, while `turn_cache_rate` uses only the selected turn interval or legacy execution. A response contributes one pair only when the same accepted response reports both normalized input and cache-read input tokens and cache reads do not exceed input; a response missing either dimension, or reporting cache reads greater than input, is excluded from both paired sums without changing acceptance or any other token dimension. Measured zeroes are included, and paired sums and coverage merge together with saturating overflow propagation. Missing pairs, zero total paired input, invalid counts, or paired overflow make a cache ratio unavailable; measured zero cache reads with positive paired input yield `0`.
+Pairwise cache usage is additive on totals projections as `cache_usage`: `input_tokens`, `cache_read_input_tokens`, and `reported_responses` are `u64` sums with a common `overflowed` flag. `cache_rate` uses the focused session's committed `totals`, including nested children, while `turn_cache_rate` uses only the selected turn interval or legacy execution.
+
+A response contributes one pair only when the same accepted response reports both normalized input and cache-read input tokens and cache reads do not exceed input; a response missing either dimension, or reporting cache reads greater than input, is excluded from both paired sums without changing acceptance or any other token dimension.
+
+Measured zeroes are included, and paired sums and coverage merge together with saturating overflow propagation. Missing pairs, zero total paired input, invalid counts, or paired overflow make a cache ratio unavailable; measured zero cache reads with positive paired input yield `0`.
 
 When a legacy record or interval has no paired `cache_usage`, its exact, fully covered input and cache-read aggregates are used only when individual validity is provable: one response, zero aggregate cache reads, or exact full `uncached_input_tokens` coverage with a consistent difference. This requires a positive nonsaturated response count and cache reads no greater than input, is applied before folding individual records, never guesses pairs from mixed summaries, and skips unverifiable records without rewriting history.
 
@@ -159,11 +163,23 @@ An exactly reported zero remains `0`. These are recorded totals or lower bounds,
 
 Footer values refer to one exact display interval of an accepted root or registered child execution, not to an aggregate session summary. Each execution freezes one ordered interval for each fully settled tool batch—attached to the last invocation in call order—and one final interval for the anchored final reply.
 
+A displayed turn is one accepted real provider response plus its settled tool batch. An execution is the full lease lifetime and may contain several displayed turns; `turn_id` remains the caller correlation label, including legacy or repeated values, while `record_id` identifies the exact execution.
+
 The first interval starts at the execution's metrics origin; each later interval starts at the previous boundary. Interval `duration_ms` is contiguous monotonic wall time from that boundary, including retries, waits, and tool work and counting parallel wall time once; `completed_at_ms` is the freeze timestamp.
 
 Interval totals are exclusive and include only that agent's accepted measurements and tool outcomes; whole-execution totals and `total_tokens` remain unchanged alongside the intervals. A batch footer uses only that batch's interval, and a final reply uses only its own final interval.
 
-Raw projected values are numeric strings without labels or units; put labels, units, formats, and zones in the template. `≥` marks a truthful lower bound. The daemon returns these raw projections untouched, keyed once per base placeholder key; the TUI applies display formats per placeholder occurrence. The shared default applies `|compact` to its three token-count placeholders, appends `({turn_cache_rate|percent})` after the cached token count, and renders its duration placeholder as seconds with three decimals. When the default cached item's cache rate is unavailable, its parentheses and one preceding ASCII space are omitted; a measured zero rate remains available.
+A new `FinalReply` anchor records its zero-based response `interval_index`; legacy anchors and inputs omit it. Each new interval contains exactly one accepted real provider response, so synthetic completions, injected messages, failed attempts, and `Error`/`Cancelled` replies create no response interval or usage.
+
+A real tool-free `MaxTokens` reply with persisted visible text gets its own indexed interval and remains completed even if the execution later ends another way.
+
+When a settled wait consumes terminal background reports, those reports render immediately after that wait and before its batch footer in persisted order. Late arrivals reproject into that group without delaying the footer.
+
+Raw projected values are numeric strings without labels or units; put labels, units, formats, and zones in the template. `≥` marks a truthful lower bound.
+
+The daemon returns these raw projections untouched, keyed once per base placeholder key; the TUI applies display formats per placeholder occurrence.
+
+The shared default applies `|compact` to its three token-count placeholders, appends `({turn_cache_rate|percent})` after the cached token count, and renders its duration placeholder as seconds with three decimals. When the default cached item's cache rate is unavailable, its parentheses and one preceding ASCII space are omitted; a measured zero rate remains available.
 
 | Placeholder | Value and availability |
 | --- | --- |
@@ -185,13 +201,17 @@ Incomplete coverage, overflow, or saturation produces a lower bound; an exact re
 
 A response missing either normalized input or cache-read tokens, or reporting cache-read greater than input, leaves uncached input unreported for that response without changing acceptance or any other dimension; legacy records are never backfilled by subtracting aggregate totals.
 
-`turn_cache_rate` uses only the selected interval's exclusive paired `cache_usage`, or whole-execution totals only for a legacy record when the interval selector is omitted; it never uses session totals and interval totals are never added to execution totals. Eligibility and exclusions follow the paired cache-usage rules under [built-in top and bottom bar placeholders](#built-in-top-and-bottom-bar-placeholders): unpaired responses are excluded from both sums, missing pairs, zero paired input, invalid counts, or paired overflow yield no value, and measured zero hits with positive paired input yield `0`. An unpaired legacy interval may use the provable-aggregate fallback described there, and unverifiable records are skipped without rewriting history.
+`turn_cache_rate` uses only the selected interval's exclusive paired `cache_usage`, or whole-execution totals only for a legacy record when the interval selector is omitted; it never uses session totals and interval totals are never added to execution totals.
+
+Eligibility and exclusions follow the paired cache-usage rules under [built-in top and bottom bar placeholders](#built-in-top-and-bottom-bar-placeholders): unpaired responses are excluded from both sums, missing pairs, zero paired input, invalid counts, or paired overflow yield no value, and measured zero hits with positive paired input yield `0`.
+
+An unpaired legacy interval may use the provable-aggregate fallback described there, and unverifiable records are skipped without rewriting history.
 
 `turn_output_tokens_per_second` is obsolete, is not an alias, and is not a recognized placeholder.
 
-Execution records without `intervals` are legacy data. An omitted interval selector may project their whole-execution totals; an explicit interval selector is unavailable.
+Legacy records lack `response_ledger: true`; they may omit `intervals` or carry legacy intervals. If a legacy record has no intervals, an omitted interval selector may project whole-execution totals, while an explicit interval selector is unavailable.
 
-New or malformed interval data never falls back to partial cumulative figures or substitutes whole-execution totals for a missing interval, and malformed interval sequences are rejected.
+Modern records carry `response_ledger: true`, even when `intervals` is empty, and never use whole-execution fallback. Missing new intervals, partial cumulative figures, and malformed or mismatched interval sequences are rejected rather than substituted.
 
 The estimated rate uses positive normalized provider-reported output-token counts paired with positive successful-request durations for the same accepted provider completions.
 
@@ -280,7 +300,11 @@ TUI built-in display values are a safe projection and are not always identical t
 
 The runtime `session` provider can return an untitled session's ID, and its `turn_status` provider can include a label; those provider values do not change the TUI display rules.
 
-The daemon's `status.top.get`, `status.bottom.get`, and `status.turn.get` methods return the selected shared template unchanged, including format and zone directives, and raw safe projected strings in a `values` map keyed once per base placeholder key. They never apply display formats or resolve timezones: timestamps remain Unix milliseconds and durations remain elapsed milliseconds, including for both `turn_duration_seconds` and `turn_duration_ms`. For cache ratios, the daemon returns `cache_rate` on selected bars and `turn_cache_rate` on the selected interval or legacy execution as raw decimal fraction strings such as `"0.125"`; clients apply floating-point formats such as `percent` or `fixed.N`. The daemon preserves the additive `cache_usage` field wherever session or turn totals are exposed; it is omitted when absent and must not be interpreted as zero.
+The daemon's `status.top.get`, `status.bottom.get`, and `status.turn.get` methods return the selected shared template unchanged, including format and zone directives, and raw safe projected strings in a `values` map keyed once per base placeholder key.
+
+They never apply display formats or resolve timezones: timestamps remain Unix milliseconds and durations remain elapsed milliseconds, including for both `turn_duration_seconds` and `turn_duration_ms`. For cache ratios, the daemon returns `cache_rate` on selected bars and `turn_cache_rate` on the selected interval or legacy execution as raw decimal fraction strings such as `"0.125"`; clients apply floating-point formats such as `percent` or `fixed.N`.
+
+The daemon preserves the additive `cache_usage` field wherever session or turn totals are exposed; it is omitted when absent and must not be interpreted as zero.
 
 The daemon's bar methods return only recognized, safe built-in keys selected by the template; unknown, unsupported, or unavailable keys are omitted rather than guessed as zero. They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text. Parentheses omission is a rendering-client rule: the daemon returns the template unchanged and simply omits an unavailable built-in key from `values` even when that placeholder appears directly inside parentheses.
 

@@ -19,9 +19,17 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 | `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/local/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
 | `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` requires syncing file contents on every append and when replacing prompt-cache metadata, favoring durability over write speed. `false` skips those syncs and provides weaker protection against sudden system failure. See the Windows durability notes below. Hot-reloadable for later operations. It has no disk-sync effect with `memory`. |
 
-For JSONL, the default session directory contains `meta.json` and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
+For JSONL, the default session directory contains `meta.json`, `turns.jsonl`, and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
 
 Both official backends preserve complete per-agent histories and report no removals through the append receipt; no count-based pruning or compaction rewrites stored messages. A custom `SessionStore` implementation that removes history messages must report its exact removals through that receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
+
+## Execution journal
+
+Each session keeps an append-only execution journal separate from per-agent message history and forks. JSONL stores it in `turns.jsonl` beside `meta.json`, one record per line; memory keeps it in the live session. A store without a supported journal reports unsupported rather than zero recorded turns.
+
+Each new execution stores one record with a unique `record_id`; `turn_id` remains the caller correlation label, including legacy and repeated values.
+
+Modern records carry `response_ledger: true` and ordered display intervals, where each displayed turn is one accepted real provider response plus its settled tool batch. Legacy records keep their original fields, and reading either never rewrites journal bytes.
 
 ## Private configuration inspection
 
@@ -48,13 +56,13 @@ Rename is the cache update's commit point: a failed Unix parent-directory sync l
 
 ### Windows append behavior
 
-For JSONL agent-history, turn-metrics, and child-registration append transactions on Windows, parent-directory sync calls are not made. With `fsync_on_append = true`, required file-content syncs remain in force.
+For JSONL agent-history, execution-journal, and child-registration append transactions on Windows, parent-directory sync calls are not made. With `fsync_on_append = true`, required file-content syncs remain in force.
 
 Directory entries are not guaranteed to persist or remain ordered across an OS crash or power loss. Possible outcomes include:
 
 - a pending marker may be absent or lost
 - a first-created or latest-replaced history file may not be reachable
-- acknowledged turn-metrics or child-registration data may not be reachable
+- acknowledged execution-journal or child-registration data may not be reachable
 - stale markers may remain
 
 An absent marker after such an event cannot be relied on to establish the history outcome.
@@ -63,7 +71,7 @@ History appends establish the physical per-agent pending marker before mutation 
 
 A visible marker, including one left by an earlier failed write, blocks operations on that agent's history without affecting unrelated agents. Lease behavior, raw JSONL bytes, and record layout are unchanged. Unix directory-sync requirements and the shipped `fsync_on_append = true` preset values are unchanged.
 
-Turn-metrics and child-registration appends use their journal-specific rollback and error paths, including their rollback steps; Windows parent-directory sync calls are waived there as well. Their rollback and marker treatment differ from history appends.
+Execution-journal and child-registration appends use their journal-specific rollback and error paths, including their rollback steps; Windows parent-directory sync calls are waived there as well. Their rollback and marker treatment differ from history appends.
 
 ## Recovery state and crash durability
 
@@ -88,6 +96,8 @@ A timeout is not proof by itself when a model or tool effect remains in flight o
 `memory` storage is process-local and does not survive restart; a restored Memory or fallback checkpoint record has retry freshness cleared, and older checkpoint generations carry no recovery evidence.
 
 An unresolved `agents/<agent_id>.jsonl.pending` marker makes that agent's history and recovery operations fail closed; rcode does not remove the marker, repair raw history, or infer whether an append committed. See the Windows append limitations above for platform directory-sync limits.
+
+Child registrations preserve their optional immutable display titles and creation/resume timestamps across both backends and checkpoint restore. Legacy unnamed records remain readable and resumable without a title; re-registration or resume never renames a child.
 
 ## TOML examples
 

@@ -106,7 +106,13 @@ Arguments after `--` are never profile selectors. Direct stock Cargo commands an
 
 ## Shell approval on first run
 
-The chatbot uses a managed `shell` tool instead of the removed `execute_command` tool. Commands run Bash-compatible syntax in a dedicated worker process of the same binary and ask for approval by default. Interactive TUI and Plain prompts offer Allow, Deny, and Deny with feedback; noninteractive input never grants approval.
+The chatbot uses a managed `shell` tool instead of the removed `execute_command` tool. Commands run Bash-compatible syntax in a dedicated worker process of the same binary and ask for approval by default. Prompts show the original command, executing dialect, and rule-blocked operation as inert text. Each shell call supplies a short intent description of at most 32 Unicode scalar values; Plain prints it as an escaped `Description:` line. Noninteractive input never grants approval.
+
+Plain offers Allow, Deny, and Deny with feedback. The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar. It keeps that status bar, the configured prompt, and the original input in place. The panel shows the short description in its top border and separates the original command and the rule-blocked operation with divider lines, then frames `Approve` and `Reject & Send what to do instead`.
+
+Selecting `Reject & Send what to do instead` immediately focuses an independent feedback draft in the real input bar, with no second `Enter`; the `Approve` label then reads `Esc to Approve`. Empty `Enter` denies without advice, nonblank input submits rejection with that advice, and `Esc` returns to selection with `Approve` selected, restoring the original draft. `F2` opens the full details popup, which includes the complete description.
+
+With multiple pending TUI approvals, the upper right shows the active position and count, and `Ctrl+Left` and `Ctrl+Right` cycle between them, including while editing feedback or viewing details; each request keeps its own draft and scroll state. Plain handles approvals sequentially. Only explicit rejection counts as manual denial; interruption or missing responders refuse automatically as unavailable.
 
 Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `shell.approval.*` for each live session.
 

@@ -301,13 +301,19 @@ See [shared frontend templates and daemon projections](/configuration/frontend#t
 
 ## Tool definitions and schema projection
 
-Every exposed tool receives the reserved optional `bgtask` object in its provider schema, including built-ins, management tools, subagent bridges, and user-extension tools. Generated schemas and raw JSON Schema overrides are projected consistently, preserving non-framework constraints; every tool-capable provider dialect receives the same projection. Framework values are stripped before original validation, hooks, and execution, and only the executor interprets them.
+Every exposed tool receives the reserved top-level `description` field and optional `bgtask` object in its provider schema, including built-ins, management tools, subagent bridges, and user-extension tools. `Tool::requires_description(&self) -> bool` defaults to `false`; only `shell` returns `true`. A supplied description is a nonblank single-line phrase without control characters of at most 32 Unicode scalar values. Model instructions request a very short intent phrase without explanation or command repetition.
 
-A definition must not declare or require `bgtask` as a parameter or schema property. An executable raw schema is accepted only when adding optional `bgtask` leaves every otherwise valid argument map valid; registration and dynamic resampling reject unsafe schemas with a diagnostic naming the offending keyword and location. Compatible local references and per-property constraints remain supported.
+Generated schemas and raw JSON Schema overrides are projected consistently, preserving non-framework constraints, and every tool-capable provider dialect receives the same projection. A definition must not declare or require `description` or `bgtask` as a parameter or schema property; registration and dynamic resampling reject conflicts.
+
+For an executable raw schema, adding the projected framework fields must be proved to leave every otherwise valid argument map valid. Registration and dynamic resampling reject unsafe schemas with a diagnostic naming the offending keyword and location. Compatible local references and per-property constraints remain supported.
+
+The framework removes `bgtask` before original argument validation, hooks, and execution; it is never forwarded to tools. Validation covers framework fields separately from tool arguments, including after hook rewrites. Only tools declaring a required description receive the validated top-level `description` alongside normalized arguments. Original calls retain their description for presentation, background identity, and replay; approval uses the post-hook description paired with the effective command.
 
 ## Tool presentation providers
 
 Tools control only display hints and display projections for their invocations; they never change canonical results, hooks, model input, or feedback. `Tool::presentation(&self, call)` returns `ToolPresentationHints { mode, title?, summary? }`, defaulting to the generic `collapsible` mode with no live body.
+
+When a tool declares no distinct provider title, the original invocation `description` becomes the presentation title. Meaningful provider titles such as subagent names are retained. Provider mode and summary hints keep their declared values and defaults, and failure reasons remain independent of the title.
 
 A tool that needs live updates overrides `Tool::execute_presented` and uses the supplied `ToolPresentationHandle`; the default delegates unchanged to `Tool::execute`. `ToolPresentationHandle::set_preview(Option<ToolPreview>)` replaces or clears a transient preview with a revisioned snapshot, never a synthetic raw chunk.
 
@@ -337,6 +343,10 @@ Missing or ambiguous provenance, unknown outcomes, unavailable providers (includ
 
 Background task reports use the same verified result callback and display metadata rules with the original invocation's true result. A transferred call's acknowledgement row is `backgrounded` and never receives the final body or callback.
 
+A settled wait's presentation carries ordered `consumed_report_execution_ids` from durable receipt links. Clients group matching reports after that wait before the batch footer; never accept provider-authored links or use them for model input or request identity.
+
+Background task descriptions resolve from the original top-level description, otherwise the invocation summary, otherwise the tool name. Stored tasks, acknowledgements, and reports retain the resolved description, and the report presentation uses it as its title.
+
 Built-in display choices include `shell` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data.
 
 `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut. Only `write_file` and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client, and running previews keep independent limits.
@@ -348,6 +358,8 @@ See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) 
 `SessionLease::append_message_with_receipt(&self, agent_id, message) -> CoreResult<MessageAppendReceipt>` performs the same serialized commit as `append_message`. `MessageAppendReceipt.removed_positions` is a sorted, unique list of zero-based removals from the pre-append history plus the appended entry. The default delegates once to `append_message` and reports no removals; stores that remove history messages must override it and report exact removals. The official memory and JSONL stores preserve complete history and report no removals. Never infer success after an ambiguous write.
 
 A committed live-injected message keeps its requested role and carries `extra.turn_injection = {"id": <string>, "source_id": <string>}`. This reserved marker is canonical provenance, not model content, and must not be serialized to a provider wire. Provider-facing copies may add the internal projection key, which is never persisted or sent on any wire.
+
+After an ordinary durable append, the runtime publishes `TURN_INJECTION_USER_COMMITTED` or `TURN_INJECTION_SYSTEM_COMMITTED` once for the committed role, before the next model request. Pending, withdrawn, failed, and mandatory background reports never publish; deduplicate by exact target and injection ID.
 
 Runtime injection writes retain the append receipt with the lease-owned write even when the waiter drops. Reconciliation applies each received removal position, in order, to the exact pre-append history plus the injected message. Reject invalid, duplicate, unsorted, or out-of-range positions, ambiguous outcomes, and unexplained drift; do not infer removals from another extension's configuration or bypass tool-history validation.
 

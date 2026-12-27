@@ -157,7 +157,7 @@ Child tool presentations retain typed child references without bridge text. Open
 
 The child view's pinned header shows the role, exact child and parent IDs, context mode, and observed status: `running` first, then `failed` for confirmed failure, otherwise `not running`. Confirmed input-free retry eligibility is shown separately when known. Historical status is a projection, and retry admission rechecks it.
 
-The registered public title comes from the child's nonblank spawn name, was admitted uniquely per session after trimming, and survives resume and restore. Global operation messages remain in the chat transcript only and never appear inside this child-view overlay.
+Fresh spawns require a nonblank name, admitted uniquely per session after trimming; it becomes the child's immutable public title and survives resume and restore. Legacy unnamed children remain readable and keep an absent title. Global operation messages remain in the chat transcript only and never appear inside this child-view overlay.
 
 While a view is loading or you are cycling children, the inspector remains modal and keeps input out of the prompt. While a child is running, the inspector follows new output until you scroll manually; refreshes preserve your reading position.
 
@@ -169,7 +169,9 @@ This read-only output is not appended to the parent conversation or sent as mode
 
 Tool calls in the focused session's root transcript render from display-only `ToolPresentation` snapshots (`PROTO-API-13`, `CLI-API-10`), both live and when a stored session is reopened. Each execution has a stable `execution_id`; updates replace one TUI row or block in place, stale or duplicate revisions are ignored, and a terminal snapshot seals it. Presentation never changes execution, model-facing results, hooks, or feedback.
 
-Backgrounded tool calls settle their original row as a `backgrounded` acknowledgement without final content or callback. The terminal report renders separately as its own tool block using the same callback and display metadata rules, and replay shows it once without a duplicate `[system]` row. Authorized child inspection also includes a child's terminal background reports.
+Backgrounded tool calls settle their original row as a `backgrounded` acknowledgement without final content or callback. The terminal report renders separately as its own tool block using the same callback and display metadata rules and the resolved background description as its title; replay shows it once without a duplicate `[system]` row. Authorized child inspection also includes a child's terminal background reports.
+
+When a settled wait consumed background reports, render each matching report once immediately after that wait in persisted `consumed_report_execution_ids` order and before the batch footer, in live, replay, and child views. Late arrivals reproject into that group without delaying the footer; unmatched reports remain independent.
 
 Raw canonical tool output is never inserted into the transcript by a presentation mode. It remains available only through explicit detail (`/tools <execution_id>` or daemon `session.tools.view`). Visible content comes from a live provider preview and an optional final Markdown frame.
 
@@ -181,6 +183,8 @@ The display modes are:
 - `reference`: links to typed child detail without repeating any bridge body. A running reference may carry one latest visible child preview; child detail resolves only through `/subagent`, and a missing detail remains explicitly unavailable. A failed reference still shows its bounded failure reason even when no child link was established.
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
+
+When a tool declares no distinct provider title, the original invocation description becomes the presentation title; meaningful provider titles are retained, and failure reasons stay independent of the title.
 
 Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
@@ -245,11 +249,29 @@ Both forms are available while the session is busy, do not attach a session or c
 
 ### Shell approvals
 
-When `[shell]` policy chooses `ask` for an operation, the chatbot prompts before the managed worker performs it. Out of the box, unmatched operations use `default_action = "ask"`; conservative built-in allows run without prompting. The prompt names the session, agent, and operation and shows the escaped expanded target, arguments, and working directory as inert text.
+When `[shell]` policy chooses `ask` for an operation, the chatbot prompts before the managed worker performs it. Unmatched operations use `default_action = "ask"`; conservative built-in allows run without prompting. The prompt shows enough source context to distinguish the session and agent without raw identifiers, and keeps the original command, executing dialect, working directory, and expanded rule-blocked operation visible as inert text.
 
-TUI and Plain offer Allow, Deny, and Deny with feedback. Allow grants only that single operation. Deny with feedback opens a separate `What to do instead?` prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history while preserving the current draft and focus.
+The request's required `description` expresses intent only and never substitutes for the original command or expanded operation; approval pairs the effective call's post-hook description with the effective command.
 
-Interrupting input, exiting the client, or closing the session cancels or denies outstanding requests. Noninteractive input never grants permission. A denial with feedback returns a canonical error labelled `User denied. What to do instead:` with the supplied text; it is never shown as a separate conversation message or injected separately.
+Plain offers Allow, Deny, and Deny with feedback (`What to do instead?`) and handles pending requests sequentially. Plain displays the short description as an escaped `Description:` line. Allow grants only that operation once. Deny with feedback opens a separate prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history, preserving the current draft and focus.
+
+The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar, leaving the conversation visible. It keeps that status bar and the configured prompt in place, and uses the real input bar for both the original draft and the feedback draft.
+
+The panel's top border title shows the short invocation description, clipped with an ellipsis when the border cannot fit it. The inner header row carries the executing dialect and working directory, and the framed choices sit above the status bar.
+
+Inside, divider lines separate the shell and directory header, the original command, and the rule-blocked operation, which appear as inert text; another divider precedes the choices. Source highlighting uses the executing dialect, falling back to the default shell grammar for unknown types. Routine turn and call identifiers and debug fields are omitted.
+
+Collapsed details are limited to eight wrapped rows and at most half the screen. `F2` opens the complete scrollable fullscreen popup, whose details begin with the full `Description:` line, and `Esc` returns to the same decision; reading to the end is not required before approval.
+
+The TUI offers `Approve`, which grants only the displayed operation once, and `Reject & Send what to do instead`. Arrow keys and `Tab` select; `Enter` activates `Approve`. Selecting `Reject & Send what to do instead` immediately focuses an independent feedback draft in the real input bar, with no second `Enter`; the `Approve` label then reads `Esc to Approve`.
+
+In the draft, empty `Enter` denies without advice and nonblank input submits rejection with that advice. `Esc` returns to the action selection with `Approve` selected, without making a decision, and restores the original draft. `Ctrl-C` rejects only the current request. The previous editor and focus are restored when the request ends.
+
+The TUI queues concurrent approvals in arrival order and shows the active position and pending count (for example `1/3`) at the upper right when more than one is pending. `Ctrl+Left` and `Ctrl+Right` cycle through pending requests, including while editing feedback or viewing fullscreen details. Plain remains sequential.
+
+Each request retains its own selection, feedback draft, cursor, detail expansion, and scroll state. The active request stays stable as others arrive or retire; retired state is removed immediately, and if the active request retires, the next remaining request is selected. Buffered input or a response never applies to a different request.
+
+Interrupting input, exiting the client, closing the session, disconnecting, unsubscribing, shutdown, delivery failure, or a missing responder refuses outstanding requests automatically as unavailable, preserving the actual cause rather than reporting a manual denial. Noninteractive input never grants permission. An explicit denial with feedback returns a canonical error labelled `User denied. What to do instead:` with the supplied text; it is never shown as a separate conversation message or injected separately.
 
 ### Model catalog and target syntax
 
@@ -259,7 +281,11 @@ Interrupting input, exiting the client, or closing the session cancels or denies
 
 Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; any other nonempty token without whitespace, control characters, `:`, or `,` is passed through verbatim as a custom level. `auto` and `default` canonicalize to `:default` (unspecified upstream thinking) and are not aliases for `none`.
 
-New sessions copy both selections from the current `agent_runtime` defaults: `default_provider/default_model:default_thinking_level` and `fallback_models`. Existing sessions keep their stored `model` and `model_fallbacks`; reloading configuration changes only future sessions and explicit resets. When an older stored non-live session is missing either reserved key, attach fills only the missing keys from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting. Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+New sessions copy both selections from the current `agent_runtime` defaults: `default_provider/default_model:default_thinking_level` and `fallback_models`. Existing sessions keep their stored `model` and `model_fallbacks`; reloading configuration changes only future sessions and explicit resets.
+
+When an older stored non-live session is missing either reserved key, attach fills only the missing keys from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting.
+
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
 
 `/model reset` copies both current global values (default primary and fallback list) into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list; `/model fallbacks clear` stores a present empty fallback list. `/model <provider/model:level>` with no fallback arguments also stores an empty fallback list. Reset copies current values, so later reloads do not change the session until reset again. Catalog rows help find model names but are not a whitelist.
 
@@ -507,9 +533,11 @@ Text is one shell-like token: quote whitespace. Use `user` or `system` explicitl
 
 Each live execution owns two independent FIFO queues, system before user, claimed together after the model response and all ordered tools settle, even after a final answer. Deadlines interrupt only the current iteration after retained work settles. Pending entries are process-local and never checkpointed; closure fails undelivered entries explicitly. See [agent runtime](/configuration/agent-runtime#turn-injection-queue) for ordering, timeouts, scope, and provider projection.
 
-The TUI pins the latest three pending root user entries and total count to the bottom of the message area without moving the scroll anchor. Pending entries are not echoed as committed messages; committed root user input appears once. With an empty draft, `Ctrl+P` restores the latest pending root user entry into the editor; a non-empty draft is not overwritten.
+The TUI pins the latest three pending root user entries and total count to the bottom of the message area without moving the scroll anchor; it never shows system entries there. Pending entries are not echoed as committed messages.
 
-Durable background task reports are not pending injections and are never listed, popped, or removed by `/inject`.
+Render each committed ordinary root user or system injection once with its original role and content in live and replay commit order, including daemon commits, deduplicated by exact target and injection identity. With an empty draft, `Ctrl+P` restores the latest pending root user entry into the editor; a non-empty draft is not overwritten.
+
+Durable background task reports are not pending injections and are never listed, popped, or removed by `/inject`. They keep their own tool projection rather than appearing as committed injection rows.
 
 ## Interrupts and shutdown
 
@@ -537,13 +565,13 @@ It succeeds only when the request is proven retryable. Each of the following is 
 - busy or stored-only sessions;
 - unverified restore state.
 
-`/retry` takes no input, appends no duplicate user message, never reruns previously dispatched tool calls, and uses a fresh turn ID with normal turn lifecycle, cancellation, and source correlation.
+`/retry` takes no input, appends no duplicate user message, never reruns previously dispatched tool calls, and starts a new execution with a fresh turn ID and journal record under normal turn lifecycle, cancellation, and source correlation.
 
-Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, checkpoints, and replay.
+Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, checkpoints, and replay. `turn_id` remains a caller correlation label, including legacy or repeated values; `record_id` identifies each execution.
 
 Rejection is reported as private feedback without changing the conversation transcript; CLI input recall is separate from conversation history.
 
-The CLI has no slash command for resuming subagents. The model continues a registered child through the `resume_subagent` tool: supplying `task` continues the child's conversation even after a completed turn, while omitting `task` requests the same safe interrupted-request retry.
+The CLI has no slash command for resuming subagents. The model continues a registered child through the `resume_subagent` tool: supplying `task` continues the child's conversation even after a completed turn, while omitting `task` requests the same safe interrupted-request retry. Legacy unnamed children remain resumable by ID and are never renamed.
 
 The tool is available only while the matching subagent switch is enabled for the child's original launch kind. See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) and [Tool runtime](/configuration/tool-runtime#resuming-a-child) for preserved child context and switch rules. `/subagent` inspection remains read-only.
 
