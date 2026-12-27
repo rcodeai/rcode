@@ -31,7 +31,8 @@ use rcode_protocol::{
     ShellApprovalBroker, ShellApprovalOwner,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, is_root_tool_presentation, ToolPresentation, TurnCompletedEvent, TurnId,
-    TurnInjectionUpdatedEvent, TurnStartedEvent, UserInjectionCommittedEvent,
+    SystemInjectionCommittedEvent, TurnInjectionUpdatedEvent, TurnStartedEvent,
+    UserInjectionCommittedEvent,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -473,18 +474,22 @@ impl ConnectionState {
     }
 
     fn close_approval(&self, session_id: &SessionId) {
-        if let Some(owner) = lock_or_recover(&self.approvals).owners.remove(session_id) {
-            owner.close();
-        }
+        let owner = lock_or_recover(&self.approvals).owners.remove(session_id);
+        drop(owner);
     }
 
     fn close_approvals(&self) {
         let mut approvals = lock_or_recover(&self.approvals);
         approvals.disconnected = true;
-        for (_, owner) in approvals.owners.drain() {
-            owner.close();
-        }
+        approvals.owners.clear();
     }
+}
+
+fn close_session_approval(state: &ConnectionState, scope: &Scope, session_id: &SessionId) {
+    if let Some(broker) = scope.service::<ShellApprovalBroker>() {
+        broker.close_session(session_id);
+    }
+    state.close_approval(session_id);
 }
 
 #[cfg(test)]
@@ -1343,7 +1348,7 @@ enum SelectorScope { Session(SessionId), Global }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnInjectionUpdated, TurnInjectionUserCommitted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnInjectionUpdated, TurnInjectionUserCommitted, TurnInjectionSystemCommitted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
@@ -1351,6 +1356,7 @@ impl EventName {
         Self::TurnCompleted => "session.turn.completed",
         Self::TurnInjectionUpdated => "turn.injection.updated",
         Self::TurnInjectionUserCommitted => "turn.injection.user_committed",
+        Self::TurnInjectionSystemCommitted => "turn.injection.system_committed",
         Self::TurnChunk => "turn.chunk",
         Self::TurnCallCompleted => "turn.call.completed", Self::Tool => "tool.event",
         Self::ToolPresentationStarted => "tool.presentation.started",
@@ -1369,6 +1375,7 @@ impl EventName {
             "session.turn.completed" => Self::TurnCompleted,
             "turn.injection.updated" => Self::TurnInjectionUpdated,
             "turn.injection.user_committed" => Self::TurnInjectionUserCommitted,
+            "turn.injection.system_committed" => Self::TurnInjectionSystemCommitted,
             "turn.chunk" => Self::TurnChunk,
             "turn.call.completed" => Self::TurnCallCompleted, "tool.event" => Self::Tool,
             "tool.presentation.started" => Self::ToolPresentationStarted,
@@ -1449,7 +1456,7 @@ async fn dispatch(
             }
             let live = controller.read_live_session_status(&session_id, false).await;
             if !matches!(live, Ok(Some(_))) {
-                state.close_approval(&session_id);
+                close_session_approval(state, scope, &session_id);
                 return Err(fixed_value_error());
             }
             if !lock_or_recover(&state.approvals).owners.contains_key(&session_id) {
@@ -1461,7 +1468,7 @@ async fn dispatch(
             let SessionParams { session_id } = fixed_params(params)?;
             let controller = session_controller(scope)?;
             if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
-                state.close_approval(&session_id);
+                close_session_approval(state, scope, &session_id);
                 return Err(fixed_value_error());
             }
             let approvals = lock_or_recover(&state.approvals);
@@ -1479,7 +1486,7 @@ async fn dispatch(
             };
             let controller = session_controller(scope)?;
             if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
-                state.close_approval(&session_id);
+                close_session_approval(state, scope, &session_id);
                 return Err(fixed_value_error());
             }
             let approvals = lock_or_recover(&state.approvals);
@@ -1490,7 +1497,7 @@ async fn dispatch(
         "shell.approval.unsubscribe" => {
             let SessionParams { session_id } = fixed_params(params)?;
             let owner = lock_or_recover(&state.approvals).owners.remove(&session_id).ok_or_else(fixed_value_error)?;
-            owner.close();
+            owner.unsubscribe();
             Ok(json!({}))
         }
         "health" => {
@@ -1558,10 +1565,7 @@ async fn dispatch(
             match controller.close_session(operation, &session_id, reason.unwrap_or_default()).await {
                 Ok(result) => {
                     if result.outcome.closed {
-                        if let Some(broker) = scope.service::<ShellApprovalBroker>() {
-                            broker.close_session(&session_id);
-                        }
-                        state.close_approval(&session_id);
+                        close_session_approval(state, scope, &session_id);
                     }
                     operation_result_value(&result)
                 }
@@ -2294,6 +2298,7 @@ struct ConnectionSubscriptions {
     turn_completed: EventReceiver<TurnCompletedEvent>,
     injection_updated: EventReceiver<TurnInjectionUpdatedEvent>,
     injection_user_committed: EventReceiver<UserInjectionCommittedEvent>,
+    injection_system_committed: EventReceiver<SystemInjectionCommittedEvent>,
     chunks: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
     tool_started: EventReceiver<ToolCallStartedEvent>,
@@ -2324,6 +2329,8 @@ impl ConnectionSubscriptions {
             injection_updated: bus.subscribe_observer(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)?,
             injection_user_committed: bus
                 .subscribe_observer(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)?,
+            injection_system_committed: bus
+                .subscribe_observer(&topics::TURN_INJECTION_SYSTEM_COMMITTED, ScopeFilter::All)?,
             chunks: bus.subscribe_observer(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe_observer(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
             tool_started: bus.subscribe_observer(&topics::TOOL_CALL_STARTED, ScopeFilter::All)?,
@@ -2354,6 +2361,7 @@ enum BusEvent {
     TurnCompleted(EventEnvelope<TurnCompletedEvent>),
     TurnInjectionUpdated(EventEnvelope<TurnInjectionUpdatedEvent>),
     TurnInjectionUserCommitted(EventEnvelope<UserInjectionCommittedEvent>),
+    TurnInjectionSystemCommitted(EventEnvelope<SystemInjectionCommittedEvent>),
     Chunk(EventEnvelope<LlmResponseChunkEvent>),
     LlmCompleted(EventEnvelope<LlmResponseCompletedEvent>),
     ToolStarted(EventEnvelope<ToolCallStartedEvent>),
@@ -2391,7 +2399,7 @@ async fn handle_ordered_bus_event(
     seen_order: &mut VecDeque<u64>,
 ) {
     if let BusEvent::Closed(closed) = &event {
-        state.close_approval(&closed.payload.session_id);
+        close_session_approval(state, scope, &closed.payload.session_id);
     }
     if let BusEvent::OperationMessage(message) = &event {
         if message.payload.kind == rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH {
@@ -2454,6 +2462,7 @@ async fn forward_events(
             event = subs.turn_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnCompleted(event))),
             event = subs.injection_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnInjectionUpdated(event))),
             event = subs.injection_user_committed.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnInjectionUserCommitted(event))),
+            event = subs.injection_system_committed.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnInjectionSystemCommitted(event))),
             event = subs.chunks.recv() => event.map(|event| ForwardAction::Event(BusEvent::Chunk(event))),
             event = subs.llm_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::LlmCompleted(event))),
             event = subs.tool_started.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolStarted(event))),
@@ -2692,6 +2701,10 @@ async fn handle_bus_event(
         BusEvent::TurnInjectionUserCommitted(event) => {
             let payload = event.payload.as_ref();
             (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::TurnInjectionUserCommitted, Some(payload.target.session_id.clone()), serde_json::to_value(payload).unwrap_or(Value::Null), false, false)
+        }
+        BusEvent::TurnInjectionSystemCommitted(event) => {
+            let payload = event.payload.as_ref();
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::TurnInjectionSystemCommitted, Some(payload.target.session_id.clone()), serde_json::to_value(payload).unwrap_or(Value::Null), false, false)
         }
         BusEvent::Chunk(event) => {
             let p = event.payload.as_ref();
@@ -3089,6 +3102,7 @@ async fn drain_queued(
     drain!(subs.turn_completed, TurnCompleted);
     drain!(subs.injection_updated, TurnInjectionUpdated);
     drain!(subs.injection_user_committed, TurnInjectionUserCommitted);
+    drain!(subs.injection_system_committed, TurnInjectionSystemCommitted);
     drain!(subs.chunks, Chunk);
     drain!(subs.llm_completed, LlmCompleted);
     drain!(subs.tool_started, ToolStarted);
@@ -3153,9 +3167,17 @@ mod tests {
             EventName::parse("turn.injection.user_committed", false),
             Some(EventName::TurnInjectionUserCommitted)
         );
+        assert_eq!(
+            EventName::parse("turn.injection.system_committed", false),
+            Some(EventName::TurnInjectionSystemCommitted)
+        );
         assert_eq!(EventName::parse("turn.injection.updated", true), None);
         assert_eq!(
             EventName::parse("turn.injection.user_committed", true),
+            None
+        );
+        assert_eq!(
+            EventName::parse("turn.injection.system_committed", true),
             None
         );
         assert_eq!(

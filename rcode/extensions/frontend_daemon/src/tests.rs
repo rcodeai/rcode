@@ -43,11 +43,14 @@ use rcode_protocol::{
     TurnInterval, TurnMetricCount,
     TurnMetricsPage, TurnMetricsRecord,
     TurnMetricsTotals, TurnMetricsView, TurnStartedEvent, TurnRequestOutputMetrics,
-    TurnStreamOutputMetrics, UserInjectionCommittedEvent, InjectionRequest, InjectionRole,
-    InjectionTarget, PendingInjection,
+    TurnStreamOutputMetrics, SystemInjectionCommittedEvent, UserInjectionCommittedEvent,
+    InjectionRequest, InjectionRole, InjectionTarget, PendingInjection,
     SubagentMessage, SubagentSummary, SubagentView,
 };
-use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+use rcode_protocol::{
+    ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable, ShellOperation,
+    ShellOperationKind,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -3527,15 +3530,27 @@ async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
         args: vec!["argument".into()],
         cwd: PathBuf::from("/tmp"),
     };
+    let command = "  printf '%s\\n' \"$HOME\" &&\n    echo \"\\u{1b}[31m你好\\u{1b}[0m\"  ";
+    let shell_type = "bash";
+    let description = "print greeting";
     let request = || broker.request(
         SessionId::new(&session), AgentId::new("child"), TurnId::new("turn"),
-        "call".into(), &operation,
+        "call".into(), &operation, command, shell_type, description,
     );
     let decision = request();
     let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
     let (listed, _) = owner.read_until_response(list).await;
-    assert_eq!(listed["result"][0]["target"], "example");
+    assert_eq!(listed["result"][0]["session_id"], json!(session));
     assert_eq!(listed["result"][0]["agent_id"], "child");
+    assert_eq!(listed["result"][0]["turn_id"], "turn");
+    assert_eq!(listed["result"][0]["call_id"], "call");
+    assert_eq!(listed["result"][0]["kind"], "external");
+    assert_eq!(listed["result"][0]["target"], "example");
+    assert_eq!(listed["result"][0]["args"], json!(["argument"]));
+    assert_eq!(listed["result"][0]["cwd"], json!(PathBuf::from("/tmp")));
+    assert_eq!(listed["result"][0]["command"], json!(command));
+    assert_eq!(listed["result"][0]["shell_type"], json!(shell_type));
+    assert_eq!(listed["result"][0]["description"], json!(description));
     let request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
     let foreign_response = foreign.send_request("shell.approval.respond", json!({"request_id":request_id,"allow":true})).await;
     assert!(foreign.read_until_response(foreign_response).await.0.get("error").is_some());
@@ -3551,7 +3566,8 @@ async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     let deny = owner.send_request("shell.approval.respond", json!({
         "request_id":request_id,"allow":false,"what_to_do_instead":"Use a safer command"
     })).await;
-    assert!(owner.read_until_response(deny).await.0.get("result").is_some());
+    let (deny_response, _) = owner.read_until_response(deny).await;
+    assert_eq!(deny_response["result"], json!({}));
     assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("Use a safer command".into())));
     let stale = owner.send_request("shell.approval.respond", json!({"request_id":request_id,"allow":true})).await;
     assert!(owner.read_until_response(stale).await.0.get("error").is_some());
@@ -3559,26 +3575,47 @@ async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
     let (listed, _) = owner.read_until_response(list).await;
     let allow_id = listed["result"][0]["request_id"].as_str().unwrap();
+    assert_eq!(listed["result"][0]["command"], json!(command));
+    assert_eq!(listed["result"][0]["shell_type"], json!(shell_type));
+    assert_eq!(listed["result"][0]["description"], json!(description));
     let allow = owner.send_request("shell.approval.respond", json!({"request_id":allow_id,"allow":true})).await;
-    assert!(owner.read_until_response(allow).await.0.get("result").is_some());
+    let (allow_response, _) = owner.read_until_response(allow).await;
+    assert_eq!(allow_response["result"], json!({}));
     assert_eq!(allowed.await, ShellApprovalDecision::Allow);
+    let denied_without_advice = request();
+    let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let deny_id = listed["result"][0]["request_id"].as_str().unwrap();
+    let deny = owner.send_request("shell.approval.respond", json!({"request_id":deny_id,"allow":false})).await;
+    let (deny_response, _) = owner.read_until_response(deny).await;
+    assert_eq!(deny_response["result"], json!({}));
+    assert_eq!(denied_without_advice.await, ShellApprovalDecision::Deny(None));
 
 
     let pending = request();
     drop(owner);
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(), ShellApprovalDecision::Deny(None));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(),
+        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+    );
     let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending = request();
     let unsubscribe = foreign.send_request("shell.approval.unsubscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(unsubscribe).await.0.get("result").is_some());
-    assert_eq!(pending.await, ShellApprovalDecision::Deny(None));
+    assert_eq!(
+        pending.await,
+        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Unsubscribed)
+    );
     let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending = request();
     let close = foreign.send_request("session.close", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(close).await.0.get("result").is_some());
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(), ShellApprovalDecision::Deny(None));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(),
+        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+    );
     let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
     assert!(foreign.read_until_response(subscribe).await.0.get("error").is_some());
     let create = foreign.send_request("session.create", json!({})).await;
@@ -3588,10 +3625,13 @@ async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
     let pending_shutdown = broker.request(
         SessionId::new(other), AgentId::new("agent"), TurnId::new("turn"),
-        "call".into(), &operation,
+        "call".into(), &operation, command, shell_type, description,
     );
     scope.request_shutdown();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), pending_shutdown).await.unwrap(), ShellApprovalDecision::Deny(None));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending_shutdown).await.unwrap(),
+        ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+    );
     finish_run(owner_task).await.expect("owner connection shutdown");
     finish_run(foreign_task).await.expect("foreign connection shutdown");
 }
@@ -8286,6 +8326,7 @@ fn api_turn_metrics_record(
         duration_ms: 120,
         totals,
         intervals: Vec::new(),
+        response_ledger: false,
     }
 }
 fn api_measured_turn_metrics_record(
@@ -9541,6 +9582,114 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
     assert_eq!(controller.calls().attach_calls, vec![session_id.to_string()]);
     assert_eq!(controller.calls().create_calls, 0);
     assert_eq!(controller.calls().stored_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-03 / DMN-ACC-17 / PROTO-API-06. Metrics pages preserve new response-ledger
+// intervals and exact identities while legacy rows omit the additive fields.
+#[tokio::test]
+async fn turn_metrics_list_preserves_response_ledger_intervals_and_legacy_omission() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "ledger-metrics-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let mut ledger = api_turn_metrics_record(
+        "ledger-list-record",
+        None,
+        "agent-root",
+        "turn-ledger",
+        true,
+    );
+    ledger.status = TurnCompletionStatus::Failed;
+    ledger.response_ledger = true;
+    ledger.intervals = vec![
+        api_turn_interval(
+            "ledger-list-record",
+            0,
+            Some("tool-ledger-0"),
+            30,
+            1_030,
+            TurnMetricsTotals {
+                completed_responses: 1,
+                tool_successes: 1,
+                input_tokens: api_exact_count(5, 1),
+                output_tokens: api_exact_count(2, 1),
+                uncached_input_tokens: api_exact_count(4, 1),
+                ..TurnMetricsTotals::default()
+            },
+        ),
+        api_turn_interval(
+            "ledger-list-record",
+            1,
+            None,
+            20,
+            1_050,
+            TurnMetricsTotals {
+                completed_responses: 1,
+                input_tokens: api_exact_count(7, 1),
+                output_tokens: api_exact_count(5, 1),
+                uncached_input_tokens: api_exact_count(6, 1),
+                ..TurnMetricsTotals::default()
+            },
+        ),
+    ];
+    let legacy = api_turn_metrics_record(
+        "legacy-list-record",
+        None,
+        "agent-root",
+        "turn-legacy",
+        false,
+    );
+    controller.set_turn_metrics_records(session_id, Some(vec![ledger, legacy]));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request("turn.metrics.list", json!({ "session_id": session_id }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    let records = response["result"]["records"]
+        .as_array()
+        .expect("metrics records");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["record_id"], json!("ledger-list-record"));
+    assert_eq!(records[0]["response_ledger"], json!(true));
+    assert!(records[0].get("record").is_none());
+    let intervals = records[0]["intervals"].as_array().expect("ledger intervals");
+    assert_eq!(intervals.len(), 2);
+    assert_eq!(intervals[0]["record_id"], json!("ledger-list-record"));
+    assert_eq!(intervals[0]["index"], json!(0));
+    assert_eq!(intervals[0]["tool_execution_id"], json!("tool-ledger-0"));
+    assert_eq!(intervals[0]["duration_ms"], json!(30));
+    assert_eq!(intervals[0]["completed_at_ms"], json!(1_030));
+    assert_eq!(intervals[0]["totals"]["completed_responses"], json!(1));
+    assert_eq!(intervals[0]["totals"]["tool_successes"], json!(1));
+    assert_eq!(intervals[0]["totals"]["input_tokens"]["known_sum"], json!(5));
+    assert_eq!(intervals[1]["record_id"], json!("ledger-list-record"));
+    assert_eq!(intervals[1]["index"], json!(1));
+    assert!(intervals[1].get("tool_execution_id").is_none());
+    assert_eq!(intervals[1]["duration_ms"], json!(20));
+    assert_eq!(intervals[1]["totals"]["output_tokens"]["known_sum"], json!(5));
+    assert_eq!(records[1]["record_id"], json!("legacy-list-record"));
+    assert!(records[1].get("response_ledger").is_none());
+    assert!(records[1].get("intervals").is_none());
+    assert!(!response.to_string().contains(session_id));
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -11774,6 +11923,112 @@ async fn status_turn_get_fails_for_pending_unsupported_and_wrong_records() {
     finish_run(run_task).await.expect("daemon shutdown");
 }
 
+// Spec: DMN-API-03 / DMN-ACC-18 / PROTO-API-06. A modern response-ledger view never substitutes
+// execution totals when it is not exactly one completed response projection.
+#[tokio::test]
+async fn status_turn_get_rejects_response_ledger_views_without_one_completed_response() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "ledger-validation-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let requested = "ledger-validation-record";
+
+    let mut multiple_responses =
+        api_turn_metrics_record(requested, None, "agent-root", "turn-root", true);
+    multiple_responses.response_ledger = true;
+    controller.set_turn_status_override(Some(TurnMetricsView::from(multiple_responses)));
+    let multiple_id = client
+        .send_request(
+            "status.turn.get",
+            json!({ "session_id": session_id, "record_id": requested }),
+        )
+        .await;
+    let (multiple, notifications) = client.read_until_response(multiple_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&multiple, -32000, "Operation failed");
+    assert!(!multiple.to_string().contains(requested));
+
+    let mut failed_status =
+        api_turn_metrics_record(requested, None, "agent-root", "turn-root", true);
+    failed_status.response_ledger = true;
+    failed_status.status = TurnCompletionStatus::Failed;
+    failed_status.totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(5, 1),
+        output_tokens: api_exact_count(2, 1),
+        uncached_input_tokens: api_exact_count(4, 1),
+        ..TurnMetricsTotals::default()
+    };
+    controller.set_turn_status_override(Some(TurnMetricsView::from(failed_status)));
+    let failed_id = client
+        .send_request(
+            "status.turn.get",
+            json!({ "session_id": session_id, "record_id": requested }),
+        )
+        .await;
+    let (failed, notifications) = client.read_until_response(failed_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&failed, -32000, "Operation failed");
+    assert!(!failed.to_string().contains(requested));
+
+    let mut selected =
+        api_turn_metrics_record(requested, None, "agent-root", "turn-root", true);
+    selected.response_ledger = true;
+    selected.status = TurnCompletionStatus::Completed;
+    selected.totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(5, 1),
+        output_tokens: api_exact_count(2, 1),
+        uncached_input_tokens: api_exact_count(4, 1),
+        ..TurnMetricsTotals::default()
+    };
+    controller.set_turn_status_override(Some(TurnMetricsView::from(selected)));
+    let selected_id = client
+        .send_request(
+            "status.turn.get",
+            json!({ "session_id": session_id, "record_id": requested }),
+        )
+        .await;
+    let (selected, notifications) = client.read_until_response(selected_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        selected["result"]["values"],
+        json!({
+            "turn_uncached_input_tokens": "4",
+            "turn_output_tokens": "2",
+            "turn_duration_seconds": "120"
+        })
+    );
+
+    assert_eq!(
+        controller.calls().turn_status_calls,
+        vec![
+            (session_id.to_string(), requested.to_string(), None),
+            (session_id.to_string(), requested.to_string(), None),
+            (session_id.to_string(), requested.to_string(), None),
+        ]
+    );
+    assert_eq!(controller.calls().live_status_calls.len(), 6);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
 #[tokio::test]
 async fn status_turn_get_discards_records_after_live_scope_replacement() {
     let config = api_test_config();
@@ -12265,6 +12520,425 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
             ),
         ]
     );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-03 / DMN-ACC-18 / PROTO-API-06. New response-ledger executions select one exact
+// frozen response interval, keep exact session/record identity, and never fall back to totals.
+#[tokio::test]
+async fn status_turn_get_projects_response_ledger_intervals_and_rejects_modern_empty_fallback() {
+    let config = api_test_config();
+    let template = json!([
+        "{turn_input_tokens}",
+        "{turn_uncached_input_tokens}",
+        "{turn_output_tokens}",
+        "{turn_total_tokens}",
+        "{turn_cache_rate}",
+        "{turn_duration_ms}",
+        "{turn_completed_at_ms}",
+        "{turn_estimated_output_tokens_per_second}"
+    ]);
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "turn_footer": template.clone() }),
+    ));
+    let first_session_id = "ledger-session-a";
+    let second_session_id = "ledger-session-b";
+    let first_scope = scope.fork();
+    let second_scope = scope.fork();
+    let first_meta = session_meta(first_session_id);
+    let second_meta = session_meta(second_session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        first_meta.clone(),
+        api_live_status(&first_meta, first_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        second_meta.clone(),
+        api_live_status(&second_meta, second_scope.id(), false, false, Some(0)),
+        None,
+    );
+
+    let ledger_record = |record_id: &str, agent: &str, turn: &str| {
+        let mut record = api_turn_metrics_record(record_id, None, agent, turn, true);
+        record.response_ledger = true;
+        record.status = TurnCompletionStatus::Failed;
+        record.duration_ms = 9_999;
+        record.completed_at_ms = 9_999_999;
+        record.totals = TurnMetricsTotals {
+            completed_responses: 9,
+            input_tokens: api_exact_count(999, 9),
+            output_tokens: api_exact_count(999, 9),
+            uncached_input_tokens: api_exact_count(999, 9),
+            ..TurnMetricsTotals::default()
+        };
+        record
+    };
+    let response_interval = |record_id: &str,
+                             index: u32,
+                             tool_execution_id: Option<&str>,
+                             input: u64,
+                             output: u64,
+                             uncached: u64,
+                             cache_input: u64,
+                             cache_read: u64,
+                             output_duration_ns: u64,
+                             duration_ms: u64,
+                             completed_at_ms: u64| {
+        api_turn_interval(
+            record_id,
+            index,
+            tool_execution_id,
+            duration_ms,
+            completed_at_ms,
+            TurnMetricsTotals {
+                completed_responses: 1,
+                input_tokens: api_exact_count(input, 1),
+                output_tokens: api_exact_count(output, 1),
+                uncached_input_tokens: api_exact_count(uncached, 1),
+                cache_usage: Some(TurnCacheUsage {
+                    input_tokens: cache_input,
+                    cache_read_input_tokens: cache_read,
+                    reported_responses: 1,
+                    overflowed: false,
+                }),
+                request_output: Some(TurnRequestOutputMetrics {
+                    output_tokens: output,
+                    duration_ns: output_duration_ns,
+                    reported_responses: 1,
+                    overflowed: false,
+                }),
+                ..TurnMetricsTotals::default()
+            },
+        )
+    };
+    let shared_record_id = "shared-ledger-record";
+    let mut first_record = ledger_record(shared_record_id, "agent-first", "turn-first");
+    first_record.intervals = vec![
+        response_interval(
+            shared_record_id,
+            0,
+            Some("tool-a0"),
+            10,
+            4,
+            8,
+            4,
+            1,
+            50_000_000,
+            120,
+            1_120,
+        ),
+        response_interval(
+            shared_record_id,
+            1,
+            None,
+            20,
+            6,
+            14,
+            10,
+            5,
+            30_000_000,
+            80,
+            1_200,
+        ),
+        response_interval(
+            shared_record_id,
+            2,
+            Some("tool-a2"),
+            30,
+            10,
+            25,
+            20,
+            4,
+            20_000_000,
+            40,
+            1_240,
+        ),
+    ];
+    let mut second_record = ledger_record(shared_record_id, "agent-second", "turn-second");
+    second_record.intervals = vec![
+        response_interval(
+            shared_record_id,
+            0,
+            None,
+            100,
+            40,
+            90,
+            20,
+            10,
+            100_000_000,
+            300,
+            1_300,
+        ),
+        response_interval(
+            shared_record_id,
+            1,
+            Some("tool-b1"),
+            200,
+            60,
+            150,
+            100,
+            50,
+            60_000_000,
+            150,
+            1_450,
+        ),
+    ];
+    let mut empty_ledger =
+        api_turn_metrics_record("empty-ledger-record", None, "agent-root", "turn-empty", true);
+    empty_ledger.response_ledger = true;
+    empty_ledger.totals.completed_responses = 2;
+    empty_ledger.completed_at_ms = 5_555;
+    empty_ledger.duration_ms = 555;
+    let mut legacy = api_turn_metrics_record(
+        "legacy-fallback-record",
+        None,
+        "agent-root",
+        "turn-legacy",
+        true,
+    );
+    legacy.completed_at_ms = 7_700;
+    legacy.duration_ms = 77;
+    legacy.totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(30, 1),
+        output_tokens: api_exact_count(7, 1),
+        uncached_input_tokens: api_exact_count(11, 1),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 20,
+            cache_read_input_tokens: 5,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    controller.set_turn_metrics_records(
+        first_session_id,
+        Some(vec![first_record, empty_ledger, legacy]),
+    );
+    controller.set_turn_metrics_records(second_session_id, Some(vec![second_record]));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let latest_id = client
+        .send_request(
+            "status.turn.get",
+            json!({ "session_id": first_session_id, "record_id": shared_record_id }),
+        )
+        .await;
+    let (latest, notifications) = client.read_until_response(latest_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(latest["result"]["template"], template);
+    assert_eq!(
+        latest["result"]["values"],
+        json!({
+            "turn_input_tokens": "30",
+            "turn_uncached_input_tokens": "25",
+            "turn_output_tokens": "10",
+            "turn_total_tokens": "40",
+            "turn_cache_rate": "0.2",
+            "turn_duration_ms": "40",
+            "turn_completed_at_ms": "1240",
+            "turn_estimated_output_tokens_per_second": "500.0"
+        })
+    );
+    assert!(!latest.to_string().contains(shared_record_id));
+
+    let expected = [
+        (
+            0,
+            json!({
+                "turn_input_tokens": "10",
+                "turn_uncached_input_tokens": "8",
+                "turn_output_tokens": "4",
+                "turn_total_tokens": "14",
+                "turn_cache_rate": "0.25",
+                "turn_duration_ms": "120",
+                "turn_completed_at_ms": "1120",
+                "turn_estimated_output_tokens_per_second": "80.0"
+            }),
+        ),
+        (
+            1,
+            json!({
+                "turn_input_tokens": "20",
+                "turn_uncached_input_tokens": "14",
+                "turn_output_tokens": "6",
+                "turn_total_tokens": "26",
+                "turn_cache_rate": "0.5",
+                "turn_duration_ms": "80",
+                "turn_completed_at_ms": "1200",
+                "turn_estimated_output_tokens_per_second": "200.0"
+            }),
+        ),
+        (
+            2,
+            latest["result"]["values"].clone(),
+        ),
+    ];
+    for (index, expected_values) in expected {
+        let id = client
+            .send_request(
+                "status.turn.get",
+                json!({
+                    "session_id": first_session_id,
+                    "record_id": shared_record_id,
+                    "interval_index": index
+                }),
+            )
+            .await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(response["result"]["template"], template);
+        assert_eq!(response["result"]["values"], expected_values);
+    }
+    for missing_index in [3u32, u32::MAX] {
+        let id = client
+            .send_request(
+                "status.turn.get",
+                json!({
+                    "session_id": first_session_id,
+                    "record_id": shared_record_id,
+                    "interval_index": missing_index
+                }),
+            )
+            .await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_fixed_error(&response, -32000, "Operation failed");
+        assert!(!response.to_string().contains(shared_record_id));
+        assert!(!response.to_string().contains(first_session_id));
+    }
+
+    let second_latest_id = client
+        .send_request(
+            "status.turn.get",
+            json!({ "session_id": second_session_id, "record_id": shared_record_id }),
+        )
+        .await;
+    let (second_latest, notifications) = client.read_until_response(second_latest_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        second_latest["result"]["values"],
+        json!({
+            "turn_input_tokens": "200",
+            "turn_uncached_input_tokens": "150",
+            "turn_output_tokens": "60",
+            "turn_total_tokens": "260",
+            "turn_cache_rate": "0.5",
+            "turn_duration_ms": "150",
+            "turn_completed_at_ms": "1450",
+            "turn_estimated_output_tokens_per_second": "1000.0"
+        })
+    );
+    let second_first_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": second_session_id,
+                "record_id": shared_record_id,
+                "interval_index": 0
+            }),
+        )
+        .await;
+    let (second_first, notifications) = client.read_until_response(second_first_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        second_first["result"]["values"],
+        json!({
+            "turn_input_tokens": "100",
+            "turn_uncached_input_tokens": "90",
+            "turn_output_tokens": "40",
+            "turn_total_tokens": "140",
+            "turn_cache_rate": "0.5",
+            "turn_duration_ms": "300",
+            "turn_completed_at_ms": "1300",
+            "turn_estimated_output_tokens_per_second": "400.0"
+        })
+    );
+
+    for (record_id, interval_index) in [
+        ("empty-ledger-record", None),
+        ("empty-ledger-record", Some(0)),
+    ] {
+        let mut params = json!({ "session_id": first_session_id, "record_id": record_id });
+        if let Some(index) = interval_index {
+            params["interval_index"] = json!(index);
+        }
+        let id = client.send_request("status.turn.get", params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_fixed_error(&response, -32000, "Operation failed");
+        assert!(!response.to_string().contains(record_id));
+    }
+
+    let legacy_id = client
+        .send_request(
+            "status.turn.get",
+            json!({ "session_id": first_session_id, "record_id": "legacy-fallback-record" }),
+        )
+        .await;
+    let (legacy, notifications) = client.read_until_response(legacy_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        legacy["result"]["values"],
+        json!({
+            "turn_input_tokens": "30",
+            "turn_uncached_input_tokens": "11",
+            "turn_output_tokens": "7",
+            "turn_total_tokens": "37",
+            "turn_cache_rate": "0.25",
+            "turn_duration_ms": "77",
+            "turn_completed_at_ms": "7700"
+        })
+    );
+    assert!(legacy["result"]["values"]
+        .get("turn_estimated_output_tokens_per_second")
+        .is_none());
+    let legacy_selected_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": first_session_id,
+                "record_id": "legacy-fallback-record",
+                "interval_index": 0
+            }),
+        )
+        .await;
+    let (legacy_selected, notifications) = client.read_until_response(legacy_selected_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&legacy_selected, -32000, "Operation failed");
+
+    let index_calls = |session: &str, record: &str, index: Option<u32>| {
+        (session.to_string(), record.to_string(), index)
+    };
+    assert_eq!(
+        controller.calls().turn_status_calls,
+        vec![
+            index_calls(first_session_id, shared_record_id, None),
+            index_calls(first_session_id, shared_record_id, Some(0)),
+            index_calls(first_session_id, shared_record_id, Some(1)),
+            index_calls(first_session_id, shared_record_id, Some(2)),
+            index_calls(first_session_id, shared_record_id, Some(3)),
+            index_calls(first_session_id, shared_record_id, Some(u32::MAX)),
+            index_calls(second_session_id, shared_record_id, None),
+            index_calls(second_session_id, shared_record_id, Some(0)),
+            index_calls(first_session_id, "empty-ledger-record", None),
+            index_calls(first_session_id, "empty-ledger-record", Some(0)),
+            index_calls(first_session_id, "legacy-fallback-record", None),
+            index_calls(first_session_id, "legacy-fallback-record", Some(0)),
+        ]
+    );
+    assert!(controller.calls().attach_calls.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -17655,6 +18329,7 @@ fn api_tool_presentation(
         result_max_lines: None,
         result_header_suffix: None,
         hook_rewritten: false,
+        consumed_report_execution_ids: Vec::new(),
     }
 }
 
@@ -19046,6 +19721,169 @@ async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_a
     finish_run(run_task).await.expect("graceful daemon shutdown");
 }
 
+// Spec: DMN-API-06 / DMN-ACC-22 / PROTO-API-13. Ordered wait consumption links survive every
+// authorized daemon presentation route: live event, tool list, tool detail and child inspection.
+#[tokio::test]
+async fn tool_presentation_wait_links_forward_on_live_list_detail_and_child() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "wait-link-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let wait_report_ids = vec![
+        "bgtask-report:task-z@exec-first".to_string(),
+        "bgtask-report:task-a@exec-second".to_string(),
+    ];
+    let mut wait = api_tool_presentation(session_id, "exec-wait", "wait final output");
+    wait.status = ToolPresentationStatus::Succeeded;
+    wait.summary = "succeeded".to_string();
+    wait.duration_ms = Some(15);
+    wait.references.clear();
+    wait.consumed_report_execution_ids = wait_report_ids.clone();
+    controller.set_tool_presentations(session_id, Some(vec![wait.clone()]));
+
+    let child_agent_id = AgentId::new("wait-link-child");
+    let child_report_ids = vec![
+        "bgtask-report:child-z@exec-child-first".to_string(),
+        "bgtask-report:child-a@exec-child-second".to_string(),
+    ];
+    let mut child_wait = wait.clone();
+    child_wait.agent_id = child_agent_id.clone();
+    child_wait.is_root = false;
+    child_wait.execution_id = "exec-child-wait".to_string();
+    child_wait.call_id = "call-child-wait".to_string();
+    child_wait.parent_execution_id = Some("exec-parent-wait".to_string());
+    child_wait.consumed_report_execution_ids = child_report_ids.clone();
+    let child_view = SubagentView {
+        summary: api_subagent_summary(&child_agent_id.0, &format!("{session_id}.agent-0")),
+        messages: vec![SubagentMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "child wait output".to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(child_wait.clone()),
+        }],
+        live: vec![rcode_protocol::SubagentActivity::ToolCompleted {
+            call_id: child_wait.call_id.clone(),
+            name: child_wait.name.clone(),
+            is_error: false,
+            content: "child live wait output".to_string(),
+            truncated: false,
+            duration_ms: 9,
+            delegated: false,
+            presentation: Some(child_wait.clone()),
+        }],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    controller.set_subagent_view(session_id, &child_agent_id.0, Some(child_view));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client
+        .send_request("session.tools.list", json!({ "session_id": session_id }))
+        .await;
+    let (list_response, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        list_response["result"]["items"][0]["consumed_report_execution_ids"],
+        json!(wait_report_ids.clone())
+    );
+    assert!(list_response["result"]["items"][0].get("content").is_none());
+    assert_no_private_presentation_extras(&list_response["result"]);
+
+    let view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({ "session_id": session_id, "execution_id": "exec-wait" }),
+        )
+        .await;
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        view_response["result"]["presentation"]["consumed_report_execution_ids"],
+        json!(wait_report_ids.clone())
+    );
+    assert_eq!(view_response["result"]["presentation"]["content"], json!("wait final output"));
+    assert_no_private_presentation_extras(&view_response["result"]);
+
+    let child_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id.0,
+            }),
+        )
+        .await;
+    let (child_response, notifications) = client.read_until_response(child_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        child_response["result"]["messages"][0]["presentation"]["consumed_report_execution_ids"],
+        json!(child_report_ids.clone())
+    );
+    assert_eq!(
+        child_response["result"]["live"][0]["data"]["presentation"]["consumed_report_execution_ids"],
+        json!(child_report_ids.clone())
+    );
+    assert_no_private_presentation_extras(&child_response["result"]);
+
+    let (subscribe, notifications) = client
+        .subscribe_session_events(session_id, &["tool.presentation.completed"])
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        subscribe["result"]["events"],
+        json!(["tool.presentation.completed"])
+    );
+    let agent_scope = session_scope.fork();
+    bind_root_agent_context(&agent_scope, session_id);
+    agent_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &agent_scope,
+            "wait_link_test",
+            None,
+            wait.clone(),
+        )
+        .await
+        .expect("publish wait presentation completion");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain wait presentation completion");
+    let notification = client.read_next_frame().await;
+    assert_eq!(notification["method"], json!("tool.presentation.completed"));
+    assert_eq!(
+        notification["params"]["consumed_report_execution_ids"],
+        json!(wait_report_ids.clone())
+    );
+    assert_eq!(
+        notification["params"],
+        serde_json::to_value(&wait).expect("serialize expected wait presentation")
+    );
+    assert_no_private_presentation_extras(&notification["params"]);
+
+    assert!(controller.calls().attach_calls.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
 // Spec: DMN-ACC-22 / DMN-API-06 / PROTO-API-13.
 #[tokio::test]
 async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
@@ -20166,6 +21004,664 @@ async fn injection_session_events_respect_scope_cutoff_and_closed_retirement() {
     let (resubscribe, notifications) = alpha.read_until_response(resubscribe_id).await;
     assert!(notifications.is_empty());
     assert_fixed_error(&resubscribe, -32000, "Operation failed");
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-03. Ordinary system injection commits have the same session-only
+// subscription, exact scope/cutoff/retirement and queue-isolation behavior as user commits.
+#[tokio::test]
+async fn system_injection_session_events_match_user_scope_filter_queue_and_retirement() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut alpha = tcp_client(addr).await;
+    let mut beta = tcp_client(addr).await;
+    let mut gamma = tcp_client(addr).await;
+    let alpha_session = alpha.create_session("system-events-alpha").await;
+    let beta_session = beta.create_session("system-events-beta").await;
+    let gamma_session = gamma.create_session("system-events-gamma").await;
+    let alpha_scope = controller
+        .session_scope(&SessionId::new(alpha_session.clone()))
+        .expect("alpha live scope");
+    let beta_scope = controller
+        .session_scope(&SessionId::new(beta_session.clone()))
+        .expect("beta live scope");
+    let gamma_scope = controller
+        .session_scope(&SessionId::new(gamma_session.clone()))
+        .expect("gamma live scope");
+    let alpha_target = InjectionTarget {
+        session_id: SessionId::new(alpha_session.clone()),
+        agent_id: AgentId::new(format!("{alpha_session}.agent-0")),
+        execution_id: "exec-alpha".to_string(),
+    };
+    let beta_target = InjectionTarget {
+        session_id: SessionId::new(beta_session.clone()),
+        agent_id: AgentId::new(format!("{beta_session}.agent-0")),
+        execution_id: "exec-beta".to_string(),
+    };
+    let gamma_target = InjectionTarget {
+        session_id: SessionId::new(gamma_session.clone()),
+        agent_id: AgentId::new(format!("{gamma_session}.agent-0")),
+        execution_id: "exec-gamma".to_string(),
+    };
+
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &alpha_scope,
+            "system_event_test",
+            None,
+            SystemInjectionCommittedEvent {
+                target: alpha_target.clone(),
+                id: "pre-subscribe".to_string(),
+                source_id: "cli:pre".to_string(),
+                content: "pre-subscription system".to_string(),
+            },
+        )
+        .await
+        .expect("publish pre-subscription system commit");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain pre-subscription system commit");
+
+    let (alpha_subscription, notifications) = alpha
+        .subscribe_session_events(
+            &alpha_session,
+            &[
+                "turn.injection.updated",
+                "turn.injection.user_committed",
+                "turn.injection.system_committed",
+            ],
+        )
+        .await;
+    assert!(notifications.is_empty(), "subscriptions never replay");
+    assert_eq!(
+        alpha_subscription["result"]["events"],
+        json!([
+            "turn.injection.updated",
+            "turn.injection.user_committed",
+            "turn.injection.system_committed"
+        ])
+    );
+    let (beta_subscription, notifications) = beta
+        .subscribe_session_events(&beta_session, &["turn.injection.system_committed"])
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        beta_subscription["result"]["events"],
+        json!(["turn.injection.system_committed"])
+    );
+    let (gamma_subscription, notifications) = gamma
+        .subscribe_session_events(&gamma_session, &["turn.injection.updated"])
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        gamma_subscription["result"]["events"],
+        json!(["turn.injection.updated"])
+    );
+
+    let invalid_global_id = alpha
+        .send_request(
+            "events.subscribe",
+            json!({
+                "global": true,
+                "events": ["turn.injection.system_committed"]
+            }),
+        )
+        .await;
+    let (invalid_global, notifications) = alpha.read_until_response(invalid_global_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&invalid_global, -32602, "Invalid params");
+
+    gamma_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &gamma_scope,
+            "system_event_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: gamma_target.clone(),
+                id: Some("gamma-update".to_string()),
+                source_id: Some("cli:gamma".to_string()),
+                status: TurnInjectionStatus::Queued,
+            },
+        )
+        .await
+        .expect("publish gamma queue update");
+    gamma_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &gamma_scope,
+            "system_event_test",
+            None,
+            SystemInjectionCommittedEvent {
+                target: gamma_target.clone(),
+                id: "gamma-system".to_string(),
+                source_id: "cli:gamma".to_string(),
+                content: "gamma system content".to_string(),
+            },
+        )
+        .await
+        .expect("publish gamma system commit");
+    gamma_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &gamma_scope,
+            "system_event_test",
+            None,
+            UserInjectionCommittedEvent {
+                target: gamma_target.clone(),
+                id: "gamma-user".to_string(),
+                source_id: "cli:gamma".to_string(),
+                content: "gamma user content".to_string(),
+            },
+        )
+        .await
+        .expect("publish gamma user commit");
+
+    let first_system = SystemInjectionCommittedEvent {
+        target: alpha_target.clone(),
+        id: "system-1".to_string(),
+        source_id: "cli:alpha".to_string(),
+        content: "committed alpha system one".to_string(),
+    };
+    let second_system = SystemInjectionCommittedEvent {
+        target: alpha_target.clone(),
+        id: "system-2".to_string(),
+        source_id: "cli:alpha".to_string(),
+        content: "committed alpha system two".to_string(),
+    };
+    let alpha_user = UserInjectionCommittedEvent {
+        target: alpha_target.clone(),
+        id: "user-1".to_string(),
+        source_id: "cli:alpha".to_string(),
+        content: "committed alpha user".to_string(),
+    };
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &alpha_scope,
+            "system_event_test",
+            None,
+            first_system.clone(),
+        )
+        .await
+        .expect("publish first alpha system commit");
+    let child_scope = alpha_scope.fork();
+    child_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &child_scope,
+            "system_event_test",
+            None,
+            second_system.clone(),
+        )
+        .await
+        .expect("publish child-scoped alpha system commit");
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &alpha_scope,
+            "system_event_test",
+            None,
+            alpha_user.clone(),
+        )
+        .await
+        .expect("publish alpha user commit");
+    let beta_system = SystemInjectionCommittedEvent {
+        target: beta_target.clone(),
+        id: "beta-system".to_string(),
+        source_id: "cli:beta".to_string(),
+        content: "committed beta system".to_string(),
+    };
+    beta_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &beta_scope,
+            "system_event_test",
+            None,
+            beta_system.clone(),
+        )
+        .await
+        .expect("publish beta system commit");
+    beta_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &beta_scope,
+            "system_event_test",
+            None,
+            UserInjectionCommittedEvent {
+                target: beta_target.clone(),
+                id: "beta-user".to_string(),
+                source_id: "cli:beta".to_string(),
+                content: "unsubscribed beta user".to_string(),
+            },
+        )
+        .await
+        .expect("publish unsubscribed beta user commit");
+
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain system injection events");
+    let alpha_events = read_expected_notifications(&mut alpha, 3).await;
+    let alpha_system: Vec<_> = alpha_events
+        .iter()
+        .filter(|notification| {
+            notification["method"] == json!("turn.injection.system_committed")
+        })
+        .collect();
+    assert_eq!(alpha_system.len(), 2);
+    assert_eq!(
+        alpha_system[0]["params"],
+        serde_json::to_value(&first_system).expect("serialize expected first system commit")
+    );
+    assert_eq!(
+        alpha_system[1]["params"],
+        serde_json::to_value(&second_system).expect("serialize expected second system commit")
+    );
+    let alpha_user_notification = alpha_events
+        .iter()
+        .find(|notification| notification["method"] == json!("turn.injection.user_committed"))
+        .expect("alpha user commit delivered");
+    assert_eq!(
+        alpha_user_notification["params"],
+        serde_json::to_value(&alpha_user).expect("serialize expected user commit")
+    );
+
+    let beta_event = beta.read_next_frame().await;
+    assert_eq!(
+        beta_event["method"],
+        json!("turn.injection.system_committed")
+    );
+    assert_eq!(
+        beta_event["params"],
+        serde_json::to_value(&beta_system).expect("serialize expected beta system commit")
+    );
+
+    let gamma_event = gamma.read_next_frame().await;
+    assert_eq!(gamma_event["method"], json!("turn.injection.updated"));
+    assert!(gamma_event["params"].get("content").is_none());
+    assert_no_session_notifications(&extension, &scope, &mut gamma).await;
+
+    // Root-lineage, cross-scope and wrong-target spoofs never route by payload ID.
+    scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &scope,
+            "system_event_test",
+            None,
+            SystemInjectionCommittedEvent {
+                target: alpha_target.clone(),
+                id: "root-spoof".to_string(),
+                source_id: "cli:spoof".to_string(),
+                content: "root spoof".to_string(),
+            },
+        )
+        .await
+        .expect("publish root-lineage spoof");
+    beta_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &beta_scope,
+            "system_event_test",
+            None,
+            SystemInjectionCommittedEvent {
+                target: alpha_target.clone(),
+                id: "cross-scope".to_string(),
+                source_id: "cli:spoof".to_string(),
+                content: "cross-scope spoof".to_string(),
+            },
+        )
+        .await
+        .expect("publish cross-scope spoof");
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &alpha_scope,
+            "system_event_test",
+            None,
+            SystemInjectionCommittedEvent {
+                target: beta_target.clone(),
+                id: "wrong-target".to_string(),
+                source_id: "cli:spoof".to_string(),
+                content: "wrong-target spoof".to_string(),
+            },
+        )
+        .await
+        .expect("publish wrong-target spoof");
+    assert_no_session_notifications(&extension, &scope, &mut alpha).await;
+    assert_no_session_notifications(&extension, &scope, &mut beta).await;
+    assert_no_session_notifications(&extension, &scope, &mut gamma).await;
+
+    let close_id = alpha
+        .send_request("session.close", json!({ "session_id": alpha_session }))
+        .await;
+    let (close, notifications) = alpha.read_until_response(close_id).await;
+    assert_operation_envelope(&close);
+    assert!(notifications.is_empty());
+    assert_eq!(close["result"]["outcome"], json!({ "closed": true }));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain close retirement");
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &alpha_scope,
+            "system_event_test",
+            None,
+            SystemInjectionCommittedEvent {
+                target: alpha_target,
+                id: "post-close".to_string(),
+                source_id: "cli:late".to_string(),
+                content: "must not leak after close".to_string(),
+            },
+        )
+        .await
+        .expect("publish post-close system commit");
+    assert_no_session_notifications(&extension, &scope, &mut alpha).await;
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-03 / DMN-ACC-10. The runtime-owned call identity is the
+// acceptance signal: rejected completions omit it, accepted non-streaming successes preserve it
+// without chunks, and mutable finish reasons or text never substitute for that decision while
+// exact live session scope, lineage, cutoff and retirement fences still apply.
+#[tokio::test]
+async fn turn_call_completed_uses_runtime_acceptance_and_keeps_scope_fences() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut alpha = tcp_client(addr).await;
+    let mut beta = tcp_client(addr).await;
+    let alpha_session = alpha.create_session("call-completion-alpha").await;
+    let beta_session = beta.create_session("call-completion-beta").await;
+    let alpha_session_id = SessionId::new(alpha_session.clone());
+    let beta_session_id = SessionId::new(beta_session.clone());
+    let alpha_scope = controller
+        .session_scope(&alpha_session_id)
+        .expect("alpha live scope");
+    let beta_scope = controller
+        .session_scope(&beta_session_id)
+        .expect("beta live scope");
+    let alpha_child_scope = alpha_scope.fork();
+    let alpha_agent = AgentId::new(format!("agent-{alpha_session}"));
+    let alpha_child_agent = AgentId::new(format!("subagent-{alpha_session}"));
+    let beta_agent = AgentId::new(format!("agent-{beta_session}"));
+    let alpha_turn = TurnId::new("turn-accepted-rewrite");
+    let alpha_stop_turn = TurnId::new("turn-accepted-nonstream");
+    let alpha_max_tokens_turn = TurnId::new("turn-accepted-max-tokens");
+    let alpha_child_turn = TurnId::new("turn-child-accepted");
+    let beta_turn = TurnId::new("turn-beta-accepted");
+
+    macro_rules! publish_completed {
+        ($at:expr, $event:expr) => {
+            $at.event_bus()
+                .publish(
+                    &topics::LLM_RESPONSE_COMPLETED,
+                    &$at,
+                    "call_completion_test",
+                    None,
+                    $event,
+                )
+                .await
+                .expect("publish llm response completed event")
+        };
+    }
+
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: TurnId::new("turn-before-subscribe"),
+            llm_call_id: Some(1),
+            message: DialogMessage::assistant("before subscription", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain before subscription");
+    let (alpha_subscribe, notifications) = alpha
+        .subscribe_session_events(&alpha_session, &["turn.call.completed"])
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        alpha_subscribe["result"]["scope"],
+        json!({ "session_id": alpha_session.clone() })
+    );
+    let (beta_subscribe, notifications) = beta
+        .subscribe_session_events(&beta_session, &["turn.call.completed"])
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        beta_subscribe["result"]["scope"],
+        json!({ "session_id": beta_session.clone() })
+    );
+
+    // Rejected pre-hook finish (Error), even rewritten to Stop and carrying text, has no ID.
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: TurnId::new("turn-rejected-rewritten-stop"),
+            llm_call_id: None,
+            message: DialogMessage::assistant("rejected provider output", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: TurnId::new("turn-rejected-error"),
+            llm_call_id: None,
+            message: DialogMessage::assistant("content filter failure", Vec::new(), 0),
+            finish_reason: FinishReason::Error,
+            usage: TokenUsage::default(),
+        }
+    );
+    // Accepted pre-hook Stop rewritten to Error by a hook keeps its accepted call ID.
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: alpha_turn.clone(),
+            llm_call_id: Some(7),
+            message: DialogMessage::assistant("accepted despite hook rewrite", Vec::new(), 0),
+            finish_reason: FinishReason::Error,
+            usage: TokenUsage::default(),
+        }
+    );
+    // Ordinary non-streaming success carries its ID with no preceding turn.chunk.
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: alpha_stop_turn.clone(),
+            llm_call_id: Some(8),
+            message: DialogMessage::assistant("ordinary nonstreaming success", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    // Accepted tool-free MaxTokens truncation keeps its call ID for daemon projection.
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: alpha_max_tokens_turn.clone(),
+            llm_call_id: Some(15),
+            message: DialogMessage::assistant("accepted truncated nonstreaming", Vec::new(), 0),
+            finish_reason: FinishReason::MaxTokens,
+            usage: TokenUsage::default(),
+        }
+    );
+    publish_completed!(
+        alpha_child_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_child_agent.clone(),
+            turn_id: alpha_child_turn.clone(),
+            llm_call_id: Some(9),
+            message: DialogMessage::assistant("accepted child reply", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    publish_completed!(
+        beta_scope,
+        LlmResponseCompletedEvent {
+            session_id: beta_session_id.clone(),
+            agent_id: beta_agent.clone(),
+            turn_id: beta_turn.clone(),
+            llm_call_id: Some(10),
+            message: DialogMessage::assistant("accepted beta reply", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    // Accepted events still require the exact live session scope and lineage.
+    publish_completed!(
+        scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: TurnId::new("turn-root-spoof"),
+            llm_call_id: Some(11),
+            message: DialogMessage::assistant("root spoof", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    publish_completed!(
+        beta_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id.clone(),
+            agent_id: alpha_agent.clone(),
+            turn_id: TurnId::new("turn-cross-scope-spoof"),
+            llm_call_id: Some(12),
+            message: DialogMessage::assistant("cross-scope spoof", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: beta_session_id.clone(),
+            agent_id: beta_agent.clone(),
+            turn_id: TurnId::new("turn-wrong-target-spoof"),
+            llm_call_id: Some(13),
+            message: DialogMessage::assistant("wrong-target spoof", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain call completion events");
+    let alpha_notifications = read_expected_notifications(&mut alpha, 4).await;
+    let beta_notifications = read_expected_notifications(&mut beta, 1).await;
+    let expected_alpha = [
+        (alpha_agent.0.as_str(), alpha_turn.0.as_str(), 7),
+        (alpha_agent.0.as_str(), alpha_stop_turn.0.as_str(), 8),
+        (alpha_agent.0.as_str(), alpha_max_tokens_turn.0.as_str(), 15),
+        (alpha_child_agent.0.as_str(), alpha_child_turn.0.as_str(), 9),
+    ];
+    for (notification, (agent_id, turn_id, call_id)) in
+        alpha_notifications.iter().zip(expected_alpha)
+    {
+        assert_notification_header(notification, "turn.call.completed");
+        let params = notification["params"]
+            .as_object()
+            .expect("call completion params object");
+        assert_eq!(params.len(), 4);
+        assert_eq!(params["session_id"].as_str(), Some(alpha_session.as_str()));
+        assert_eq!(params["agent_id"].as_str(), Some(agent_id));
+        assert_eq!(params["turn_id"].as_str(), Some(turn_id));
+        assert_eq!(params["llm_call_id"].as_u64(), Some(call_id));
+    }
+    assert_notification_header(&beta_notifications[0], "turn.call.completed");
+    let beta_params = beta_notifications[0]["params"]
+        .as_object()
+        .expect("beta call completion params object");
+    assert_eq!(beta_params.len(), 4);
+    assert_eq!(beta_params["session_id"].as_str(), Some(beta_session.as_str()));
+    assert_eq!(beta_params["agent_id"].as_str(), Some(beta_agent.0.as_str()));
+    assert_eq!(beta_params["turn_id"].as_str(), Some(beta_turn.0.as_str()));
+    assert_eq!(beta_params["llm_call_id"].as_u64(), Some(10));
+    assert_no_session_notifications(&extension, &scope, &mut alpha).await;
+    assert_no_session_notifications(&extension, &scope, &mut beta).await;
+
+    let close_id = alpha
+        .send_request("session.close", json!({ "session_id": alpha_session.clone() }))
+        .await;
+    let (close, notifications) = alpha.read_until_response(close_id).await;
+    assert_operation_envelope(&close);
+    assert!(notifications.is_empty());
+    assert_eq!(close["result"]["outcome"], json!({ "closed": true }));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain close retirement");
+    publish_completed!(
+        alpha_scope,
+        LlmResponseCompletedEvent {
+            session_id: alpha_session_id,
+            agent_id: alpha_agent,
+            turn_id: TurnId::new("turn-post-close"),
+            llm_call_id: Some(14),
+            message: DialogMessage::assistant("post-close", Vec::new(), 0),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        }
+    );
+    assert_no_session_notifications(&extension, &scope, &mut alpha).await;
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");

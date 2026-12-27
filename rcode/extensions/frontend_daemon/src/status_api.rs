@@ -8,7 +8,8 @@ use rcode_protocol::{
     status_placeholder_key, status_template_from_raw, status_value_demand,
     turn_status_value_needs_metrics,
     LiveSessionStatus, SessionController, SessionId, SessionMeta, StatusDisplayInput,
-    StatusTemplateError, StatusTemplateToken, StatusValueDemand, TurnMetricsSummary,
+    StatusTemplateError, StatusTemplateToken, StatusValueDemand, TurnCompletionStatus,
+    TurnMetricsSummary,
     DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde_json::{json, Value};
@@ -145,7 +146,15 @@ pub(crate) async fn turn_status_get(
     let view = metrics_result
         .map_err(|_| fixed_error(TURN_METRICS_UNAVAILABLE))?
         .ok_or_else(|| fixed_error(TURN_METRICS_UNAVAILABLE))?;
-    if view.record.record_id != record_id || !view.record.intervals.is_empty() {
+    // Spec: DMN-API-03 / PROTO-API-06. The controller projects one exact frozen interval;
+    // unprojected rows, wrong execution identities, and modern response-ledger views that are
+    // not one completed response never project as whole-execution totals.
+    if view.record.record_id != record_id
+        || !view.record.intervals.is_empty()
+        || (view.record.response_ledger
+            && (view.record.status != TurnCompletionStatus::Completed
+                || view.record.totals.completed_responses != 1))
+    {
         return Err(fixed_error(TURN_METRICS_UNAVAILABLE));
     }
 
