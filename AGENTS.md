@@ -210,6 +210,16 @@ When encountering an L2/L3 requirement, a Spec vs. Spec conflict, or a Spec vs. 
 
 ---
 
+### Mandatory Build Artifact Limits
+
+These rules apply to every agent, subprocess, wrapper, and delegated job, including explicitly requested full test runs.
+
+- **NEVER start a build, test, check, benchmark, or other compilation that could cause unbounded artifact growth.** Before compiling, resolve the actual output and cache locations, check current usage and free space, and establish a conservative disk budget. If the growth cannot be bounded safely, STOP and ask the user. Monitor aggregate usage during execution and stop before exhausting the budget.
+- For Cargo verification, set `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, and `CARGO_INCREMENTAL=0` for the command and its children. Never enable debug symbols or incremental compilation for verification. Do not change persistent project or user settings to enforce this.
+- Run only the smallest applicable targets. Never expand a request for all tests into a matrix of profiles, feature combinations, platforms, or preset compositions. Never run overlapping builds concurrently or accumulate duplicate variants across retries.
+- Never redirect independent presets into the workspace `target/`, change target directories to evade limits, or silently rebuild a deleted cache. If multiple variants or large builds are necessary, STOP and obtain explicit approval for the scope, disk budget, and cleanup plan first. Approval to run tests alone is insufficient.
+- Never delete or clean user-owned artifacts without explicit permission. Account for temporary directories and external caches as well as `target/`; moving artifacts elsewhere does not reduce total disk use.
+
 ## 8. Workflow & Subagent Delegation
 
 ### Starting a Task
