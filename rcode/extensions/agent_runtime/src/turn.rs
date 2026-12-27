@@ -1973,7 +1973,7 @@ impl RuntimeCore {
         if loop_iterations == 0 {
             return TurnOutcome::failed("subagent execution has no remaining logical iterations");
         }
-        self.execute_loop(
+        self.boxed_execute_loop(
             turn_scope,
             session,
             agent,
@@ -2038,7 +2038,7 @@ impl RuntimeCore {
                 "subagent report continuation has no remaining logical iterations",
             );
         }
-        self.execute_loop(
+        self.boxed_execute_loop(
             turn_scope,
             session,
             agent,
@@ -2055,6 +2055,80 @@ impl RuntimeCore {
             execution_metrics,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn boxed_execute_loop<'a>(
+        &'a self,
+        turn_scope: &'a Scope,
+        session: &'a Arc<SessionHandle>,
+        agent: &'a AgentContextState,
+        config: &'a AgentRuntimeConfig,
+        turn_id: &'a TurnId,
+        candidates: Vec<ModelSpec>,
+        system_prompt: Option<String>,
+        max_iterations: u32,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        limits: recovery::EffectiveExecutionLimits,
+        lease: &'a Arc<dyn SessionLease>,
+        prompt_cache: &'a mut PromptCacheExecution,
+        execution_metrics: &'a ExecutionMetrics,
+    ) -> std::pin::Pin<Box<dyn Future<Output = TurnOutcome> + Send + 'a>> {
+        Box::pin(self.execute_loop(
+            turn_scope,
+            session,
+            agent,
+            config,
+            turn_id,
+            candidates,
+            system_prompt,
+            max_iterations,
+            temperature,
+            max_tokens,
+            limits,
+            lease,
+            prompt_cache,
+            execution_metrics,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn boxed_execute_loop_inner<'a>(
+        &'a self,
+        turn_scope: &'a Scope,
+        session: &'a Arc<SessionHandle>,
+        agent: &'a AgentContextState,
+        config: &'a AgentRuntimeConfig,
+        turn_id: &'a TurnId,
+        candidates: Vec<ModelSpec>,
+        system_prompt: Option<String>,
+        max_iterations: u32,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        limits: recovery::EffectiveExecutionLimits,
+        lease: &'a Arc<dyn SessionLease>,
+        prompt_cache: &'a mut PromptCacheExecution,
+        execution_metrics: &'a ExecutionMetrics,
+        queue: &'a Arc<InjectionQueue>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = TurnOutcome> + Send + 'a>> {
+        Box::pin(self.execute_loop_inner(
+            turn_scope,
+            session,
+            agent,
+            config,
+            turn_id,
+            candidates,
+            system_prompt,
+            max_iterations,
+            temperature,
+            max_tokens,
+            limits,
+            lease,
+            prompt_cache,
+            execution_metrics,
+            queue,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2077,7 +2151,7 @@ impl RuntimeCore {
     ) -> TurnOutcome {
         let (queue, close_guard) = session.open_injections(turn_scope, &agent.agent_id);
         let outcome = self
-            .execute_loop_inner(
+            .boxed_execute_loop_inner(
                 turn_scope,
                 session,
                 agent,
