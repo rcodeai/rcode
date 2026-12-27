@@ -114,9 +114,11 @@ async fn controller_inspects_active_child_under_parent_lease_and_isolates_sessio
                   -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let mut child_spec =
-                        subagent_spec("child task", ContextMode::ForkedSnapshot);
-                    child_spec.name = Some("Active child title".to_string());
+                    let child_spec = subagent_spec(
+                        "Active child title",
+                        "child task",
+                        ContextMode::ForkedSnapshot,
+                    );
                     spawner
                         .run_subagent(&scope, None, child_spec)
                         .await?;
@@ -319,11 +321,11 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                     match context.depth {
                         0 => {
-                            let mut first_spec = subagent_spec(
+                            let first_spec = subagent_spec(
+                                "Original child title",
                                 "child first task",
                                 ContextMode::ForkedSnapshot,
                             );
-                            first_spec.name = Some("Original child title".to_string());
                             let first = spawner
                                 .run_subagent(&scope, None, first_spec)
                                 .await?;
@@ -340,9 +342,11 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
                             assert_eq!(resumed.child_agent_id, first.child_agent_id);
                         }
                         1 => {
-                            let mut nested_spec =
-                                subagent_spec("nested task", ContextMode::ForkedSnapshot);
-                            nested_spec.name = Some(" \t ".to_string());
+                            let nested_spec = subagent_spec(
+                                "Nested child title",
+                                "nested task",
+                                ContextMode::ForkedSnapshot,
+                            );
                             spawner
                                 .run_subagent(&scope, None, nested_spec)
                                 .await?;
@@ -415,7 +419,11 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
         assert!(child.resumed_at.is_some());
         assert!(nested.created_at.is_some());
         assert_eq!(nested.resumed_at, None);
-        assert_eq!(nested.title, None, "blank names do not infer titles from tasks");
+        assert_eq!(
+            nested.title.as_deref(),
+            Some("Nested child title"),
+            "nested child keeps its registered title"
+        );
 
         let child_view = harness
             .controller
@@ -452,7 +460,10 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
             .expect("nested child inspection")
             .expect("nested child exists");
         assert_eq!(nested_view.summary.parent_agent_id, child.child_agent_id);
-        assert_eq!(nested_view.summary.title, None);
+        assert_eq!(
+            nested_view.summary.title.as_deref(),
+            Some("Nested child title")
+        );
         let nested_contents = display_contents(&nested_view.messages);
         for expected in [
             "older parent prompt",
@@ -543,7 +554,7 @@ impl ToolExecutor for NestedReferenceExecutor {
                     .run_subagent_presented(
                         scope,
                         None,
-                        subagent_spec("child A task", ContextMode::Isolated),
+                        subagent_spec("Reference Child A", "child A task", ContextMode::Isolated),
                         presentation.clone(),
                     )
                     .await?
@@ -553,7 +564,7 @@ impl ToolExecutor for NestedReferenceExecutor {
                     .run_subagent_presented(
                         scope,
                         None,
-                        subagent_spec("child B task", ContextMode::Isolated),
+                        subagent_spec("Reference Child B", "child B task", ContextMode::Isolated),
                         presentation.clone(),
                     )
                     .await?
@@ -1175,7 +1186,7 @@ async fn resumed_child_live_inspection_retains_prior_history_before_quota_wait_a
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("child first task", ContextMode::ForkedSnapshot),
+                            subagent_spec("Quota Resume First Child", "child first task", ContextMode::ForkedSnapshot),
                         )
                         .await?;
                     assert_eq!(first.status, TurnCompletionStatus::Completed);
@@ -1185,7 +1196,7 @@ async fn resumed_child_live_inspection_retains_prior_history_before_quota_wait_a
                     let holder = spawner.run_subagent(
                         &scope,
                         None,
-                        subagent_spec("holder task", ContextMode::Isolated),
+                        subagent_spec("Quota Resume Holder Child", "holder task", ContextMode::Isolated),
                     );
                     let resume = async {
                         holder_entered.wait().await;

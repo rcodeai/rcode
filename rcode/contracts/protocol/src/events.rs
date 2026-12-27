@@ -4,7 +4,9 @@
 
 use crate::domain::is_root_agent_context;
 use crate::{keys, AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
-use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
+use crate::{
+    FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpawnHookRequest, TokenUsage,
+};
 use crate::{ContextMode, InjectionTarget, ToolCallRequest, ToolCallResult, ToolPresentation, TurnId, TurnMetricsView};
 use crate::{ActivityCompletedEvent, OperationId, OperationMessage, OperationSource};
 use rcode_core::{DeliveryMode, EventOwner, EventTopic, HookErrorPolicy, HookKey, Scope, ScopeId};
@@ -444,10 +446,13 @@ pub struct TurnCompleteHookPayload {
 
 /// `agent.before_subagent_spawn` payload; hooks may set `deny_reason` to reject the spawn.
 ///
+/// The request name is optional only for a legacy unnamed resume; fresh launches require a
+/// nonblank name before and after hooks.
+///
 /// Spec: PROTO-API-03
 #[derive(Debug, Clone)]
 pub struct SubagentSpawnHookPayload {
-    pub request: SubagentSpec,
+    pub request: SubagentSpawnHookRequest,
     pub deny_reason: Option<String>,
 }
 

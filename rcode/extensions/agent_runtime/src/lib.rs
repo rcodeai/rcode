@@ -842,7 +842,7 @@ mod tests {
                     scope,
                     None,
                     SubagentSpec {
-                        name: None,
+                        name: "spawn executor child".to_string(),
                         role: None,
                         task: "child task".to_string(),
                         context_mode: ContextMode::Isolated,

@@ -1542,7 +1542,7 @@ async fn injection_child_and_root_targets_are_isolated() {
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("child task", ContextMode::Isolated),
+                            subagent_spec("Injection Isolation Child", "child task", ContextMode::Isolated),
                         )
                         .await;
                     outcomes.lock().unwrap().push(outcome);
@@ -1703,6 +1703,190 @@ async fn injection_child_and_root_targets_are_isolated() {
             .iter()
             .all(|message| !message.content.contains("child-only-injection")));
 
+        wait_for_no_injection_targets(&harness, &meta.session_id).await;
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn committed_child_injections_are_captured_for_active_inspection() {
+    within(async {
+        let config = fake_config();
+        let first_entered = Gate::new();
+        let first_release = Gate::new();
+        let second_entered = Gate::new();
+        let second_release = Gate::new();
+        let responder: Respond = Arc::new({
+            let first_entered = first_entered.clone();
+            let first_release = first_release.clone();
+            let second_entered = second_entered.clone();
+            let second_release = second_release.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let first_entered = first_entered.clone();
+                let first_release = first_release.clone();
+                let second_entered = second_entered.clone();
+                let second_release = second_release.clone();
+                Box::pin(async move {
+                    if request_contains(&request, "child system")
+                        && request_contains(&request, "child user")
+                    {
+                        second_entered.open();
+                        second_release.wait().await;
+                        Ok(text_response("child final"))
+                    } else if request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == Role::User)
+                        .is_some_and(|message| message.content == "child task")
+                    {
+                        first_entered.open();
+                        first_release.wait().await;
+                        Ok(text_response("child first"))
+                    } else if request
+                        .messages
+                        .iter()
+                        .any(|message| message.role == Role::Tool)
+                    {
+                        Ok(text_response("root done"))
+                    } else if request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == Role::User)
+                        .is_some_and(|message| message.content == "parent task")
+                    {
+                        Ok(tool_response(
+                            "delegate",
+                            vec![tool_call("spawn-child", "delegate", &[])],
+                        ))
+                    } else {
+                        Ok(text_response("unexpected request"))
+                    }
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let outcomes: Arc<Mutex<Vec<CoreResult<SubagentResult>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let executor = FakeExecutor::new(Arc::new({
+            let outcomes = Arc::clone(&outcomes);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let outcomes = Arc::clone(&outcomes);
+                Box::pin(async move {
+                    let spawner = scope
+                        .require_service::<dyn SubagentSpawner>()
+                        .expect("subagent spawner service");
+                    let outcome = spawner
+                        .run_subagent(
+                            &scope,
+                            None,
+                            subagent_spec("Injection Inspection Child", "child task", ContextMode::Isolated),
+                        )
+                        .await;
+                    outcomes.lock().unwrap().push(outcome);
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn ToolExecutor>(as_executor(executor))
+                    .expect("tool executor service");
+            }
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
+
+        harness
+            .submit(&meta.session_id, "child-capture", "parent task")
+            .await;
+        within(first_entered.wait()).await;
+        let spawned_event = within(spawned.recv())
+            .await
+            .expect("subagent spawned event")
+            .payload;
+        let targets = wait_for_injection_targets(&harness, &meta.session_id, 2).await;
+        let child_target = targets
+            .iter()
+            .find(|target| target.agent_id == spawned_event.child_agent_id)
+            .cloned()
+            .expect("child injection target");
+        let admitted = harness
+            .controller
+            .enqueue_injections(
+                common::operation_context(),
+                &child_target,
+                vec![
+                    injection_request(InjectionRole::User, "child user", None),
+                    injection_request(InjectionRole::System, "child system", None),
+                ],
+            )
+            .await
+            .expect("enqueue child injections")
+            .outcome;
+        assert_eq!(admitted.len(), 2);
+
+        first_release.open();
+        within(second_entered.wait()).await;
+        let active_view = within(
+            harness
+                .controller
+                .inspect_subagent(&meta.session_id, &spawned_event.child_agent_id),
+        )
+        .await
+        .expect("active child inspection completes")
+        .expect("active child exists");
+        assert!(active_view.summary.running);
+        let live_messages: Vec<_> = active_view
+            .live
+            .iter()
+            .filter_map(|activity| match activity {
+                SubagentActivity::Message(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        let live_contents: Vec<&str> = live_messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            live_contents,
+            vec!["child task", "child first", "child system", "child user"],
+            "active child capture must contain committed ordinary injections after the preceding reply"
+        );
+        assert_eq!(live_messages[2].role, Role::System);
+        assert_eq!(live_messages[3].role, Role::User);
+        assert!(live_messages[2].anchor.is_none());
+        assert!(live_messages[3].anchor.is_none());
+
+        second_release.open();
+        let done = Harness::next_completion(&mut completed, &TurnId::new("child-capture")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("root done"));
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(
+                outcomes[0]
+                    .as_ref()
+                    .expect("child execution succeeds")
+                    .output,
+                "child final"
+            );
+        }
         wait_for_no_injection_targets(&harness, &meta.session_id).await;
         harness.stop().await;
     })

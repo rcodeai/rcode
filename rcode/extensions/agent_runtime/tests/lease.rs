@@ -118,7 +118,7 @@ async fn one_turn_lease_covers_iterations_mailbox_and_a_nested_forked_subagent()
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("child task", ContextMode::ForkedSnapshot),
+                            subagent_spec("Lease Forked Child", "child task", ContextMode::ForkedSnapshot),
                         )
                         .await
                         .expect("forked subagent run");

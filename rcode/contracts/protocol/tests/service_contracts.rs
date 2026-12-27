@@ -73,7 +73,7 @@ fn meta(session_id: &SessionId) -> SessionMeta {
 
 fn spec(task: &str) -> SubagentSpec {
     SubagentSpec {
-        name: None,
+        name: format!("{task} child"),
         task: task.to_string(),
         context_mode: ContextMode::Isolated,
         role: None,

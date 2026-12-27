@@ -1766,7 +1766,7 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
                     .run_subagent(
                         &parent_scope,
                         None,
-                        common::subagent_spec("child", ContextMode::Isolated),
+                        common::subagent_spec("Deletion Detached Child", "child", ContextMode::Isolated),
                     )
                     .await
             }

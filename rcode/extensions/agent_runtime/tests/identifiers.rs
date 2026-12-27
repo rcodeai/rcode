@@ -225,9 +225,12 @@ async fn subagent_agent_ids_are_fresh_words_and_turns_are_fresh_uuid_v4_values()
                     let spawner = scope
                         .require_service::<dyn SubagentSpawner>()
                         .expect("subagent spawner service");
-                    for task in ["first subagent", "second subagent"] {
+                    for (name, task) in [
+                        ("First Subagent", "first subagent"),
+                        ("Second Subagent", "second subagent"),
+                    ] {
                         let outcome = spawner
-                            .run_subagent(&scope, None, subagent_spec(task, ContextMode::Isolated))
+                            .run_subagent(&scope, None, subagent_spec(name, task, ContextMode::Isolated))
                             .await;
                         outcomes.lock().unwrap().push(outcome);
                     }

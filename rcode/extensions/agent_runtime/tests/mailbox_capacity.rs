@@ -181,9 +181,9 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
                         .expect("spawner service");
                     let mut results = Vec::with_capacity(calls.len());
                     for call in calls {
-                        let task = match call.name.as_str() {
-                            "delegate-pinned" => "pinned child",
-                            "delegate-next" => "next child",
+                        let (name, task) = match call.name.as_str() {
+                            "delegate-pinned" => ("Pinned Mailbox Child", "pinned child"),
+                            "delegate-next" => ("Next Mailbox Child", "next child"),
                             other => {
                                 return Err(rcode_core::CoreError::External {
                                     extension: "mailbox_capacity_test".to_string(),
@@ -192,7 +192,7 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
                             }
                         };
                         let result = spawner
-                            .run_subagent(&scope, None, subagent_spec(task, ContextMode::Isolated))
+                            .run_subagent(&scope, None, subagent_spec(name, task, ContextMode::Isolated))
                             .await?;
                         let output = result.output.clone();
                         outcomes.lock().unwrap().push(result);

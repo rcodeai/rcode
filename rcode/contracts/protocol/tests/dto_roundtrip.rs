@@ -1440,7 +1440,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     });
 
     let subagent_spec = SubagentSpec {
-        name: Some("writer".to_string()),
+        name: "writer".to_string(),
         task: "document the protocol crate".to_string(),
         context_mode: ContextMode::SharedWorkspace,
         role: Some("writer".to_string()),
@@ -1454,6 +1454,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         extra: args(&[("quota_class", json!("background"))]),
     };
     let encoded_subagent_spec = serde_json::to_value(&subagent_spec).expect("serialize");
+    assert_eq!(encoded_subagent_spec["name"], json!("writer"));
     assert_eq!(encoded_subagent_spec["role"], json!("writer"));
     assert_eq!(encoded_subagent_spec["thinking_level"], json!("high"));
     assert_roundtrip(subagent_spec.clone());
@@ -4361,5 +4362,81 @@ fn system_injection_committed_event_roundtrip_and_wire_shape() {
             "source_id": "tui:1",
             "content": "system notice committed"
         })
+    );
+}
+
+#[test]
+fn subagent_spec_requires_name_and_hook_request_preserves_legacy_absence() {
+    let spec = SubagentSpec {
+        name: "writer".to_string(),
+        task: "document the protocol crate".to_string(),
+        context_mode: ContextMode::Isolated,
+        role: None,
+        system_prompt_override: None,
+        provider_override: None,
+        model_override: None,
+        thinking_level: None,
+        allowed_tools: None,
+        max_iterations: None,
+        timeout_ms: None,
+        extra: Map::new(),
+    };
+    let encoded = serde_json::to_value(&spec).expect("serialize subagent spec");
+    assert_eq!(encoded["name"], json!("writer"));
+    assert_eq!(
+        serde_json::from_value::<SubagentSpec>(encoded.clone()).expect("deserialize named spec"),
+        spec
+    );
+
+    let mut spec_without_name = encoded;
+    spec_without_name
+        .as_object_mut()
+        .expect("subagent spec object")
+        .remove("name");
+    assert!(
+        serde_json::from_value::<SubagentSpec>(spec_without_name).is_err(),
+        "a create-only spec must require name on the wire"
+    );
+
+    let hook_request = SubagentSpawnHookRequest::from(spec.clone());
+    assert_eq!(hook_request.name, Some("writer".to_string()));
+    assert_eq!(
+        SubagentSpec::try_from(hook_request).expect("named hook request converts for fresh launch"),
+        spec
+    );
+    let legacy_hook_request = SubagentSpawnHookRequest {
+        name: None,
+        ..SubagentSpawnHookRequest::from(spec.clone())
+    };
+    assert!(
+        matches!(
+            SubagentSpec::try_from(legacy_hook_request),
+            Err(rcode_core::CoreError::Config(_))
+        ),
+        "a legacy unnamed resume hook request must not become a fresh launch"
+    );
+    for invalid_name in ["", "   ", "\t\n"] {
+        let invalid_hook_request = SubagentSpawnHookRequest {
+            name: Some(invalid_name.to_string()),
+            ..SubagentSpawnHookRequest::from(spec.clone())
+        };
+        assert!(
+            matches!(
+                SubagentSpec::try_from(invalid_hook_request),
+                Err(rcode_core::CoreError::Config(_))
+            ),
+            "blank {invalid_name:?} hook names must not become fresh launches"
+        );
+    }
+    let padded_name_request = SubagentSpawnHookRequest {
+        name: Some("  writer  ".to_string()),
+        ..SubagentSpawnHookRequest::from(spec.clone())
+    };
+    assert_eq!(
+        SubagentSpec::try_from(padded_name_request)
+            .expect("a padded nonblank name is valid")
+            .name,
+        "  writer  ",
+        "conversion preserves the original name verbatim"
     );
 }

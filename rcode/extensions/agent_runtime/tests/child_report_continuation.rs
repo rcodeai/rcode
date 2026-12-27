@@ -102,8 +102,7 @@ impl ToolExecutor for ReportContinuationExecutor {
         match call.name.as_str() {
             "delegate" => {
                 let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                let mut spec = subagent_spec("child initial task", ContextMode::Isolated);
-                spec.name = Some("report child".to_string());
+                let mut spec = subagent_spec("report child", "child initial task", ContextMode::Isolated);
                 spec.role = Some("worker".to_string());
                 spec.allowed_tools = Some(vec!["launch_bg".to_string()]);
                 let result = spawner.run_subagent(scope, None, spec).await?;

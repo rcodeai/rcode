@@ -54,10 +54,16 @@ async fn builtin_tools_declare_stream_and_reference_modes() {
     let registry = common::registry(&root);
     let command = registry.get("shell").expect("shell");
     assert_eq!(command.display_id(), Some("rcode.shell"));
-    let command_call = call("cmd", "shell", json!({ "command": "echo hi" }));
+    assert!(command.requires_description());
+    let command_call = call(
+        "cmd",
+        "shell",
+        json!({ "command": "echo hi", "description": "Echo greeting" }),
+    );
     let command_hints = command.presentation(&command_call);
     assert_eq!(command_hints.mode, ToolPresentationMode::Stream);
-    assert_eq!(command_hints.title.as_deref(), Some("Shell"));
+    assert_eq!(command_hints.title, None);
+    assert_eq!(command_hints.summary, None);
 
     for name in ["spawn_subagent", "spawn_custom_subagent", "resume_subagent"] {
         let tool = registry.get(name).expect("subagent tool");
@@ -400,7 +406,11 @@ async fn spawn_subagent_passes_exact_handle_and_retains_actual_child_reference()
         vec![call(
             "child-call",
             "spawn_subagent",
-            json!({ "role": "researcher", "task": "do the work" }),
+            json!({
+                "role": "researcher",
+                "task": "do the work",
+                "name": "research child"
+            }),
         )],
     )
     .await;
@@ -528,15 +538,25 @@ async fn child_launch_presentation_titles_use_trimmed_name_only_for_new_launches
             .iter()
             .find(|parameter| parameter.name == "name")
             .expect("name parameter");
-        assert!(!name_parameter.required, "{tool_name}");
+        assert!(name_parameter.required, "{tool_name}");
         assert_eq!(name_parameter.param_type, ParamType::String, "{tool_name}");
+        let schema = definition
+            .raw_json_schema
+            .as_ref()
+            .expect("subagent JSON Schema");
         assert!(
-            definition
-                .raw_json_schema
-                .as_ref()
-                .expect("subagent JSON Schema")["properties"]
-                .get("name")
-                .is_some(),
+            schema["properties"].get("name").is_some(),
+            "{tool_name}"
+        );
+        assert!(
+            schema["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&json!("name"))),
+            "{tool_name}"
+        );
+        assert_eq!(
+            schema["properties"]["name"]["pattern"],
+            json!(r"\S"),
             "{tool_name}"
         );
     }
@@ -559,22 +579,6 @@ async fn child_launch_presentation_titles_use_trimmed_name_only_for_new_launches
             "Research child",
         ),
         (
-            "spawn-blank-name",
-            "spawn_subagent",
-            json!({
-                "role": "researcher",
-                "task": "do the work",
-                "name": " \t "
-            }),
-            "spawn_subagent",
-        ),
-        (
-            "spawn-unnamed",
-            "spawn_subagent",
-            json!({ "role": "researcher", "task": "do the work" }),
-            "spawn_subagent",
-        ),
-        (
             "custom-named",
             "spawn_custom_subagent",
             json!({
@@ -582,18 +586,6 @@ async fn child_launch_presentation_titles_use_trimmed_name_only_for_new_launches
                 "name": "  Custom child  "
             }),
             "Custom child",
-        ),
-        (
-            "custom-blank-name",
-            "spawn_custom_subagent",
-            json!({ "task": "do the work", "name": "\n\t" }),
-            "spawn_custom_subagent",
-        ),
-        (
-            "custom-unnamed",
-            "spawn_custom_subagent",
-            json!({ "task": "do the work" }),
-            "spawn_custom_subagent",
         ),
         (
             "resume-task",
@@ -1499,7 +1491,11 @@ async fn spawn_subagent_child_capture_suppresses_reference_body_and_supplies_pre
         vec![call(
             "child-capture",
             "spawn_subagent",
-            json!({ "role": "researcher", "task": "do the work" }),
+            json!({
+                "role": "researcher",
+                "task": "do the work",
+                "name": "child capture child"
+            }),
         )],
     )
     .await;

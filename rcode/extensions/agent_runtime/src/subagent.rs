@@ -27,7 +27,8 @@ use rcode_protocol::{
     ChildDisplayEvent, ContextMode, DialogMessage, ModelSpec, OperationId, OperationMessage,
     OperationSource, SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
     SubagentResultHookPayload, SubagentRoleInfo, SubagentResume, SubagentSpawnHookPayload,
-    SubagentSpawner, SubagentSpec, ToolFeedback, ToolPresentationHandle, ToolPresentationHints,
+    SubagentSpawnHookRequest, SubagentSpawner, SubagentSpec, ToolFeedback, ToolPresentationHandle,
+    ToolPresentationHints,
     ToolPresentationStatus, ToolRegistry, TurnCompletionStatus, TurnId, TurnMetricsRecord,
     TurnMetricsView, TurnState, WorkspaceCeiling, WorkspacePolicy,
 };
@@ -458,6 +459,9 @@ impl RuntimeCore {
                 "subagent launch kind must be builtin, custom, or direct".to_string(),
             ));
         }
+        // A fresh launch requires a nonblank name before allocating or reserving a child.
+        // Spec: AGT-API-05, PROTO-API-06
+        let spec = SubagentSpec::try_from(SubagentSpawnHookRequest::from(spec))?;
 
         let parent = parent_scope
             .get_inherited(&keys::AGENT_CONTEXT)?
@@ -531,7 +535,7 @@ impl RuntimeCore {
 
         // FailFast gate: hooks may narrow the request or deny the spawn cleanly.
         let mut spawn_payload = SubagentSpawnHookPayload {
-            request: spec,
+            request: SubagentSpawnHookRequest::from(spec),
             deny_reason: None,
         };
         let mut spec = match parent_scope
@@ -543,7 +547,7 @@ impl RuntimeCore {
             )
             .await
         {
-            Ok(HookOutcome::Continue) => spawn_payload.request,
+            Ok(HookOutcome::Continue) => SubagentSpec::try_from(spawn_payload.request)?,
             Ok(HookOutcome::ShortCircuit) => {
                 let reason = spawn_payload
                     .deny_reason
@@ -565,7 +569,7 @@ impl RuntimeCore {
                 CoreError::Config(format!("unknown subagent role '{role_name}'"))
             })?),
         };
-        let registered_title = spec.name.clone().filter(|name| !name.trim().is_empty());
+        let registered_title = Some(spec.name.clone());
         let task_role = spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
         let session_model = SessionModelConfig::from_metadata(&session.meta().metadata)?;
         let session_primary = session_model.primary.ok_or_else(|| {
@@ -693,7 +697,10 @@ impl RuntimeCore {
             record_resume_recency: false,
             restored_artifacts: None,
             retained_history: None,
-            fresh_params: Some(params),
+            fresh_launch: Some(FreshChildLaunch {
+                params,
+                name: spec.name,
+            }),
             limits: recovery::EffectiveExecutionLimits::from_config(&config),
             config,
             prepared_recovery: None,
@@ -933,7 +940,7 @@ impl RuntimeCore {
         // FailFast gate for new input. An input-free retry never reruns input hooks. A hook can
         // deny a new-task resume, but cannot retarget or elevate it.
         if let Some(task) = resume.task.as_deref() {
-            let hook_request = SubagentSpec {
+            let hook_request = SubagentSpawnHookRequest {
                 name: registration.title.clone(),
                 task: task.to_string(),
                 context_mode: registration.context_mode,
@@ -1017,7 +1024,7 @@ impl RuntimeCore {
             record_resume_recency: true,
             restored_artifacts,
             retained_history: Some(retained_history),
-            fresh_params: None,
+            fresh_launch: None,
             config,
             prepared_recovery: None,
             restored_execution_metrics: None,
@@ -1081,7 +1088,7 @@ impl RuntimeCore {
             record_resume_recency,
             restored_artifacts,
             retained_history,
-            fresh_params,
+            fresh_launch,
             limits,
             config,
             prepared_recovery,
@@ -1191,59 +1198,40 @@ impl RuntimeCore {
             child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
         }
 
-        if let Some(params) = fresh_params {
-            let named_admission = match title.as_deref() {
-                Some(registered_name) => {
-                    let fork = if matches!(
-                        child_context.context_mode,
-                        ContextMode::ForkedSnapshot
-                    ) {
-                        let call_ids = crate::settlement::validated_fork_call_ids(
-                            parent_scope,
-                            &parent.agent_id,
-                            lease,
-                        )
-                        .await?;
-                        Some((&parent.agent_id, call_ids))
-                    } else {
-                        None
-                    };
-                    let registered = lease
-                        .register_named_child_conversation(
-                            &ChildConversation {
-                                child_agent_id: child_agent_id.clone(),
-                                parent_agent_id: parent.agent_id.clone(),
-                                role: child_context.role.clone(),
-                                title: Some(registered_name.to_string()),
-                                context_mode: child_context.context_mode,
-                                created_at: Some(now_ms()),
-                                resumed_at: None,
-                            },
-                            fork,
-                        )
-                        .await?;
-                    if !registered {
-                        return Err(CoreError::Config(
-                            "named subagent conversations are unsupported by this session store"
-                                .to_string(),
-                        ));
-                    }
-                    true
-                }
-                None => false,
-            };
-            if !named_admission
-                && matches!(child_context.context_mode, ContextMode::ForkedSnapshot)
-            {
+        if let Some(FreshChildLaunch { params, name }) = fresh_launch {
+            let fork = if matches!(
+                child_context.context_mode,
+                ContextMode::ForkedSnapshot
+            ) {
                 let call_ids = crate::settlement::validated_fork_call_ids(
                     parent_scope,
                     &parent.agent_id,
                     lease,
                 )
                 .await?;
-                lease
-                    .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
-                    .await?;
+                Some((&parent.agent_id, call_ids))
+            } else {
+                None
+            };
+            let registered = lease
+                .register_named_child_conversation(
+                    &ChildConversation {
+                        child_agent_id: child_agent_id.clone(),
+                        parent_agent_id: parent.agent_id.clone(),
+                        role: child_context.role.clone(),
+                        title: Some(name),
+                        context_mode: child_context.context_mode,
+                        created_at: Some(now_ms()),
+                        resumed_at: None,
+                    },
+                    fork,
+                )
+                .await?;
+            if !registered {
+                return Err(CoreError::Config(
+                    "named subagent conversations are unsupported by this session store"
+                        .to_string(),
+                ));
             }
             let history = lease.load_messages(&child_agent_id).await?;
             let shared_artifacts = recovery::capture_shared_artifacts(parent_scope)?;
@@ -1257,19 +1245,6 @@ impl RuntimeCore {
                 shared_artifacts,
             )
             .await?;
-            if !named_admission {
-                let _ = lease
-                    .register_child_conversation(&ChildConversation {
-                        child_agent_id: child_agent_id.clone(),
-                        parent_agent_id: parent.agent_id.clone(),
-                        role: child_context.role.clone(),
-                        context_mode: child_context.context_mode,
-                        title: title.clone(),
-                        created_at: Some(now_ms()),
-                        resumed_at: None,
-                    })
-                    .await?;
-            }
         }
 
         let turn_scope = child_scope.fork_pinned();
@@ -2092,7 +2067,7 @@ async fn continue_report_with_lease(
         record_resume_recency: false,
         restored_artifacts: None,
         retained_history: Some(history),
-        fresh_params: None,
+        fresh_launch: None,
         limits,
         config,
         prepared_recovery: Some(prepared_recovery),
@@ -2135,6 +2110,12 @@ impl ChildRunInput {
     }
 }
 
+/// Validated identity and parameters of a fresh launch, admitted atomically before recovery.
+struct FreshChildLaunch {
+    params: ChildLaunchParams,
+    name: String,
+}
+
 struct ChildRunRequest {
     child_agent_id: AgentId,
     child_depth: u32,
@@ -2156,7 +2137,7 @@ struct ChildRunRequest {
     record_resume_recency: bool,
     restored_artifacts: Option<Arc<rcode_protocol::ArtifactStore>>,
     retained_history: Option<Vec<DialogMessage>>,
-    fresh_params: Option<ChildLaunchParams>,
+    fresh_launch: Option<FreshChildLaunch>,
     limits: recovery::EffectiveExecutionLimits,
     config: crate::config::AgentRuntimeConfig,
     /// Pre-bound recovery execution for an autonomous report continuation.
@@ -2903,7 +2884,7 @@ mod startup_readiness_tests {
             .require_service::<dyn SubagentSpawner>()
             .expect("early spawner service");
         let spec = SubagentSpec {
-            name: None,
+            name: "startup readiness child".to_string(),
             task: "not executed before activation".to_string(),
             context_mode: ContextMode::Isolated,
             role: None,

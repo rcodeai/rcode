@@ -326,7 +326,7 @@ async fn closing_a_session_aborts_an_active_child_subagent() {
                         .require_service::<dyn SubagentSpawner>()
                         .expect("spawner service");
                     let result = spawner
-                        .run_subagent(&scope, None, subagent_spec("blocking child", rcode_protocol::ContextMode::Isolated))
+                        .run_subagent(&scope, None, subagent_spec("Blocking Child", "blocking child", rcode_protocol::ContextMode::Isolated))
                         .await;
                     outcomes.lock().unwrap().push(result);
                     Ok(common::ok_results(&calls))

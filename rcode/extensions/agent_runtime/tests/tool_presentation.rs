@@ -184,7 +184,11 @@ impl ToolExecutor for SpawnAwareExecutor {
                 .run_subagent_presented(
                     scope,
                     None,
-                    subagent_spec("forged invocation", ContextMode::Isolated),
+                    subagent_spec(
+                        "Forged Invocation Child",
+                        "forged invocation",
+                        ContextMode::Isolated,
+                    ),
                     forged,
                 )
                 .await
@@ -193,7 +197,11 @@ impl ToolExecutor for SpawnAwareExecutor {
                 .run_subagent_presented(
                     scope,
                     None,
-                    subagent_spec("nested child task", ContextMode::Isolated),
+                    subagent_spec(
+                        "Nested Presentation Child",
+                        "nested child task",
+                        ContextMode::Isolated,
+                    ),
                     presentation,
                 )
                 .await?;
@@ -1294,8 +1302,7 @@ async fn presented_new_child_registers_title_and_publishes_running_update() {
             ),
         );
         let store = MemoryStore::new();
-        let mut spec = subagent_spec("new child task", ContextMode::Isolated);
-        spec.name = Some("Child One".to_string());
+        let spec = subagent_spec("Child One", "new child task", ContextMode::Isolated);
         let executor = Arc::new(PresentedSpawnExecutor {
             request: PresentedRequest::Spawn(spec),
             parent_scope_id: Mutex::new(None),
@@ -1511,7 +1518,7 @@ async fn presented_resume_uses_registered_title_and_publishes_running_update() {
     .await;
 }
 
-async fn presented_child_launch_publishes_reference_update(child_name: Option<&str>) {
+async fn presented_child_launch_publishes_reference_update(child_name: &str) {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
@@ -1530,8 +1537,7 @@ async fn presented_child_launch_publishes_reference_update(child_name: Option<&s
             ),
         );
         let store = MemoryStore::new();
-        let mut spec = subagent_spec("reference child task", ContextMode::Isolated);
-        spec.name = child_name.map(str::to_string);
+        let spec = subagent_spec(child_name, "reference child task", ContextMode::Isolated);
         let executor = Arc::new(PresentedSpawnExecutor {
             request: PresentedRequest::Spawn(spec),
             parent_scope_id: Mutex::new(None),
@@ -1619,13 +1625,8 @@ async fn presented_child_launch_publishes_reference_update(child_name: Option<&s
 }
 
 #[tokio::test]
-async fn presented_anonymous_child_publishes_reference_update_at_launch() {
-    presented_child_launch_publishes_reference_update(None).await;
-}
-
-#[tokio::test]
 async fn presented_child_with_unchanged_title_publishes_reference_update_at_launch() {
-    presented_child_launch_publishes_reference_update(Some("spawn_subagent")).await;
+    presented_child_launch_publishes_reference_update("spawn_subagent").await;
 }
 
 fn provider_extra(label: &str, wire_secret: &str) -> serde_json::Map<String, serde_json::Value> {

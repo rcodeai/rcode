@@ -823,7 +823,7 @@ fn subagent_resume_limits_select_the_original_launch_kind() {
 #[test]
 fn create_only_subagent_spec_has_no_resume_target_on_the_wire() {
     let spec = SubagentSpec {
-        name: Some("worker".to_string()),
+        name: "worker".to_string(),
         task: "do work".to_string(),
         context_mode: ContextMode::Isolated,
         role: None,

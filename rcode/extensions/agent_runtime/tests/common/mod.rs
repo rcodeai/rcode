@@ -462,10 +462,14 @@ pub fn respond_ok_results(
     Box::pin(async move { Ok(ok_results(&calls)) })
 }
 
-/// Builds an `Isolated`-style spec that tests can adjust field-by-field.
-pub fn subagent_spec(task: &str, context_mode: rcode_protocol::ContextMode) -> rcode_protocol::SubagentSpec {
+/// Builds a named spec that tests can adjust field-by-field.
+pub fn subagent_spec(
+    name: &str,
+    task: &str,
+    context_mode: rcode_protocol::ContextMode,
+) -> rcode_protocol::SubagentSpec {
     rcode_protocol::SubagentSpec {
-        name: None,
+        name: name.to_string(),
         task: task.to_string(),
         system_prompt_override: None,
         role: None,

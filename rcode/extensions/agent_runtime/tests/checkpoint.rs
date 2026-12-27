@@ -955,7 +955,7 @@ async fn drain_producers_waits_for_a_subagent_spawned_after_stop_ingress() {
                     tool_release.wait().await;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                     let result = spawner
-                        .run_subagent(&scope, None, subagent_spec("child task", ContextMode::Isolated))
+                        .run_subagent(&scope, None, subagent_spec("Checkpoint Drain Child", "child task", ContextMode::Isolated))
                         .await?;
                     assert_eq!(result.status, TurnCompletionStatus::Completed);
                     assert_eq!(result.output, "child-done");
@@ -1826,7 +1826,7 @@ async fn fallback_checkpoint_restore_resumes_registered_child_with_history() {
                                 .run_subagent(
                                     &scope,
                                     None,
-                                    subagent_spec(&task, ContextMode::Isolated),
+                                    subagent_spec("Checkpoint Restore Child", &task, ContextMode::Isolated),
                                 )
                                 .await
                         }
@@ -2814,7 +2814,6 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
 
         let child = tokio::spawn(async move {
             spawner
-                .run_subagent(&parent_scope, None, subagent_spec("child", ContextMode::Isolated))
                 .await
         });
         entered.wait().await;

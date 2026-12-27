@@ -202,7 +202,7 @@ async fn ancestor_cancellation_settles_ordered_unknown_results_for_child_resume(
                             assert_eq!(result.status, TurnCompletionStatus::Completed);
                             assert_eq!(result.child_agent_id, child_id.lock().unwrap().clone().unwrap());
                         } else {
-                            let spec = subagent_spec("initial child task", ContextMode::Isolated);
+                            let spec = subagent_spec("Initial Settlement Child", "initial child task", ContextMode::Isolated);
                             let _ = spawner.run_subagent(&scope, None, spec).await?;
                         }
                     } else {
@@ -672,7 +672,7 @@ async fn validated_child_append_completes_once_before_cancel_and_resume() {
                             assert_eq!(result.status, TurnCompletionStatus::Completed);
                         } else {
                             let _drop_signal = DropSignal(parent_executor_dropped);
-                            let spec = subagent_spec("real child task", ContextMode::Isolated);
+                            let spec = subagent_spec("Settlement Real Child", "real child task", ContextMode::Isolated);
                             let result = spawner.run_subagent(&scope, None, spec).await?;
                             assert_eq!(result.status, TurnCompletionStatus::Completed);
                         }
@@ -872,7 +872,7 @@ async fn child_deadline_can_resume_same_id_immediately_under_root_lease() {
                     if depth == 0 {
                         let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                         let mut first_spec =
-                            subagent_spec("deadline child", ContextMode::Isolated);
+                            subagent_spec("Deadline Child", "deadline child", ContextMode::Isolated);
                         first_spec.timeout_ms = Some(100);
                         let first = spawner.run_subagent(&scope, None, first_spec).await?;
                         assert_eq!(first.status, TurnCompletionStatus::Failed);
@@ -1064,7 +1064,7 @@ async fn child_deadline_cancels_blocked_prompt_cache_load_and_reuses_lease() {
                     assert_eq!(depth, 0);
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                     let mut first_spec =
-                        subagent_spec("deadline child", ContextMode::Isolated);
+                        subagent_spec("Deadline Child", "deadline child", ContextMode::Isolated);
                     first_spec.timeout_ms = Some(100);
                     let first = spawner.run_subagent(&scope, None, first_spec).await?;
                     assert_eq!(first.status, TurnCompletionStatus::Failed);
@@ -1218,7 +1218,7 @@ async fn child_deadline_surfaces_task_append_failure_and_blocks_same_turn_resume
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                     let mut child =
-                        subagent_spec("suspended child task", ContextMode::Isolated);
+                        subagent_spec("Suspended Child", "suspended child task", ContextMode::Isolated);
                     child.timeout_ms = Some(100);
                     let result = spawner.run_subagent(&scope, None, child).await?;
                     *child_result.lock().unwrap() = Some(result.clone());
@@ -1415,7 +1415,7 @@ async fn ancestor_drop_surfaces_suspended_final_assistant_failure_at_root_settle
                 Box::pin(async move {
                     let _drop_signal = DropSignal(parent_executor_dropped);
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let child = subagent_spec("child final task", ContextMode::Isolated);
+                    let child = subagent_spec("Final Child", "child final task", ContextMode::Isolated);
                     let _ = spawner.run_subagent(&scope, None, child).await?;
                     Ok(common::ok_results(&calls))
                 })
@@ -1727,7 +1727,7 @@ async fn outer_batch_timeout_abandoned_child_model_wait_resumes_omitted_task_wit
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                     match calls[0].id.as_str() {
                         "batch-parent-call" => {
-                            let spec = subagent_spec("batch timeout child", ContextMode::Isolated);
+                            let spec = subagent_spec("Batch Timeout Child", "batch timeout child", ContextMode::Isolated);
                             let _ = spawner.run_subagent(&scope, None, spec).await?;
                         }
                         "batch-parent-resume" => {
@@ -1907,8 +1907,7 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                 Box::pin(async move {
                     let _keep_hold = hold_child;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let mut spec = subagent_spec("outer timeout child", ContextMode::Isolated);
-                    spec.name = Some("Prompt Keeper".to_string());
+                    let spec = subagent_spec("Prompt Keeper", "outer timeout child", ContextMode::Isolated);
                     let timed = tokio::time::timeout(
                         std::time::Duration::from_millis(100),
                         spawner.run_subagent(&scope, None, spec),
@@ -2076,8 +2075,7 @@ async fn named_child_spawns_require_unique_trimmed_case_sensitive_titles() {
                             "named-variant" => ("variant named task", "unique child"),
                             other => panic!("unexpected tool call {other}"),
                         };
-                        let mut spec = subagent_spec(task, ContextMode::Isolated);
-                        spec.name = Some(name.to_string());
+                        let spec = subagent_spec(name, task, ContextMode::Isolated);
                         let result = spawner.run_subagent(&scope, None, spec).await;
                         match call.id.as_str() {
                             "named-duplicate" => {
@@ -2251,7 +2249,7 @@ async fn named_admission_rejects_malformed_fork_without_registration_or_history(
 }
 
 #[tokio::test]
-async fn unsupported_named_registration_rejects_named_fresh_child_but_allows_anonymous() {
+async fn unsupported_named_registration_rejects_fresh_child_without_state() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
@@ -2275,10 +2273,7 @@ async fn unsupported_named_registration_rejects_named_fresh_child_but_allows_ano
                         } else {
                             common::tool_response(
                                 "delegate",
-                                vec![
-                                    common::tool_call("named-unsupported", "delegate", &[]),
-                                    common::tool_call("anonymous-supported", "delegate", &[]),
-                                ],
+                                vec![common::tool_call("named-unsupported", "delegate", &[])],
                             )
                         })
                     } else {
@@ -2288,45 +2283,28 @@ async fn unsupported_named_registration_rejects_named_fresh_child_but_allows_ano
             },
         );
         let named_rejected = Arc::new(AtomicUsize::new(0));
-        let anonymous_id = Arc::new(Mutex::new(None::<AgentId>));
         let executor = FakeExecutor::new(Arc::new({
             let named_rejected = Arc::clone(&named_rejected);
-            let anonymous_id = Arc::clone(&anonymous_id);
             move |scope: Scope,
                   _batch_id: String,
                   calls: Vec<ToolCallRequest>|
                   -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
                 let named_rejected = Arc::clone(&named_rejected);
-                let anonymous_id = Arc::clone(&anonymous_id);
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    for call in &calls {
-                        match call.id.as_str() {
-                            "named-unsupported" => {
-                                let mut spec =
-                                    subagent_spec("named task", ContextMode::Isolated);
-                                spec.name = Some("Unsupported Child".to_string());
-                                let error = spawner
-                                    .run_subagent(&scope, None, spec)
-                                    .await
-                                    .expect_err("named spawn must reject unsupported stores");
-                                match error {
-                                    CoreError::Config(message) => {
-                                        assert!(message.contains("unsupported"), "{message}");
-                                    }
-                                    other => panic!("unexpected unsupported error: {other}"),
-                                }
-                                named_rejected.fetch_add(1, Ordering::SeqCst);
-                            }
-                            "anonymous-supported" => {
-                                let spec = subagent_spec("anonymous task", ContextMode::Isolated);
-                                let result = spawner.run_subagent(&scope, None, spec).await?;
-                                assert_eq!(result.status, TurnCompletionStatus::Completed);
-                                *anonymous_id.lock().unwrap() = Some(result.child_agent_id);
-                            }
-                            other => panic!("unexpected tool call {other}"),
+                    let spec =
+                        subagent_spec("Unsupported Child", "named task", ContextMode::Isolated);
+                    let error = spawner
+                        .run_subagent(&scope, None, spec)
+                        .await
+                        .expect_err("fresh spawn must reject unsupported named admission");
+                    match error {
+                        CoreError::Config(message) => {
+                            assert!(message.contains("unsupported"), "{message}");
                         }
+                        other => panic!("unexpected unsupported error: {other}"),
                     }
+                    named_rejected.fetch_add(1, Ordering::SeqCst);
                     Ok(common::ok_results(&calls))
                 })
             }
@@ -2347,6 +2325,7 @@ async fn unsupported_named_registration_rejects_named_fresh_child_but_allows_ano
         .await;
         let session = harness.create_session().await;
         store.set_named_child_registration_unsupported(true);
+        let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness
             .submit(
@@ -2362,15 +2341,35 @@ async fn unsupported_named_registration_rejects_named_fresh_child_but_allows_ano
         .await;
         assert_eq!(parent.status, TurnCompletionStatus::Completed);
         assert_eq!(named_rejected.load(Ordering::SeqCst), 1);
-        let anonymous_id = anonymous_id
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("anonymous child succeeded");
-        let children = store.child_conversations(&session.session_id);
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].child_agent_id, anonymous_id);
-        assert_eq!(children[0].title, None);
+        assert!(
+            store.child_conversations(&session.session_id).is_empty(),
+            "unsupported named admission must not register a child"
+        );
+        assert!(
+            store.forks().is_empty(),
+            "unsupported named admission must not write fork history"
+        );
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let message_agents: Vec<AgentId> = store
+            .session_messages(&session.session_id)
+            .into_iter()
+            .filter(|(_, messages)| !messages.is_empty())
+            .map(|(agent_id, _)| agent_id)
+            .collect();
+        assert_eq!(
+            message_agents,
+            vec![root_agent],
+            "unsupported named admission must not create child history"
+        );
+        assert_eq!(
+            provider.call_count(),
+            2,
+            "a rejected child must not invoke the provider"
+        );
+        assert!(
+            spawned.recv().now_or_never().is_none(),
+            "a rejected child must not emit a spawn event"
+        );
         harness.stop().await;
     })
     .await;
@@ -2449,7 +2448,7 @@ async fn provider_request_timeout_retries_child_omitted_task_without_duplicate_i
                 Box::pin(async move {
                     let _keep_hold = hold_provider;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let spec = subagent_spec("provider timeout child", ContextMode::Isolated);
+                    let spec = subagent_spec("Provider Timeout Child", "provider timeout child", ContextMode::Isolated);
                     let first = spawner.run_subagent(&scope, None, spec).await?;
                     assert_eq!(first.status, TurnCompletionStatus::Failed);
                     assert!(first.output.contains("timed out"), "unexpected failure: {}", first.output);
@@ -2585,7 +2584,7 @@ async fn child_deadline_in_tool_dispatch_rejects_omitted_task_resume_as_unknown_
                     if depth == 0 {
                         let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                         let mut spec =
-                            subagent_spec("tool timeout child", ContextMode::Isolated);
+                            subagent_spec("Tool Timeout Child", "tool timeout child", ContextMode::Isolated);
                         spec.timeout_ms = Some(100);
                         let first = spawner.run_subagent(&scope, None, spec).await?;
                         assert_eq!(first.status, TurnCompletionStatus::Failed);
@@ -2865,7 +2864,7 @@ async fn second_drop_during_settlement_resumes_shared_finalization_for_same_id_r
                 Box::pin(async move {
                     let _keep_hold = hold_child;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let spec = subagent_spec("second drop child", ContextMode::Isolated);
+                    let spec = subagent_spec("Second Drop Child", "second drop child", ContextMode::Isolated);
                     let timed = tokio::time::timeout(
                         std::time::Duration::from_millis(100),
                         spawner.run_subagent(&scope, None, spec),
@@ -3021,7 +3020,7 @@ async fn child_recovery_write_failure_sticks_for_same_id_and_lease_owner() {
                 Box::pin(async move {
                     let _keep_hold = hold_child;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let spec = subagent_spec("sticky child", ContextMode::Isolated);
+                    let spec = subagent_spec("Sticky Recovery Child", "sticky child", ContextMode::Isolated);
                     let timed = tokio::time::timeout(
                         std::time::Duration::from_millis(100),
                         spawner.run_subagent(&scope, None, spec),
@@ -3161,7 +3160,7 @@ async fn abandoned_tool_dispatch_propagates_ancestor_uncertainty_even_with_budge
                         let mut child_run = Box::pin(spawner.run_subagent(
                             &scope,
                             None,
-                            subagent_spec("budget child", ContextMode::Isolated),
+                            subagent_spec("Budget Child", "budget child", ContextMode::Isolated),
                         ));
                         tokio::select! {
                             biased;

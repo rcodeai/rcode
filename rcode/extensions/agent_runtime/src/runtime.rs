@@ -11264,7 +11264,7 @@ mod runtime_service_lifecycle_tests {
             Err(CoreError::Cancelled)
         ));
         let spec = rcode_protocol::SubagentSpec {
-            name: None,
+            name: "shutdown guard child".to_string(),
             task: "must not run during shutdown".to_string(),
             context_mode: rcode_protocol::ContextMode::Isolated,
             role: None,

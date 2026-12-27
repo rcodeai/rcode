@@ -159,7 +159,8 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
                     let arguments = serde_json::json!({
                         "role": "reviewer",
                         "task": TURN_REPLAY_CHILD_TASK,
-                        "context_mode": "isolated"
+                        "context_mode": "isolated",
+                        "name": "Turn Replay Child"
                     })
                     .as_object()
                     .cloned()

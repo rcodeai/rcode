@@ -5497,7 +5497,7 @@ async fn root_and_child_metrics_are_exclusive_and_summarized() {
                         .run_subagent(
                             &scope,
                             None,
-                            common::subagent_spec("child-task", ContextMode::Isolated),
+                            common::subagent_spec("Metrics Child", "child-task", ContextMode::Isolated),
                         )
                         .await?;
                     assert_eq!(result.status, TurnCompletionStatus::Completed);

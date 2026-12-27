@@ -17,10 +17,10 @@ use rcode_protocol::{
     BgTaskInvocation, BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
     BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ContextMode, ParamType, SubagentResult,
     SubagentResume, SubagentRoleInfo, SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage,
-    ToolCallResult, ToolErrorHookPayload, ToolFeedback, TurnCompletionStatus, WorkspacePolicy,
-    BGTASK_RECORD_VERSION,
+    ToolCallResult, ToolErrorHookPayload, ToolFeedback, TurnCompletionStatus,
+    WorkspacePolicy, BGTASK_RECORD_VERSION,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -405,18 +405,23 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         schema["properties"]["role"]["enum"],
         json!(["researcher", "writer"])
     );
-    assert_eq!(schema["required"], json!(["role", "task"]));
+    assert_eq!(schema["required"], json!(["role", "task", "name"]));
     assert_eq!(schema["additionalProperties"], false);
     assert!(schema["properties"].get("resume_agent_id").is_none());
     for parameter in ["task", "context_mode", "allowed_tools", "name"] {
         assert!(schema["properties"].get(parameter).is_some(), "{parameter}");
     }
+    assert_eq!(schema["properties"]["name"]["pattern"], json!(r"\S"));
     assert_eq!(schema["properties"]["context_mode"]["default"], json!("isolated"));
 
     let caller = caller(&root);
     let missing_role = execute(
         &caller,
-        vec![call("missing-role", "spawn_subagent", json!({ "task": "delegate" }))],
+        vec![call(
+            "missing-role",
+            "spawn_subagent",
+            json!({ "task": "delegate", "name": "missing role child" }),
+        )],
     )
     .await;
     assert!(missing_role[0].is_error);
@@ -427,7 +432,12 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         vec![call(
             "unknown-argument",
             "spawn_subagent",
-            json!({ "role": "researcher", "task": "delegate", "unexpected": true }),
+            json!({
+                "role": "researcher",
+                "task": "delegate",
+                "name": "unknown argument child",
+                "unexpected": true
+            }),
         )],
     )
     .await;
@@ -444,6 +454,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
             json!({
                 "role": "researcher",
                 "task": "delegate",
+                "name": "rejected resume id child",
                 "resume_agent_id": "resume/agent:verbatim"
             }),
         )],
@@ -458,7 +469,12 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         vec![call(
             "model-override",
             "spawn_subagent",
-            json!({ "role": "researcher", "task": "delegate", "model": "openai/gpt-4.1" }),
+            json!({
+                "role": "researcher",
+                "task": "delegate",
+                "name": "model override child",
+                "model": "openai/gpt-4.1"
+            }),
         )],
     )
     .await;
@@ -499,7 +515,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     assert_eq!(spec.role.as_deref(), Some("researcher"));
     assert_eq!(spec.context_mode, ContextMode::ForkedSnapshot);
     assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
-    assert_eq!(spec.name.as_deref(), Some("research child"));
+    assert_eq!(spec.name, "research child");
     assert!(spec.provider_override.is_none());
     assert!(spec.model_override.is_none());
     assert!(spec.thinking_level.is_none());
@@ -509,7 +525,11 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         vec![call(
             "role-call-omitted-tools",
             "spawn_subagent",
-            json!({ "role": "researcher", "task": "delegate with inherited tools" }),
+            json!({
+                "role": "researcher",
+                "task": "delegate with inherited tools",
+                "name": "inherited tools child"
+            }),
         )],
     )
     .await;
@@ -530,6 +550,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
             json!({
                 "role": "researcher",
                 "task": "delegate with no tools",
+                "name": "empty tools child",
                 "allowed_tools": []
             }),
         )],
@@ -543,6 +564,70 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .clone()
         .expect("spawner invoked");
     assert_eq!(empty_spec.allowed_tools, Some(Vec::new()));
+}
+
+/// Spec: TOOL-API-04, TOOL-ACC-04, PROTO-API-06
+#[tokio::test]
+async fn spawn_tools_require_nonblank_name_in_schema_and_direct_execution() {
+    let (_temp, root, spawner, _extension) = setup_with_custom(4_096, true).await;
+    let caller = caller(&root);
+    let registry = common::registry(&root);
+    let policy = common::workspace_policy(&root);
+    for (tool_name, base) in [
+        (
+            "spawn_subagent",
+            json!({
+                "role": "general",
+                "task": "delegate",
+                "context_mode": "isolated"
+            }),
+        ),
+        (
+            "spawn_custom_subagent",
+            json!({
+                "task": "delegate",
+                "context_mode": "isolated"
+            }),
+        ),
+    ] {
+        let mut blank = base.as_object().expect("base arguments object").clone();
+        blank.insert("name".to_string(), json!(" \t\n"));
+        for (call_id, arguments) in [
+            (format!("{tool_name}-missing-name"), base.clone()),
+            (
+                format!("{tool_name}-blank-name"),
+                Value::Object(blank.clone()),
+            ),
+        ] {
+            let results = execute(&caller, vec![call(&call_id, tool_name, arguments)]).await;
+            assert!(results[0].is_error, "{call_id}: {}", results[0].output);
+            assert!(
+                results[0].output.contains("invalid tool arguments"),
+                "{call_id}: {}",
+                results[0].output
+            );
+        }
+        assert!(
+            spawner.last_spec.lock().expect("last spec lock").is_none(),
+            "{tool_name} must not invoke the spawner without a valid name"
+        );
+        assert!(spawner.last_resume.lock().expect("last resume lock").is_none());
+
+        let tool = registry.get(tool_name).expect("visible spawn tool");
+        for (label, arguments) in [
+            ("missing", base.as_object().expect("base arguments object").clone()),
+            ("blank", blank),
+        ] {
+            let error = tool
+                .execute(&caller, &policy, arguments)
+                .await
+                .expect_err("direct execution must reject a missing or blank name");
+            assert!(
+                error.to_string().contains("name"),
+                "{tool_name} direct {label}: {error}"
+            );
+        }
+    }
 }
 
 /// Spec: TOOL-API-04
@@ -572,6 +657,15 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .as_ref()
         .expect("custom subagent JSON Schema");
     assert!(schema["properties"].get("resume_agent_id").is_none());
+    assert_eq!(schema["required"], json!(["task", "name"]));
+    assert_eq!(schema["properties"]["name"]["pattern"], json!(r"\S"));
+    let name_parameter = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "name")
+        .expect("name parameter");
+    assert!(name_parameter.required);
+    assert_eq!(name_parameter.param_type, ParamType::String);
     assert_eq!(
         schema["properties"]["allowed_tools"]["items"]["type"],
         "string"
@@ -632,7 +726,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .expect("last spec lock")
         .clone()
         .expect("spawner invoked");
-    assert_eq!(spec.name.as_deref(), Some("custom child"));
+    assert_eq!(spec.name, "custom child");
     assert_eq!(spec.task, "delegate with a custom model");
     assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
     assert_eq!(spec.role, None);
@@ -656,7 +750,10 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         vec![call(
             "custom-subagent-default-context",
             "spawn_custom_subagent",
-            json!({ "task": "delegate with the default context mode" }),
+            json!({
+                "task": "delegate with the default context mode",
+                "name": "default context child"
+            }),
         )],
     )
     .await;
@@ -678,7 +775,11 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         vec![call(
             "custom-subagent-empty-tools",
             "spawn_custom_subagent",
-            json!({ "task": "delegate with no tools", "allowed_tools": [] }),
+            json!({
+                "task": "delegate with no tools",
+                "name": "custom empty tools child",
+                "allowed_tools": []
+            }),
         )],
     )
     .await;
@@ -696,7 +797,11 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         vec![call(
             "invalid-model",
             "spawn_custom_subagent",
-            json!({ "task": "invalid model", "model": "not-a-model" }),
+            json!({
+                "task": "invalid model",
+                "name": "invalid model child",
+                "model": "not-a-model"
+            }),
         )],
     )
     .await;
@@ -710,7 +815,11 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         vec![call(
             "invalid-max-iterations",
             "spawn_custom_subagent",
-            json!({ "task": "invalid iterations", "max_iterations": 0 }),
+            json!({
+                "task": "invalid iterations",
+                "name": "invalid iterations child",
+                "max_iterations": 0
+            }),
         )],
     )
     .await;
@@ -723,7 +832,11 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         vec![call(
             "rejected-custom-resume-id",
             "spawn_custom_subagent",
-            json!({ "task": "resume ID is not a spawn argument", "resume_agent_id": "child-1" }),
+            json!({
+                "task": "resume ID is not a spawn argument",
+                "name": "rejected custom resume id child",
+                "resume_agent_id": "child-1"
+            }),
         )],
     )
     .await;
@@ -744,7 +857,11 @@ async fn custom_subagent_default_thinking_aliases_clear_inheritance_and_preserve
         vec![call(
             "suffixless-model",
             "spawn_custom_subagent",
-            json!({ "task": "invalid model", "model": "openai/gpt-4.1" }),
+            json!({
+                "task": "invalid model",
+                "name": "suffixless model child",
+                "model": "openai/gpt-4.1"
+            }),
         )],
     )
     .await;
@@ -764,6 +881,7 @@ async fn custom_subagent_default_thinking_aliases_clear_inheritance_and_preserve
                 "spawn_custom_subagent",
                 json!({
                     "task": "delegate with an explicit model",
+                    "name": format!("{suffix} model child"),
                     "model": model
                 }),
             )],
@@ -801,7 +919,7 @@ async fn spawn_subagent_forwards_the_captured_policy_snapshot() {
         vec![call(
             "1",
             "spawn_subagent",
-            json!({ "role": "task", "task": "delegate" }),
+            json!({ "role": "task", "task": "delegate", "name": "captured policy child" }),
         )],
     )
     .await;
@@ -850,7 +968,8 @@ async fn default_dot_root_config_forwards_the_captured_policy_snapshot() {
             "spawn_subagent",
             json!({
                 "role": "task",
-                "task": "delegate default dot root"
+                "task": "delegate default dot root",
+                "name": "dot root child"
             }),
         )],
     )
@@ -921,7 +1040,11 @@ async fn subagent_statuses_map_to_success_or_error_and_preserve_the_status() {
             vec![call(
                 &call_id,
                 "spawn_subagent",
-                json!({ "role": "general", "task": "inspect the workspace" }),
+                json!({
+                    "role": "general",
+                    "task": "inspect the workspace",
+                    "name": format!("status child {index}")
+                }),
             )],
         )
         .await;
@@ -990,7 +1113,11 @@ async fn delegated_spawner_owns_actual_child_failure_feedback() {
         vec![call(
             "delegated-child-failure",
             "spawn_subagent",
-            json!({ "role": "general", "task": "inspect the workspace" }),
+            json!({
+                "role": "general",
+                "task": "inspect the workspace",
+                "name": "delegated failure child"
+            }),
         )],
     )
     .await;
@@ -1029,7 +1156,11 @@ async fn pre_child_spawn_failure_uses_standard_tool_feedback() {
         vec![call(
             "failed-spawn",
             "spawn_subagent",
-            json!({ "role": "general", "task": "inspect the workspace" }),
+            json!({
+                "role": "general",
+                "task": "inspect the workspace",
+                "name": "pre child failure child"
+            }),
         )],
     )
     .await;
@@ -1053,7 +1184,11 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
         vec![call(
             "1",
             "spawn_subagent",
-            json!({ "role": "general", "task": "large success" }),
+            json!({
+                "role": "general",
+                "task": "large success",
+                "name": "large success child"
+            }),
         )],
     )
     .await;
@@ -1087,7 +1222,11 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
         vec![call(
             "2",
             "spawn_subagent",
-            json!({ "role": "general", "task": "large failure" }),
+            json!({
+                "role": "general",
+                "task": "large failure",
+                "name": "large failure child"
+            }),
         )],
     )
     .await;
@@ -1137,7 +1276,9 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             json!({
                 "role": "general",
                 "task": "role bridge failure",
+                "name": "role failure child",
             }),
+            Some("role failure child"),
             TurnCompletionStatus::Failed,
             "failed",
         ),
@@ -1146,7 +1287,9 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             "spawn_custom_subagent",
             json!({
                 "task": "custom bridge failure",
+                "name": "custom failure child",
             }),
+            Some("custom failure child"),
             TurnCompletionStatus::Cancelled,
             "cancelled",
         ),
@@ -1156,12 +1299,17 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             json!({
                 "agent_id": "requested-target",
             }),
+            None,
             TurnCompletionStatus::Failed,
             "failed",
         ),
     ];
 
-    for (index, (call_id, name, arguments, status, status_label)) in cases.into_iter().enumerate() {
+    for (
+        index,
+        (call_id, name, arguments, expected_spec_name, status, status_label),
+    ) in cases.into_iter().enumerate()
+    {
         *spawner.result.lock().expect("spawner result lock") = Some(SubagentResult {
             child_agent_id: AgentId::new(actual_id.clone()),
             status,
@@ -1202,12 +1350,13 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             assert_eq!(resume.agent_id, AgentId::new("requested-target"));
             assert!(resume.task.is_none());
         } else {
-            assert!(spawner
+            let spec = spawner
                 .last_spec
                 .lock()
                 .expect("last spec lock")
-                .as_ref()
-                .is_some_and(|spec| spec.name.is_none()));
+                .clone()
+                .expect("spawn invocation");
+            assert_eq!(spec.name, expected_spec_name.expect("spawn case name"));
         }
         assert_eq!(
             caller
@@ -1238,12 +1387,19 @@ async fn spawn_output_full_child_id_roundtrips_into_resume_at_minimum_budget() {
         (
             "spawn-builtin",
             "spawn_subagent",
-            json!({ "role": "general", "task": "delegate" }),
+            json!({
+                "role": "general",
+                "task": "delegate",
+                "name": "roundtrip builtin child"
+            }),
         ),
         (
             "spawn-custom",
             "spawn_custom_subagent",
-            json!({ "task": "custom delegate" }),
+            json!({
+                "task": "custom delegate",
+                "name": "roundtrip custom child"
+            }),
         ),
     ]
     .into_iter()
@@ -1349,6 +1505,7 @@ async fn background_spawn_and_resume_results_keep_full_child_id_at_minimum_budge
             json!({
                 "role": "general",
                 "task": "background delegate",
+                "name": "background child",
                 "description": "background child",
                 "bgtask": {
                     "id": "spawn-child-task",

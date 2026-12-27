@@ -107,9 +107,9 @@ fn allowed_tools_parameter() -> ParameterSpec {
 fn name_parameter() -> ParameterSpec {
     parameter(
         NAME_ARGUMENT,
-        "Optional display name for the child subagent",
+        "Required nonblank display name for the child subagent",
         ParamType::String,
-        false,
+        true,
         None,
     )
 }
@@ -165,7 +165,7 @@ impl SpawnSubagentTool {
         let role = string_argument(&arguments, ROLE_ARGUMENT)?.to_string();
         let context_mode = context_mode_argument(&arguments)?;
         let allowed_tools = optional_string_array_argument(&arguments, ALLOWED_TOOLS_ARGUMENT)?;
-        let name = optional_string_argument(&arguments, NAME_ARGUMENT)?.map(str::to_owned);
+        let name = nonblank_string_argument(&arguments, NAME_ARGUMENT)?.to_string();
 
         let spec = SubagentSpec {
             name,
@@ -226,6 +226,8 @@ impl Tool for SpawnSubagentTool {
             name_parameter(),
         ];
         let mut raw_json_schema = raw_schema_from_parameters(&parameters);
+        raw_json_schema["properties"][NAME_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
         if !roles.is_empty() {
             raw_json_schema["properties"][ROLE_ARGUMENT]["enum"] = Value::Array(
                 roles
@@ -317,7 +319,7 @@ impl SpawnCustomSubagentTool {
         let task = string_argument(&arguments, TASK_ARGUMENT)?;
         let context_mode = context_mode_argument(&arguments)?;
         let allowed_tools = optional_string_array_argument(&arguments, ALLOWED_TOOLS_ARGUMENT)?;
-        let name = optional_string_argument(&arguments, NAME_ARGUMENT)?.map(str::to_owned);
+        let name = nonblank_string_argument(&arguments, NAME_ARGUMENT)?.to_string();
         let system_prompt_override =
             optional_string_argument(&arguments, SYSTEM_PROMPT_ARGUMENT)?.map(str::to_owned);
         let model = optional_string_argument(&arguments, MODEL_ARGUMENT)?
@@ -394,6 +396,8 @@ impl Tool for SpawnCustomSubagentTool {
             ),
         ];
         let mut raw_json_schema = raw_schema_from_parameters(&parameters);
+        raw_json_schema["properties"][NAME_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
         raw_json_schema["properties"][MODEL_ARGUMENT]["pattern"] =
             Value::String(MODEL_TARGET_PATTERN.to_string());
         raw_json_schema["properties"][MODEL_ARGUMENT]["examples"] =

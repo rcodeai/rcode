@@ -200,7 +200,7 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
         vec![call(
             "after-post-init",
             "spawn_subagent",
-            json!({ "role": "research", "task": "run" }),
+            json!({ "role": "research", "task": "run", "name": "post init child" }),
         )],
     )
     .await;
@@ -573,7 +573,7 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
             vec![call(
                 "inflight",
                 "spawn_subagent",
-                json!({ "role": "general", "task": "gated" }),
+                json!({ "role": "general", "task": "gated", "name": "gated child" }),
             )],
         )
         .await

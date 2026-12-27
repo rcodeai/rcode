@@ -379,7 +379,7 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
     assert_eq!(spec.task, "inspect the workspace");
     assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
     assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
-    assert_eq!(spec.name.as_deref(), Some("helper"));
+    assert_eq!(spec.name, "helper");
     assert_eq!(
         *spawner.last_launch_kind.lock().unwrap(),
         Some("builtin")

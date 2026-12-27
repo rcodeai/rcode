@@ -1401,13 +1401,13 @@ pub struct SessionReplay {
 
 /// Requested configuration of one subagent run.
 ///
-/// `extra` is an open extension slot so user extensions can pass custom spawn metadata without
-/// editing `rcode-protocol`.
+/// `name` is required and must not be blank after trimming. `extra` is an open extension slot so
+/// user extensions can pass custom spawn metadata without editing `rcode-protocol`.
 ///
 /// Spec: PROTO-API-06
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentSpec {
-    pub name: Option<String>,
+    pub name: String,
     pub task: String,
     pub context_mode: ContextMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1423,6 +1423,75 @@ pub struct SubagentSpec {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// Spawn-hook request mirroring [`SubagentSpec`].
+///
+/// `name` is optional only so the hook can represent a legacy unnamed resume; fresh launches
+/// require a nonblank name before and after hooks. Converting to [`SubagentSpec`] enforces that
+/// requirement while preserving a valid original name verbatim.
+///
+/// Spec: PROTO-API-03, PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSpawnHookRequest {
+    pub name: Option<String>,
+    pub task: String,
+    pub context_mode: ContextMode,
+    pub role: Option<String>,
+    pub system_prompt_override: Option<String>,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_iterations: Option<u32>,
+    pub timeout_ms: Option<u64>,
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl From<SubagentSpec> for SubagentSpawnHookRequest {
+    fn from(spec: SubagentSpec) -> Self {
+        Self {
+            name: Some(spec.name),
+            task: spec.task,
+            context_mode: spec.context_mode,
+            role: spec.role,
+            system_prompt_override: spec.system_prompt_override,
+            provider_override: spec.provider_override,
+            model_override: spec.model_override,
+            thinking_level: spec.thinking_level,
+            allowed_tools: spec.allowed_tools,
+            max_iterations: spec.max_iterations,
+            timeout_ms: spec.timeout_ms,
+            extra: spec.extra,
+        }
+    }
+}
+
+impl TryFrom<SubagentSpawnHookRequest> for SubagentSpec {
+    type Error = CoreError;
+
+    fn try_from(request: SubagentSpawnHookRequest) -> CoreResult<Self> {
+        let name = request
+            .name
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::Config("fresh subagent launch requires a nonblank name".to_string())
+            })?;
+        Ok(Self {
+            name,
+            task: request.task,
+            context_mode: request.context_mode,
+            role: request.role,
+            system_prompt_override: request.system_prompt_override,
+            provider_override: request.provider_override,
+            model_override: request.model_override,
+            thinking_level: request.thinking_level,
+            allowed_tools: request.allowed_tools,
+            max_iterations: request.max_iterations,
+            timeout_ms: request.timeout_ms,
+            extra: request.extra,
+        })
+    }
 }
 
 /// Explicit continuation of one directly owned, registered child conversation.

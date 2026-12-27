@@ -27,6 +27,7 @@ use rcode_protocol::{
     run_bgtask_factory,
 };
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -169,6 +170,7 @@ type SpawnOutcomes = Arc<Mutex<Vec<CoreResult<SubagentResult>>>>;
 
 fn delegate_executor(
     outcomes: SpawnOutcomes,
+    name: &'static str,
     task: &'static str,
     mode: ContextMode,
     allowed_tools: Option<Vec<String>>,
@@ -184,7 +186,7 @@ fn delegate_executor(
                 let spawner = scope
                     .require_service::<dyn SubagentSpawner>()
                     .expect("subagent spawner service");
-                let mut spec = subagent_spec(task, mode);
+                let mut spec = subagent_spec(name, task, mode);
                 spec.allowed_tools = allowed_tools;
                 let outcome = spawner.run_subagent(&scope, None, spec).await;
                 outcomes.lock().unwrap().push(outcome);
@@ -196,6 +198,7 @@ fn delegate_executor(
 
 fn role_delegate_executor(
     outcomes: SpawnOutcomes,
+    name: &'static str,
     task: &'static str,
     role: &'static str,
     mode: ContextMode,
@@ -213,7 +216,7 @@ fn role_delegate_executor(
                     let spawner = scope
                         .require_service::<dyn SubagentSpawner>()
                         .expect("subagent spawner service");
-                    let mut spec = subagent_spec(task, mode);
+                    let mut spec = subagent_spec(name, task, mode);
                     spec.role = Some(role.to_string());
                     spec.allowed_tools = allowed_tools;
                     let outcome = spawner.run_subagent(&scope, None, spec).await;
@@ -281,6 +284,7 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Isolated Child",
             "sub task",
             ContextMode::Isolated,
             None,
@@ -531,6 +535,7 @@ async fn child_llm_short_circuit_reply_is_anchored_without_provider_measurements
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Short Circuit Child",
             "short child task",
             ContextMode::Isolated,
             None,
@@ -670,9 +675,9 @@ async fn nested_child_reply_anchors_share_the_actual_root_execution() {
                     let context = scope
                         .get_inherited(&keys::AGENT_CONTEXT)?
                         .expect("agent context");
-                    let task = match context.depth {
-                        0 => "child task",
-                        1 => "grandchild task",
+                    let (name, task) = match context.depth {
+                        0 => ("Nested Child", "child task"),
+                        1 => ("Nested Grandchild", "grandchild task"),
                         _ => {
                             return Err(CoreError::Config(
                                 "unexpected nested tool execution".to_string(),
@@ -684,7 +689,7 @@ async fn nested_child_reply_anchors_share_the_actual_root_execution() {
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec(task, ContextMode::Isolated),
+                            subagent_spec(name, task, ContextMode::Isolated),
                         )
                         .await?;
                     let expected = if context.depth == 0 {
@@ -854,6 +859,7 @@ async fn forked_snapshot_subagent_inherits_parent_history_but_diverges() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Fork Snapshot Child",
             "fork task",
             ContextMode::ForkedSnapshot,
             None,
@@ -1014,6 +1020,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Shared Workspace Child",
             "shared task",
             ContextMode::SharedWorkspace,
             None,
@@ -1162,7 +1169,7 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
                         .run_subagent(
                             &scope,
                             Some(&captured),
-                            subagent_spec("snapshot child", ContextMode::Isolated),
+                            subagent_spec("Snapshot Policy Child", "snapshot child", ContextMode::Isolated),
                         )
                         .await
                         .expect("snapshot subagent run");
@@ -1264,7 +1271,7 @@ async fn none_captured_policy_falls_back_to_the_inherited_scope_policy() {
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("fallback child", ContextMode::Isolated),
+                            subagent_spec("Fallback Policy Child", "fallback child", ContextMode::Isolated),
                         )
                         .await
                         .expect("fallback subagent run");
@@ -1364,7 +1371,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
                         .run_subagent(
                             &scope,
                             Some(&captured),
-                            subagent_spec("dot child", ContextMode::Isolated),
+                            subagent_spec("Dot Snapshot Child", "dot child", ContextMode::Isolated),
                         )
                         .await
                         .expect("dot snapshot subagent run");
@@ -1470,7 +1477,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("inherited dot child", ContextMode::Isolated),
+                            subagent_spec("Inherited Dot Child", "inherited dot child", ContextMode::Isolated),
                         )
                         .await
                         .expect("inherited dot subagent run");
@@ -1580,7 +1587,7 @@ async fn none_captured_policy_without_an_inherited_policy_leaves_the_child_polic
                         .require_service::<dyn SubagentSpawner>()
                         .expect("spawner service");
                     spawner
-                        .run_subagent(&scope, None, subagent_spec("bare child", ContextMode::Isolated))
+                        .run_subagent(&scope, None, subagent_spec("Bare Policy Child", "bare child", ContextMode::Isolated))
                         .await
                         .expect("bare subagent run");
                     Ok(common::ok_results(&calls))
@@ -1695,7 +1702,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
                         .run_subagent(
                             &scope,
                             Some(&original),
-                            subagent_spec("initial task", ContextMode::Isolated),
+                            subagent_spec("Resumed Policy Child", "initial task", ContextMode::Isolated),
                         )
                         .await?;
                     let current_scope = scope.fork();
@@ -1717,7 +1724,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
                         .run_subagent(
                             &scope,
                             Some(&original),
-                            subagent_spec("bare initial", ContextMode::Isolated),
+                            subagent_spec("Policyless Resumed Child", "bare initial", ContextMode::Isolated),
                         )
                         .await?;
                     let bare_resumed = spawner
@@ -1850,7 +1857,7 @@ async fn depth_limit_rejects_spawning_before_any_child_runs() {
         );
         let provider = FakeProvider::new("fake", responder);
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
-        let executor = delegate_executor(Arc::clone(&outcomes), "child", ContextMode::Isolated, None);
+        let executor = delegate_executor(Arc::clone(&outcomes), "Isolated Child", "child", ContextMode::Isolated, None);
         let harness = Harness::start(&config, |root, providers, _tools| {
             providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
@@ -1900,7 +1907,7 @@ async fn subagent_cannot_widen_parent_tool_allowlist() {
                         let spawner = scope
                             .require_service::<dyn SubagentSpawner>()
                             .expect("spawner service");
-                        let mut spec = subagent_spec("grandchild", ContextMode::Isolated);
+                        let mut spec = subagent_spec("Widening Grandchild", "grandchild", ContextMode::Isolated);
                         spec.allowed_tools =
                             Some(vec!["read".to_string(), "write".to_string()]);
                         let error = spawner
@@ -1927,6 +1934,7 @@ async fn subagent_cannot_widen_parent_tool_allowlist() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Widened Allowlist Child",
             "child task",
             ContextMode::Isolated,
             Some(vec!["read".to_string()]),
@@ -2055,8 +2063,8 @@ async fn max_concurrent_subagents_quota_serializes_parallel_runs_in_input_order(
                             &scope,
                             None,
                             vec![
-                                subagent_spec("sub-a", ContextMode::Isolated),
-                                subagent_spec("sub-b", ContextMode::Isolated),
+                                subagent_spec("Parallel Child A", "sub-a", ContextMode::Isolated),
+                                subagent_spec("Parallel Child B", "sub-b", ContextMode::Isolated),
                             ],
                         )
                         .await;
@@ -2139,7 +2147,7 @@ async fn nested_quota_exhaustion_fails_fast_while_a_main_spawn_waits() {
                             .run_subagent(
                                 &scope,
                                 None,
-                                subagent_spec("nested", ContextMode::Isolated),
+                                subagent_spec("Nested Quota Child", "nested", ContextMode::Isolated),
                             )
                             .await;
                         *nested_error.lock().unwrap() = Some(
@@ -2186,8 +2194,8 @@ async fn nested_quota_exhaustion_fails_fast_while_a_main_spawn_waits() {
                             &scope,
                             None,
                             vec![
-                                subagent_spec("holder", ContextMode::Isolated),
-                                subagent_spec("waiter", ContextMode::Isolated),
+                                subagent_spec("Nested Quota Holder", "holder", ContextMode::Isolated),
+                                subagent_spec("Nested Quota Waiter", "waiter", ContextMode::Isolated),
                             ],
                         )
                         .await;
@@ -2327,7 +2335,7 @@ async fn session_quota_pools_are_independent() {
                                 .run_subagent(
                                     &scope,
                                     None,
-                                    subagent_spec("a-holder", ContextMode::Isolated),
+                                    subagent_spec("Session A Child", "a-holder", ContextMode::Isolated),
                                 )
                                 .await
                                 .expect("session A holder");
@@ -2337,7 +2345,7 @@ async fn session_quota_pools_are_independent() {
                                 .run_subagent(
                                     &scope,
                                     None,
-                                    subagent_spec("b-task", ContextMode::Isolated),
+                                    subagent_spec("Session B Child", "b-task", ContextMode::Isolated),
                                 )
                                 .await
                                 .expect("session B task");
@@ -2449,7 +2457,7 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
                             .run_subagent(
                                 &scope,
                                 None,
-                                subagent_spec("nested", ContextMode::Isolated),
+                                subagent_spec("Nested Quota Child", "nested", ContextMode::Isolated),
                             )
                             .await;
                         *nested_error.lock().unwrap() = Some(
@@ -2535,7 +2543,7 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
                                     .run_subagent(
                                         &holder_scope,
                                         None,
-                                        subagent_spec("holder", ContextMode::Isolated),
+                                        subagent_spec("Quota Holder Child", "holder", ContextMode::Isolated),
                                     )
                                     .await
                             });
@@ -2548,8 +2556,8 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
                                     &scope,
                                     None,
                                     vec![
-                                        subagent_spec("next-a", ContextMode::Isolated),
-                                        subagent_spec("next-b", ContextMode::Isolated),
+                                        subagent_spec("Quota Next A", "next-a", ContextMode::Isolated),
+                                        subagent_spec("Quota Next B", "next-b", ContextMode::Isolated),
                                     ],
                                 )
                                 .await;
@@ -2730,7 +2738,7 @@ async fn before_subagent_spawn_hook_can_deny_the_run() {
         );
         let provider = FakeProvider::new("fake", responder);
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
-        let executor = delegate_executor(Arc::clone(&outcomes), "child", ContextMode::Isolated, None);
+        let executor = delegate_executor(Arc::clone(&outcomes), "Isolated Child", "child", ContextMode::Isolated, None);
         let harness = Harness::start(&config, |root, providers, _tools| {
             providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
@@ -2756,6 +2764,304 @@ async fn before_subagent_spawn_hook_can_deny_the_run() {
             CoreError::Config(message) => assert!(message.contains("policy disabled")),
             other => panic!("unexpected error: {other:?}"),
         }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_subagent_rejects_blank_name_before_hook_and_claim() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                if has_tool_result(&request) {
+                    Box::pin(async move { Ok(common::text_response("parent done")) })
+                } else {
+                    Box::pin(async move {
+                        Ok(common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("blank-child", "delegate", &[])],
+                        ))
+                    })
+                }
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = FakeExecutor::new(Arc::new({
+            let outcomes = Arc::clone(&outcomes);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let outcomes = Arc::clone(&outcomes);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    for (name, task) in [("", "empty name child"), (" \t ", "blank name child")] {
+                        let outcome = spawner
+                            .run_subagent(
+                                &scope,
+                                None,
+                                subagent_spec(name, task, ContextMode::Isolated),
+                            )
+                            .await;
+                        outcomes.lock().unwrap().push(outcome);
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_count = Arc::clone(&hook_calls);
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_BEFORE_SUBAGENT_SPAWN,
+                0,
+                move |_scope: &Scope, _payload: &mut SubagentSpawnHookPayload| {
+                    let hook_count = Arc::clone(&hook_count);
+                    Box::pin(async move {
+                        hook_count.fetch_add(1, Ordering::SeqCst);
+                        Ok(HookOutcome::Continue)
+                    })
+                },
+            )
+            .unwrap();
+        let session = harness.create_session().await;
+        let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "blank-name", "parent ask")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("blank-name")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            0,
+            "blank direct names must reject before the spawn hook"
+        );
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes.iter() {
+            match outcome
+                .as_ref()
+                .expect_err("blank fresh name must be rejected")
+            {
+                CoreError::Config(message) => {
+                    assert!(message.contains("nonblank"), "{message}");
+                }
+                other => panic!("unexpected blank-name error: {other:?}"),
+            }
+        }
+        drop(outcomes);
+        assert!(store.child_conversations(&session.session_id).is_empty());
+        assert!(store.forks().is_empty());
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let message_agents: Vec<AgentId> = store
+            .session_messages(&session.session_id)
+            .into_iter()
+            .filter(|(_, messages)| !messages.is_empty())
+            .map(|(agent_id, _)| agent_id)
+            .collect();
+        assert_eq!(
+            message_agents,
+            vec![root_agent.clone()],
+            "blank direct names must not create child history"
+        );
+        assert!(
+            store.lease_ops().iter().all(|op| op.agent_id == root_agent),
+            "blank direct names must reject before child claims or reservation"
+        );
+        assert!(
+            spawned.recv().now_or_never().is_none(),
+            "rejected blank names must not emit a spawn event"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spawn_hook_cannot_clear_or_blank_a_fresh_child_name() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let context = scope
+                    .get_inherited(&keys::AGENT_CONTEXT)
+                    .ok()
+                    .flatten()
+                    .expect("agent context");
+                Box::pin(async move {
+                    if context.depth > 0 {
+                        Ok(common::text_response("child done"))
+                    } else if has_tool_result(&request) {
+                        Ok(common::text_response("parent done"))
+                    } else {
+                        Ok(common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("hook-name-child", "delegate", &[])],
+                        ))
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = FakeExecutor::new(Arc::new({
+            let outcomes = Arc::clone(&outcomes);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let outcomes = Arc::clone(&outcomes);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    for (name, task) in [
+                        ("Cleared Fresh Child", "hook clears name"),
+                        ("Blanked Fresh Child", "hook blanks name"),
+                        ("Kept Fresh Child", "hook keeps name"),
+                    ] {
+                        let outcome = spawner
+                            .run_subagent(
+                                &scope,
+                                None,
+                                subagent_spec(name, task, ContextMode::Isolated),
+                            )
+                            .await;
+                        outcomes.lock().unwrap().push(outcome);
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_hook = Arc::clone(&seen);
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_BEFORE_SUBAGENT_SPAWN,
+                0,
+                move |_scope: &Scope, payload: &mut SubagentSpawnHookPayload| {
+                    let seen = Arc::clone(&seen_for_hook);
+                    Box::pin(async move {
+                        let task = payload.request.task.clone();
+                        seen.lock()
+                            .unwrap()
+                            .push((task.clone(), payload.request.name.clone()));
+                        match task.as_str() {
+                            "hook clears name" => payload.request.name = None,
+                            "hook blanks name" => {
+                                payload.request.name = Some(" \t ".to_string())
+                            }
+                            _ => {}
+                        }
+                        Ok(HookOutcome::Continue)
+                    })
+                },
+            )
+            .unwrap();
+        let session = harness.create_session().await;
+        let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "hook-fresh-name", "parent ask")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("hook-fresh-name")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes[..2] {
+            match outcome
+                .as_ref()
+                .expect_err("post-hook blank name must be rejected")
+            {
+                CoreError::Config(message) => {
+                    assert!(message.contains("nonblank"), "{message}");
+                }
+                other => panic!("unexpected post-hook blank-name error: {other:?}"),
+            }
+        }
+        let kept = outcomes[2]
+            .as_ref()
+            .expect("post-hook valid name must still spawn");
+        let kept_id = kept.child_agent_id.clone();
+        assert_eq!(kept.status, TurnCompletionStatus::Completed);
+        drop(outcomes);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![
+                ("hook clears name".to_string(), Some("Cleared Fresh Child".to_string())),
+                ("hook blanks name".to_string(), Some("Blanked Fresh Child".to_string())),
+                ("hook keeps name".to_string(), Some("Kept Fresh Child".to_string())),
+            ]
+        );
+        drop(seen);
+        let children = store.child_conversations(&session.session_id);
+        assert_eq!(children.len(), 1, "rejected hook names register no child");
+        assert_eq!(children[0].child_agent_id, kept_id);
+        assert_eq!(children[0].title.as_deref(), Some("Kept Fresh Child"));
+        assert!(store.forks().is_empty());
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let message_agents: Vec<AgentId> = store
+            .session_messages(&session.session_id)
+            .into_iter()
+            .filter(|(_, messages)| !messages.is_empty())
+            .map(|(agent_id, _)| agent_id)
+            .collect();
+        assert_eq!(message_agents.len(), 2);
+        assert!(message_agents.contains(&root_agent));
+        assert!(message_agents.contains(&kept_id));
+        let event = spawned.recv().await.expect("kept child spawn event");
+        assert_eq!(event.payload.child_agent_id, kept_id);
+        assert!(
+            spawned.recv().now_or_never().is_none(),
+            "rejected hook names must not emit spawn events"
+        );
         harness.stop().await;
     })
     .await;
@@ -2807,6 +3113,7 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = role_delegate_executor(
             Arc::clone(&outcomes),
+            "Task Role Child",
             "sub task",
             "task",
             ContextMode::Isolated,
@@ -2920,6 +3227,7 @@ async fn unknown_role_is_rejected_when_default_roles_are_enabled() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = role_delegate_executor(
             Arc::clone(&outcomes),
+            "Unknown Role Child",
             "sub task",
             "unknown",
             ContextMode::Isolated,
@@ -2996,6 +3304,7 @@ async fn configured_roles_exclude_and_reject_the_implicit_task_role() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = role_delegate_executor(
             Arc::clone(&outcomes),
+            "Task Role Child",
             "sub task",
             "task",
             ContextMode::Isolated,
@@ -3116,6 +3425,7 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = role_delegate_executor(
             Arc::clone(&outcomes),
+            "Configured Role Child",
             "role task",
             "reviewer",
             ContextMode::Isolated,
@@ -3370,14 +3680,14 @@ async fn configured_roles_and_child_overrides_follow_session_selection_precedenc
                     match step.fetch_add(1, Ordering::SeqCst) {
                         0 => {
                             let mut spec =
-                                subagent_spec("role default task", ContextMode::Isolated);
+                                subagent_spec("Worker Role Child", "role default task", ContextMode::Isolated);
                             spec.role = Some("worker".to_string());
                             let outcome = spawner.run_subagent(&scope, None, spec).await;
                             outcomes.lock().unwrap().push(outcome);
                         }
                         _ => {
                             let mut spec =
-                                subagent_spec("override task", ContextMode::Isolated);
+                                subagent_spec("Reviewer Override Child", "override task", ContextMode::Isolated);
                             spec.role = Some("reviewer".to_string());
                             spec.provider_override = Some("explicit".to_string());
                             spec.model_override = Some("explicit-model".to_string());
@@ -3564,7 +3874,7 @@ async fn timed_out_subagent_keeps_completed_provider_observations() {
                         .expect("agent context");
                     if context.depth == 0 {
                         let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                        let mut spec = subagent_spec("slow child", ContextMode::Isolated);
+                        let mut spec = subagent_spec("Timed Out Child", "slow child", ContextMode::Isolated);
                         spec.timeout_ms = Some(100);
                         let result = spawner.run_subagent(&scope, None, spec).await?;
                         child_statuses.lock().unwrap().push(result.status);
@@ -3705,7 +4015,7 @@ async fn child_failure_feedback_uses_post_completion_hook_status() {
                             .run_subagent(
                                 &scope,
                                 None,
-                                subagent_spec("private hook task", ContextMode::Isolated),
+                                subagent_spec("Post-Hook Failure Child", "private hook task", ContextMode::Isolated),
                             )
                             .await?;
                         *child_result.lock().unwrap() = Some(result);
@@ -3858,6 +4168,7 @@ async fn dropping_started_child_during_completion_hook_settles_cancellation_feed
                                 &scope,
                                 None,
                                 subagent_spec(
+                                    "Cancellation Hook Child",
                                     "private cancellation hook task",
                                     ContextMode::Isolated,
                                 ),
@@ -4084,8 +4395,7 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                         .is_err());
                     assert_eq!(provider.call_count(), provider_calls_before_self_resume);
                     let mut first =
-                        subagent_spec("initial child task", ContextMode::ForkedSnapshot);
-                    first.name = Some("Original child name".to_string());
+                        subagent_spec("Original child name", "initial child task", ContextMode::ForkedSnapshot);
                     first.allowed_tools =
                         Some(vec!["delegate".to_string(), "companion".to_string()]);
                     let first_result =
@@ -4554,7 +4864,7 @@ async fn resume_lookup_miss_completed_task_and_continuation_are_actionable() {
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("initial child task", ContextMode::Isolated),
+                            subagent_spec("Lookup Miss Child", "initial child task", ContextMode::Isolated),
                         )
                         .await?;
                     assert_eq!(first.status, TurnCompletionStatus::Completed);
@@ -4766,7 +5076,7 @@ async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("hook child a", ContextMode::Isolated),
+                            subagent_spec("Hook Reentry Child A", "hook child a", ContextMode::Isolated),
                         )
                         .await?;
                     *returned_child_id.lock().unwrap() = Some(result.child_agent_id);
@@ -4825,7 +5135,7 @@ async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
                                 .run_subagent(
                                     &scope,
                                     None,
-                                    subagent_spec("hook child b", ContextMode::Isolated),
+                                    subagent_spec("Hook Reentry Child B", "hook child b", ContextMode::Isolated),
                                 )
                                 .await?;
                             *different_child.lock().unwrap() = Some(other);
@@ -4984,7 +5294,7 @@ async fn concurrent_resume_claim_rejects_overlap_and_releases_after_cancellation
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("initial task", ContextMode::Isolated),
+                            subagent_spec("Overlapping Resume Child", "initial task", ContextMode::Isolated),
                         )
                         .await?;
                     let resume =
@@ -5220,6 +5530,175 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
 }
 
 #[tokio::test]
+async fn legacy_unnamed_resume_hook_sees_no_name_and_preserves_absent_title() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    let context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)
+                        .ok()
+                        .flatten()
+                        .expect("agent context");
+                    Box::pin(async move {
+                        if context.depth > 0 {
+                            Ok(common::text_response("legacy resumed answer"))
+                        } else if has_tool_result(&request) {
+                            Ok(common::text_response("parent done"))
+                        } else {
+                            Ok(common::tool_response(
+                                "delegating",
+                                vec![common::tool_call("resume-legacy", "delegate", &[])],
+                            ))
+                        }
+                    })
+                },
+            ),
+        );
+        let child_id = AgentId::new("legacy-unnamed-child");
+        let outcome_slot: Arc<Mutex<Option<CoreResult<SubagentResult>>>> =
+            Arc::new(Mutex::new(None));
+        let executor = FakeExecutor::new(Arc::new({
+            let child_id = child_id.clone();
+            let outcome_slot = Arc::clone(&outcome_slot);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let child_id = child_id.clone();
+                let outcome_slot = Arc::clone(&outcome_slot);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let outcome = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(child_id, Some("legacy resumed task")),
+                        )
+                        .await;
+                    *outcome_slot.lock().unwrap() = Some(outcome);
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let observations: Arc<Mutex<Vec<(String, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let observations_for_hook = Arc::clone(&observations);
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_BEFORE_SUBAGENT_SPAWN,
+                0,
+                move |_scope: &Scope, payload: &mut SubagentSpawnHookPayload| {
+                    let observations = Arc::clone(&observations_for_hook);
+                    Box::pin(async move {
+                        observations.lock().unwrap().push((
+                            payload.request.task.clone(),
+                            payload.request.name.clone(),
+                        ));
+                        payload.request.name = Some("Fabricated title".to_string());
+                        Ok(HookOutcome::Continue)
+                    })
+                },
+            )
+            .unwrap();
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        store.seed_child_conversation(
+            &session.session_id,
+            ChildConversation {
+                child_agent_id: child_id.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: Some(1),
+                resumed_at: None,
+            },
+        );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &child_id,
+            &root_agent,
+            None,
+            ContextMode::Isolated,
+        );
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "legacy-resume", "parent ask")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("legacy-resume"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+        let outcome = outcome_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("legacy resume outcome");
+        let resumed = outcome.expect("legacy unnamed child resumes by ID");
+        assert_eq!(resumed.child_agent_id, child_id);
+        assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+        assert_eq!(resumed.output, "legacy resumed answer");
+        let observations = observations.lock().unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].0, "legacy resumed task");
+        assert_eq!(
+            observations[0].1, None,
+            "legacy unnamed resume hook must observe no name"
+        );
+        drop(observations);
+        let registration = store
+            .child_conversation(&session.session_id, &child_id)
+            .expect("legacy child registration");
+        assert_eq!(
+            registration.title, None,
+            "resume must not invent or accept a title"
+        );
+        assert_eq!(registration.created_at, Some(1));
+        assert!(registration.resumed_at.is_some());
+        let listed = harness
+            .controller
+            .list_subagents(&session.session_id)
+            .await
+            .expect("list legacy child")
+            .expect("child listing is supported");
+        let summary = listed
+            .iter()
+            .find(|summary| summary.child_agent_id == child_id)
+            .expect("legacy child summary");
+        assert_eq!(summary.title, None);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn resume_launch_kind_requires_original_bridge_limit_and_direct_admission() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -5268,7 +5747,7 @@ async fn resume_launch_kind_requires_original_bridge_limit_and_direct_admission(
                         .run_builtin_subagent(
                             &scope,
                             None,
-                            subagent_spec("builtin child", ContextMode::Isolated),
+                            subagent_spec("Builtin Launch Child", "builtin child", ContextMode::Isolated),
                         )
                         .await?;
                     assert_eq!(builtin.status, TurnCompletionStatus::Completed);
@@ -5302,7 +5781,7 @@ async fn resume_launch_kind_requires_original_bridge_limit_and_direct_admission(
                         .run_custom_subagent(
                             &scope,
                             None,
-                            subagent_spec("custom child", ContextMode::Isolated),
+                            subagent_spec("Custom Launch Child", "custom child", ContextMode::Isolated),
                         )
                         .await?;
                     assert_eq!(custom.status, TurnCompletionStatus::Completed);
@@ -5348,7 +5827,7 @@ async fn resume_launch_kind_requires_original_bridge_limit_and_direct_admission(
                         .run_subagent(
                             &scope,
                             None,
-                            subagent_spec("direct child", ContextMode::Isolated),
+                            subagent_spec("Direct Launch Child", "direct child", ContextMode::Isolated),
                         )
                         .await?;
                     assert_eq!(direct.status, TurnCompletionStatus::Completed);
@@ -5483,7 +5962,7 @@ async fn omitted_resume_task_retries_only_interrupted_request_without_duplicate_
                 let child_id = Arc::clone(&child_id);
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let mut first = subagent_spec("interrupted child task", ContextMode::Isolated);
+                    let mut first = subagent_spec("Interrupted Retry Child", "interrupted child task", ContextMode::Isolated);
                     first.timeout_ms = Some(100);
                     let first = spawner.run_subagent(&scope, None, first).await?;
                     assert_eq!(first.status, TurnCompletionStatus::Failed);
@@ -5638,8 +6117,7 @@ async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
                     match step.fetch_add(1, Ordering::SeqCst) {
                         0 => {
                             let mut spec =
-                                subagent_spec("initial settings task", ContextMode::Isolated);
-                            spec.name = Some("Settings Child".to_string());
+                                subagent_spec("Settings Child", "initial settings task", ContextMode::Isolated);
                             spec.system_prompt_override = Some("original prompt".to_string());
                             spec.provider_override = Some("fake".to_string());
                             spec.model_override = Some("original-model".to_string());
@@ -6124,6 +6602,7 @@ async fn spawned_child_retries_registration_recovery_and_history_collisions_unde
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Collision Retry Child",
             "collision child",
             ContextMode::Isolated,
             None,
@@ -6215,6 +6694,7 @@ async fn spawned_child_collision_retries_are_bounded_and_leave_no_state() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Collision Exhausted Child",
             "exhausted child",
             ContextMode::Isolated,
             None,
@@ -6283,6 +6763,7 @@ async fn spawned_child_storage_error_is_propagated_without_collision_retry() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
+            "Collision Storage Child",
             "failed child",
             ContextMode::Isolated,
             None,
@@ -6442,7 +6923,7 @@ impl rcode_protocol::ToolExecutor for TransferredSpawnExecutor {
                             .run_subagent_presented(
                                 &work_scope,
                                 None,
-                                subagent_spec("transferred child", ContextMode::Isolated),
+                                subagent_spec("Transferred Child", "transferred child", ContextMode::Isolated),
                                 presentation.clone(),
                             )
                             .await
@@ -6648,7 +7129,7 @@ impl rcode_protocol::ToolExecutor for AutoPresentedExecutor {
                                 .run_subagent_presented(
                                     &work_scope,
                                     None,
-                                    subagent_spec("auto child task", ContextMode::Isolated),
+                                    subagent_spec("Auto Presented Child", "auto child task", ContextMode::Isolated),
                                     presentation.clone(),
                                 )
                                 .await
@@ -6886,7 +7367,7 @@ impl rcode_protocol::ToolExecutor for PendingSiblingForkExecutor {
                             .run_subagent_presented(
                                 &work_scope,
                                 None,
-                                subagent_spec("fork child task", ContextMode::ForkedSnapshot),
+                                subagent_spec("Delayed Fork Child", "fork child task", ContextMode::ForkedSnapshot),
                                 presentation.clone(),
                             )
                             .await
