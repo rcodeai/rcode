@@ -187,7 +187,7 @@ pub(crate) fn check_section_shape_diagnostic(
 
 pub(crate) fn check_section_shape(snapshot: &ConfigSnapshot) -> CoreResult<()> {
     check_section_shape_diagnostic(snapshot)
-        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+        .map_err(|diagnostic| CoreError::Config(format!("{diagnostic} ({})", diagnostic.code())))
 }
 
 pub(crate) fn parse_bool(

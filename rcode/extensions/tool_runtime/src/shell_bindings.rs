@@ -129,9 +129,10 @@ impl ShellOwnerBindings {
         &self,
         snapshot: Arc<ConfigSnapshot>,
     ) -> CoreResult<ShellConfig> {
-        let graph = self
-            .verify()
-            .map_err(|error| CoreError::Config(error.diagnostic(NAMESPACE).to_string()))?;
+        let graph = self.verify().map_err(|error| {
+            let diagnostic = error.diagnostic(NAMESPACE);
+            CoreError::Config(format!("{diagnostic} ({})", diagnostic.code()))
+        })?;
         self.evaluate(&graph, snapshot)
     }
 }

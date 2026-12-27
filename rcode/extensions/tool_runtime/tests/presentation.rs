@@ -723,7 +723,7 @@ fn framework_only_before_execute<'a>(
     Box::pin(async move {
         payload.call.arguments.insert(
             BACKGROUND_TASK_ARGUMENT.to_string(),
-            json!({"description": "foreground option", "mode": "foreground"}),
+            json!({"mode": "foreground"}),
         );
         Ok(HookOutcome::Continue)
     })

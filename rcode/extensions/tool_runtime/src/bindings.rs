@@ -258,9 +258,10 @@ impl OwnerBindings {
         &self,
         snapshot: Arc<ConfigSnapshot>,
     ) -> CoreResult<ToolRuntimeConfig> {
-        let graph = self
-            .verify()
-            .map_err(|error| CoreError::Config(error.diagnostic(NAMESPACE).to_string()))?;
+        let graph = self.verify().map_err(|error| {
+            let diagnostic = error.diagnostic(NAMESPACE);
+            CoreError::Config(format!("{diagnostic} ({})", diagnostic.code()))
+        })?;
         self.evaluate(&graph, snapshot)
     }
 }
@@ -1239,7 +1240,9 @@ pub(crate) fn resolve_field<T: Clone + Send + Sync + 'static>(
             RawField::Missing => Ok(ResolvedField::Missing),
             RawField::Value(value) => parse(value, context, field.name())
                 .map(ResolvedField::Value)
-                .map_err(|diagnostic| CoreError::Config(diagnostic.to_string())),
+                .map_err(|diagnostic| {
+                    CoreError::Config(format!("{diagnostic} ({})", diagnostic.code()))
+                }),
         }
     })?;
     match value {
@@ -1295,7 +1298,7 @@ fn check_section_shape_diagnostic(snapshot: &ConfigSnapshot) -> Result<(), Confi
 
 fn check_section_shape(snapshot: &ConfigSnapshot) -> CoreResult<()> {
     check_section_shape_diagnostic(snapshot)
-        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+        .map_err(|diagnostic| CoreError::Config(format!("{diagnostic} ({})", diagnostic.code())))
 }
 
 fn raw_field<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<RawField<'a>> {

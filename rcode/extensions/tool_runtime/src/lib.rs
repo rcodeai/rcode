@@ -375,10 +375,13 @@ impl Extension for ToolRuntimeExtension {
         // initial runtime settings and bindings; no configuration is applied during validation.
         let snapshot = scope.config();
         let configuration = config::load(&owners.tool_runtime, Arc::clone(&snapshot))?;
+        configuration.validate().map_err(|diagnostic| {
+            CoreError::Config(format!("{diagnostic} ({})", diagnostic.code()))
+        })?;
         let shell_configuration = shell_bindings::load(&owners.shell, snapshot)?;
-        shell_configuration
-            .validate()
-            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
+        shell_configuration.validate().map_err(|diagnostic| {
+            CoreError::Config(format!("{diagnostic} ({})", diagnostic.code()))
+        })?;
         self.edit_mode_default.apply(&configuration);
         // Session defaults and rules are captured per session; the shared per-agent edit state
         // remains attached once here and keeps its snapshots across contextual mode changes.
