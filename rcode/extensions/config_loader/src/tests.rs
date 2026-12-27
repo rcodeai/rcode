@@ -101,6 +101,169 @@ const EDITOR_TEST_NESTED_SENSITIVE_FIELD: FieldKey = FieldKey::new("nested_sensi
 const EDITOR_TEST_NESTED_SENSITIVE_FACT: FactKey<Option<String>> =
     FactKey::new("editor_test.demo.nested.sensitive");
 
+const DEMO_PUBLIC_VALUE_FIELD: FieldKey = FieldKey::new("demo_public_value");
+const DEMO_PUBLIC_MASKED_FIELD: FieldKey = FieldKey::new("demo_public_masked");
+const DEMO_PUBLIC_OTHER_FIELD: FieldKey = FieldKey::new("demo_public_other");
+const DEMO_PUBLIC_GROUP_VALUE_FIELD: FieldKey = FieldKey::new("demo_public_group_value");
+const DEMO_PUBLIC_SETTINGS_FIELD: FieldKey = FieldKey::new("demo_public_settings");
+const DEMO_PUBLIC_VALUE_FACT: FactKey<Option<String>> = FactKey::new("demo_public_test.value");
+const DEMO_PUBLIC_MASKED_FACT: FactKey<Option<String>> = FactKey::new("demo_public_test.masked");
+const DEMO_PUBLIC_OTHER_FACT: FactKey<Option<String>> = FactKey::new("demo_public_test.other");
+const DEMO_PUBLIC_GROUP_VALUE_FACT: FactKey<Option<String>> =
+    FactKey::new("demo_public_test.group_value");
+const DEMO_PUBLIC_SETTINGS_FACT: FactKey<Option<String>> =
+    FactKey::new("demo_public_test.settings");
+const DEMO_PUBLIC_VALUE_KEY: PresentationKey =
+    PresentationKey::new("demo_public.value", FieldPath::new(&["demo", "value"]));
+const DEMO_PUBLIC_MASKED_KEY: PresentationKey =
+    PresentationKey::new("demo_public.masked", FieldPath::new(&["demo", "masked"]));
+const DEMO_PUBLIC_OTHER_KEY: PresentationKey =
+    PresentationKey::new("demo_public.other", FieldPath::new(&["demo", "other"]));
+const DEMO_PUBLIC_GROUP_VALUE_KEY: PresentationKey = PresentationKey::new(
+    "demo_public.group_value",
+    FieldPath::new(&["demo", "group", "value"]),
+);
+const DEMO_PUBLIC_SETTINGS_KEY: PresentationKey =
+    PresentationKey::new("demo_public.settings", FieldPath::new(&["demo", "settings"]));
+
+fn demo_public_fact(
+    _candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Option<String>> {
+    Ok(None)
+}
+
+fn demo_public_field(
+    key: FieldKey,
+    path: FieldPath,
+    fact: &FactKey<Option<String>>,
+) -> FieldDeclaration {
+    FieldDeclaration::new(
+        key,
+        path,
+        fact.id(),
+        None,
+        FieldAbsent::Optional,
+        FieldNull::TreatAsAbsent,
+        ApplyTiming::Immediate,
+        None,
+        DisclosurePolicy::OwnerSafeProjection,
+        PersistenceSensitivity::Ordinary,
+    )
+}
+
+fn demo_public_presentation(
+    key: PresentationKey,
+    description: &'static str,
+    field: FieldKey,
+    fact: &FactKey<Option<String>>,
+) -> PresentationDeclaration {
+    PresentationDeclaration::new(key, description, [fact.id()], [field])
+}
+
+struct DemoPublicOwner;
+
+#[async_trait]
+impl Extension for DemoPublicOwner {
+    fn name(&self) -> &str {
+        "demo_public_test_owner"
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.require_service::<BindingRegistry>()?;
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "demo_public_test_owner",
+            "demo",
+            "demo_public_test_owner.validate",
+            SectionAbsent::Defaults,
+            SectionNull::TreatAsAbsent,
+            PartialSection::FillFieldDefaults,
+            UnknownFields::Ignore,
+            vec![
+                demo_public_field(
+                    DEMO_PUBLIC_VALUE_FIELD,
+                    FieldPath::new(&["demo", "value"]),
+                    &DEMO_PUBLIC_VALUE_FACT,
+                ),
+                demo_public_field(
+                    DEMO_PUBLIC_MASKED_FIELD,
+                    FieldPath::new(&["demo", "masked"]),
+                    &DEMO_PUBLIC_MASKED_FACT,
+                ),
+                demo_public_field(
+                    DEMO_PUBLIC_OTHER_FIELD,
+                    FieldPath::new(&["demo", "other"]),
+                    &DEMO_PUBLIC_OTHER_FACT,
+                ),
+                demo_public_field(
+                    DEMO_PUBLIC_GROUP_VALUE_FIELD,
+                    FieldPath::new(&["demo", "group", "value"]),
+                    &DEMO_PUBLIC_GROUP_VALUE_FACT,
+                ),
+                demo_public_field(
+                    DEMO_PUBLIC_SETTINGS_FIELD,
+                    FieldPath::new(&["demo", "settings"]),
+                    &DEMO_PUBLIC_SETTINGS_FACT,
+                ),
+            ],
+        ));
+        for (fact, field) in [
+            (DEMO_PUBLIC_VALUE_FACT, DEMO_PUBLIC_VALUE_FIELD),
+            (DEMO_PUBLIC_MASKED_FACT, DEMO_PUBLIC_MASKED_FIELD),
+            (DEMO_PUBLIC_OTHER_FACT, DEMO_PUBLIC_OTHER_FIELD),
+            (DEMO_PUBLIC_GROUP_VALUE_FACT, DEMO_PUBLIC_GROUP_VALUE_FIELD),
+            (DEMO_PUBLIC_SETTINGS_FACT, DEMO_PUBLIC_SETTINGS_FIELD),
+        ] {
+            owner.register_fact(FactDeclaration::new(
+                fact,
+                ConfigResolutionContext::new(None),
+                [field],
+                [],
+                demo_public_fact,
+            ))?;
+        }
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_VALUE_KEY,
+            "inspect the public demo value",
+            DEMO_PUBLIC_VALUE_FIELD,
+            &DEMO_PUBLIC_VALUE_FACT,
+        ))?;
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_MASKED_KEY,
+            "inspect the public demo masked value",
+            DEMO_PUBLIC_MASKED_FIELD,
+            &DEMO_PUBLIC_MASKED_FACT,
+        ))?;
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_OTHER_KEY,
+            "inspect the public demo other value",
+            DEMO_PUBLIC_OTHER_FIELD,
+            &DEMO_PUBLIC_OTHER_FACT,
+        ))?;
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_GROUP_VALUE_KEY,
+            "inspect the public demo group value",
+            DEMO_PUBLIC_GROUP_VALUE_FIELD,
+            &DEMO_PUBLIC_GROUP_VALUE_FACT,
+        ))?;
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_SETTINGS_KEY,
+            "inspect the public demo settings value",
+            DEMO_PUBLIC_SETTINGS_FIELD,
+            &DEMO_PUBLIC_SETTINGS_FACT,
+        ))?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct EditorScenarioControl {
     presentation_dispatches: AtomicUsize,
@@ -160,6 +323,7 @@ struct Harness {
     extension: Arc<ConfigLoaderExtension>,
     scope: Scope,
     signal: Option<mpsc::UnboundedSender<()>>,
+    _public_owner: Option<Arc<dyn Extension>>,
 }
 
 fn editor(harness: &Harness) -> Arc<dyn ConfigEditor> {
@@ -273,6 +437,29 @@ async fn init_harness_with_defaults(
     init_harness_full(environment, preset, Some(defaults), None, with_signals).await
 }
 
+async fn init_harness_with_public_demo_fields(
+    environment: MapEnvironment,
+    preset: Value,
+) -> Harness {
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::new(LoaderCore::for_test(Arc::new(environment), None)),
+    });
+    let public_owner: Arc<dyn Extension> = Arc::new(DemoPublicOwner);
+    let engine = engine_with_config_loader_extensions(
+        Arc::clone(&extension),
+        preset,
+        Some(Arc::clone(&public_owner)),
+    );
+    let scope = engine.root_scope();
+    engine.init().await.expect("config loader init");
+    Harness {
+        extension,
+        scope,
+        signal: None,
+        _public_owner: Some(public_owner),
+    }
+}
+
 fn engine_with_config_loader_extensions(
     extension: Arc<ConfigLoaderExtension>,
     initial: Value,
@@ -356,7 +543,12 @@ async fn init_harness_full(
             .expect("register PresetDefaults");
     }
     engine.init().await.expect("config loader init");
-    Harness { extension, scope, signal }
+    Harness {
+        extension,
+        scope,
+        signal,
+        _public_owner: None,
+    }
 }
 
 struct ConflictingOverrideSource {
@@ -441,6 +633,7 @@ async fn init_harness_with_conflicting_override_sources(
         extension,
         scope,
         signal: None,
+        _public_owner: None,
     }
 }
 
@@ -740,6 +933,7 @@ async fn init_harness_with_editor_scenario_owner(
         extension,
         scope,
         signal: None,
+        _public_owner: None,
     }
 }
 
@@ -1726,6 +1920,7 @@ async fn operation_reload_reports_observer_panic_as_non_attestable_failure() {
         extension,
         scope,
         signal: None,
+        _public_owner: None,
     };
     let mut activity = harness
         .scope
@@ -5003,6 +5198,7 @@ async fn init_harness_with_command_runner(
         extension,
         scope,
         signal: None,
+        _public_owner: None,
     }
 }
 
@@ -5761,10 +5957,9 @@ async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
     let environment = MapEnvironment::new()
         .with("RCODE_CONFIG", path_string(&config_path))
         .with("RCODE__DEMO__VALUE", "environment value");
-    let harness = init_harness(
+    let harness = init_harness_with_public_demo_fields(
         environment,
         json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
-        false,
     )
     .await;
     assert_edit_outcome(
@@ -5779,7 +5974,7 @@ async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
 
     let first_confirmation = expect_save_confirmation(
         editor_save(&harness, None).await.expect("save preview"),
-        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+        &[SaveWarning::MaskedEntry],
     );
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
     assert_eq!(harness.scope.config().version(), 2);
@@ -5806,7 +6001,7 @@ async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
     let current_version = harness.scope.config().version();
     let confirmation = expect_save_confirmation(
         editor_save(&harness, None).await.expect("fresh all-entry plan"),
-        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+        &[SaveWarning::MaskedEntry],
     );
     assert_saved(
         editor_save(&harness, Some(confirmation))
@@ -6490,14 +6685,23 @@ async fn canceled_save_publication_remains_admitted_through_observer_drain() {
             .and_then(Value::as_str),
         Some("saved")
     );
-    assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
-    assert_save_status_paths(
-        &editor(&harness).status().await.unwrap().save,
-        &[],
-        &[],
-    );
+    assert!(super::lock(&harness.extension.core.state).scope.is_some());
+    let editor_service = editor(&harness);
+    assert_editor_error(editor_service.status().await, EditorError::Cancelled);
+    assert_editor_error(editor_service.inspect(None).await, EditorError::Cancelled);
+    assert_editor_error(editor_service.complete_path(&[]).await, EditorError::Cancelled);
+    let late_save = editor_service
+        .save(None, OperationSource::Internal)
+        .await;
+    assert!(late_save.operation_id.is_none());
+    assert_editor_error(late_save.outcome, EditorError::Cancelled);
     let state = super::lock(&harness.extension.core.state);
     assert!(state.overlay.is_empty());
+    let internal_save = state.save_receipts.status(&state.overlay);
+    assert_eq!(internal_save.unsaved_entries, 0);
+    assert_eq!(internal_save.saved_but_masked_entries, 0);
+    assert!(internal_save.unsaved_paths.is_empty());
+    assert!(internal_save.saved_but_masked_paths.is_empty());
     assert_eq!(
         state
             .accepted_source_observation
@@ -6741,10 +6945,9 @@ async fn environment_object_assignment_masks_missing_descendant_on_save() {
     let environment = MapEnvironment::new()
         .with("RCODE_CONFIG", path_string(&config_path))
         .with("RCODE__DEMO__GROUP", r#"{"other":1}"#);
-    let harness = init_harness(
+    let harness = init_harness_with_public_demo_fields(
         environment,
         json!({ "config_loader": { "watch_enabled": false } }),
-        false,
     )
     .await;
     assert_edit_outcome(
@@ -6754,7 +6957,7 @@ async fn environment_object_assignment_masks_missing_descendant_on_save() {
     );
     let confirmation = expect_save_confirmation(
         editor_save(&harness, None).await.expect("masked save preview"),
-        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+        &[SaveWarning::MaskedEntry],
     );
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
     assert_saved(
@@ -7103,12 +7306,11 @@ async fn editor_save_writes_mixed_masked_and_unmasked_entries_as_one_batch() {
     let config_path = directory.path().join("rcode.toml");
     let initial_file = "[demo]\nmasked = 'file masked'\nunmasked = 'file unmasked'\n";
     write_file(&config_path, initial_file);
-    let harness = init_harness(
+    let harness = init_harness_with_public_demo_fields(
         MapEnvironment::new()
             .with("RCODE_CONFIG", path_string(&config_path))
             .with("RCODE__DEMO__MASKED", "environment"),
         json!({ "config_loader": { "watch_enabled": false } }),
-        false,
     )
     .await;
     assert_edit_outcome(
@@ -7653,10 +7855,9 @@ async fn masked_save_receipts_survive_unrelated_unset_and_environment_only_reloa
         .with("RCODE_CONFIG", path_string(&config_path))
         .with("RCODE__DEMO__MASKED", "environment masked")
         .with("RCODE__DEMO__OTHER", "environment other");
-    let harness = init_harness(
+    let harness = init_harness_with_public_demo_fields(
         environment.clone(),
         json!({ "config_loader": { "watch_enabled": false } }),
-        false,
     )
     .await;
     assert_edit_outcome(
@@ -7671,7 +7872,7 @@ async fn masked_save_receipts_survive_unrelated_unset_and_environment_only_reloa
     );
     let confirmation = expect_save_confirmation(
         editor_save(&harness, None).await.expect("masked batch preview"),
-        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+        &[SaveWarning::MaskedEntry],
     );
     assert_saved(
         editor_save(&harness, Some(confirmation))
@@ -7736,12 +7937,11 @@ async fn nested_empty_environment_table_assignment_masks_the_whole_overlay_entry
     let config_path = directory.path().join("rcode.toml");
     let initial_file = "[demo.settings]\nkeep = 'file value'\n";
     write_file(&config_path, initial_file);
-    let harness = init_harness(
+    let harness = init_harness_with_public_demo_fields(
         MapEnvironment::new()
             .with("RCODE_CONFIG", path_string(&config_path))
             .with("RCODE__DEMO__SETTINGS__SUB", "{}"),
         json!({ "config_loader": { "watch_enabled": false } }),
-        false,
     )
     .await;
     assert_edit_outcome(

@@ -2,14 +2,18 @@
 
 use async_trait::async_trait;
 use rcode_config_contract::{
-    ConfigEditor, ConfigLayer, ConfigOverrides, LowerConfig, OverrideOp, SaveOutcome, SaveWarning,
+    ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigLayer, ConfigOverrides,
+    DeclaredInputs, DisclosurePolicy, FieldAbsent, FieldDeclaration, FieldKey, FieldNull,
+    FieldPath, FactDeclaration, FactKey, LowerConfig, OwnerDeclaration, OverrideOp,
+    PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey, SaveOutcome,
+    SaveWarning, SectionAbsent, SectionNull, UnknownFields,
 };
 use rcode_config_loader::PresetDefaults;
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
-    ConfigReloadStatus, ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Engine,
-    EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter,
-    SourceContext, HOOK_CONFIG_VALIDATE,
+    ConfigReloadStatus, ConfigReloader, ConfigResolutionContext, ConfigValidationPayload,
+    CoreError, CoreResult, Engine, EngineBuilder, Extension, HookOutcome,
+    InMemoryCheckpointBackend, Scope, ScopeFilter, SourceContext, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus, OperationSource};
 use serde_json::{json, Value};
@@ -217,6 +221,140 @@ impl Extension for TestSupport {
         scope.register_service::<dyn CheckpointBackend>(backend)?;
         Ok(())
     }
+}
+
+const DEMO_PUBLIC_VALUE_FIELD: FieldKey = FieldKey::new("demo_public_value");
+const DEMO_PUBLIC_ADDITIONAL_FIELD: FieldKey = FieldKey::new("demo_public_additional");
+const DEMO_PUBLIC_RESTART_FIELD: FieldKey = FieldKey::new("demo_public_restart");
+const DEMO_PUBLIC_VALUE_FACT: FactKey<Option<String>> = FactKey::new("demo_public_test.value");
+const DEMO_PUBLIC_ADDITIONAL_FACT: FactKey<Option<String>> =
+    FactKey::new("demo_public_test.additional");
+const DEMO_PUBLIC_RESTART_FACT: FactKey<Option<String>> = FactKey::new("demo_public_test.restart");
+const DEMO_PUBLIC_VALUE_KEY: PresentationKey =
+    PresentationKey::new("demo_public.value", FieldPath::new(&["demo", "value"]));
+const DEMO_PUBLIC_ADDITIONAL_KEY: PresentationKey = PresentationKey::new(
+    "demo_public.additional",
+    FieldPath::new(&["demo", "additional"]),
+);
+const DEMO_PUBLIC_RESTART_KEY: PresentationKey =
+    PresentationKey::new("demo_public.restart", FieldPath::new(&["demo", "restart"]));
+
+fn demo_public_fact(
+    _candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Option<String>> {
+    Ok(None)
+}
+
+fn demo_public_field(
+    key: FieldKey,
+    path: FieldPath,
+    fact: &FactKey<Option<String>>,
+) -> FieldDeclaration {
+    FieldDeclaration::new(
+        key,
+        path,
+        fact.id(),
+        None,
+        FieldAbsent::Optional,
+        FieldNull::TreatAsAbsent,
+        ApplyTiming::Immediate,
+        None,
+        DisclosurePolicy::OwnerSafeProjection,
+        PersistenceSensitivity::Ordinary,
+    )
+}
+
+fn demo_public_presentation(
+    key: PresentationKey,
+    description: &'static str,
+    field: FieldKey,
+    fact: &FactKey<Option<String>>,
+) -> PresentationDeclaration {
+    PresentationDeclaration::new(key, description, [fact.id()], [field])
+}
+
+struct DemoPublicOwner;
+
+#[async_trait]
+impl Extension for DemoPublicOwner {
+    fn name(&self) -> &str {
+        "demo_public_test_owner"
+    }
+
+    fn after(&self) -> &[&str] {
+        AFTER_LOADER
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.require_service::<BindingRegistry>()?;
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "demo_public_test_owner",
+            "demo",
+            "demo_public_test_owner.validate",
+            SectionAbsent::Defaults,
+            SectionNull::TreatAsAbsent,
+            PartialSection::FillFieldDefaults,
+            UnknownFields::Ignore,
+            vec![
+                demo_public_field(
+                    DEMO_PUBLIC_VALUE_FIELD,
+                    FieldPath::new(&["demo", "value"]),
+                    &DEMO_PUBLIC_VALUE_FACT,
+                ),
+                demo_public_field(
+                    DEMO_PUBLIC_ADDITIONAL_FIELD,
+                    FieldPath::new(&["demo", "additional"]),
+                    &DEMO_PUBLIC_ADDITIONAL_FACT,
+                ),
+                demo_public_field(
+                    DEMO_PUBLIC_RESTART_FIELD,
+                    FieldPath::new(&["demo", "restart"]),
+                    &DEMO_PUBLIC_RESTART_FACT,
+                ),
+            ],
+        ));
+        for (fact, field) in [
+            (DEMO_PUBLIC_VALUE_FACT, DEMO_PUBLIC_VALUE_FIELD),
+            (DEMO_PUBLIC_ADDITIONAL_FACT, DEMO_PUBLIC_ADDITIONAL_FIELD),
+            (DEMO_PUBLIC_RESTART_FACT, DEMO_PUBLIC_RESTART_FIELD),
+        ] {
+            owner.register_fact(FactDeclaration::new(
+                fact,
+                ConfigResolutionContext::new(None),
+                [field],
+                [],
+                demo_public_fact,
+            ))?;
+        }
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_VALUE_KEY,
+            "inspect the public demo value",
+            DEMO_PUBLIC_VALUE_FIELD,
+            &DEMO_PUBLIC_VALUE_FACT,
+        ))?;
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_ADDITIONAL_KEY,
+            "inspect the public demo additional value",
+            DEMO_PUBLIC_ADDITIONAL_FIELD,
+            &DEMO_PUBLIC_ADDITIONAL_FACT,
+        ))?;
+        owner.register_presentation(demo_public_presentation(
+            DEMO_PUBLIC_RESTART_KEY,
+            "inspect the public demo restart value",
+            DEMO_PUBLIC_RESTART_FIELD,
+            &DEMO_PUBLIC_RESTART_FACT,
+        ))?;
+        Ok(())
+    }
+}
+
+fn demo_public_extensions() -> Vec<Arc<dyn Extension>> {
+    vec![Arc::new(DemoPublicOwner)]
 }
 
 struct GateValidator {
@@ -556,7 +694,7 @@ async fn runtime_batches_are_atomic_and_preserve_pending_and_owner_scoped_clear(
         &config_path,
         vec![Arc::clone(&owner), Arc::clone(&other)],
         TestSupport::new(),
-        Vec::new(),
+        demo_public_extensions(),
     );
     engine.init().await.expect("initialize extensions");
     let scope = engine.root_scope();
@@ -962,7 +1100,7 @@ async fn temporary_overlay_wins_but_confirmed_save_excludes_extension_data() {
         &config_path,
         vec![Arc::clone(&extension)],
         TestSupport::new(),
-        Vec::new(),
+        demo_public_extensions(),
     );
     engine.init().await.expect("initialize extensions");
     let scope = engine.root_scope();
@@ -1009,8 +1147,7 @@ async fn temporary_overlay_wins_but_confirmed_save_excludes_extension_data() {
     else {
         panic!("overlapping unowned overlay entry requires confirmation")
     };
-    assert!(warnings.contains(&SaveWarning::MaskedEntry));
-    assert!(warnings.contains(&SaveWarning::UnknownSetting));
+    assert_eq!(warnings, vec![SaveWarning::MaskedEntry]);
     assert_eq!(paths, expected_paths);
     assert_eq!(masked_paths, vec![path(&["demo", "value"])]);
 
