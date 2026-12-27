@@ -118,6 +118,7 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | Placeholder | Value |
 | --- | --- |
 | `session` | Safe focused-session title. A blank title or title exposing a known full session ID is rejected; control characters become spaces. If the focused session has no safe title, the value is the literal `session`; it is empty without a focused session. |
+| `role` | Frozen selected main role name; empty without a focused session or selected main role. |
 | `turn_status` | `turn running` when the focused session is busy or has an active turn; empty when it is known idle or there is no focus; unavailable when activity is unknown. |
 | `background_busy` | Empty at zero; otherwise `<n> background session(s) busy`, excluding the focused session. |
 | `busy` | `true` when the focused session is busy (queued or running), `false` when known idle; unavailable otherwise. |
@@ -308,7 +309,7 @@ The daemon preserves the additive `cache_usage` field wherever session or turn t
 
 The daemon's bar methods return only recognized, safe built-in keys selected by the template; unknown, unsupported, or unavailable keys are omitted rather than guessed as zero. They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text. Parentheses omission is a rendering-client rule: the daemon returns the template unchanged and simply omits an unavailable built-in key from `values` even when that placeholder appears directly inside parentheses.
 
-The daemon's separate legacy `status.get` method queries registered status providers; it is not the safe typed projection used by the bar methods. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+The daemon's separate legacy `status.get` method queries registered status providers; it is not the safe typed projection used by the bar methods. Agent runtime registers a `role` provider returning the frozen selected main role name or an empty string without a role or applicable session. See the [daemon JSON-RPC reference](/presets/daemon#methods).
 
 The CLI prompt is separate: configure it as `frontend.cli.prompt` in [CLI frontend configuration](/configuration/frontend-cli). In the TUI, the prompt shares style tags and literal-brace escapes, but it does **not** interpolate placeholders; an unknown `{name}` remains literal.
 

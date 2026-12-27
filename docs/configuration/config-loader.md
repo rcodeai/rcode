@@ -132,7 +132,9 @@ See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-comp
 
 `NewSession` fields are captured from the admitted effective snapshot after normal resolution, including preset, TOML, environment, extension, temporary-overlay, and resolved `!command` inputs (`CQC-INV-90`, `CFG-API-02`). Owner ordinary classification, including transitive sensitivity, alone decides capture safety independently of presentation visibility; resolved `!command` values follow the same validation rules as literals. Capture never inspects provenance, persists a raw configuration document, or enumerates extension internals.
 
-No restart is required to change these fields for future sessions. Reloads and runtime overrides do not rewrite settings already captured by a session; explicit model resets sample current defaults for current selections only. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults) and [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline).
+A selected main role is captured at `agent_runtime.roles` as its frozen name and validated configuration, including prompt, or null when unroled. This Ordinary metadata is stored in the same settings object and visible in full `SessionMeta` responses; never put secrets in role fields. Missing-only attach supplies no selection and never re-resolves one.
+
+No restart is required to change these fields for future sessions. Reloads and runtime overrides do not rewrite settings already captured by a session; explicit model resets sample current global defaults for unroled sessions and frozen role-adjusted defaults for roled sessions. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults) and [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline).
 
 For the complete file discovery order, environment override syntax, and configuration-layer precedence, see the [configuration overview](/configuration/).
 

@@ -27,9 +27,13 @@ Both official backends preserve complete per-agent histories and report no remov
 
 `SessionMeta.extra["session_settings_v1"]` is the reserved runtime-owned JSON object of qualified `NewSession` settings (`PROTO-API-01`, `CQC-INV-90`). Caller injection is rejected, and metadata and model edits preserve it. It contains no credentials, is not conversation content, and must not enter model requests.
 
+The qualified setting `agent_runtime.roles` holds the frozen selected main role as its name and validated configuration, including prompt, or null when unroled. Roles are Ordinary metadata, so the stored selection and prompt are visible in full `SessionMeta` responses; never put secrets in role fields.
+
 Both official backends persist metadata, including this object, losslessly (`PROTO-API-01`). Both implement `SessionStore::initialize_session_settings` under one exclusive lease (`PROTO-API-06`). It validates existing values, fills only missing setting paths and model metadata from the initializer, preserves unknown entries and concurrent winners, and skips unchanged writes; JSONL replaces metadata atomically.
 
-Missing values on an older stored session are initialized only when that session is attached, and present values including empty ones are preserved exactly. Checkpoint capture and restore preserve stored metadata verbatim; see [Checkpoint configuration](/configuration/checkpoint). Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
+Missing values on an older stored session are initialized only when that session is attached, and present values including empty ones are preserved exactly. Missing-only initialization never adds or replaces a role selection: an absent selection stays null and a present selection is never re-resolved. Malformed stored roles reject attach.
+
+Checkpoint capture and restore preserve stored metadata verbatim; see [Checkpoint configuration](/configuration/checkpoint). Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
 
 Owner ordinary classification, including transitive sensitivity, decides capture safety independently of presentation visibility and input provenance; resolved `!command` values pass the same validation as literals (`CQC-INV-90`).
 

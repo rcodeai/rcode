@@ -472,7 +472,9 @@ Completion reads the cached snapshot and performs no per-keystroke network reque
 
 Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens are custom levels, and `auto`/`default` canonicalize to `:default` (unspecified upstream thinking, not `none`).
 
-`/model reset` copies both current `agent_runtime` defaults — the default primary (`default_provider/default_model:default_thinking_level`) and `fallback_models` — into the focused session from one configuration snapshot; `/model fallbacks reset` copies only the current default fallback list, while `/model fallbacks clear` stores a present empty fallback list. Existing sessions keep their captured settings and stored selections across reloads, and resets never change captured settings. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults) for target syntax, defaults, old sessions, and examples.
+`/model reset` copies both session reset defaults — the default primary and `fallback_models` — into the focused session atomically. For an unroled session these are the current `agent_runtime` defaults from one configuration snapshot; for a session with a main role they are frozen role-adjusted defaults captured at creation.
+
+`/model fallbacks reset` copies only the fallback reset default, while `/model fallbacks clear` stores a present empty fallback list. Existing sessions keep their captured settings and stored selections across reloads, and resets never change captured settings. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults) for target syntax, defaults, old sessions, and examples.
 
 For `/config show [path]`, `/config set <path> <raw TOML>`, and `/config unset <path>`, `Tab` advances through one owner-provided dotted path component at a time, including the following `.` when another component exists. Press `Tab` again to continue; `Up` and `Down` select among sibling suggestions.
 
@@ -481,6 +483,8 @@ Completion uses the decoded path argument, so dots inside a quoted key are not c
 Exact eligible leaf suggestions carry their owner's static purpose description; branch stops carry navigation help only.
 
 Descriptions are display metadata, not authorization, and completion never supplies actual configured values, invokes owner callbacks, or enumerates dynamic collection members (such as provider IDs, role names, or schedule entries).
+
+`/new --role` and `-r` completion separately lists configured main-eligible role names with their descriptions from `SessionController::available_main_roles`, independent of focus.
 
 `/config show` also accepts one optional trailing separator outside quotes as a prefix filter (for example `/config show llm_providers.`), matching verified registered keys by complete decoded path-segment prefix; `/config set` and `/config unset` do not expand prefixes.
 

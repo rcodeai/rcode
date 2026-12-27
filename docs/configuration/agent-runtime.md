@@ -15,10 +15,10 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 
 | Field | Default | What it changes and constraints |
 | --- | --- | --- |
-| `default_provider` | `"openai"` | Provider **ID** used with `default_model` and `default_thinking_level` to build the default primary target captured at `NewSession` and sampled by explicit resets. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
+| `default_provider` | `"openai"` | Provider **ID** used with `default_model` and `default_thinking_level` to build the default primary target captured at `NewSession` and sampled by explicit resets for unroled sessions. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
 | `default_model` | `"gpt-4o-mini"` | Model name used with `default_provider` and `default_thinking_level`. This remains separate and is not a complete `provider/model:level` target. |
-| `default_thinking_level` | `"default"` | Thinking level appended to the default primary as `provider/model:level`. Uses the [level syntax](#model-target-syntax-and-thinking-levels): a built-in level, a custom token, `auto` or `default` for unspecified upstream thinking (canonicalized as `:default`), or explicit `none`. The default preserves previous behavior by leaving upstream thinking unspecified; invalid level tokens reject configuration. Changes affect future session captures and explicit resets, not existing stored selections. |
-| `fallback_models` | `[]` | Ordered default fallback targets captured at `NewSession` and sampled by explicit fallback resets. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model; an empty list means no default fallbacks. Existing sessions retain their stored fallback selection. The runtime tries the next candidate only if the current candidate fails before emitting nonempty text or thinking; a failure after streaming begins ends the turn without switching. Hot-reloadable for future captures and resets only (`AGT-API-02`, `AGT-ACC-15`). |
+| `default_thinking_level` | `"default"` | Thinking level appended to the default primary as `provider/model:level`. Uses the [level syntax](#model-target-syntax-and-thinking-levels): a built-in level, a custom token, `auto` or `default` for unspecified upstream thinking (canonicalized as `:default`), or explicit `none`. The default preserves previous behavior by leaving upstream thinking unspecified; invalid level tokens reject configuration. Changes affect future session captures and resets for unroled sessions, not existing stored selections. |
+| `fallback_models` | `[]` | Ordered default fallback targets captured at `NewSession` and sampled by explicit fallback resets for unroled sessions. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model; an empty list means no default fallbacks. Existing sessions retain their stored fallback selection. The runtime tries the next candidate only if the current candidate fails before emitting nonempty text or thinking; a failure after streaming begins ends the turn without switching. Hot-reloadable for future captures and resets only (`AGT-API-02`, `AGT-ACC-15`). |
 | `system_prompt` | `None` | Optional system instruction sent with model requests. Omit it to add no agent-level system prompt. |
 | `temperature` | `None` | Optional sampling temperature sent to the provider. Omit it to leave the parameter unset and let provider behavior apply; accepted numeric range is provider-specific. |
 | `max_tokens` | `None` | Optional output-token limit sent to the provider. Omit it to leave the parameter unset; any provider-specific fallback or maximum still applies. |
@@ -33,11 +33,11 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 | `tool_batch_timeout_ms` | `3600000` | Maximum time for one batch of tool calls to finish, in milliseconds (one hour by default). Must be at least `100`. Each tool call can also have the separate `tool_runtime.default_timeout_ms` limit. |
 | `auto_create_session` | `false` | When true, a submitted turn for an unknown session ID creates that session automatically instead of failing. This can help daemon or scheduled producers that submit work under a new ID; leave false when callers should explicitly create sessions first. |
 | `mailbox_capacity` | `32` | Maximum unread messages buffered for each agent before the oldest unread messages are dropped. Must be at least `1`. A reload changes the capacity only for agent contexts created afterward; existing mailboxes keep the capacity they were created with. |
-| `subagent_roles` | `{}` | Map of named subagent roles (`[agent_runtime.subagent_roles.<name>]`) with `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`. When empty, `spawn_subagent` exposes a default `task` role matching the main agent's active model and settings; when non-empty, `task` is omitted (`AGT-API-02`, `AGT-API-05`). |
+| `roles` | `{}` | Map of named agent roles (`[agent_runtime.roles.<name>]`). Each role has `scope` (`main`, `subagent`, or `all`, default `all`), `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`. Names use ASCII `[a-z0-9_-]+`, and `description` must be nonblank. Main-eligible roles power `/new --role` and daemon `session.create.role`; subagent-eligible roles power `spawn_subagent`. `spawn_subagent` synthesizes the default `task` role only when no `subagent` or `all` role exists (`AGT-API-02`, `AGT-API-03`, `AGT-API-05`). |
 
-Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `streaming_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits. With the built-in defaults, the combined default primary target is `openai/gpt-4o-mini:default` (unspecified upstream thinking, not `none`).
+Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `streaming_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above; a role's optional `max_iterations` must be at least `1`. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits. With the built-in defaults, the combined default primary target is `openai/gpt-4o-mini:default` (unspecified upstream thinking, not `none`).
 
-`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` apply at `NewSession`: creation captures them into the session's immutable settings object, and explicit resets sample current values without changing that object (`AGT-API-03`, `CQC-INV-90`).
+`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` apply at `NewSession`: creation captures them into the session's immutable settings object. A selected main role overlays its own `model` and nonempty `fallback_models` onto those captured defaults for initialization and reset. Resets sample current global defaults for unroled sessions and frozen defaults for roled sessions without changing captured settings (`AGT-API-03`, `CQC-INV-90`).
 
 ## Complete TOML example
 
@@ -64,29 +64,47 @@ tool_batch_timeout_ms = 3600000
 auto_create_session = false
 mailbox_capacity = 32
 
-[agent_runtime.subagent_roles.scout]
+[agent_runtime.roles.scout]
+scope = "subagent"
 description = "Fast read-only codebase exploration"
 model = "openai/gpt-4o-mini:low"
 allowed_tools = ["read"]
 max_iterations = 6
+
+[agent_runtime.roles.reviewer]
+scope = "main"
+description = "Focused review sessions"
+system_prompt = "Review the diff and report only actionable findings."
 ```
 
+`agent_runtime.subagent_roles` is removed and is not an alias for `agent_runtime.roles`; a configuration that still uses it is rejected as an unknown key. Rename the table and set `scope = "subagent"` to preserve subagent-only behavior, because omitted `scope` defaults to `all` and makes the role main-eligible.
+
 Existing role `allowed_tools` entries that use the former `read_file` or `write_file` names must be updated to `read` and `write`; the old names are not aliases, and built-in tool names stay reserved by `tool_runtime` even when built-in file tools are hidden.
+
+## Roles and main selection
+
+A role's `scope` is `main`, `subagent`, or `all` (default). Main-eligible roles (`main` or `all`) appear in `/new --role` completion and are accepted by daemon `session.create.role`. Subagent-eligible roles (`subagent` or `all`) are available to `spawn_subagent`; when none exists, `spawn_subagent` synthesizes `task` from the session's stored model and settings.
+
+Selecting a main role freezes its name and validated configuration, including prompt, at creation. The frozen selection is stored as Ordinary metadata in `SessionMeta.extra["session_settings_v1"]` at `agent_runtime.roles`; it is null when unroled. Because this metadata is stored and visible in full `SessionMeta` responses, never put secrets in role descriptions, prompts, or other fields.
+
+Unknown or ineligible selections are rejected before creation. Omission, auto-creation, and old sessions without a selection are unroled. Live catalog reloads affect future session creation and child discovery only; an existing selection is never re-resolved by name on attach or restore.
+
+Role `system_prompt`, `max_iterations`, `temperature`, and `max_tokens` override the corresponding root settings when present; omitted fields keep normal behavior. Role `allowed_tools` is a tool ceiling preserved through discovery, execution, recovery, and child derivation, including an empty allowlist. `max_concurrent_sessions` remains the current global limit.
 
 
 ## Private configuration inspection
 
 For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `default_thinking_level`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, and `stream_responses`.
 
-The declared typed fields also include `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, and the `subagent_roles` map.
+The declared typed fields also include `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, and the `roles` map.
 
-For each authorized role, the owner exposes the role identifier and known typed fields `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`.
+For each authorized role, the owner exposes the role identifier and known typed fields `scope`, `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`.
 
 Unrecognized role members are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants.
 
 Prompt literals are public even when personally sensitive. Selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results.
 
-Role identifiers are not dynamically completed or expanded through `/config status`, and `/config status` never expands hidden or dynamic names.
+Role identifiers are not dynamically completed or expanded through `/config status`, and `/config status` never expands hidden or dynamic names. Configured main-eligible roles are offered by `/new --role` completion instead.
 
 ## Model target syntax and thinking levels
 
@@ -110,25 +128,31 @@ Model catalog rows can help discover names but do not authorize or reject target
 
 ## Session model selections and defaults
 
-Some configuration fields use `NewSession` timing: `agent_runtime` contributes `default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` (`CQC-INV-90`). At session creation, including auto-creation, rcode captures all registered `NewSession` settings from one effective snapshot before persistence (`AGT-API-03`). Captured defaults live in `SessionMeta.extra["session_settings_v1"]`; current model selections stay in `model` and `model_fallbacks`.
+Some configuration fields use `NewSession` timing: `agent_runtime` contributes `default_provider`, `default_model`, `default_thinking_level`, `fallback_models`, and the frozen main role selection (`CQC-INV-90`). At session creation, including auto-creation, rcode captures all registered `NewSession` settings from one effective snapshot before persistence (`AGT-API-03`). Captured defaults and a selected role object live in `SessionMeta.extra["session_settings_v1"]`; current model selections stay in `model` and `model_fallbacks`.
 
 The settings object holds qualified, validated values only. It contains no credentials, is not conversation content, and never enters model requests. Caller injection is rejected, and metadata or model edits preserve it. Session-bound readers use these immutable settings, not current root defaults (`PROTO-API-01`, `CQC-INV-90`). Capture safety comes only from owner ordinary classification and safe transitive dependencies, independently of presentation visibility; resolved `!command` inputs follow literal rules.
 
+The selected main role is stored at qualified path `agent_runtime.roles` as its frozen name and validated configuration, including prompt, or null when unroled. Roles are Ordinary metadata, so the selection is stored and visible in full `SessionMeta` responses; never put secrets in role fields.
+
 Each session stores its current selections in the reserved `model` and `model_fallbacks` metadata keys as canonical complete targets. An empty fallback list is stored as the present empty string `""`; absence is not used to mean no fallbacks. Sessions carry current values, not a live defaults layer, so normal turns do not re-merge global defaults.
 
-Creation materializes both keys from the same effective snapshot: `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. Valid present selections supplied on creation are kept exactly.
+Creation materializes both keys from the same effective snapshot: without a role, `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. With a main role, role `model` and nonempty role `fallback_models` overlay those captured defaults. Valid present selections supplied on creation are kept exactly.
 
-Configuration reloads do not rewrite existing selections or captured settings; they affect only future session captures and explicit resets.
+Configuration reloads do not rewrite existing selections or captured settings; they affect only future session captures and explicit resets of unroled sessions.
 
-For stored non-live sessions missing either reserved key or missing session settings, attaching atomically initializes only missing values from one current effective configuration snapshot before admitting work (`PROTO-API-06`). Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`.
+For stored non-live sessions missing either reserved key or missing session settings, attaching atomically initializes only missing values from one current effective configuration snapshot before admitting work (`PROTO-API-06`). Missing-only initialization never adds or replaces a role selection: an absent selection remains null (unroled), and an existing selection is never re-resolved. Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`.
+
+A malformed stored role selection is rejected on attach rather than dropped or replaced.
 
 Present suffixless or otherwise invalid model metadata is rejected on attach without changing stored data or the live set; rcode does not treat it as absent, replace it with defaults, migrate it, or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
 
-Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions. Checkpoints preserve stored session settings as part of session metadata.
+Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions. Checkpoints preserve stored session settings as part of session metadata. A restored main-role selection is validated before apply, and malformed stored roles reject restore.
 
-`/model reset` copies both current global values — the default primary and `fallback_models` — into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary. Resets never change captured session settings.
+`/model reset` copies both session reset defaults — the default primary and `fallback_models` — into session metadata atomically. For an unroled session, these are the current global values from one configuration snapshot. For a session with a main role, they are the frozen role-adjusted defaults captured at creation: role `model` and nonempty role `fallback_models` overlaid on the captured session defaults. Resets never change captured session settings.
 
-`/model <provider/model:level>` without fallback arguments sets the primary and stores a present empty fallback list; supplying fallbacks sets both. Reset copies the values current at that moment: a later configuration reload changes only new sessions and later resets. For example:
+`/model fallbacks reset` copies only the fallback reset default and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary.
+
+`/model <provider/model:level>` without fallback arguments sets the primary and stores a present empty fallback list; supplying fallbacks sets both. Reset copies the applicable reset defaults at that moment: for an unroled session a later configuration reload affects the next reset, while a roled session keeps its frozen role-adjusted defaults. For example:
 
 ```text
 /model openai/gpt-4o:max openai/gpt-4o-mini:minimal
@@ -138,7 +162,7 @@ Checkpoint capture and restore preparation require both reserved keys on every l
 /model reset
 ```
 
-On the daemon, `session.update_model` follows the same rules: omitted fields preserve their selections, `null` resets a named field to the corresponding current global value, and `[]` stores a present empty fallback list (`AGT-API-03`, `PROTO-API-06`).
+On the daemon, `session.update_model` follows the same rules: omitted fields preserve their selections, `null` resets a named field to its session reset default, and `[]` stores a present empty fallback list (`AGT-API-03`, `PROTO-API-06`). The session reset default is the frozen role-adjusted default for a roled session and the current global value for an unroled session.
 
 Each execution binds `keys::TOOL_PRIMARY_MODEL` to the first ordered candidate before tool discovery, request hooks, retries, and fallback (`PROTO-API-04`). Scoped tool definitions and role-based edit rules follow manual model changes on the next turn; fallback does not change the binding.
 
@@ -146,7 +170,9 @@ Each execution binds `keys::TOOL_PRIMARY_MODEL` to the first ordered candidate b
 
 All `agent_runtime` fields are hot-reloadable; none require a process restart. A turn uses one pinned configuration snapshot, so a reload affects subsequent turns rather than changing a request or tool loop already in progress.
 
-`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` are hot-reloadable, but apply at `NewSession`: reloads affect future session captures and samples taken by explicit resets. Existing and reattached sessions keep their captured settings and stored `model` and `model_fallbacks` selections; resets update current selections only.
+`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` are hot-reloadable, but apply at `NewSession`: reloads affect future session captures and samples taken by explicit resets of unroled sessions. Existing and reattached sessions keep their captured settings and stored `model` and `model_fallbacks` selections; resets update current selections only.
+
+`roles` is also hot-reloadable; changes affect future session creation and child role discovery, never a frozen main-role selection or a selected role's model defaults.
 
 New session creation and subagent work use the newly effective limits. Existing live sessions are not terminated just because a limit is lowered.
 

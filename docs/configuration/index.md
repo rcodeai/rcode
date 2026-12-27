@@ -122,9 +122,11 @@ Some settings apply at `NewSession`: the session captures them once into an immu
 
 The snapshot is stored as the reserved `SessionMeta.extra["session_settings_v1"]` JSON object (`PROTO-API-01`). It contains no credentials, is not conversation content, and never enters model requests; caller injection is rejected and metadata or model edits preserve it. Only owner-classified ordinary fields with safe declared dependencies, including transitive sensitivity, are captured; presentation visibility and input provenance do not change classification, and resolved `!command` values follow literal rules.
 
-Hot reload affects future session captures only. Explicit model resets sample current global defaults for the session's current selections without changing captured settings.
+A selected main role is frozen at `agent_runtime.roles` as its name and validated configuration, including prompt, or null when unroled. Roles are Ordinary metadata visible in full `SessionMeta` responses, so never put secrets in roles.
 
-Older stored sessions missing settings are initialized missing-only on attach from one current effective snapshot (`PROTO-API-06`); checkpoints preserve stored metadata verbatim. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults), [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline), [Session store](/configuration/session-store#session-settings), and [Checkpoint](/configuration/checkpoint).
+Hot reload affects future session captures only. Explicit model resets sample current global defaults for unroled sessions and frozen role-adjusted defaults for sessions with a main role, without changing captured settings.
+
+Older stored sessions missing settings are initialized missing-only on attach from one current effective snapshot without re-resolving a selected role (`PROTO-API-06`); checkpoints preserve stored metadata verbatim. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults), [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline), [Session store](/configuration/session-store#session-settings), and [Checkpoint](/configuration/checkpoint).
 
 ## Reloading and restart requirements
 

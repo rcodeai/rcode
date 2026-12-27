@@ -47,6 +47,8 @@ Checkpoint capture and restore preparation require both reserved model keys on e
 
 Checkpoints preserve stored session metadata, including `SessionMeta.extra["session_settings_v1"]`, verbatim (`CQC-INV-90`). Restore never rewrites or resets captured settings; restored live handles keep stored settings unchanged (`PROTO-API-01`, `PROTO-API-06`).
 
+Restored main-role selections are validated before apply. Malformed stored roles reject restore, and reconciliation never adopts a different frozen role; deferred missing initialization leaves an absent selection null (unroled). The stored role, including prompt, remains Ordinary metadata preserved verbatim.
+
 Older recovery records without `streaming_timeout_ms` inherit the recorded request timeout; preserved retry links continue authenticating replay provenance, and missing links are not invented.
 
 Memory and fallback checkpoint restore reconstructs stored conversation, child registrations, effective behavioral settings, inbox, and shared artifact state where captured, but cannot prove retry freshness across restart. Input-free retry is rejected as unverified until a new request supplies fresh evidence.

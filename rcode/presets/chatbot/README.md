@@ -77,7 +77,13 @@ Checkpoint preparation has a 30,000 ms timeout, separate from the 5,000 ms ordin
 
 Restoring a checkpoint never automatically retries interrupted turns or resumes children. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work.
 
-Model defaults and edit mode/rules use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields from one effective snapshot into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected, reloads affect future captures only, and resets never change captured settings. Older stored sessions initialize missing settings on attach, and checkpoints preserve metadata verbatim (`PROTO-API-06`).
+Model defaults, edit mode/rules, and any selected main role use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields from one effective snapshot into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected and reloads affect future captures only.
+
+A selected main role freezes its name and validated configuration, including prompt, at `agent_runtime.roles` (null when unroled). Roles are Ordinary metadata visible in full `SessionMeta` responses, so never put secrets in them.
+
+`/model reset` never changes captured settings; it uses current global defaults for unroled sessions and frozen role-adjusted defaults for roled sessions.
+
+Older stored sessions initialize missing settings on attach without adding or re-resolving a role selection, and checkpoints preserve metadata verbatim (`PROTO-API-06`).
 
 The settings object contains no credentials, is not conversation content, and never enters model requests.
 

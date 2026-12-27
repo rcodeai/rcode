@@ -33,6 +33,8 @@ If there is no checkpoint yet, the preset starts without restored state. Startup
 
 Checkpoint generations preserve stored session metadata, including captured `NewSession` settings, verbatim; restore does not migrate or initialize live handles. Older stored sessions initialize missing settings and model selections only on explicit attach (`CQC-INV-90`, `PROTO-API-06`).
 
+Stored main-role selections are validated before live handles are applied. Malformed stored roles fail restore, and reconciliation never adopts a different frozen role; legacy absent selections remain unroled (null). The stored role, including prompt, is Ordinary metadata visible in full `SessionMeta` responses, so never put secrets in roles.
+
 ## Recovery and explicit retry
 
 Startup restore rebuilds persisted state; it never re-runs an interrupted turn or resumes a child conversation automatically. A crash that happens before a new checkpoint commit leaves the previous complete checkpoint authoritative, and a restart does not infer retry eligibility from stored metrics or history shape.
@@ -87,7 +89,7 @@ For chatbot and daemon, `SIGHUP` is a reload request, not the normal shutdown si
 
 A reload with invalid TOML or invalid settings is rejected, leaving the active configuration in place. Some settings are restart-required and do not take effect until the next start; see the [configuration overview](/configuration/).
 
-`NewSession` settings are captured when a session is created; hot reload changes future captures only, and explicit model resets sample current defaults without changing captured settings (`CQC-INV-90`).
+`NewSession` settings are captured when a session is created; hot reload changes future captures only. Explicit model resets use current global defaults for unroled sessions and frozen role-adjusted defaults for roled sessions, without changing captured settings (`CQC-INV-90`). A selected main role, including prompt, is frozen in that metadata as Ordinary values; never put secrets in roles.
 
 The minimal preset does not include the configuration loader, so `SIGHUP` does not reload its configuration. See the [minimal template guide](/presets/minimal) for what the preset includes and how to compose additional functionality.
 

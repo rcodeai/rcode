@@ -93,9 +93,13 @@ See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuratio
 
 ## Session Settings
 
-Model defaults (`agent_runtime.default_provider`, `default_model`, `default_thinking_level`, `fallback_models`) and edit selection (`tool_runtime.edit_mode`, `edit_rules`) apply at `NewSession` (`CQC-INV-90`). Each session captures them into immutable settings stored at `SessionMeta.extra["session_settings_v1"]`; reloads affect future captures only. `/model reset` updates current model selections from current defaults without changing captured settings.
+Model defaults (`agent_runtime.default_provider`, `default_model`, `default_thinking_level`, `fallback_models`), a selected main role (`agent_runtime.roles`), and edit selection (`tool_runtime.edit_mode`, `edit_rules`) apply at `NewSession` (`CQC-INV-90`). Each session captures them into immutable settings stored at `SessionMeta.extra["session_settings_v1"]`; reloads affect future captures only.
 
-Older stored sessions initialize missing settings on attach, and checkpoints preserve stored metadata verbatim. The settings object contains no credentials, is not conversation content, and never enters model requests.
+A selected main role freezes its name and validated configuration, including prompt, at that setting. Roles are Ordinary metadata stored and visible in full `SessionMeta` responses, so never put secrets in role fields. An unroled session, including a legacy session, stores null.
+
+`/model reset` updates current selections from reset defaults: frozen role-adjusted defaults for a roled session, current global defaults for an unroled session. It never changes captured settings.
+
+Older stored sessions initialize missing settings on attach without re-resolving a selected role, and checkpoints preserve stored metadata verbatim. The settings object contains no credentials, is not conversation content, and never enters model requests.
 
 ## Presets
 

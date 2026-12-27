@@ -150,8 +150,8 @@ Read methods return their listed result shape directly. Business actions return 
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | `{ status: "ok", config_version, metrics }`; `metrics` is an `AgentMetrics` object or `null`. |
 | `status.get` | Optional `session_id` (string). | `{ items: map, rendered: string[] }` from registered providers, or empty fields when no registry is registered. Empty values remain in `items` and are omitted from `rendered`. |
-| `session.create` | Optional `title` (string), `metadata` (string-to-string object), and `directory` (string). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. |
-| `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
+| `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. Full `SessionMeta` includes `extra["session_settings_v1"]`, including any selected role and prompt as Ordinary metadata; omitted `role` creates an unroled session. |
+| `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories, metadata, and `extra` are included when present, including any selected main role. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
 | `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages, live tool activities, and terminal background reports may carry optional typed `presentation` snapshots with `preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, `hook_rewritten`, and ordered `consumed_report_execution_ids`; absent fields are omitted. |
@@ -160,7 +160,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
-| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the corresponding current global `agent_runtime` value; `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
+| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the session reset default: frozen role-adjusted defaults for a roled session, or the current global `agent_runtime` value for an unroled session. `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
 | `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
 | `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
 | `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
@@ -285,6 +285,8 @@ See [LLM provider discovery configuration](/configuration/llm-providers#model-ca
 #### Session lifecycle
 
 `session.create` returns the created `SessionMeta` inside its action result. It does not subscribe the connection or replay `session.created`; call `events.subscribe` with the returned `session_id` to receive eligible later events.
+
+Full `SessionMeta` RPC results are unchanged (`DMN-API-03`): they include `metadata` and `extra`, so a selected main role at `extra["session_settings_v1"]` under `agent_runtime.roles`, including its prompt, is stored and visible. Never put secrets in roles. `session.stored.list` and `session.attach` keep their narrow safe projections.
 
 Since session selectors require an already-live session and have no replay, subscribing after creation cannot recover the earlier `session.created` notification. `session.attach` explicitly reactivates stored data and also does not subscribe. `session.stored.list` is passive discovery; it does not attach or write data.
 
@@ -592,11 +594,15 @@ After parsing, the registered command classifies the invocation as `Query` or `A
 
 `content`, `is_error`, and `extra` are informational only; they never cause lifecycle notifications or other business/UI effects. Plain text may be displayed inertly.
 
-The shared Agent `/new` command is available through `command.execute` on every accepted stream, with its descriptor exposed by the shared command registry. Its descriptor declares an optional title and the optional `--dir <directory>` option (`-d` is its short spelling); the option may appear before or after the optional title.
+The shared Agent `/new` command is available through `command.execute` on every accepted stream, with its descriptor exposed by the shared command registry. Its descriptor declares an optional title, optional `--dir <directory>` (`-d`), and optional `--role <role>` (`-r`); each option may appear before or after the optional title.
+
+`--role` must name a configured main-eligible role; unknown or ineligible roles are rejected without creating a session, and omission creates an unroled session. Role completion uses configured main-role names and descriptions independent of focus.
+
+For example, `/new --dir ./work --role scout Sprint notes` creates a session titled `Sprint notes` in `./work` with the frozen `scout` role.
 
 Quote paths containing whitespace. For `/new`, an unquoted standalone `--` ends option parsing, making following option-looking text part of the title.
 
-A supplied path must name an existing directory; relative paths use the daemon process working directory, and omission defaults to it. The created `SessionMeta` records the canonical absolute directory; this does not change the daemon's process working directory.
+A supplied path must name an existing directory; relative paths use the daemon process working directory, and omission defaults to it. The created `SessionMeta` records the canonical absolute directory and freezes any selected role as Ordinary metadata, including prompt; never put secrets in roles. This does not change the daemon's process working directory.
 
 `/session` is CLI-local and is not a daemon shared command. Direct session JSON-RPC methods, including `session.close` and `session.delete`, remain the daemon lifecycle interface; slash-command changes do not replace them.
 
@@ -619,6 +625,8 @@ The daemon returns raw unformatted strings—Unix milliseconds for timestamps an
 Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow omit the value; measured zero hits with positive paired input yield `"0"`. Eligibility, exclusions, and legacy fallback follow [built-in top and bottom bar placeholders](/configuration/frontend#built-in-top-and-bottom-bar-placeholders).
 
 The default bottom bar ends with `cache rate {cache_rate|percent}`; because its only placeholder is then unavailable, the rendering client hides that item entirely. For each item containing placeholders, the client hides the whole item when none resolves to nonempty text, including unknown names; literal-only items and items with any nonempty value, including zero, remain.
+
+`role` is a recognized bar placeholder returning the frozen selected main role name; it is empty for an unroled session, so an item containing only it is hidden.
 
 Within a retained item, the client omits parentheses directly enclosing one unavailable built-in placeholder and at most one preceding ASCII space; the daemon returns the template unchanged and omits unavailable keys from `values`.
 
@@ -857,6 +865,8 @@ The session ID and timestamps below are illustrative; the server supplies the ac
 
 The response returns the session directly. It does not implicitly subscribe the connection or guarantee delivery of a `session.created` notification.
 
+Add `"role": "scout"` to select a configured main role; omit it for an unroled session. For example, `{"title":"Review","role":"scout"}` creates a session with that frozen role selection, and the result keeps the same `OperationResult<SessionMeta>` shape.
+
 **Subscribe to a live session**
 
 Install an explicit session selector to receive future events for that exact live session. A new selector has no replay and admits only events after its subscription cutoff.
@@ -962,24 +972,26 @@ A successful provider snapshot is committed before `models.updated` is attempted
 
 **Update a session's model**
 
-New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. An empty fallback list is stored as the present empty string `""`. Creation also captures `NewSession` settings into `SessionMeta.extra["session_settings_v1"]` (`CQC-INV-90`).
+New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. An empty fallback list is stored as the present empty string `""`.
 
-Existing sessions retain captured settings and stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, while present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`).
+A selected main role overlays role `model` and nonempty role `fallback_models` on those captured defaults. Creation also captures `NewSession` settings, including the frozen role selection (name and validated configuration, including prompt), into `SessionMeta.extra["session_settings_v1"]` (`CQC-INV-90`).
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session settings verbatim.
+Existing sessions retain captured settings and stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, while present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`). Missing-only attach never adds or replaces a role selection, and malformed stored roles reject attach.
 
-Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the corresponding current global value into the session; `[]` stores a present empty fallback list.
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session settings verbatim. A restored main-role selection is validated before apply.
 
-Resets never change captured `NewSession` settings. `null` copies the value current at that moment rather than creating a live link to later reloads.
+Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the session reset default into the session: frozen role-adjusted defaults for a roled session, or the current global value for an unroled session. `[]` stores a present empty fallback list.
 
-The reset result below is illustrative and assumes the configured global defaults are `openai/gpt-4o-mini:default` with fallback `openai/gpt-4o:default`.
+Resets never change captured `NewSession` settings. For an unroled session, `null` copies the value current at that moment rather than creating a live link to later reloads; for a roled session it copies the frozen role-adjusted default.
+
+The reset result below is illustrative and assumes an unroled session and configured global defaults of `openai/gpt-4o-mini:default` with fallback `openai/gpt-4o:default`. A session with a main role resets to its frozen role-adjusted defaults instead.
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"session.update_model","params":{"session_id":"sess-1","model":"openai/gpt-4o:xhigh","fallbacks":["openai/gpt-4o-mini:minimal"]}}
 {"jsonrpc":"2.0","id":5,"result":{"operation_id":"op-model-1","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o:xhigh","model_fallbacks":"openai/gpt-4o-mini:minimal"}}}}
 ```
 
-Reset both selections to the current global defaults, or clear only the fallback list:
+Reset both selections to the session reset defaults (current global defaults for an unroled session, frozen role-adjusted defaults for a roled session), or clear only the fallback list:
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"session.update_model","params":{"session_id":"sess-1","model":null,"fallbacks":null}}
@@ -1001,10 +1013,10 @@ Reset both selections to the current global defaults, or clear only the fallback
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"status.get","params":{"session_id":"sess-1"}}
-{"jsonrpc":"2.0","id":7,"result":{"items":{"background_busy":"1 background session(s) busy","config_version":"7","model":"openai/gpt-4o:default","session":"Notes","turn_status":""},"rendered":["1 background session(s) busy","7","openai/gpt-4o:default","Notes"]}}
+{"jsonrpc":"2.0","id":7,"result":{"items":{"background_busy":"1 background session(s) busy","config_version":"7","model":"openai/gpt-4o:default","role":"","session":"Notes","turn_status":""},"rendered":["1 background session(s) busy","7","openai/gpt-4o:default","Notes"]}}
 ```
 
-The sample provider values are illustrative; `items` includes empty values while `rendered` omits them.
+The sample provider values are illustrative; `items` includes empty values while `rendered` omits them. The runtime `role` provider returns the frozen selected main-role name or an empty string when unroled or without an applicable session.
 
 **Discover and refresh a bar status**
 

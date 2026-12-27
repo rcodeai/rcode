@@ -123,14 +123,14 @@ File custody is permitted only when the OS credential backend is confirmed unava
 | --- | --- |
 | `/help` | Show the command list in Plain and TUI. Multi-alternative commands group the visible name, aliases when applicable, and summary on one heading followed by indented full usage alternatives; single-form commands stay one line. |
 | `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]`<br>`/config reload` | Shared caller-bound configuration command for the chatbot and daemon; inspect, edit, save, or reload settings. |
-| `/new [--dir <directory>] [title]` | Create and focus a session. `--dir` (or `-d`) selects an existing directory to record with the session; relative paths use the process working directory, and omission defaults to it. The stored directory is canonical and absolute. |
+| `/new [--dir <directory>] [--role <role>] [title]` | Create and focus a session. `--dir` (or `-d`) selects an existing directory to record; relative paths use the process working directory, and omission defaults to it. `--role` (or `-r`) selects a configured main-eligible role; omission creates an unroled session. The stored directory is canonical and absolute. |
 | `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
 | `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
 | `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. This CLI-local read is not a daemon command. |
 | `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally; local navigation can expand or collapse tool entries and follow child references in the existing scrollable popup without submitting input. This CLI-local read is not a daemon command. |
 | `/toolresult [hidden\|brief\|full]` | TUI-only local display command. Choose a result-frame mode or cycle hidden → brief → full → hidden; invalid arguments change nothing. Temporary for this TUI instance until a newer effective configuration version, never persisted; Plain mode does not expose it. |
-| `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear\|reset>`<br>`/model reset` | Inspect focused-session model selections; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change, clear, or reset only the fallback list; or reset both selections to the current `agent_runtime` defaults (`CLI-API-06`). |
+| `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear\|reset>`<br>`/model reset` | Inspect focused-session model selections; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change, clear, or reset only the fallback list; or reset both selections to session reset defaults (frozen role defaults for a roled session, current global defaults for an unroled session) (`CLI-API-06`). |
 | `/inject`<br>`/inject [to <execution_id>]`<br>`/inject [to <execution_id>] list`<br>`/inject [to <execution_id>] pop {user\|system}`<br>`/inject [to <execution_id>] remove <id>`<br>`/inject [to <execution_id>] {user\|system} [--timeout <ms>] <text>` | Manage pending turn injections for the focused live session root by default or an exact live execution within it. Bare or list is a read; enqueue, pop, and remove are actions. Text is one shell-like token: quote whitespace. Timeout is unsigned milliseconds; omitted waits with no deadline and `0` interrupts immediately. |
 | `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request; never creates or attaches a session, queues behind active work, or fabricates turn events on rejection. A rejected retry reports private feedback and leaves the conversation transcript unchanged; CLI input recall is separate from conversation history. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
@@ -301,15 +301,17 @@ Interrupting input, exiting the client, closing the session, disconnecting, unsu
 
 Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; any other nonempty token without whitespace, control characters, `:`, or `,` is passed through verbatim as a custom level. `auto` and `default` canonicalize to `:default` (unspecified upstream thinking) and are not aliases for `none`.
 
-New sessions capture `agent_runtime` defaults (`default_provider/default_model:default_thinking_level` and `fallback_models`) and other `NewSession` settings from one effective snapshot into immutable settings (`CQC-INV-90`). Existing sessions keep captured settings and stored `model` and `model_fallbacks`; reloads affect only future sessions and explicit resets.
+New sessions capture `agent_runtime` defaults (`default_provider/default_model:default_thinking_level` and `fallback_models`) and other `NewSession` settings from one effective snapshot into immutable settings (`CQC-INV-90`). A selected main role overlays its `model` and nonempty `fallback_models` on those captured defaults and freezes its selection, including prompt, as Ordinary metadata; never put secrets in roles. Existing sessions keep captured settings and stored `model` and `model_fallbacks`; reloads affect only future sessions and resets.
 
 When an older stored non-live session is missing either reserved key or its session settings, attach initializes only missing values from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`).
 
 Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session metadata, including `session_settings_v1`, verbatim (`CQC-INV-90`).
 
-`/model reset` copies both current global values (default primary and fallback list) into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list; `/model fallbacks clear` stores a present empty fallback list. `/model <provider/model:level>` with no fallback arguments also stores an empty fallback list. Resets never change captured session settings.
+`/model reset` copies both session reset defaults (default primary and fallback list) into session metadata atomically. For an unroled session they come from the current configuration snapshot; for a session with a main role they are the frozen role-adjusted defaults captured at creation.
 
-Reset copies current values, so later reloads do not change the session until reset again. Catalog rows help find model names but are not a whitelist.
+`/model fallbacks reset` copies only the fallback reset default; `/model fallbacks clear` stores a present empty fallback list. `/model <provider/model:level>` with no fallback arguments also stores an empty fallback list. Resets never change captured session settings.
+
+Reset copies the applicable values at that moment; for an unroled session a later reload affects only the next reset, while a roled session keeps its frozen role-adjusted defaults. Catalog rows help find model names but are not a whitelist.
 
 ```text
 /model ls --all
@@ -358,6 +360,10 @@ A successful local `/session sw` changes the preference to the selected session'
 
 Both scopes show full session IDs in both Plain output and the TUI popup. Listing is passive and does not attach stored sessions. Only session-completion labels may abbreviate IDs; selecting a completion inserts the full session ID, which remains the exact identity to use.
 
+### Main roles
+
+`/new --role <name>` (or `-r <name>`) selects a configured `main` or `all` role at creation; omission creates an unroled session. Unknown or ineligible roles are rejected before creation. The frozen name and validated role configuration, including prompt, are stored as Ordinary session metadata and are never re-resolved after reloads. Never put secrets in roles. The `{role}` status placeholder and legacy `role` provider report the frozen name.
+
 ### Command input syntax
 
 After any leading Unicode whitespace, a line starts a slash command only when its source begins with an unquoted, unescaped literal `/` (`PROTO-API-08`). Quoting or escaping the slash does not invoke a command. Commands accept one line.
@@ -368,12 +374,16 @@ Outside quotes, a backslash escapes the next character. Inside double quotes, `\
 
 The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them.
 
-`/new` accepts a multiword title and at most one `--dir <directory>` (or `-d <directory>`) option before or after the title. Quote or escape paths containing whitespace. An unquoted standalone `--` ends option parsing for `/new`, so following option-looking text is part of the title. `/model` accepts the optional fallback arguments shown above.
+`/new` accepts a multiword title and at most one `--dir <directory>` (or `-d`) option and one `--role <role>` (or `-r`) option before or after the title. Quote or escape paths containing whitespace. An unquoted standalone `--` ends option parsing for `/new`, so following option-looking text is part of the title. `/model` accepts the optional fallback arguments shown above.
+
+`/new --role` completion lists configured main-eligible role names with descriptions from the controller, independent of focus. Unknown or ineligible roles are rejected before creating a session.
 
 ```text
 /new Sprint notes
 /new --dir ./work Sprint notes
 /new Sprint notes --dir ./work
+/new --role scout Sprint notes
+/new -r scout --dir ./work Sprint notes
 /new -d "./work notes" "Sprint notes"
 /new -- --dir is part of the title
 /session ls

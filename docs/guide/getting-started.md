@@ -36,7 +36,9 @@ Source archives such as GitHub zip or tarball downloads omit submodule contents;
 
 ## Configure `~/.rcode/shared/config.toml`
 
-`rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent primary target is `openai/gpt-4o-mini:default` (provider `"openai"`, model `"gpt-4o-mini"`, thinking level `"default"`, meaning unspecified upstream thinking); overriding it via `[agent_runtime]` defaults affects future session captures and explicit resets; reloads do not change settings already captured by a session.
+`rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`.
+
+The default agent primary target is `openai/gpt-4o-mini:default` (provider `"openai"`, model `"gpt-4o-mini"`, thinking level `"default"`, meaning unspecified upstream thinking). Overriding it via `[agent_runtime]` defaults affects future session captures and resets: unroled sessions sample current defaults, while a selected main role uses frozen role-adjusted defaults. Reloads never change settings already captured by a session.
 
 By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
 

@@ -147,15 +147,21 @@ Catalog access does not add any `[frontend.daemon]` settings. `provider.list` an
 
 It can reach a configured custom endpoint, so expose the daemon only to trusted clients. Background discovery is controlled by each provider's `auto_discover` policy. See the [daemon JSON-RPC reference](/presets/daemon#model-catalog-methods) and [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery).
 
+## Session roles and metadata
+
+`session.create` accepts an optional main `role`; unknown or subagent-only roles are rejected before creation, and omission creates an unroled session. The selected role name and validated configuration, including prompt, are frozen as Ordinary metadata at `agent_runtime.roles` in `SessionMeta.extra["session_settings_v1"]` (null when unroled). Full `SessionMeta` RPC shapes are unchanged, so this metadata, including the prompt, is stored and visible in responses such as `session.create` and `session.list`; never put secrets in role fields.
+
+`session.stored.list` and `session.attach` retain their narrow safe projections. `status.get` includes the runtime `role` provider, and typed bar reads support `{role}`, both reporting the frozen selected main role name or empty when unroled.
+
 ## Session model updates
 
-Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot and capture `NewSession` settings into `SessionMeta.extra["session_settings_v1"]`; existing sessions retain captured settings and stored selections across reloads (`CQC-INV-90`).
+Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot, overlaid by a selected main role's `model` and nonempty `fallback_models`, and capture `NewSession` settings and any selected role into `SessionMeta.extra["session_settings_v1"]`; existing sessions retain captured settings and stored selections across reloads (`CQC-INV-90`).
 
-Attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting (`PROTO-API-06`).
+Attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting (`PROTO-API-06`). Missing-only initialization never adds or replaces a role selection, and malformed stored roles reject attach.
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, and checkpoints preserve stored session settings verbatim with no startup migration or deferred initialization (`PROTO-API-06`).
+Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, and checkpoints preserve stored session settings verbatim with no startup migration or deferred initialization (`PROTO-API-06`). Restored main-role selections are validated before apply, and malformed stored roles reject restore.
 
-`session.update_model` preserves omitted fields, copies the corresponding current global value for `null`, and stores `[]` as a present empty fallback list; resets never change captured session settings. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
+`session.update_model` preserves omitted fields and stores `[]` as a present empty fallback list; `null` copies the session reset default: frozen role-adjusted defaults for a roled session, or current global defaults for an unroled session. Resets never change captured session settings. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
 
 ## Turn injection
 
