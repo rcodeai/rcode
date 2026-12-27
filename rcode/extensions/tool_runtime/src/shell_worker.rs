@@ -2,7 +2,7 @@
 
 use crate::{events::Identity, policy};
 use rcode_core::{CoreResult, Scope};
-use rcode_protocol::{ShellAction, ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind, WorkspacePolicy};
+use rcode_protocol::{ShellAction, ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable, ShellOperation, ShellOperationKind, WorkspacePolicy};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -18,6 +18,98 @@ use tokio::task::JoinHandle;
 const WORKER_ARG: &str = "--rcode-private-shell-worker";
 const JOB_ARG: &str = "--rcode-private-shell-job";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Managed Rubash executes Bash-compatible syntax.
+const SHELL_TYPE: &str = "bash";
+
+/// Structured provenance for a refused managed shell operation.
+///
+/// Precedence and display never inspect rendered text: canonical messages are derived only when
+/// reporting, so concurrent refusals are prioritized by their source. An explicit denial with
+/// user feedback outranks any other refusal; every other cause keeps the first recorded refusal.
+///
+/// Spec: TOOL-API-04, PROTO-API-04
+#[derive(Clone, Debug)]
+enum Refusal {
+    UserDeniedWithAdvice(String),
+    UserDenied,
+    ExecutionPolicy,
+    WorkspaceOutside { directory: PathBuf, root: PathBuf },
+    WorkspaceUnresolved { directory: String, error: String },
+    ApprovalContextMissing,
+    ApprovalUnavailable(ShellApprovalUnavailable),
+}
+
+impl Refusal {
+    /// Canonical bounded-result message for this refusal provenance.
+    ///
+    /// Explicit rejection without advice and direct policy denial use the exact wording fixed by
+    /// `TOOL-API-04`; automatic approval unavailability names its concrete cause and never claims
+    /// user intent.
+    fn message(&self) -> String {
+        match self {
+            Self::UserDeniedWithAdvice(advice) => {
+                format!("User denied. What to do instead: {advice}")
+            }
+            Self::UserDenied => "User explicitly denied this shell operation.".to_string(),
+            Self::ExecutionPolicy => "Shell operation denied by execution policy.".to_string(),
+            Self::WorkspaceOutside { directory, root } => format!(
+                "workspace policy violation: shell working directory '{}' is outside the workspace root '{}'",
+                directory.display(),
+                root.display()
+            ),
+            Self::WorkspaceUnresolved { directory, error } => format!(
+                "workspace policy violation: cannot resolve shell working directory '{directory}': {error}"
+            ),
+            Self::ApprovalContextMissing => {
+                "Shell approval unavailable: missing approval context.".to_string()
+            }
+            Self::ApprovalUnavailable(reason) => match reason {
+                ShellApprovalUnavailable::NoResponder => {
+                    "Shell approval unavailable: no approval responder.".to_string()
+                }
+                ShellApprovalUnavailable::Disconnected => {
+                    "Shell approval unavailable: approval responder disconnected.".to_string()
+                }
+                ShellApprovalUnavailable::Unsubscribed => {
+                    "Shell approval unavailable: approval responder unsubscribed.".to_string()
+                }
+                ShellApprovalUnavailable::SessionClosed => {
+                    "Shell approval unavailable: session closed.".to_string()
+                }
+                ShellApprovalUnavailable::Shutdown => {
+                    "Shell approval unavailable: approval broker shut down.".to_string()
+                }
+                ShellApprovalUnavailable::DeliveryFailed => {
+                    "Shell approval unavailable: approval delivery failed.".to_string()
+                }
+            },
+        }
+    }
+
+    /// Whether an incoming refusal may replace an already recorded one.
+    ///
+    /// Explicit user feedback wins over automatic or advice-less refusals; otherwise the first
+    /// terminal refusal keeps its cause.
+    fn outranks(&self, current: &Self) -> bool {
+        matches!(self, Self::UserDeniedWithAdvice(_))
+            && !matches!(current, Self::UserDeniedWithAdvice(_))
+    }
+}
+
+/// Local policy evaluation outcome before any interactive approval request.
+enum OperationDecision {
+    Allow,
+    Ask,
+    Refuse(Refusal),
+}
+
+fn local_decision(action: ShellAction) -> OperationDecision {
+    match action {
+        ShellAction::Allow => OperationDecision::Allow,
+        ShellAction::Deny => OperationDecision::Refuse(Refusal::ExecutionPolicy),
+        ShellAction::Ask => OperationDecision::Ask,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Bootstrap {
@@ -289,7 +381,7 @@ pub(crate) struct ManagedChild {
     pub(crate) stdout: Option<ChildStdout>,
     pub(crate) stderr: Option<ChildStderr>,
     server: JoinHandle<()>,
-    denial: Arc<Mutex<Option<String>>>,
+    denial: Arc<Mutex<Option<Refusal>>>,
     tree: Arc<Mutex<ProcessTree>>,
     control: tokio::sync::watch::Receiver<ControlState>,
 }
@@ -325,7 +417,11 @@ impl ManagedChild {
     }
 
     pub(crate) fn denial(&self) -> Option<String> {
-        self.denial.lock().unwrap_or_else(|error| error.into_inner()).clone()
+        self.denial
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(Refusal::message)
     }
 }
 
@@ -337,7 +433,7 @@ impl Drop for ManagedChild {
     }
 }
 
-pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &str, command: &str, cwd: &Path) -> CoreResult<ManagedChild> {
+pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &str, command: &str, cwd: &Path, description: &str) -> CoreResult<ManagedChild> {
     let boundaries = policy::resolve_boundaries(workspace).await?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.map_err(|e| policy::tool_error(format!("shell control listener: {e}")))?;
     let address = listener.local_addr().map_err(|e| policy::tool_error(format!("shell control address: {e}")))?;
@@ -366,7 +462,7 @@ pub(crate) async fn spawn(scope: &Scope, workspace: &WorkspacePolicy, call_id: &
     let stderr = child.stderr.take();
     let denial = Arc::new(Mutex::new(None));
     let (control_tx, control) = tokio::sync::watch::channel(ControlState::Pending);
-    let server = tokio::spawn(serve(listener, capability, workspace.shell.clone(), boundaries.workspace_root, scope.clone(), call_id.to_owned(), Execution { command: command.to_owned(), cwd: cwd.to_path_buf() }, denial.clone(), tree.clone(), control_tx));
+    let server = tokio::spawn(serve(listener, capability, workspace.shell.clone(), boundaries.workspace_root, scope.clone(), call_id.to_owned(), description.to_owned(), Execution { command: command.to_owned(), cwd: cwd.to_path_buf() }, denial.clone(), tree.clone(), control_tx));
     Ok(ManagedChild { child, stdout, stderr, server, denial, tree, control })
 }
 
@@ -390,7 +486,43 @@ fn fail_control(tree: &Mutex<ProcessTree>, control: &tokio::sync::watch::Sender<
     }
 }
 
-async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protocol::ShellPolicy, root: PathBuf, scope: Scope, call_id: String, execution: Execution, denial: Arc<Mutex<Option<String>>>, tree: Arc<Mutex<ProcessTree>>, control: tokio::sync::watch::Sender<ControlState>) {
+/// Records one refusal without text inspection and terminates the worker on the first refusal.
+///
+/// The first terminal cause is preserved unless an explicit denial with user feedback arrives,
+/// which outranks every other concurrent refusal.
+fn record_denial(
+    denial: &Mutex<Option<Refusal>>,
+    tree: &Mutex<ProcessTree>,
+    control: &tokio::sync::watch::Sender<ControlState>,
+    refusal: Refusal,
+) {
+    let transitioned = control.send_if_modified(|state| {
+        if *state == ControlState::Finished {
+            return false;
+        }
+        {
+            let mut slot = denial.lock().unwrap_or_else(|error| error.into_inner());
+            let replace = match slot.as_ref() {
+                None => true,
+                Some(current) => refusal.outranks(current),
+            };
+            if replace {
+                *slot = Some(refusal.clone());
+            }
+        }
+        if *state == ControlState::Lost {
+            false
+        } else {
+            *state = ControlState::Lost;
+            true
+        }
+    });
+    if transitioned {
+        tree.lock().unwrap_or_else(|e| e.into_inner()).terminate();
+    }
+}
+
+async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protocol::ShellPolicy, root: PathBuf, scope: Scope, call_id: String, description: String, execution: Execution, denial: Arc<Mutex<Option<Refusal>>>, tree: Arc<Mutex<ProcessTree>>, control: tokio::sync::watch::Sender<ControlState>) {
     let slots = Arc::new(tokio::sync::Semaphore::new(64));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tickets = Arc::new(Mutex::new(std::collections::HashMap::<[u8; 32], std::time::Instant>::new()));
@@ -407,6 +539,7 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                 let root = root.clone();
                 let scope = scope.clone();
                 let call_id = call_id.clone();
+                let description = description.clone();
                 let execution = execution.clone();
                 let denial = denial.clone();
                 let tree = tree.clone();
@@ -492,34 +625,24 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                             }
                         }
                         Request::Operation { capability: supplied, operation, cwd_change } if supplied == capability && ready.load(std::sync::atomic::Ordering::Acquire) && matches!(*control.borrow(), ControlState::Ready) => {
-                            let action = if denial.lock().unwrap_or_else(|error| error.into_inner()).is_some() {
-                                ShellAction::Deny
-                            } else if cwd_change {
-                                match operation.args.first().and_then(|path| std::fs::canonicalize(path).ok()) {
-                                    Some(path) if path.starts_with(&root) => shell.decide(&operation),
-                                    _ => ShellAction::Deny,
+                            if denial.lock().unwrap_or_else(|error| error.into_inner()).is_some() {
+                                // A refusal already terminated the worker; keep the first cause.
+                                return;
+                            }
+                            let decision = if cwd_change {
+                                match operation.args.first() {
+                                    Some(requested) => match std::fs::canonicalize(requested) {
+                                        Ok(path) if path.starts_with(&root) => local_decision(shell.decide(&operation)),
+                                        Ok(path) => OperationDecision::Refuse(Refusal::WorkspaceOutside { directory: path, root: root.clone() }),
+                                        Err(error) => OperationDecision::Refuse(Refusal::WorkspaceUnresolved { directory: requested.clone(), error: error.to_string() }),
+                                    },
+                                    None => OperationDecision::Refuse(Refusal::WorkspaceUnresolved { directory: String::new(), error: "missing working directory path".to_string() }),
                                 }
-                            } else { shell.decide(&operation) };
-                            let decision = match action {
-                                ShellAction::Allow => ShellApprovalDecision::Allow,
-                                ShellAction::Deny => ShellApprovalDecision::Deny(None),
-                                ShellAction::Ask => match (scope.service::<ShellApprovalBroker>(), Identity::from_scope(&scope)) {
-                                    (Some(broker), Ok(identity)) => {
-                                        let request = broker.request(identity.session_id, identity.agent_id, identity.turn_id, call_id, &operation);
-                                        let mut unexpected = [0u8; 1];
-                                        tokio::select! {
-                                            decision = request => decision,
-                                            _ = stream.read(&mut unexpected) => {
-                                                fail_control(&tree, &control);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    _ => ShellApprovalDecision::Deny(None),
-                                },
+                            } else {
+                                local_decision(shell.decide(&operation))
                             };
                             match decision {
-                                ShellApprovalDecision::Allow => {
+                                OperationDecision::Allow => {
                                     let allowed = matches!(*control.borrow(), ControlState::Ready)
                                         && denial.lock().unwrap_or_else(|error| error.into_inner()).is_none();
                                     let sent = match frame(&allowed) {
@@ -528,25 +651,42 @@ async fn serve(listener: TcpListener, capability: [u8; 32], shell: rcode_protoco
                                     };
                                     if !sent { fail_control(&tree, &control); }
                                 }
-                                ShellApprovalDecision::Deny(advice) => {
-                                    let advised = advice.is_some();
-                                    let text = match advice { Some(advice) => format!("User denied. What to do instead: {advice}"), None => "Shell operation denied.".to_string() };
-                                    let changed = control.send_if_modified(|state| {
-                                        if *state == ControlState::Finished {
-                                            return false;
+                                OperationDecision::Refuse(refusal) => {
+                                    record_denial(&denial, &tree, &control, refusal);
+                                }
+                                OperationDecision::Ask => {
+                                    let refusal = match (scope.service::<ShellApprovalBroker>(), Identity::from_scope(&scope)) {
+                                        (Some(broker), Ok(identity)) => {
+                                            let request = broker.request(identity.session_id, identity.agent_id, identity.turn_id, call_id, &operation, &execution.command, SHELL_TYPE, &description);
+                                            let mut unexpected = [0u8; 1];
+                                            let approval = tokio::select! {
+                                                decision = request => decision,
+                                                _ = stream.read(&mut unexpected) => {
+                                                    fail_control(&tree, &control);
+                                                    return;
+                                                }
+                                            };
+                                            match approval {
+                                                ShellApprovalDecision::Allow => {
+                                                    let allowed = matches!(*control.borrow(), ControlState::Ready)
+                                                        && denial.lock().unwrap_or_else(|error| error.into_inner()).is_none();
+                                                    let sent = match frame(&allowed) {
+                                                        Ok(bytes) => stream.write_all(&bytes).await.is_ok(),
+                                                        Err(_) => false,
+                                                    };
+                                                    if !sent { fail_control(&tree, &control); }
+                                                    return;
+                                                }
+                                                ShellApprovalDecision::Deny(advice) => match advice {
+                                                    Some(advice) => Refusal::UserDeniedWithAdvice(advice),
+                                                    None => Refusal::UserDenied,
+                                                },
+                                                ShellApprovalDecision::Unavailable(reason) => Refusal::ApprovalUnavailable(reason),
+                                            }
                                         }
-                                        let mut slot = denial.lock().unwrap_or_else(|error| error.into_inner());
-                                        if slot.is_none() || (advised && slot.as_deref() == Some("Shell operation denied.")) { *slot = Some(text); }
-                                        if *state == ControlState::Lost {
-                                            false
-                                        } else {
-                                            *state = ControlState::Lost;
-                                            true
-                                        }
-                                    });
-                                    if changed {
-                                        tree.lock().unwrap_or_else(|e| e.into_inner()).terminate();
-                                    }
+                                        _ => Refusal::ApprovalContextMissing,
+                                    };
+                                    record_denial(&denial, &tree, &control, refusal);
                                 }
                             }
                         }
@@ -611,4 +751,100 @@ impl Drop for ProcessTree {
 #[cfg(windows)]
 impl Drop for ProcessTree {
     fn drop(&mut self) { self.terminate(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Refusal;
+    use rcode_protocol::ShellApprovalUnavailable;
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn refusal_messages_report_exact_provenance() {
+        assert_eq!(
+            Refusal::UserDeniedWithAdvice("Use a safer path".to_string()).message(),
+            "User denied. What to do instead: Use a safer path"
+        );
+        assert_eq!(
+            Refusal::UserDenied.message(),
+            "User explicitly denied this shell operation."
+        );
+        assert_eq!(
+            Refusal::ExecutionPolicy.message(),
+            "Shell operation denied by execution policy."
+        );
+        assert_eq!(
+            Refusal::WorkspaceOutside {
+                directory: PathBuf::from("/outside"),
+                root: PathBuf::from("/workspace"),
+            }
+            .message(),
+            "workspace policy violation: shell working directory '/outside' is outside the workspace root '/workspace'"
+        );
+        assert_eq!(
+            Refusal::WorkspaceUnresolved {
+                directory: "missing".to_string(),
+                error: "not found".to_string(),
+            }
+            .message(),
+            "workspace policy violation: cannot resolve shell working directory 'missing': not found"
+        );
+        assert_eq!(
+            Refusal::ApprovalContextMissing.message(),
+            "Shell approval unavailable: missing approval context."
+        );
+    }
+
+    #[test]
+    fn approval_unavailable_messages_name_each_cause_and_never_claim_user_rejection() {
+        let cases = [
+            (ShellApprovalUnavailable::NoResponder, "Shell approval unavailable: no approval responder."),
+            (ShellApprovalUnavailable::Disconnected, "Shell approval unavailable: approval responder disconnected."),
+            (ShellApprovalUnavailable::Unsubscribed, "Shell approval unavailable: approval responder unsubscribed."),
+            (ShellApprovalUnavailable::SessionClosed, "Shell approval unavailable: session closed."),
+            (ShellApprovalUnavailable::Shutdown, "Shell approval unavailable: approval broker shut down."),
+            (ShellApprovalUnavailable::DeliveryFailed, "Shell approval unavailable: approval delivery failed."),
+        ];
+        let mut seen = BTreeSet::new();
+        for (cause, expected) in cases {
+            let message = Refusal::ApprovalUnavailable(cause).message();
+            assert_eq!(message, expected);
+            assert!(seen.insert(message.clone()), "duplicate cause message: {message}");
+            assert!(
+                !message.contains("User denied") && !message.contains("explicitly denied"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_feedback_outranks_other_provenance_without_text_inspection() {
+        let advice = Refusal::UserDeniedWithAdvice("Use pwd".to_string());
+        let others = [
+            Refusal::UserDenied,
+            Refusal::ExecutionPolicy,
+            Refusal::WorkspaceOutside {
+                directory: PathBuf::from("/outside"),
+                root: PathBuf::from("/workspace"),
+            },
+            Refusal::WorkspaceUnresolved {
+                directory: "missing".to_string(),
+                error: "not found".to_string(),
+            },
+            Refusal::ApprovalContextMissing,
+            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::NoResponder),
+            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::Disconnected),
+            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::Unsubscribed),
+            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::SessionClosed),
+            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::Shutdown),
+            Refusal::ApprovalUnavailable(ShellApprovalUnavailable::DeliveryFailed),
+        ];
+        for other in &others {
+            assert!(advice.outranks(other), "advice should outrank {other:?}");
+            assert!(!other.outranks(&advice), "{other:?} must not replace advice");
+            assert!(!other.outranks(other), "{other:?} must not replace itself");
+        }
+        assert!(!Refusal::UserDeniedWithAdvice("Other".to_string()).outranks(&advice));
+    }
 }

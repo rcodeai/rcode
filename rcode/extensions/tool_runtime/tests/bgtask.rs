@@ -572,24 +572,54 @@ async fn framework_bgtask_argument_is_stripped_and_strictly_validated() {
                 "echo",
                 json!({
                     "tag": "value",
-                    "bgtask": {"description": "explicit foreground", "mode": "foreground"}
+                    "description": "explicit foreground",
+                    "bgtask": {"mode": "foreground"}
                 }),
             ),
             call(
-                "blank",
+                "nested-blank",
                 "echo",
                 json!({"tag": "x", "bgtask": {"description": "   "}}),
             ),
             call(
+                "nested",
+                "echo",
+                json!({"tag": "x", "bgtask": {"description": "nested"}}),
+            ),
+            call(
+                "nested-with-top-level",
+                "echo",
+                json!({
+                    "tag": "x",
+                    "description": "top phrase",
+                    "bgtask": {"description": "nested"}
+                }),
+            ),
+            call(
                 "unknown",
                 "echo",
-                json!({"tag": "x", "bgtask": {"description": "ok", "extra": 1}}),
+                json!({"tag": "x", "bgtask": {"extra": 1}}),
             ),
             call("null", "echo", json!({"tag": "x", "bgtask": null})),
             call(
                 "mode",
                 "echo",
-                json!({"tag": "x", "bgtask": {"description": "ok", "mode": "bogus"}}),
+                json!({"tag": "x", "bgtask": {"mode": "bogus"}}),
+            ),
+            call(
+                "policy",
+                "echo",
+                json!({"tag": "x", "bgtask": {"policy": "bogus"}}),
+            ),
+            call(
+                "blank-id",
+                "echo",
+                json!({"tag": "x", "bgtask": {"id": "   "}}),
+            ),
+            call(
+                "non-object",
+                "echo",
+                json!({"tag": "x", "bgtask": "background"}),
             ),
         ],
     )
@@ -597,11 +627,20 @@ async fn framework_bgtask_argument_is_stripped_and_strictly_validated() {
 
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(results[0].output, "echo:value");
-    for result in &results[1..] {
-        assert!(result.is_error, "unexpected success: {}", result.output);
+    for (index, result) in results.iter().enumerate().skip(1) {
+        assert!(
+            result.is_error,
+            "call {index} unexpectedly succeeded: {}",
+            result.output
+        );
         assert!(
             result.output.contains("invalid arguments"),
-            "unexpected rejection: {}",
+            "unexpected rejection for call {index}: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("invalid bgtask options"),
+            "unexpected reason for call {index}: {}",
             result.output
         );
     }
@@ -610,6 +649,11 @@ async fn framework_bgtask_argument_is_stripped_and_strictly_validated() {
     let recorded = recorded.lock().unwrap();
     assert_eq!(recorded.len(), 1);
     assert!(recorded[0].get(BACKGROUND_TASK_ARGUMENT).is_none());
+    assert_eq!(
+        recorded[0].get("description").and_then(Value::as_str),
+        Some("explicit foreground"),
+        "hooks observe the validated top-level invocation description"
+    );
 }
 
 #[tokio::test]
@@ -622,10 +666,7 @@ async fn before_hook_modified_framework_arguments_are_revalidated() {
     register_tool(&root, echo.clone()).expect("echo registration");
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let count = Arc::new(AtomicUsize::new(0));
-    let injected = Arc::new(Mutex::new(json!({
-        "description": "hook injected",
-        "mode": "foreground"
-    })));
+    let injected = Arc::new(Mutex::new(json!({"mode": "foreground"})));
     root.set_local(&RECORDED_BEFORE, Arc::clone(&recorded));
     root.set_local(&BEFORE_COUNT, Arc::clone(&count));
     root.set_local(&INJECTED_BGTASK, Arc::clone(&injected));
@@ -646,10 +687,7 @@ async fn before_hook_modified_framework_arguments_are_revalidated() {
         .get(BACKGROUND_TASK_ARGUMENT)
         .is_none());
 
-    *injected.lock().unwrap() = json!({
-        "description": "hook background",
-        "mode": "background"
-    });
+    *injected.lock().unwrap() = json!({"mode": "background"});
     let unsupported =
         execute(&caller, vec![call("bg", "echo", json!({"tag": "raw"}))]).await;
     assert!(unsupported[0].is_error);
@@ -658,10 +696,11 @@ async fn before_hook_modified_framework_arguments_are_revalidated() {
         .contains("background task execution is unavailable"));
     assert_eq!(echo.executions.load(Ordering::SeqCst), 1);
 
-    *injected.lock().unwrap() = json!({"mode": "foreground"});
+    *injected.lock().unwrap() = json!({"description": "nested hook", "mode": "foreground"});
     let invalid = execute(&caller, vec![call("bad", "echo", json!({"tag": "raw"}))]).await;
     assert!(invalid[0].is_error);
     assert!(invalid[0].output.contains("invalid arguments"));
+    assert!(invalid[0].output.contains("invalid bgtask options"));
     assert_eq!(echo.executions.load(Ordering::SeqCst), 1);
 }
 
@@ -688,7 +727,11 @@ async fn absent_owner_keeps_plain_foreground_unless_background_is_requested() {
         vec![call(
             "fg",
             "echo",
-            json!({"tag": "fg", "bgtask": {"description": "fg", "mode": "foreground"}}),
+            json!({
+                "tag": "fg",
+                "description": "fg",
+                "bgtask": {"mode": "foreground"}
+            }),
         )],
     )
     .await;
@@ -701,7 +744,7 @@ async fn absent_owner_keeps_plain_foreground_unless_background_is_requested() {
             vec![call(
                 id,
                 "echo",
-                json!({"tag": "x", "bgtask": {"description": "bg", "mode": mode}}),
+                json!({"tag": "x", "description": "bg", "bgtask": {"mode": mode}}),
             )],
         )
         .await;
@@ -746,7 +789,8 @@ async fn foreground_render_callback_uses_original_stripped_assistant_arguments()
             "render_echo",
             json!({
                 "tag": "raw",
-                "bgtask": {"description": "render job", "mode": "foreground"}
+                "description": "render job",
+                "bgtask": {"mode": "foreground"}
             }),
         )],
     )
@@ -756,11 +800,12 @@ async fn foreground_render_callback_uses_original_stripped_assistant_arguments()
     assert_eq!(
         rendered.lock().unwrap().clone(),
         Some(
-            json!({"tag": "raw"})
+            json!({"tag": "raw", "description": "render job"})
                 .as_object()
                 .cloned()
                 .expect("object")
-        )
+        ),
+        "original call keeps the invocation description and strips only bgtask"
     );
 }
 
@@ -799,8 +844,8 @@ async fn managed_background_resume_uses_admission_pinned_switches_across_reload(
             "resume_subagent",
             json!({
                 "agent_id": "child-1",
+                "description": "resume job",
                 "bgtask": {
-                    "description": "resume job",
                     "id": "resume-task",
                     "mode": "background"
                 }
@@ -875,8 +920,8 @@ async fn managed_background_pins_invocation_and_publishes_only_ack() {
             "echo",
             json!({
                 "tag": "v",
+                "description": "long job",
                 "bgtask": {
-                    "description": "long job",
                     "id": "task-bg",
                     "mode": "background",
                     "policy": "never"
@@ -900,7 +945,7 @@ async fn managed_background_pins_invocation_and_publishes_only_ack() {
     // framework `bgtask` field removed, not the post-hook mutation used for execution.
     assert_eq!(
         invocation.request.arguments,
-        json!({"tag": "v"})
+        json!({"tag": "v", "description": "long job"})
             .as_object()
             .cloned()
             .expect("object")
@@ -912,10 +957,9 @@ async fn managed_background_pins_invocation_and_publishes_only_ack() {
     assert_eq!(invocation.delays.auto_after_ms, 5);
     assert_eq!(invocation.delays.wake_delay_ms, 9);
     let execution_id = invocation.presentation.snapshot().execution_id;
-    assert_eq!(
-        mock.ack(&execution_id).expect("ack recorded").task_id.as_str(),
-        "task-bg"
-    );
+    let ack = mock.ack(&execution_id).expect("ack recorded");
+    assert_eq!(ack.task_id.as_str(), "task-bg");
+    assert_eq!(ack.description, "long job");
 
     let completed_event = completed.recv().await.expect("ack completion event");
     assert_eq!(completed_event.payload.result, results[0]);
@@ -938,7 +982,11 @@ async fn managed_background_pins_invocation_and_publishes_only_ack() {
         vec![call(
             "fg",
             "echo",
-            json!({"tag": "fg", "bgtask": {"description": "fg", "mode": "foreground"}}),
+            json!({
+                "tag": "fg",
+                "description": "fg",
+                "bgtask": {"mode": "foreground"}
+            }),
         )],
     )
     .await;
@@ -1061,7 +1109,8 @@ async fn managed_background_enforces_timeout_and_output_cap_inside_moved_future(
             json!({
                 "unit": "x",
                 "size": 1000,
-                "bgtask": {"description": "cap job", "id": "cap-task", "mode": "background"}
+                "description": "cap job",
+                "bgtask": {"id": "cap-task", "mode": "background"}
             }),
         )],
     )
@@ -1081,7 +1130,8 @@ async fn managed_background_enforces_timeout_and_output_cap_inside_moved_future(
             "timeout",
             "blocker",
             json!({
-                "bgtask": {"description": "timeout job", "id": "timeout-task", "mode": "background"}
+                "description": "timeout job",
+                "bgtask": {"id": "timeout-task", "mode": "background"}
             }),
         )],
     )
@@ -1135,8 +1185,8 @@ async fn background_handoff_stops_turn_cancel_and_preserves_extra_without_callba
         "extra",
         "extra_tool",
         json!({
+            "description": "extra job",
             "bgtask": {
-                "description": "extra job",
                 "id": "extra-task",
                 "mode": "background",
                 "policy": "never"
@@ -1234,8 +1284,8 @@ async fn background_timeout_revokes_provider_render_eligibility() {
         "timeout-render",
         "blocker",
         json!({
+            "description": "timeout render job",
             "bgtask": {
-                "description": "timeout render job",
                 "id": "timeout-render-task",
                 "mode": "background"
             }
@@ -1312,8 +1362,8 @@ async fn background_after_hook_rewrite_marks_shared_handle_after_ack() {
             "echo",
             json!({
                 "tag": "v",
+                "description": "after job",
                 "bgtask": {
-                    "description": "after job",
                     "id": "after-task",
                     "mode": "background"
                 }
@@ -1365,8 +1415,8 @@ async fn background_tool_error_preserves_before_hook_rewrite_provenance() {
             "failing",
             json!({
                 "tag": "value",
+                "description": "failing job",
                 "bgtask": {
-                    "description": "failing job",
                     "id": "error-task",
                     "mode": "background"
                 }
@@ -1412,8 +1462,8 @@ async fn background_after_hook_failure_after_mutation_preserves_rewrite_flag() {
             "echo",
             json!({
                 "tag": "v",
+                "description": "after hook failure job",
                 "bgtask": {
-                    "description": "after hook failure job",
                     "id": "after-error-task",
                     "mode": "background"
                 }
@@ -1430,5 +1480,310 @@ async fn background_after_hook_failure_after_mutation_preserves_rewrite_flag() {
     assert!(
         invocation.presentation.hook_rewritten(),
         "mutating after hook failure keeps rewrite provenance"
+    );
+}
+
+fn rewrite_description_before<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut rcode_protocol::ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if payload.call.arguments.contains_key("description") {
+            payload.call.arguments.insert(
+                "description".to_string(),
+                Value::String("Hook rewritten intent".to_string()),
+            );
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+struct DescribedTool {
+    executions: Arc<AtomicUsize>,
+    arguments: Arc<Mutex<Vec<Map<String, Value>>>>,
+}
+
+#[async_trait]
+impl Tool for DescribedTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "described".to_string(),
+            description: "requires a short invocation description".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn requires_description(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        self.arguments.lock().unwrap().push(arguments.clone());
+        let description = arguments
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        Ok(format!("described:{description}"))
+    }
+}
+
+#[tokio::test]
+async fn background_control_rejects_nested_description_before_admission_or_hooks() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("echo registration");
+    let count = Arc::new(AtomicUsize::new(0));
+    root.set_local(&BEFORE_COUNT, Arc::clone(&count));
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, record_before)
+        .expect("before hook");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+
+    let results = execute(
+        &caller,
+        vec![
+            call(
+                "nested",
+                "echo",
+                json!({"tag": "x", "bgtask": {"description": "nested", "mode": "background"}}),
+            ),
+            call(
+                "nested-foreground",
+                "echo",
+                json!({
+                    "tag": "x",
+                    "description": "top phrase",
+                    "bgtask": {"description": "nested", "mode": "foreground"}
+                }),
+            ),
+            call(
+                "unknown-option",
+                "echo",
+                json!({"tag": "x", "bgtask": {"mode": "background", "extra": 1}}),
+            ),
+            call(
+                "invalid-mode",
+                "echo",
+                json!({"tag": "x", "bgtask": {"mode": "bogus"}}),
+            ),
+            call(
+                "invalid-policy",
+                "echo",
+                json!({"tag": "x", "bgtask": {"policy": "bogus"}}),
+            ),
+            call(
+                "blank-id",
+                "echo",
+                json!({"tag": "x", "bgtask": {"id": "   "}}),
+            ),
+        ],
+    )
+    .await;
+    for result in &results {
+        assert!(result.is_error, "{}", result.output);
+        assert!(
+            result.output.contains("invalid arguments for tool '"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("invalid bgtask options"),
+            "{}",
+            result.output
+        );
+    }
+    assert!(
+        !results[0].output.contains("nested"),
+        "bgtask validation diagnostics must not echo the supplied value: {}",
+        results[0].output
+    );
+    assert_eq!(mock.admissions(), 0);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(echo.executions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn background_description_prefers_top_level_phrase_and_falls_back_to_summary() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 7}),
+    )));
+    let hinted = Arc::new(HintedEchoTool {
+        executions: Arc::new(AtomicUsize::new(0)),
+    });
+    register_tool(&root, hinted.clone()).expect("hinted registration");
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("echo registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let mut presentations = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "top-phrase",
+            "hinted",
+            json!({"tag": "v", "description": "Top phrase"}),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(
+        results[0].output.ends_with("started: Top phrase"),
+        "{}",
+        results[0].output
+    );
+    let invocation = mock.last_invocation().expect("top phrase invocation");
+    assert_eq!(invocation.options.description, "Top phrase");
+    assert_eq!(
+        invocation.request.arguments,
+        json!({"tag": "v", "description": "Top phrase"})
+            .as_object()
+            .cloned()
+            .expect("object"),
+        "original request keeps the top-level description and omits bgtask"
+    );
+    let execution_id = invocation.presentation.snapshot().execution_id;
+    assert_eq!(
+        mock.ack(&execution_id).expect("ack recorded").description,
+        "Top phrase"
+    );
+    let completed = presentations.recv().await.expect("background presentation");
+    assert_eq!(completed.payload.title, "Top phrase");
+    assert_eq!(
+        completed.payload.status,
+        ToolPresentationStatus::Backgrounded
+    );
+    let job = mock.take_latest_job().expect("top phrase job");
+    let real = job.await.expect("job completion");
+    assert_eq!(real.output, "hinted:v");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "explicit-background",
+            "hinted",
+            json!({"tag": "v", "bgtask": {"mode": "background"}}),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(
+        results[0].output.ends_with("started: Custom summary"),
+        "{}",
+        results[0].output
+    );
+    let invocation = mock
+        .last_invocation()
+        .expect("explicit background invocation");
+    assert_eq!(invocation.options.description, "Custom summary");
+    let execution_id = invocation.presentation.snapshot().execution_id;
+    assert_eq!(
+        mock.ack(&execution_id).expect("ack recorded").description,
+        "Custom summary"
+    );
+    let job = mock.take_latest_job().expect("explicit background job");
+    let real = job.await.expect("job completion");
+    assert_eq!(real.output, "hinted:v");
+}
+
+#[tokio::test]
+async fn required_description_background_uses_original_while_hook_rewrite_executes() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let described = Arc::new(DescribedTool {
+        executions: Arc::new(AtomicUsize::new(0)),
+        arguments: Arc::new(Mutex::new(Vec::new())),
+    });
+    register_tool(&root, described.clone()).expect("described registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_description_before)
+        .expect("description rewrite hook");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let mut presentations = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "described-bg",
+            "described",
+            json!({
+                "description": "Original background job",
+                "bgtask": {"id": "desc-task", "mode": "background"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        results[0].output,
+        "Background task `desc-task` started: Original background job"
+    );
+    let invocation = mock.last_invocation().expect("described invocation");
+    assert_eq!(invocation.options.description, "Original background job");
+    assert_eq!(
+        invocation.request.arguments,
+        json!({"description": "Original background job"})
+            .as_object()
+            .cloned()
+            .expect("object"),
+        "original request retains the original description and omits bgtask"
+    );
+    assert_eq!(
+        invocation.presentation.snapshot().title,
+        "Original background job"
+    );
+    let execution_id = invocation.presentation.snapshot().execution_id;
+    assert_eq!(
+        mock.ack(&execution_id).expect("ack recorded").description,
+        "Original background job"
+    );
+    let completed = presentations.recv().await.expect("background presentation");
+    assert_eq!(completed.payload.title, "Original background job");
+    assert_eq!(
+        completed.payload.status,
+        ToolPresentationStatus::Backgrounded
+    );
+
+    let job = mock.take_job("desc-task").expect("described job");
+    let real = job.await.expect("job completion");
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "described:Hook rewritten intent");
+    let executed_arguments = described.arguments.lock().unwrap().clone();
+    assert_eq!(
+        executed_arguments,
+        vec![json!({"description": "Hook rewritten intent"})
+            .as_object()
+            .cloned()
+            .expect("object")],
+        "required tools execute with the post-hook validated description and no bgtask"
     );
 }

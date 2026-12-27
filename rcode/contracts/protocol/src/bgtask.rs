@@ -149,10 +149,13 @@ impl BgTaskPolicy {
     }
 }
 
-/// Validated reserved `bgtask` tool option object.
+/// Reserved `bgtask` tool option object with its resolved internal task description.
 ///
-/// `description` and an explicit `id` must be nonblank; unknown fields are rejected. Missing
-/// `mode` and `policy` deserialize to `Auto` and `Always`.
+/// Model-facing deserialization accepts only optional nonblank `id`, `mode` and `policy`;
+/// unknown fields including a nested `description` are rejected. Missing `mode` and `policy`
+/// default to `Auto` and `Always`. The internal `description` field is resolved by the executor
+/// from the invocation's top-level description, otherwise the invocation summary or tool name,
+/// and must be nonblank before [`BgTaskOptions::validate`] and storage/replay use.
 ///
 /// Spec: PROTO-API-04
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -198,18 +201,18 @@ impl<'de> Deserialize<'de> for BgTaskOptions {
             policy: BgTaskPolicy,
             #[serde(default, deserialize_with = "deserialize_present_id")]
             id: Option<String>,
-            description: String,
         }
 
         let document = Document::deserialize(deserializer)?;
-        let options = Self {
+        if document.id.as_deref().is_some_and(is_blank) {
+            return Err(serde::de::Error::custom("id must not be blank"));
+        }
+        Ok(Self {
             mode: document.mode,
             policy: document.policy,
             id: document.id,
-            description: document.description,
-        };
-        options.validate().map_err(serde::de::Error::custom)?;
-        Ok(options)
+            description: String::new(),
+        })
     }
 }
 
@@ -386,9 +389,10 @@ impl BgTaskOrigin {
 
 /// One background-capable tool invocation passed to the transfer helper.
 ///
-/// `request` is the provider-visible original request after framework argument extraction;
-/// `presentation` is the captured per-invocation handle, and `provider` is the resolved tool used
-/// for result rendering and stable display identity.
+/// `request` is the provider-visible original request with the reserved `bgtask` control removed;
+/// the original top-level `description` is retained for presentation, background identity and
+/// replay. `presentation` is the captured per-invocation handle, and `provider` is the resolved
+/// tool used for result rendering and stable display identity.
 ///
 /// Spec: PROTO-API-04, PROTO-API-13
 #[derive(Clone)]
@@ -1696,35 +1700,32 @@ mod tests {
     }
 
     #[test]
-    fn bgtask_options_strictly_validate_and_round_trip() {
-        let defaults: BgTaskOptions =
-            serde_json::from_value(serde_json::json!({"description": "work"})).unwrap();
+    fn bgtask_options_strictly_validate_and_default() {
+        let defaults: BgTaskOptions = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(defaults.mode, BgTaskMode::Auto);
         assert_eq!(defaults.policy, BgTaskPolicy::Always);
         assert_eq!(defaults.id, None);
-        assert_eq!(defaults.description, "work");
+        assert!(defaults.description.is_empty());
+        assert!(defaults.validate().is_err());
 
         let explicit: BgTaskOptions = serde_json::from_value(serde_json::json!({
             "mode": "background",
             "policy": "on_failure",
-            "id": "job",
-            "description": "work"
+            "id": "job"
         }))
         .unwrap();
         assert_eq!(explicit.mode, BgTaskMode::Background);
         assert_eq!(explicit.policy, BgTaskPolicy::OnFailure);
         assert_eq!(explicit.id.as_deref(), Some("job"));
-        let encoded = serde_json::to_value(&explicit).unwrap();
-        assert_eq!(serde_json::from_value::<BgTaskOptions>(encoded).unwrap(), explicit);
 
         for invalid in [
-            serde_json::json!({}),
+            serde_json::json!({"description": "work"}),
             serde_json::json!({"description": "   "}),
-            serde_json::json!({"description": "work", "id": null}),
-            serde_json::json!({"description": "work", "id": " "}),
-            serde_json::json!({"description": "work", "unknown": true}),
-            serde_json::json!({"description": "work", "mode": "later"}),
-            serde_json::json!({"description": "work", "policy": "sometimes"}),
+            serde_json::json!({"id": null}),
+            serde_json::json!({"id": " "}),
+            serde_json::json!({"unknown": true}),
+            serde_json::json!({"mode": "later"}),
+            serde_json::json!({"policy": "sometimes"}),
         ] {
             assert!(serde_json::from_value::<BgTaskOptions>(invalid).is_err());
         }

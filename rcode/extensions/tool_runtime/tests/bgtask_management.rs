@@ -391,6 +391,20 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
     let projected = tool_json_schema(&wait);
     assert_eq!(projected["properties"]["groups"], wait_schema["properties"]["groups"]);
     assert!(projected["properties"]["bgtask"].is_object());
+    assert_eq!(projected["properties"]["description"]["type"], json!("string"));
+    assert_eq!(projected["properties"]["description"]["minLength"], json!(1));
+    assert_eq!(projected["properties"]["description"]["maxLength"], json!(32));
+    let bgtask = &projected["properties"]["bgtask"];
+    assert!(bgtask["properties"]["id"].is_object());
+    assert!(bgtask["properties"]["mode"].is_object());
+    assert!(bgtask["properties"]["policy"].is_object());
+    assert!(bgtask["properties"].get("description").is_none());
+    assert!(bgtask.get("required").is_none());
+    assert_eq!(bgtask["additionalProperties"], json!(false));
+    assert!(projected
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(|required| !required.contains(&json!("description"))));
     assert!(wait.description.contains("one complete group"));
     assert!(wait_schema["properties"]["groups"]["description"].as_str().unwrap().contains("mutually exclusive"));
     assert!(wait_schema["properties"]["timeout_ms"]["description"]

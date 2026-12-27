@@ -17,7 +17,8 @@ use std::time::Duration;
 /// Result of one framework argument extraction boundary.
 ///
 /// `None` means the reserved key was absent. Explicit options have already passed strict
-/// deserialization and validation; the returned error is value-free.
+/// model-facing deserialization (unknown fields including nested `description` are rejected);
+/// the returned error is value-free and the internal description is resolved separately.
 pub(crate) fn extract_background_options(
     arguments: &mut Map<String, Value>,
 ) -> Result<Option<BgTaskOptions>, &'static str> {
@@ -26,26 +27,45 @@ pub(crate) fn extract_background_options(
     };
     let options: BgTaskOptions =
         serde_json::from_value(value).map_err(|_| "invalid bgtask options")?;
-    options.validate().map_err(|_| "invalid bgtask options")?;
     Ok(Some(options))
 }
 
-/// Builds the default options used when the reserved framework argument is absent.
+/// Resolves the internal background task description from the original top-level description,
+/// otherwise the invocation's nonblank presentation summary, otherwise the tool name.
+pub(crate) fn resolve_background_description(
+    original_description: Option<&str>,
+    summary: Option<&str>,
+    tool_name: &str,
+) -> String {
+    original_description
+        .filter(|description| !description.trim().is_empty())
+        .or_else(|| summary.filter(|summary| !summary.trim().is_empty()))
+        .unwrap_or(tool_name)
+        .to_string()
+}
+
+/// Builds resolved background options from the optional extracted model controls.
 ///
-/// The description falls back from a nonblank presentation summary to the tool name.
-pub(crate) fn default_background_options(
+/// Omission uses `auto` and `always`; explicit controls already passed strict deserialization.
+/// The resolved internal description is filled and validated before admission.
+pub(crate) fn resolve_background_options(
+    extracted: Option<BgTaskOptions>,
+    original_description: Option<&str>,
     summary: Option<&str>,
     tool_name: &str,
 ) -> CoreResult<BgTaskOptions> {
-    let description = summary
-        .filter(|summary| !summary.trim().is_empty())
-        .unwrap_or(tool_name)
-        .to_string();
-    let options = BgTaskOptions {
-        mode: BgTaskMode::Auto,
-        policy: BgTaskPolicy::Always,
-        id: None,
-        description,
+    let description = resolve_background_description(original_description, summary, tool_name);
+    let options = match extracted {
+        Some(mut options) => {
+            options.description = description;
+            options
+        }
+        None => BgTaskOptions {
+            mode: BgTaskMode::Auto,
+            policy: BgTaskPolicy::Always,
+            id: None,
+            description,
+        },
     };
     options.validate()?;
     Ok(options)

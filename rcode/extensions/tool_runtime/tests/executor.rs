@@ -9,12 +9,13 @@ mod common;
 use async_trait::async_trait;
 use common::{
     call, caller, caller_with_policy, caller_with_session_directory, config_document, execute, init,
-    policy, register_tool, section, section_with, EchoTool, LongOutputTool,
+    policy, register_tool, section, section_with, EchoTool, LongOutputTool, SpawnerMock,
 };
 use rcode_core::{CoreError, CoreResult, Scope, ScopeFilter};
 use rcode_protocol::{
     topics, AgentId, ParamType, ParameterSpec, SessionId, SubagentSpawner, Tool, ToolDefinition,
-    ToolRegistry, TurnId, WorkspacePolicy,
+    ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolRegistry, TurnId,
+    WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -719,6 +720,168 @@ async fn nonstreaming_tools_publish_no_output_chunks() {
             .is_err(),
         "non-streaming tools must not publish output chunks"
     );
+}
+
+struct TitledProbeTool {
+    name: &'static str,
+    title: Option<&'static str>,
+    fail: bool,
+}
+
+#[async_trait]
+impl Tool for TitledProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: "title probe".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn presentation(&self, _call: &rcode_protocol::ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Collapsible,
+            title: self.title.map(str::to_string),
+            summary: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        if self.fail {
+            return Err(CoreError::External {
+                extension: "test-title-probe".to_string(),
+                message: "provider failure reason".to_string(),
+            });
+        }
+        Ok("titled".to_string())
+    }
+}
+
+#[tokio::test]
+async fn invocation_description_supplies_title_unless_provider_title_exists() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("echo registration");
+    register_tool(
+        &root,
+        Arc::new(TitledProbeTool {
+            name: "provider_titled",
+            title: Some("Named Child"),
+            fail: false,
+        }),
+    )
+    .expect("provider titled registration");
+    register_tool(
+        &root,
+        Arc::new(TitledProbeTool {
+            name: "blank_titled",
+            title: Some("   "),
+            fail: false,
+        }),
+    )
+    .expect("blank titled registration");
+    register_tool(
+        &root,
+        Arc::new(TitledProbeTool {
+            name: "failing",
+            title: None,
+            fail: true,
+        }),
+    )
+    .expect("failing registration");
+    let spawner: Arc<dyn SubagentSpawner> = Arc::new(SpawnerMock::default());
+    root.register_service::<dyn SubagentSpawner>(spawner)
+        .expect("spawner service");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![
+            call(
+                "described-echo",
+                "echo",
+                json!({"tag": "x", "description": "Summarize changes"}),
+            ),
+            call("plain-echo", "echo", json!({"tag": "y"})),
+            call(
+                "provider-titled",
+                "provider_titled",
+                json!({"description": "Model phrase"}),
+            ),
+            call(
+                "blank-titled",
+                "blank_titled",
+                json!({"description": "Blank hint phrase"}),
+            ),
+            call(
+                "failing",
+                "failing",
+                json!({"description": "Failing intent"}),
+            ),
+            call(
+                "named-spawn",
+                "spawn_subagent",
+                json!({
+                    "role": "general",
+                    "task": "do work",
+                    "name": "Named child",
+                    "description": "Spawn helper"
+                }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(results.len(), 6);
+    for (index, result) in results.iter().enumerate() {
+        if index == 4 {
+            assert!(result.is_error, "{}", result.output);
+        } else {
+            assert!(!result.is_error, "call {index}: {}", result.output);
+        }
+    }
+
+    let events = completed
+        .drain_observer_snapshot()
+        .expect("presentation completed observer");
+    let presentation_for = |call_id: &str| {
+        events
+            .iter()
+            .find(|event| {
+                event.payload.call_id == call_id
+                    && !matches!(event.payload.status, ToolPresentationStatus::Running)
+            })
+            .map(|event| (*event.payload).clone())
+            .unwrap_or_else(|| panic!("missing completed presentation for {call_id}"))
+    };
+    let described = presentation_for("described-echo");
+    assert_eq!(described.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(described.title, "Summarize changes");
+    assert_eq!(presentation_for("plain-echo").title, "echo");
+    assert_eq!(presentation_for("provider-titled").title, "Named Child");
+    assert_eq!(presentation_for("blank-titled").title, "Blank hint phrase");
+    let failing = presentation_for("failing");
+    assert_eq!(failing.status, ToolPresentationStatus::Failed);
+    assert_eq!(failing.title, "Failing intent");
+    assert!(
+        failing.summary.contains("provider failure reason"),
+        "error reason must stay independent of the title: {}",
+        failing.summary
+    );
+    assert_eq!(presentation_for("named-spawn").title, "Named child");
 }
 
 struct ShadowCommandTool {

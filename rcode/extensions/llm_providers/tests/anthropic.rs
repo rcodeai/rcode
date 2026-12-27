@@ -214,7 +214,6 @@ fn expected_bgtask_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "mode": {
                 "type": "string",
@@ -227,8 +226,17 @@ fn expected_bgtask_schema() -> Value {
                 "default": "always",
             },
         },
-        "required": ["description"],
         "additionalProperties": false,
+    })
+}
+
+fn expected_tool_description_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Very short single-line phrase stating intent, without explanation or repeating the command (max 32 characters).",
+        "minLength": 1,
+        "maxLength": 32,
+        "pattern": "\\S",
     })
 }
 
@@ -245,6 +253,7 @@ fn expected_shell_input_schema() -> Value {
                 "type": "string",
                 "description": "Optional standard input",
             },
+            "description": expected_tool_description_schema(),
             "bgtask": bgtask,
         },
         "required": ["cmd"],

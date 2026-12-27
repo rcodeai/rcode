@@ -10,12 +10,21 @@ use std::sync::{Arc, RwLock};
 
 struct SchemaTool {
     definition: RwLock<ToolDefinition>,
+    requires_description: bool,
 }
 
 impl SchemaTool {
     fn new(definition: ToolDefinition) -> Arc<Self> {
+        Self::with_description_requirement(definition, false)
+    }
+
+    fn with_description_requirement(
+        definition: ToolDefinition,
+        requires_description: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             definition: RwLock::new(definition),
+            requires_description,
         })
     }
 
@@ -28,6 +37,10 @@ impl SchemaTool {
 impl Tool for SchemaTool {
     fn definition(&self) -> ToolDefinition {
         self.definition.read().expect("definition lock").clone()
+    }
+
+    fn requires_description(&self) -> bool {
+        self.requires_description
     }
 
     async fn execute(
@@ -113,6 +126,7 @@ fn safe_property_constraints_and_local_references_register() {
     assert_eq!(projected["propertyNames"], raw["propertyNames"]);
     assert_eq!(projected["required"], json!(["path"]));
     assert!(projected["properties"]["bgtask"].is_object());
+    assert!(projected["properties"]["description"].is_object());
 }
 
 #[test]
@@ -129,12 +143,28 @@ fn max_properties_and_property_names_reject_unsafe_roots() {
         "/propertyNames",
     );
 
+    let mut bgtask_only_names = base_raw_schema();
+    bgtask_only_names["propertyNames"] = json!({"type": "string", "enum": ["path", "bgtask"]});
+    assert_rejected_keyword(
+        bgtask_only_names,
+        "propertyNames",
+        "/propertyNames",
+    );
+
+    let mut description_too_long_names = base_raw_schema();
+    description_too_long_names["propertyNames"] = json!({"type": "string", "maxLength": 10});
+    assert_rejected_keyword(
+        description_too_long_names,
+        "propertyNames",
+        "/propertyNames",
+    );
+
     let mut safe_names = base_raw_schema();
     safe_names["propertyNames"] = json!({"type": "string", "minLength": 1});
     let registry = ToolRegistry::new();
     registry
         .register(SchemaTool::new(definition(safe_names)))
-        .expect("propertyNames accepting bgtask is safe");
+        .expect("propertyNames accepting both reserved names is safe");
 }
 
 #[test]
@@ -193,6 +223,15 @@ fn combinators_are_proven_safe_or_rejected_with_keyword_and_path() {
 
 #[test]
 fn reserved_bgtask_fields_in_root_applicable_schemas_are_rejected() {
+    let mut nested_description = base_raw_schema();
+    nested_description["allOf"] =
+        json!([{"properties": {"description": {"type": "string"}}}]);
+    assert_rejected_keyword(
+        nested_description,
+        "properties",
+        "/allOf/0/properties/description",
+    );
+
     let mut nested_properties = base_raw_schema();
     nested_properties["allOf"] = json!([
         {"properties": {"bgtask": {"type": "object"}}}
@@ -228,6 +267,99 @@ fn reserved_bgtask_fields_in_root_applicable_schemas_are_rejected() {
         "patternProperties",
         "/patternProperties",
     );
+}
+
+#[test]
+fn registry_definitions_emit_required_description_status_without_rewriting_executable_snapshot() {
+    let generated = ToolDefinition {
+        name: "probe".to_string(),
+        description: "projection probe".to_string(),
+        parameters: vec![ParameterSpec {
+            name: "path".to_string(),
+            description: "File path".to_string(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+        }],
+        raw_json_schema: None,
+    };
+    let registry = ToolRegistry::new();
+    registry
+        .register(SchemaTool::with_description_requirement(
+            generated.clone(),
+            true,
+        ))
+        .expect("tool requiring description registers");
+    let emitted = registry
+        .definitions(None)
+        .into_iter()
+        .next()
+        .expect("provider definition");
+    let emitted_schema = emitted
+        .raw_json_schema
+        .as_ref()
+        .expect("required description is emitted into projected schema");
+    assert!(emitted_schema["properties"]["description"].is_object());
+    assert!(emitted_schema["properties"]["bgtask"].is_object());
+    assert_eq!(
+        emitted_schema["required"],
+        json!(["path", "description"])
+    );
+    let serialized = tool_json_schema(&emitted);
+    assert_eq!(serialized["required"], json!(["path", "description"]));
+    assert!(serialized["properties"]["description"].is_object());
+    assert_eq!(
+        registry
+            .get_with_definition("probe")
+            .expect("executable snapshot")
+            .1,
+        generated,
+        "executable lookup keeps the original raw definition"
+    );
+
+    let raw = json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": false,
+    });
+    let raw_registry = ToolRegistry::new();
+    raw_registry
+        .register(SchemaTool::with_description_requirement(
+            definition(raw.clone()),
+            true,
+        ))
+        .expect("raw tool requiring description registers");
+    let emitted = raw_registry
+        .definitions(None)
+        .into_iter()
+        .next()
+        .expect("provider raw definition");
+    let emitted_schema = emitted.raw_json_schema.as_ref().expect("emitted raw schema");
+    assert_eq!(emitted_schema["additionalProperties"], json!(false));
+    assert_eq!(emitted_schema["required"], json!(["path", "description"]));
+    assert_eq!(
+        raw_registry
+            .get_with_definition("probe")
+            .expect("raw executable snapshot")
+            .1
+            .raw_json_schema,
+        Some(raw)
+    );
+
+    let optional_registry = ToolRegistry::new();
+    optional_registry
+        .register(SchemaTool::new(generated.clone()))
+        .expect("optional tool registers");
+    let emitted = optional_registry
+        .definitions(None)
+        .into_iter()
+        .next()
+        .expect("optional provider definition");
+    assert_eq!(emitted, generated);
+    let serialized = tool_json_schema(&emitted);
+    assert_eq!(serialized["required"], json!(["path"]));
+    assert!(serialized["properties"]["description"].is_object());
 }
 
 #[test]

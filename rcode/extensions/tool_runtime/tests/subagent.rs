@@ -1349,8 +1349,8 @@ async fn background_spawn_and_resume_results_keep_full_child_id_at_minimum_budge
             json!({
                 "role": "general",
                 "task": "background delegate",
+                "description": "background child",
                 "bgtask": {
-                    "description": "background child",
                     "id": "spawn-child-task",
                     "mode": "background"
                 }
@@ -1398,8 +1398,8 @@ async fn background_spawn_and_resume_results_keep_full_child_id_at_minimum_budge
             json!({
                 "agent_id": spawned_id.clone(),
                 "task": "background continue",
+                "description": "background resume",
                 "bgtask": {
-                    "description": "background resume",
                     "id": "resume-child-task",
                     "mode": "background"
                 }

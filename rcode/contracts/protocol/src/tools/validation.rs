@@ -2,7 +2,11 @@
 //!
 //! Spec: PROTO-API-04, PROTO-ACC-05
 
-use super::{ParamType, ParameterSpec, ToolDefinition};
+use super::{
+    ParamType, ParameterSpec, ToolDefinition, RESERVED_TOOL_ARGUMENTS,
+    TOOL_DESCRIPTION_MAX_SCALARS,
+};
+use rcode_core::{CoreError, CoreResult};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -27,6 +31,61 @@ impl fmt::Display for ToolDefinitionError {
 }
 
 impl std::error::Error for ToolDefinitionError {}
+
+const INVALID_TOOL_DESCRIPTION_GUIDANCE: &str = "provide a nonblank single-line phrase describing the intent, without explanation or repeating the command (at most 32 characters)";
+
+fn description_error(message: String) -> CoreError {
+    CoreError::External {
+        extension: "rcode-protocol".to_string(),
+        message,
+    }
+}
+
+/// Validates a reserved top-level `description` framework argument.
+///
+/// Returns the validated phrase when supplied, `Ok(None)` when absent and optional, and an
+/// actionable value-free error when `required` is true and the value is absent or whenever a
+/// supplied value is not a nonblank single-line phrase of at most 32 Unicode scalar values.
+///
+/// Spec: PROTO-API-04
+pub fn validate_tool_description(
+    value: Option<&Value>,
+    required: bool,
+) -> CoreResult<Option<&str>> {
+    let Some(value) = value else {
+        if required {
+            return Err(description_error(format!(
+                "missing required tool description: {INVALID_TOOL_DESCRIPTION_GUIDANCE}"
+            )));
+        }
+        return Ok(None);
+    };
+    let Value::String(description) = value else {
+        return Err(description_error(format!(
+            "invalid tool description: {INVALID_TOOL_DESCRIPTION_GUIDANCE}"
+        )));
+    };
+    if description.trim().is_empty() {
+        return Err(description_error(format!(
+            "invalid tool description: {INVALID_TOOL_DESCRIPTION_GUIDANCE}"
+        )));
+    }
+    let mut scalars = 0usize;
+    for character in description.chars() {
+        if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+            return Err(description_error(format!(
+                "invalid tool description: {INVALID_TOOL_DESCRIPTION_GUIDANCE}"
+            )));
+        }
+        scalars += 1;
+        if scalars > TOOL_DESCRIPTION_MAX_SCALARS {
+            return Err(description_error(format!(
+                "invalid tool description: {INVALID_TOOL_DESCRIPTION_GUIDANCE}"
+            )));
+        }
+    }
+    Ok(Some(description.as_str()))
+}
 
 struct PreparedDefinition<'a> {
     parameters: HashMap<&'a str, &'a ParameterSpec>,
@@ -519,14 +578,14 @@ fn escape_json_pointer_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
-/// Why a raw executable schema cannot safely accept the optional framework `bgtask` argument.
+/// Why a raw executable schema cannot safely accept the reserved framework arguments.
 #[derive(Debug)]
-pub(super) struct UnsafeBgtaskProjection {
+pub(super) struct UnsafeProjection {
     keyword: &'static str,
     path: String,
 }
 
-impl UnsafeBgtaskProjection {
+impl UnsafeProjection {
     pub(super) fn keyword(&self) -> &'static str {
         self.keyword
     }
@@ -536,8 +595,12 @@ impl UnsafeBgtaskProjection {
     }
 }
 
-fn unsafe_projection(keyword: &'static str, path: String) -> UnsafeBgtaskProjection {
-    UnsafeBgtaskProjection { keyword, path }
+fn unsafe_projection(keyword: &'static str, path: String) -> UnsafeProjection {
+    UnsafeProjection { keyword, path }
+}
+
+fn is_reserved_argument(name: &str) -> bool {
+    RESERVED_TOOL_ARGUMENTS.contains(&name)
 }
 
 struct ProjectionResource {
@@ -672,7 +735,7 @@ impl ProjectionAnalyzer {
         index: &ProjectionIndex<'s>,
         schema_path: &str,
         projected: bool,
-    ) -> Result<(), UnsafeBgtaskProjection> {
+    ) -> Result<(), UnsafeProjection> {
         if !self.visited.insert((schema_path.to_string(), projected)) {
             return Ok(());
         }
@@ -691,40 +754,37 @@ impl ProjectionAnalyzer {
         }
 
         if let Some(required) = object.get("required").and_then(Value::as_array) {
-            if required
-                .iter()
-                .any(|name| name.as_str() == Some(super::BACKGROUND_TASK_ARGUMENT))
-            {
+            if required.iter().any(|name| {
+                name.as_str().is_some_and(is_reserved_argument)
+            }) {
                 return Err(unsafe_projection("required", keyword_path("required")));
             }
         }
 
         if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-            if properties.contains_key(super::BACKGROUND_TASK_ARGUMENT) {
-                return Err(unsafe_projection(
-                    "properties",
-                    append_pointer_token(
-                        &keyword_path("properties"),
-                        super::BACKGROUND_TASK_ARGUMENT,
-                    ),
-                ));
+            for reserved in RESERVED_TOOL_ARGUMENTS {
+                if properties.contains_key(*reserved) {
+                    return Err(unsafe_projection(
+                        "properties",
+                        append_pointer_token(&keyword_path("properties"), *reserved),
+                    ));
+                }
             }
         }
 
         if let Some(pattern_properties) = object.get("patternProperties") {
-            let path = if pattern_properties
-                .as_object()
-                .is_some_and(|properties| {
-                    properties.contains_key(super::BACKGROUND_TASK_ARGUMENT)
+            let path = RESERVED_TOOL_ARGUMENTS
+                .iter()
+                .find_map(|reserved| {
+                    pattern_properties
+                        .as_object()
+                        .is_some_and(|properties| properties.contains_key(*reserved))
+                        .then_some(*reserved)
                 })
-            {
-                append_pointer_token(
-                    &keyword_path("patternProperties"),
-                    super::BACKGROUND_TASK_ARGUMENT,
-                )
-            } else {
-                keyword_path("patternProperties")
-            };
+                .map_or_else(
+                    || keyword_path("patternProperties"),
+                    |reserved| append_pointer_token(&keyword_path("patternProperties"), reserved),
+                );
             return Err(unsafe_projection("patternProperties", path));
         }
 
@@ -760,26 +820,27 @@ impl ProjectionAnalyzer {
 
         if let Some(dependent_required) = object.get("dependentRequired").and_then(Value::as_object)
         {
-            if dependent_required.contains_key(super::BACKGROUND_TASK_ARGUMENT) {
-                return Err(unsafe_projection(
-                    "dependentRequired",
-                    append_pointer_token(
-                        &keyword_path("dependentRequired"),
-                        super::BACKGROUND_TASK_ARGUMENT,
-                    ),
-                ));
+            for reserved in RESERVED_TOOL_ARGUMENTS {
+                if dependent_required.contains_key(*reserved) {
+                    return Err(unsafe_projection(
+                        "dependentRequired",
+                        append_pointer_token(&keyword_path("dependentRequired"), *reserved),
+                    ));
+                }
             }
             for (trigger, required) in dependent_required {
-                if required.as_array().is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|name| name.as_str() == Some(super::BACKGROUND_TASK_ARGUMENT))
+                let Some(names) = required.as_array() else {
+                    continue;
+                };
+                if let Some(reserved) = names.iter().find_map(|name| {
+                    let name = name.as_str()?;
+                    is_reserved_argument(name).then_some(name)
                 }) {
                     return Err(unsafe_projection(
                         "dependentRequired",
                         append_pointer_token(
                             &append_pointer_token(&keyword_path("dependentRequired"), trigger),
-                            super::BACKGROUND_TASK_ARGUMENT,
+                            reserved,
                         ),
                     ));
                 }
@@ -788,14 +849,13 @@ impl ProjectionAnalyzer {
 
         if let Some(dependent_schemas) = object.get("dependentSchemas").and_then(Value::as_object)
         {
-            if dependent_schemas.contains_key(super::BACKGROUND_TASK_ARGUMENT) {
-                return Err(unsafe_projection(
-                    "dependentSchemas",
-                    append_pointer_token(
-                        &keyword_path("dependentSchemas"),
-                        super::BACKGROUND_TASK_ARGUMENT,
-                    ),
-                ));
+            for reserved in RESERVED_TOOL_ARGUMENTS {
+                if dependent_schemas.contains_key(*reserved) {
+                    return Err(unsafe_projection(
+                        "dependentSchemas",
+                        append_pointer_token(&keyword_path("dependentSchemas"), *reserved),
+                    ));
+                }
             }
         }
 
@@ -835,7 +895,7 @@ impl ProjectionAnalyzer {
         {
             let schemas_path = keyword_path("dependentSchemas");
             for key in dependent_schemas.keys() {
-                if key == super::BACKGROUND_TASK_ARGUMENT {
+                if is_reserved_argument(key) {
                     continue;
                 }
                 self.check_schema(
@@ -886,28 +946,28 @@ impl ProjectionAnalyzer {
                 return false;
             }
         }
-        if let Some(const_value) = object.get("const") {
-            if const_value.as_str() != Some(super::BACKGROUND_TASK_ARGUMENT) {
-                return false;
-            }
+        if object.contains_key("const") {
+            return false;
         }
         if let Some(enum_value) = object.get("enum") {
             let Some(values) = enum_value.as_array() else {
                 return false;
             };
-            if !values
-                .iter()
-                .any(|value| value.as_str() == Some(super::BACKGROUND_TASK_ARGUMENT))
-            {
+            if !RESERVED_TOOL_ARGUMENTS.iter().all(|reserved| {
+                values
+                    .iter()
+                    .any(|value| value.as_str() == Some(*reserved))
+            }) {
                 return false;
             }
         }
-        let name_length = super::BACKGROUND_TASK_ARGUMENT.chars().count() as u64;
         if let Some(min_length) = object.get("minLength") {
             let Some(min_length) = min_length.as_u64() else {
                 return false;
             };
-            if name_length < min_length {
+            if RESERVED_TOOL_ARGUMENTS.iter().any(|reserved| {
+                (reserved.chars().count() as u64) < min_length
+            }) {
                 return false;
             }
         }
@@ -915,7 +975,9 @@ impl ProjectionAnalyzer {
             let Some(max_length) = max_length.as_u64() else {
                 return false;
             };
-            if name_length > max_length {
+            if RESERVED_TOOL_ARGUMENTS.iter().any(|reserved| {
+                (reserved.chars().count() as u64) > max_length
+            }) {
                 return false;
             }
         }
@@ -967,11 +1029,11 @@ impl ProjectionAnalyzer {
     }
 }
 
-/// Proves that adding the optional framework `bgtask` property cannot reject any argument map
-/// that the raw executable schema otherwise accepted.
-pub(super) fn validate_bgtask_projection(
+/// Proves that adding the reserved framework `description` and `bgtask` properties cannot
+/// reject any argument map that the raw executable schema otherwise accepted.
+pub(super) fn validate_framework_projection(
     definition: &ToolDefinition,
-) -> Result<(), UnsafeBgtaskProjection> {
+) -> Result<(), UnsafeProjection> {
     let Some(schema) = &definition.raw_json_schema else {
         return Ok(());
     };

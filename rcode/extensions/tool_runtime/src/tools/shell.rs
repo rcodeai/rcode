@@ -14,9 +14,10 @@ use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
-    ToolPresentationHints, ToolPresentationMode, ToolPreview, ToolPreviewKind, ToolResultDisplay,
-    WorkspacePolicy, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+    validate_tool_description, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPreview,
+    ToolPreviewKind, ToolResultDisplay, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
+    TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -27,7 +28,6 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 const SHELL_TOOL_NAME: &str = "shell";
-const COMMAND_PREVIEW_TITLE: &str = "Shell";
 const COMMAND_DISPLAY_ID: &str = "rcode.shell";
 const COMMAND_PREVIEW_MAX_LINES: u16 = 8;
 const COMMAND_ARGUMENT: &str = "command";
@@ -69,11 +69,15 @@ impl Tool for ShellTool {
         }
     }
 
+    fn requires_description(&self) -> bool {
+        true
+    }
+
     fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
         ToolPresentationHints {
             mode: ToolPresentationMode::Stream,
-            title: Some(COMMAND_PREVIEW_TITLE.to_string()),
-            summary: Some("Command output stream".to_string()),
+            title: None,
+            summary: None,
         }
     }
 
@@ -137,6 +141,9 @@ impl ShellTool {
             .remove(CALL_ID_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_owned));
         let command = string_argument(&arguments, COMMAND_ARGUMENT)?;
+        let description =
+            validate_tool_description(arguments.get(TOOL_DESCRIPTION_ARGUMENT), true)?
+                .expect("required shell description validated");
         let requested_cwd = optional_string_argument(&arguments, CWD_ARGUMENT)?;
         let boundaries = policy::resolve_boundaries(workspace_policy).await?;
 
@@ -172,6 +179,7 @@ impl ShellTool {
                 call_id.as_deref().unwrap_or(""),
                 command,
                 &working_directory,
+                description,
             )
             .await?;
             let captured = capture_output(
@@ -397,7 +405,7 @@ impl<'a> ChunkEmitter<'a> {
         if let Some(presentation) = self.presentation {
             append_preview_tail(&mut self.preview_message, &chunk);
             presentation.set_preview(Some(ToolPreview {
-                title: COMMAND_PREVIEW_TITLE.to_string(),
+                title: String::new(),
                 message: self.preview_message.clone(),
                 max_lines: COMMAND_PREVIEW_MAX_LINES,
                 kind: ToolPreviewKind::Tool,

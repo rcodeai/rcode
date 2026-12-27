@@ -147,6 +147,26 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert!(registry.get("spawn_custom_subagent").is_none());
     assert!(registry.is_registered("resume_subagent"));
     assert!(registry.get("resume_subagent").is_some());
+    let shell = registry.get("shell").expect("shell tool");
+    assert!(
+        shell.requires_description(),
+        "the registered shell tool requires an invocation description"
+    );
+    assert!(!registry
+        .get("read_file")
+        .expect("read_file tool")
+        .requires_description());
+    let definitions = registry.definitions(None);
+    let shell_definition = definitions
+        .iter()
+        .find(|definition| definition.name == "shell")
+        .expect("shell definition");
+    let projected = rcode_protocol::tool_json_schema(shell_definition);
+    assert_eq!(projected["properties"]["description"]["type"], json!("string"));
+    assert!(projected["required"]
+        .as_array()
+        .is_some_and(|required| required.contains(&json!("description"))));
+    assert!(projected["properties"]["bgtask"].is_object());
     let role_schema = registry
         .get("spawn_subagent")
         .expect("subagent tool")

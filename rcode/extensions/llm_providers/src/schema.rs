@@ -10,7 +10,7 @@ use rcode_protocol::{ToolCallRequest, ToolDefinition};
 use serde_json::{Map, Value};
 
 /// Builds a provider JSON Schema object for one tool definition, including the Protocol-projected
-/// optional `bgtask` argument (`LLM-API-03`, `PROTO-API-04`).
+/// reserved top-level `description` and optional `bgtask` arguments (`LLM-API-03`, `PROTO-API-04`).
 pub(crate) fn tool_json_schema(tool: &ToolDefinition) -> Value {
     rcode_protocol::tool_json_schema(tool)
 }

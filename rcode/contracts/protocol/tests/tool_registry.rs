@@ -1055,6 +1055,71 @@ fn registration_rejects_reserved_bgtask_collisions() {
     assert!(registry.get("reserved_conflict").is_none());
 }
 
+fn description_conflict_definition(
+    name: &str,
+    raw_json_schema: Option<Value>,
+) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: "Reserved description collision".to_string(),
+        parameters: vec![
+            ParameterSpec {
+                name: "input".to_string(),
+                description: "stub payload".to_string(),
+                param_type: ParamType::String,
+                required: true,
+                default: None,
+            },
+            ParameterSpec {
+                name: "description".to_string(),
+                description: "conflicting framework argument".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: None,
+            },
+        ],
+        raw_json_schema,
+    }
+}
+
+#[test]
+fn registration_rejects_reserved_description_collisions() {
+    let registry = ToolRegistry::new();
+    let generated = description_conflict_definition("generated_description", None);
+    assert!(generated.validate().is_ok());
+    let generated = Arc::new(MutableTool::new(generated));
+    assert_external_value_free(registry.register(generated), &["description"]);
+    assert!(!registry.is_registered("generated_description"));
+
+    let raw = description_conflict_definition(
+        "raw_description",
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "input": {"type": "string"},
+                "description": {"type": "string"},
+            },
+            "required": ["input"],
+        })),
+    );
+    assert!(raw.validate().is_ok());
+    let raw = Arc::new(MutableTool::new(raw));
+    assert_external_value_free(registry.register(raw), &["description"]);
+    assert!(!registry.is_registered("raw_description"));
+
+    let reservation = registry
+        .reserve("reserved_description")
+        .expect("reserve name");
+    let reserved = description_conflict_definition("reserved_description", None);
+    let reserved = Arc::new(MutableTool::new(reserved));
+    assert_external_value_free(
+        registry.register_reserved(&reservation, reserved, ToolVisibility::Visible),
+        &["description"],
+    );
+    assert!(registry.is_reserved("reserved_description"));
+    assert!(!registry.is_registered("reserved_description"));
+}
+
 #[test]
 fn dynamic_reserved_bgtask_collisions_are_hidden() {
     let registry = ToolRegistry::new();

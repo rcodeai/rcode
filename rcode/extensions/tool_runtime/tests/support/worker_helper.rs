@@ -3,8 +3,12 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-use rcode_core::{QuiescePhase, Scope, ScopeFilter};
-use rcode_protocol::{topics, ShellApprovalBroker, ShellOperationKind};
+use rcode_core::{ConfigDocument, QuiescePhase, Scope, ScopeFilter};
+use rcode_protocol::{
+    keys, topics, AgentContextState, AgentId, ContextMode, SessionId, ShellApprovalBroker,
+    ShellOperationKind, Tool, ToolPresentationMode, ToolPresentationStatus, ToolExecutor, TurnId,
+    TurnState,
+};
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,9 +44,24 @@ async fn fixture(workspace: &Path, action: &str, cap: usize) -> (Scope, std::syn
     }))).await
 }
 
+const SHELL_DESCRIPTION: &str = "Run shell test";
+
 async fn run(caller: &Scope, command: String) -> rcode_protocol::ToolCallResult {
-    common::execute(caller, vec![common::call("shell-call", "shell", json!({"command": command}))])
-        .await.remove(0)
+    run_with_description(caller, command, Some(SHELL_DESCRIPTION)).await
+}
+
+async fn run_with_description(
+    caller: &Scope,
+    command: String,
+    description: Option<&str>,
+) -> rcode_protocol::ToolCallResult {
+    let mut arguments = json!({"command": command});
+    if let Some(description) = description {
+        arguments["description"] = json!(description);
+    }
+    common::execute(caller, vec![common::call("shell-call", "shell", arguments)])
+        .await
+        .remove(0)
 }
 
 fn helper_command(argument: &str) -> String {
@@ -82,9 +101,22 @@ async fn output() {
     assert_eq!(Path::new(pwd.output.trim()).canonicalize().expect("reported cwd"), workspace.0.canonicalize().expect("workspace"));
     let outside = common::execute(&caller, vec![common::call("outside", "shell", json!({
         "command": "echo must-not-run",
+        "description": "Check workspace boundary",
         "cwd": workspace.0.parent().expect("workspace parent").to_string_lossy()
     }))]).await.remove(0);
-    assert!(outside.is_error && outside.output.contains("workspace policy violation"), "{:?}", outside);
+    let expected_root = workspace.0.canonicalize().expect("canonical workspace");
+    let expected_parent = workspace.0.parent().expect("workspace parent").canonicalize().expect("canonical parent");
+    assert!(outside.is_error, "{:?}", outside);
+    assert_eq!(
+        outside.output,
+        format!(
+            "workspace policy violation: execute shell target '{}' is outside the workspace root '{}'",
+            expected_parent.display(),
+            expected_root.display()
+        ),
+        "{:?}",
+        outside
+    );
 }
 
 async fn denial() {
@@ -95,18 +127,270 @@ async fn denial() {
     let caller = common::caller(&root);
     let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
-    let command = format!("echo captured; echo overwrite > {}", quote(&target));
+    let command = format!("  echo captured;\n echo overwrite > {}  \n", quote(&target));
+    let original = command.clone();
     let task = tokio::spawn(async move { run(&caller, command).await });
     tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0)).await.expect("approval request");
     let requests = owner.snapshot();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].kind, ShellOperationKind::Redirect);
+    assert_eq!(requests[0].command, original);
+    assert_eq!(requests[0].shell_type, "bash");
+    assert_eq!(requests[0].description, SHELL_DESCRIPTION);
     owner.respond(&requests[0].request_id, false, Some("Use a safer path".to_string())).expect("deny");
     let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("denied result").expect("task");
     assert!(result.is_error, "{:?}", result);
-    assert!(result.output.contains("User denied. What to do instead:") && result.output.contains("Use a safer path"), "{:?}", result);
+    assert_eq!(result.output, "User denied. What to do instead: Use a safer path", "{:?}", result);
     assert!(!result.output.contains("captured"), "{:?}", result);
     assert_eq!(std::fs::read_to_string(target).expect("existing file"), "original");
+}
+
+async fn refusal_provenance() {
+    let workspace = Workspace::new();
+    let target = workspace.0.join("denied-target");
+    std::fs::write(&target, "original").expect("fixture");
+    let redirect = || format!("echo overwrite > {}", quote(&target));
+    let assert_unchanged = |label: &str| {
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("existing file"),
+            "original",
+            "{label}: refused operation changed the file"
+        );
+    };
+
+    // Explicit responder denial without advice.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = redirect();
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run(&caller, command).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0))
+        .await
+        .expect("explicit denial request");
+    let request = owner.snapshot().into_iter().next().expect("pending approval");
+    assert_eq!(request.description, SHELL_DESCRIPTION);
+    owner.respond(&request.request_id, false, None).expect("explicit denial");
+    assert!(owner.snapshot().is_empty(), "answered request stays retired");
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("explicit denial result")
+        .expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(result.output, "User explicitly denied this shell operation.", "{:?}", result);
+    assert!(!result.output.contains("What to do instead:"), "{:?}", result);
+    assert_unchanged("explicit denial");
+    drop(owner);
+
+    // Direct rule denial never prompts and reports execution-policy provenance.
+    let executable = std::env::current_exe()
+        .expect("helper executable")
+        .canonicalize()
+        .expect("canonical helper");
+    let marker = workspace.0.join("rule-denied-marker");
+    let (rule_root, _) = common::initialized(common::section_with(&workspace.0, json!({
+        "default_timeout_ms": 10_000,
+        "max_output_bytes": 4096,
+        "shell": {
+            "load_profile": false,
+            "load_bashrc": false,
+            "default_action": "allow",
+            "execute_policy": [{
+                "kind": "external",
+                "target": executable.to_string_lossy(),
+                "action": "deny"
+            }]
+        }
+    }))).await;
+    let result = run(
+        &common::caller(&rule_root),
+        format!("{} touch {}", quote(&executable), quote(&marker)),
+    )
+    .await;
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(result.output, "Shell operation denied by execution policy.", "{:?}", result);
+    assert!(!marker.exists(), "rule-denied command executed");
+
+    // No eligible owner: fail closed with the automatic cause, never user intent.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let result = run(&common::caller(&root), redirect()).await;
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(result.output, "Shell approval unavailable: no approval responder.", "{:?}", result);
+    assert!(!result.output.contains("User denied"), "{:?}", result);
+    assert_unchanged("no responder");
+
+    // Owner disconnect (drop) is distinct from an explicit choice.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = redirect();
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run(&caller, command).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0))
+        .await
+        .expect("disconnect approval request");
+    assert_eq!(owner.snapshot().len(), 1);
+    drop(owner);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("disconnect result")
+        .expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(
+        result.output,
+        "Shell approval unavailable: approval responder disconnected.",
+        "{:?}",
+        result
+    );
+    assert_unchanged("owner disconnect");
+
+    // Explicit unsubscribe.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = redirect();
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run(&caller, command).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0))
+        .await
+        .expect("unsubscribe approval request");
+    assert_eq!(owner.snapshot().len(), 1);
+    owner.unsubscribe();
+    assert!(owner.snapshot().is_empty(), "unsubscribed owner keeps no pending approvals");
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("unsubscribe result")
+        .expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(
+        result.output,
+        "Shell approval unavailable: approval responder unsubscribed.",
+        "{:?}",
+        result
+    );
+    assert_unchanged("owner unsubscribe");
+
+    // Session close resolves pending requests with its own cause.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker
+        .subscribe_session(SessionId::new("session-1"))
+        .expect("session approval owner");
+    let command = redirect();
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run(&caller, command).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0))
+        .await
+        .expect("session-close approval request");
+    assert_eq!(owner.snapshot().len(), 1);
+    broker.close_session(&SessionId::new("session-1"));
+    assert!(owner.snapshot().is_empty(), "closed session owner keeps no pending approvals");
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("session-close result")
+        .expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(result.output, "Shell approval unavailable: session closed.", "{:?}", result);
+    assert_unchanged("session close");
+    drop(owner);
+
+    // Delivery loss is automatic, not a responder decision.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = redirect();
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run(&caller, command).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0))
+        .await
+        .expect("delivery approval request");
+    let request = owner.snapshot().into_iter().next().expect("pending approval");
+    owner.delivery_failed(&request.request_id).expect("delivery failure");
+    assert!(owner.snapshot().is_empty(), "failed delivery request stays retired");
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("delivery-failure result")
+        .expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(
+        result.output,
+        "Shell approval unavailable: approval delivery failed.",
+        "{:?}",
+        result
+    );
+    assert_unchanged("delivery failure");
+    drop(owner);
+
+    // Missing approval context: the executing scope has no approval broker service.
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let executor = root
+        .require_service::<dyn ToolExecutor>()
+        .expect("tool executor");
+    let policy = common::workspace_policy(&root);
+    let detached = Scope::new_root(ConfigDocument::new());
+    detached.set_local(
+        &keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: SessionId::new("detached-session"),
+            agent_id: AgentId::new("detached-agent"),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+    );
+    detached.set_local(
+        &keys::TURN_STATE,
+        TurnState {
+            session_id: SessionId::new("detached-session"),
+            agent_id: AgentId::new("detached-agent"),
+            turn_id: TurnId::new("detached-turn"),
+            iteration: 1,
+            provider: "mock".to_string(),
+            model: "mock".to_string(),
+            started_at_ms: 1,
+        },
+    );
+    detached.set_local(&keys::WORKSPACE_POLICY, policy);
+    let result = executor
+        .execute_batch(
+            &detached,
+            "detached-batch".to_string(),
+            vec![common::call(
+                "detached-shell",
+                "shell",
+                json!({"command": redirect(), "description": SHELL_DESCRIPTION}),
+            )],
+        )
+        .await
+        .expect("detached batch")
+        .into_iter()
+        .next()
+        .expect("one result");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(
+        result.output,
+        "Shell approval unavailable: missing approval context.",
+        "{:?}",
+        result
+    );
+    assert_unchanged("missing approval context");
 }
 
 async fn denied_effects() {
@@ -127,22 +411,28 @@ async fn denied_effects() {
     ] {
         let result = run(&caller, command).await;
         assert!(result.is_error, "{:?}", result);
+        assert_eq!(result.output, "Shell operation denied by execution policy.", "{:?}", result);
         assert!(!result.output.contains("body"), "{:?}", result);
     }
     let (no_owner_root, _) = fixture(&workspace.0, "ask", 4096).await;
     let no_owner = run(&common::caller(&no_owner_root), format!("echo overwrite > {}", quote(&existing))).await;
     assert!(no_owner.is_error, "{:?}", no_owner);
+    assert_eq!(no_owner.output, "Shell approval unavailable: no approval responder.", "{:?}", no_owner);
     assert_eq!(std::fs::read_to_string(&existing).expect("existing file"), "original");
     let (ask_root, _) = fixture(&workspace.0, "ask", 4096).await;
     let ask_caller = common::caller(&ask_root);
     let broker = ask_root.require_service::<ShellApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
     let command = format!("PATH={}:$PATH; source source-fixture", quote(&workspace.0));
+    let original = command.clone();
     let task = tokio::spawn(async move { run(&ask_caller, command).await });
     tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0)).await.expect("source approval");
     let requests = owner.snapshot();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].kind, ShellOperationKind::Source);
+    assert_eq!(requests[0].command, original);
+    assert_eq!(requests[0].shell_type, "bash");
+    assert_eq!(requests[0].description, SHELL_DESCRIPTION);
     assert_eq!(Path::new(&requests[0].target).canonicalize().expect("resolved source"), source.canonicalize().expect("fixture source"));
     owner.respond(&requests[0].request_id, false, None).expect("deny source");
     let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("source result").expect("task");
@@ -168,6 +458,7 @@ async fn redirect_operators() {
     ] {
         let revision = owner.revision();
         let command = format!("echo {text} {operator} {}", quote(&target));
+        let original = command.clone();
         let caller = caller.clone();
         let task = tokio::spawn(async move { run(&caller, command).await });
         tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(revision))
@@ -176,6 +467,10 @@ async fn redirect_operators() {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].kind, ShellOperationKind::Redirect);
         assert_eq!(requests[0].args.first().map(String::as_str), Some(operator));
+        assert_eq!(requests[0].command, original);
+        assert_eq!(requests[0].shell_type, "bash");
+        assert_eq!(requests[0].description, SHELL_DESCRIPTION);
+        assert_ne!(requests[0].command, requests[0].target);
         assert_eq!(std::fs::read_to_string(&target).expect("before approval"), before);
         owner.respond(&requests[0].request_id, true, None).expect("allow redirect");
         let result = tokio::time::timeout(Duration::from_secs(5), task)
@@ -225,6 +520,12 @@ async fn pushd_boundary() {
         .expect("canonical helper");
     let (root, _) = fixture(&workspace.0, "allow", 4096).await;
     let caller = common::caller(&root);
+    let canonical_root = workspace.0.canonicalize().expect("canonical workspace");
+    let expected_boundary = format!(
+        "workspace policy violation: shell working directory '{}' is outside the workspace root '{}'",
+        outside.display(),
+        canonical_root.display()
+    );
 
     for (label, argument) in [("absolute", quote(&outside)), ("relative", "..".to_string())] {
         let marker = workspace.0.join(format!("escaped-{label}"));
@@ -236,6 +537,7 @@ async fn pushd_boundary() {
         );
         let result = run(&caller, command).await;
         assert!(result.is_error, "pushd {label} outside workspace must be denied: {result:?}");
+        assert_eq!(result.output, expected_boundary, "pushd {label} boundary provenance");
         assert!(
             !marker.exists(),
             "a command ran after denied pushd {label}"
@@ -309,6 +611,7 @@ async fn keep_pipe_refusal() {
         quote(&executable),
         quote(&marker)
     );
+    let original = command.clone();
     let task = tokio::spawn({
         let caller = caller.clone();
         async move { run(&caller, command).await }
@@ -333,6 +636,10 @@ async fn keep_pipe_refusal() {
         request.args.iter().any(|argument| argument == "ask-target"),
         "unexpected approval request: {request:?}"
     );
+    assert_eq!(request.command, original, "unexpected approval request: {request:?}");
+    assert_eq!(request.shell_type, "bash", "unexpected approval request: {request:?}");
+    assert_eq!(request.description, SHELL_DESCRIPTION, "unexpected approval request: {request:?}");
+    assert_ne!(request.command, request.args.join(" "));
     owner
         .respond(&request.request_id, false, Some(advice.to_string()))
         .expect("deny with advice");
@@ -383,7 +690,11 @@ async fn startup_cwd() {
         vec![common::call(
             "cwd-one",
             "shell",
-            json!({"command": "pwd", "cwd": first.to_string_lossy()}),
+            json!({
+                "command": "pwd",
+                "description": SHELL_DESCRIPTION,
+                "cwd": first.to_string_lossy()
+            }),
         )],
     )
     .await
@@ -394,7 +705,11 @@ async fn startup_cwd() {
         vec![common::call(
             "cwd-two",
             "shell",
-            json!({"command": "pwd", "cwd": second.to_string_lossy()}),
+            json!({
+                "command": "pwd",
+                "description": SHELL_DESCRIPTION,
+                "cwd": second.to_string_lossy()
+            }),
         )],
     )
     .await
@@ -615,12 +930,19 @@ async fn managed_job_denial() {
     let caller = common::caller(&root);
     let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
     let owner = broker.subscribe_general().expect("approval owner");
-    let command = format!("{{ {{ echo forbidden > {}; }} & wait; }} & wait", quote(&target));
+    let command = format!(
+        "  {{\n    {{ echo forbidden > {}; }} & wait;\n  }} & wait  \n",
+        quote(&target)
+    );
+    let original = command.clone();
     let task = tokio::spawn(async move { run(&caller, command).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut revision = owner.revision();
         loop {
             for request in owner.snapshot() {
+                assert_eq!(request.command, original, "{request:?}");
+                assert_eq!(request.shell_type, "bash", "{request:?}");
+                assert_eq!(request.description, SHELL_DESCRIPTION, "{request:?}");
                 if request.kind == ShellOperationKind::Redirect {
                     assert_eq!(Path::new(&request.target), target);
                     owner.respond(&request.request_id, false, Some("Use another destination".to_string())).expect("deny");
@@ -740,22 +1062,134 @@ async fn split_utf8() {
     assert_eq!(text, result.output);
 }
 
+async fn description_validity() {
+    let workspace = Workspace::new();
+    let marker = workspace.0.join("description-effect");
+    let command = format!("echo executed > {}", quote(&marker));
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+
+    let invalid: Vec<(&str, Option<String>)> = vec![
+        ("missing", None),
+        ("blank", Some("   \t ".to_string())),
+        ("newline", Some("first\nsecond".to_string())),
+        ("control", Some("bad\u{7}value".to_string())),
+        ("oversized", Some("x".repeat(33))),
+    ];
+    for (label, description) in invalid {
+        let result = run_with_description(&caller, command.clone(), description.as_deref()).await;
+        assert!(result.is_error, "{label}: {result:?}");
+        assert!(!marker.exists(), "{label}: invalid description executed the command");
+    }
+
+    // Direct tool execution bypasses the executor and must validate the same rules.
+    let shell = common::registry(&root).get("shell").expect("shell");
+    let policy = common::workspace_policy(&caller);
+    for (label, arguments) in [
+        ("missing", json!({"command": command.clone()})),
+        ("blank", json!({"command": command.clone(), "description": "  "})),
+        ("newline", json!({"command": command.clone(), "description": "one\ntwo"})),
+        ("oversized", json!({"command": command.clone(), "description": "x".repeat(33)})),
+    ] {
+        let arguments = arguments.as_object().cloned().expect("object arguments");
+        let result = Tool::execute(shell.as_ref(), &caller, &policy, arguments).await;
+        assert!(result.is_err(), "direct {label}: expected rejection");
+        assert!(!marker.exists(), "direct {label}: invalid description executed the command");
+    }
+
+    // 32 Unicode scalar values are accepted even when they exceed 32 UTF-8 bytes.
+    let valid = format!("{}🦀", "a".repeat(31));
+    assert_eq!(valid.chars().count(), 32);
+    assert!(valid.len() > 32);
+    let mut started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
+        .expect("starts");
+    let result = run_with_description(&caller, command.clone(), Some(&valid)).await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(marker.exists(), "valid description did not execute the command");
+    std::fs::remove_file(&marker).expect("reset marker");
+    let events = started.drain_observer_snapshot().expect("starts snapshot");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload.title, valid);
+
+    // The description reaches parent approval requests.
+    let (ask_root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let ask_caller = common::caller(&ask_root);
+    let broker = ask_root
+        .require_service::<ShellApprovalBroker>()
+        .expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let ask_description = "Create marker file";
+    let task = tokio::spawn({
+        let caller = ask_caller.clone();
+        let command = command.clone();
+        async move { run_with_description(&caller, command, Some(ask_description)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0))
+        .await
+        .expect("approval request");
+    let requests = owner.snapshot();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].description, ask_description, "{requests:?}");
+    owner
+        .respond(&requests[0].request_id, false, None)
+        .expect("deny");
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("ask result")
+        .expect("task");
+    assert!(result.is_error, "{result:?}");
+    assert!(!marker.exists(), "denied command executed");
+}
+
 async fn presentation(markdown: bool) {
     let workspace = Workspace::new();
     let (root, _) = fixture(&workspace.0, "allow", 4096).await;
     let caller = common::caller(&root);
+    let mut started = caller.event_bus().subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All).expect("starts");
     let mut updated = caller.event_bus().subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All).expect("updates");
     let mut completed = caller.event_bus().subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All).expect("completion");
     let command = if markdown { "printf 'before\\n```\\nafter'" } else { "printf alphabeta" };
-    let request = common::call("shell-call", "shell", json!({"command": command}));
+    let expected = if markdown { "before\n```\nafter" } else { "alphabeta" };
+    let description = if markdown { "Render markdown output" } else { "Stream short output" };
+    let request = common::call(
+        "shell-call",
+        "shell",
+        json!({"command": command, "description": description}),
+    );
     let result = common::execute(&caller, vec![request.clone()]).await.remove(0);
     assert!(!result.is_error, "{:?}", result);
+    assert_eq!(result.output, expected);
+    let starts = started.drain_observer_snapshot().expect("starts");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].payload.mode, ToolPresentationMode::Stream);
+    assert_eq!(starts[0].payload.title, description);
+    assert_ne!(starts[0].payload.summary, "Command output stream");
+    assert!(starts[0].payload.preview.is_none());
     let updates = updated.drain_observer_snapshot().expect("updates");
     assert!(!updates.is_empty());
-    let completed = completed.drain_observer_snapshot().expect("completion");
-    assert_eq!(completed.len(), 1);
+    for update in &updates {
+        let presentation = &update.payload;
+        assert_eq!(presentation.mode, ToolPresentationMode::Stream);
+        assert_eq!(presentation.title, description);
+        assert_ne!(presentation.summary, "Command output stream");
+        if let Some(preview) = presentation.preview.as_ref() {
+            assert!(preview.title.is_empty(), "shell preview must not add a title prefix: {preview:?}");
+            assert!(!preview.message.is_empty());
+        }
+    }
+    assert!(updates.iter().any(|update| update.payload.preview.is_some()));
+    let success_events = completed.drain_observer_snapshot().expect("completion");
+    assert_eq!(success_events.len(), 1);
+    let success = &success_events[0].payload;
+    assert_eq!(success.mode, ToolPresentationMode::Stream);
+    assert_eq!(success.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(success.title, description);
+    assert_ne!(success.summary, "Command output stream");
+    assert!(success.preview.is_none());
     if markdown {
-        let rendered = completed[0].payload.result_markdown.as_deref().expect("markdown");
+        let rendered = success.result_markdown.as_deref().expect("markdown");
         assert!(rendered.starts_with("````\n") && rendered.contains("before\n```\nafter") && rendered.ends_with("\n````"));
         let messages = vec![
             rcode_protocol::DialogMessage::assistant("running", vec![request], 1),
@@ -766,6 +1200,74 @@ async fn presentation(markdown: bool) {
             &rcode_protocol::SessionId::new("session-1"), &messages, registry.as_ref());
         assert_eq!(replay.get(&1).map(|display| display.markdown.as_str()), Some(rendered));
     }
+
+    let failure_description = "Run failing command";
+    let failure_request = common::call(
+        "shell-failure",
+        "shell",
+        json!({"command": helper_command("emit-nonzero"), "description": failure_description}),
+    );
+    let failed = common::execute(&caller, vec![failure_request.clone()]).await.remove(0);
+    assert!(failed.is_error, "{failed:?}");
+    assert!(failed.output.starts_with("exit status: 7"), "{:?}", failed.output);
+    assert!(
+        failed.output.contains("stdout-payload") && failed.output.contains("stderr-payload"),
+        "{:?}",
+        failed.output
+    );
+    assert!(!failed.output.contains("rcode-tool-runtime"), "{:?}", failed.output);
+    assert!(!failed.output.contains("extension '"), "{:?}", failed.output);
+    let starts = started.drain_observer_snapshot().expect("failure starts");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].payload.mode, ToolPresentationMode::Stream);
+    assert_eq!(starts[0].payload.title, failure_description);
+    assert_ne!(starts[0].payload.summary, "Command output stream");
+    let failure_updates = updated.drain_observer_snapshot().expect("failure updates");
+    assert!(!failure_updates.is_empty());
+    for update in &failure_updates {
+        let presentation = &update.payload;
+        assert_eq!(presentation.mode, ToolPresentationMode::Stream);
+        assert_eq!(presentation.title, failure_description);
+        assert_ne!(presentation.summary, "Command output stream");
+        if let Some(preview) = presentation.preview.as_ref() {
+            assert!(preview.title.is_empty(), "shell preview must not add a title prefix: {preview:?}");
+        }
+    }
+    assert!(failure_updates.iter().any(|update| update.payload.preview.is_some()));
+    let failed_completed = completed.drain_observer_snapshot().expect("failure completion");
+    assert_eq!(failed_completed.len(), 1);
+    let failure = &failed_completed[0].payload;
+    assert_eq!(failure.mode, ToolPresentationMode::Stream);
+    assert_eq!(failure.status, ToolPresentationStatus::Failed);
+    assert_eq!(failure.title, failure_description);
+    assert_ne!(failure.summary, "Command output stream");
+    assert!(failure.summary.contains("exit status: 7"), "{}", failure.summary);
+    assert!(!failure.summary.contains("rcode-tool-runtime"), "{}", failure.summary);
+    assert!(!failure.summary.contains("extension '"), "{}", failure.summary);
+    assert!(failure.preview.is_none());
+    let rendered_failure = failure.result_markdown.as_deref().expect("failure markdown");
+    assert!(rendered_failure.starts_with("```\n"), "{rendered_failure:?}");
+    assert!(
+        rendered_failure.contains("exit status: 7")
+            && rendered_failure.contains("stdout-payload")
+            && rendered_failure.contains("stderr-payload"),
+        "{rendered_failure:?}"
+    );
+    assert!(
+        !rendered_failure.contains("rcode-tool-runtime") && !rendered_failure.contains("extension '"),
+        "{rendered_failure:?}"
+    );
+    let messages = vec![
+        rcode_protocol::DialogMessage::assistant("running", vec![failure_request], 1),
+        rcode_protocol::DialogMessage::tool_result(&failed, 2),
+    ];
+    let registry = common::registry(&root);
+    let replay = rcode_protocol::ToolPresentation::history_results(
+        &rcode_protocol::SessionId::new("session-1"), &messages, registry.as_ref());
+    assert_eq!(
+        replay.get(&1).map(|display| display.markdown.as_str()),
+        Some(rendered_failure)
+    );
 }
 
 fn main() {
@@ -873,6 +1375,7 @@ fn main() {
         match scenario {
             "output" => output().await,
             "denial" => denial().await,
+            "refusal-provenance" => refusal_provenance().await,
             "denied-effects" => denied_effects().await,
             "redirect-operators" => redirect_operators().await,
             #[cfg(unix)]
@@ -905,6 +1408,7 @@ fn main() {
             "timeout" => stream_cancel(false, true).await,
             #[cfg(unix)]
             "quiesce" => stream_cancel(true, false).await,
+            "description" => description_validity().await,
             "presentation" => presentation(false).await,
             "markdown" => presentation(true).await,
             _ => panic!("unknown scenario: {scenario}"),

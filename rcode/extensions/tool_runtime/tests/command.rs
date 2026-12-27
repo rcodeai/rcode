@@ -26,10 +26,21 @@ fn split_utf8_is_reassembled_across_real_stream_reads() {
     common::run_shell_scenario("split-utf8");
 }
 
+#[test]
+fn shell_description_is_required_bounded_and_reaches_approvals() {
+    common::run_shell_scenario("description");
+}
+
 #[cfg(unix)]
 #[test]
 fn shell_user_denial_feedback_precedes_output_and_prevents_effects() {
     common::run_shell_scenario("denial");
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_refusal_provenance_is_exact_and_prevents_effects() {
+    common::run_shell_scenario("refusal-provenance");
 }
 
 #[cfg(unix)]

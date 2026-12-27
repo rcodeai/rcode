@@ -208,7 +208,6 @@ fn expected_bgtask_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "mode": {
                 "type": "string",
@@ -221,8 +220,17 @@ fn expected_bgtask_schema() -> Value {
                 "default": "always",
             },
         },
-        "required": ["description"],
         "additionalProperties": false,
+    })
+}
+
+fn expected_tool_description_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Very short single-line phrase stating intent, without explanation or repeating the command (max 32 characters).",
+        "minLength": 1,
+        "maxLength": 32,
+        "pattern": "\\S",
     })
 }
 
@@ -450,6 +458,7 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
                     "type": "object",
                     "properties": { "x": { "type": "integer" } },
                 },
+                "description": expected_tool_description_schema(),
                 "bgtask": expected_bgtask_schema(),
             },
             "required": ["nested"],
@@ -459,6 +468,7 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
 
 #[tokio::test]
 async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_in_each_dialect() {
+    let description = expected_tool_description_schema();
     let bgtask = expected_bgtask_schema();
     let expected_tools = json!([
         {
@@ -475,6 +485,7 @@ async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_i
                             "description": "Maximum lines",
                             "default": 10,
                         },
+                        "description": description.clone(),
                         "bgtask": bgtask.clone(),
                     },
                     "required": ["path"],
@@ -494,6 +505,7 @@ async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_i
                             "type": "object",
                             "properties": {"x": {"type": "integer"}},
                         },
+                        "description": description,
                         "bgtask": bgtask,
                     },
                     "required": ["nested"],

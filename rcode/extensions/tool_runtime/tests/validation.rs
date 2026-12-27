@@ -13,8 +13,9 @@ use rcode_protocol::{
     ToolErrorHookPayload, ToolExecuteHookPayload, TurnId,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 const ERRORS: StateKey<Vec<String>> = StateKey::new("test.tool.errors");
@@ -198,6 +199,533 @@ fn mutate_invalid_argument<'a>(
         }
         Ok(HookOutcome::Continue)
     })
+}
+
+const DESCRIPTION_HOOK_CALLS: StateKey<Arc<Mutex<Vec<(String, Map<String, Value>)>>>> =
+    StateKey::new("test.tool.description.hook_calls");
+const DESCRIPTION_REWRITES: StateKey<Arc<Mutex<HashMap<String, DescriptionRewrite>>>> =
+    StateKey::new("test.tool.description.rewrites");
+
+#[derive(Clone)]
+enum DescriptionRewrite {
+    Set(Value),
+    Remove,
+}
+
+fn record_description_hook_arguments<'a>(
+    scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    let call_id = payload.call.id.clone();
+    let arguments = payload.call.arguments.clone();
+    Box::pin(async move {
+        if let Some(recorded) = scope.get_inherited(&DESCRIPTION_HOOK_CALLS)? {
+            recorded.lock().unwrap().push((call_id, arguments));
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn rewrite_description_hook<'a>(
+    scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    let call_id = payload.call.id.clone();
+    let rewrite = scope
+        .get_inherited(&DESCRIPTION_REWRITES)
+        .ok()
+        .flatten()
+        .and_then(|rewrites| rewrites.lock().unwrap().get(&call_id).cloned());
+    Box::pin(async move {
+        match rewrite {
+            Some(DescriptionRewrite::Set(value)) => {
+                payload
+                    .call
+                    .arguments
+                    .insert("description".to_string(), value);
+            }
+            Some(DescriptionRewrite::Remove) => {
+                payload.call.arguments.remove("description");
+            }
+            None => {}
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+struct DescriptionProbeTool {
+    name: &'static str,
+    requires_description: bool,
+    executions: Arc<AtomicUsize>,
+    arguments: Arc<Mutex<Vec<Map<String, Value>>>>,
+}
+
+impl DescriptionProbeTool {
+    fn new(name: &'static str, requires_description: bool) -> Self {
+        Self {
+            name,
+            requires_description,
+            executions: Arc::new(AtomicUsize::new(0)),
+            arguments: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for DescriptionProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: "description validation probe".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "tag".to_string(),
+                description: "optional tag".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: None,
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    fn requires_description(&self) -> bool {
+        self.requires_description
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        self.arguments.lock().unwrap().push(arguments);
+        Ok(format!("{}:ok", self.name))
+    }
+}
+
+fn register_description_hooks(root: &Scope) {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    root.set_local(&DESCRIPTION_HOOK_CALLS, Arc::clone(&recorded));
+    let rewrites = Arc::new(Mutex::new(HashMap::new()));
+    root.set_local(&DESCRIPTION_REWRITES, Arc::clone(&rewrites));
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, record_description_hook_arguments)
+        .expect("description recording hook");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 1, rewrite_description_hook)
+        .expect("description rewrite hook");
+}
+
+#[tokio::test]
+async fn description_validation_is_shared_and_forwarded_only_to_required_tools() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(common::config_document(section(&workspace)));
+    let described = Arc::new(DescriptionProbeTool::new("described", true));
+    register_tool(&root, described.clone()).expect("described tool registration");
+    let plain = Arc::new(DescriptionProbeTool::new("plain", false));
+    register_tool(&root, plain.clone()).expect("plain tool registration");
+    register_description_hooks(&root);
+    let _extension = init(&root).await;
+
+    let caller = caller(&root);
+    let invalid = execute_named(
+        &caller,
+        "batch-invalid-descriptions",
+        vec![
+            call("missing", "described", json!({})),
+            call("blank", "described", json!({"description": "   "})),
+            call("newline", "described", json!({"description": "first\nsecond"})),
+            call("control", "described", json!({"description": "tab\tinside"})),
+            call(
+                "separator",
+                "described",
+                json!({"description": "line\u{2028}sep"}),
+            ),
+            call(
+                "too-long",
+                "described",
+                json!({"description": "a".repeat(33)}),
+            ),
+            call(
+                "unicode-too-long",
+                "described",
+                json!({"description": "é".repeat(33)}),
+            ),
+            call("plain-blank", "plain", json!({"description": " "})),
+            call("plain-too-long", "plain", json!({"description": "b".repeat(33)})),
+            call("non-string", "described", json!({"description": 7})),
+        ],
+    )
+    .await;
+
+    assert!(invalid[0].is_error);
+    assert!(
+        invalid[0].output.contains("invalid arguments for tool 'described'"),
+        "{}",
+        invalid[0].output
+    );
+    assert!(
+        invalid[0].output.contains("missing required tool description"),
+        "{}",
+        invalid[0].output
+    );
+    assert!(
+        invalid[0].output.contains("nonblank single-line phrase"),
+        "{}",
+        invalid[0].output
+    );
+    assert!(
+        invalid[0].output.contains("at most 32 characters"),
+        "{}",
+        invalid[0].output
+    );
+    for result in &invalid[1..] {
+        assert!(result.is_error, "{}", result.output);
+        assert!(
+            result.output.contains("invalid arguments for tool '"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("invalid tool description"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("at most 32 characters"),
+            "{}",
+            result.output
+        );
+    }
+    assert!(
+        !invalid[2].output.contains("first"),
+        "validation diagnostics must not echo the supplied value: {}",
+        invalid[2].output
+    );
+    assert!(
+        !invalid[5].output.contains("aaaa"),
+        "validation diagnostics must not echo an overlong value: {}",
+        invalid[5].output
+    );
+    assert!(
+        !invalid[6].output.contains('é'),
+        "validation diagnostics must not echo a multibyte overlong value: {}",
+        invalid[6].output
+    );
+    assert_eq!(described.executions.load(Ordering::SeqCst), 0);
+    assert_eq!(plain.executions.load(Ordering::SeqCst), 0);
+    assert!(
+        caller
+            .get_inherited(&DESCRIPTION_HOOK_CALLS)
+            .expect("hook state type")
+            .expect("hook state present")
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "invalid descriptions are rejected before hooks run"
+    );
+
+    let valid = execute_named(
+        &caller,
+        "batch-valid-descriptions",
+        vec![
+            call(
+                "exact-32",
+                "described",
+                json!({"description": "é".repeat(32)}),
+            ),
+            call(
+                "required-phrase",
+                "described",
+                json!({"description": "List workspace files"}),
+            ),
+            call("plain", "plain", json!({"description": "Echo tag"})),
+            call(
+                "plain-bgtask",
+                "plain",
+                json!({
+                    "description": "Plain bg",
+                    "tag": "kept",
+                    "bgtask": {"mode": "foreground"}
+                }),
+            ),
+            call(
+                "required-bgtask",
+                "described",
+                json!({
+                    "description": "Required bg",
+                    "bgtask": {"mode": "foreground"}
+                }),
+            ),
+        ],
+    )
+    .await;
+    for result in &valid {
+        assert!(!result.is_error, "{}", result.output);
+    }
+
+    let described_arguments = described.arguments.lock().unwrap().clone();
+    let exact_unicode = "é".repeat(32);
+    assert_eq!(described_arguments.len(), 3);
+    assert!(described_arguments.iter().all(|arguments| {
+        arguments.len() == 1 && arguments.contains_key("description")
+    }));
+    assert!(described_arguments.iter().any(|arguments| {
+        arguments.get("description").and_then(Value::as_str) == Some(exact_unicode.as_str())
+    }));
+    assert!(described_arguments.iter().any(|arguments| {
+        arguments.get("description").and_then(Value::as_str) == Some("List workspace files")
+    }));
+    assert!(described_arguments.iter().any(|arguments| {
+        arguments.get("description").and_then(Value::as_str) == Some("Required bg")
+    }));
+
+    let plain_arguments = plain.arguments.lock().unwrap().clone();
+    assert_eq!(plain_arguments.len(), 2);
+    for arguments in &plain_arguments {
+        assert!(
+            !arguments.contains_key("description"),
+            "non-required tools must not receive the framework description: {arguments:?}"
+        );
+        assert!(arguments.get("bgtask").is_none());
+    }
+    assert!(plain_arguments.iter().any(|arguments| arguments.is_empty()));
+    assert!(plain_arguments
+        .iter()
+        .any(|arguments| arguments.get("tag").and_then(Value::as_str) == Some("kept")));
+
+    let recorded = caller
+        .get_inherited(&DESCRIPTION_HOOK_CALLS)
+        .expect("hook state type")
+        .expect("hook state present")
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(recorded.len(), 5, "only valid calls reach before hooks");
+    let by_id: HashMap<&str, &Map<String, Value>> = recorded
+        .iter()
+        .map(|(call_id, arguments)| (call_id.as_str(), arguments))
+        .collect();
+    for (call_id, expected) in [
+        ("exact-32", "é".repeat(32)),
+        ("required-phrase", "List workspace files".to_string()),
+        ("plain", "Echo tag".to_string()),
+        ("plain-bgtask", "Plain bg".to_string()),
+        ("required-bgtask", "Required bg".to_string()),
+    ] {
+        let arguments = by_id
+            .get(call_id)
+            .unwrap_or_else(|| panic!("missing hook input for {call_id}"));
+        assert_eq!(
+            arguments.get("description").and_then(Value::as_str),
+            Some(expected.as_str()),
+            "hook input for {call_id}"
+        );
+        assert!(arguments.get("bgtask").is_none(), "hook input for {call_id}");
+    }
+}
+
+#[tokio::test]
+async fn before_hook_description_rewrites_are_revalidated_and_original_title_is_retained() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(common::config_document(section(&workspace)));
+    let described = Arc::new(DescriptionProbeTool::new("described", true));
+    register_tool(&root, described.clone()).expect("described tool registration");
+    let plain = Arc::new(DescriptionProbeTool::new("plain", false));
+    register_tool(&root, plain.clone()).expect("plain tool registration");
+    register_description_hooks(&root);
+    let _extension = init(&root).await;
+
+    let caller = caller(&root);
+    let rewrites = caller
+        .get_inherited(&DESCRIPTION_REWRITES)
+        .expect("rewrite state type")
+        .expect("rewrite state present");
+    let mut started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
+        .expect("presentation started subscription");
+
+    rewrites.lock().unwrap().insert(
+        "rewritten-required".to_string(),
+        DescriptionRewrite::Set(json!("Rewritten intent")),
+    );
+    let results = execute_named(
+        &caller,
+        "rewrite-required",
+        vec![call(
+            "rewritten-required",
+            "described",
+            json!({"description": "Original intent"}),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let executed_arguments = described.arguments.lock().unwrap().clone();
+    assert_eq!(
+        executed_arguments,
+        vec![Map::from_iter([(
+            "description".to_string(),
+            Value::String("Rewritten intent".to_string())
+        )])]
+    );
+
+    rewrites.lock().unwrap().insert(
+        "removed-required".to_string(),
+        DescriptionRewrite::Remove,
+    );
+    let results = execute_named(
+        &caller,
+        "rewrite-remove-required",
+        vec![call(
+            "removed-required",
+            "described",
+            json!({"description": "Original intent"}),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(
+        results[0]
+            .output
+            .contains("missing required tool description"),
+        "{}",
+        results[0].output
+    );
+    assert_eq!(described.executions.load(Ordering::SeqCst), 1);
+
+    rewrites.lock().unwrap().insert(
+        "blank-required".to_string(),
+        DescriptionRewrite::Set(json!("   ")),
+    );
+    let results = execute_named(
+        &caller,
+        "rewrite-blank-required",
+        vec![call(
+            "blank-required",
+            "described",
+            json!({"description": "Original intent"}),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(
+        results[0].output.contains("invalid tool description"),
+        "{}",
+        results[0].output
+    );
+    assert_eq!(described.executions.load(Ordering::SeqCst), 1);
+
+    rewrites.lock().unwrap().insert(
+        "plain-invalid".to_string(),
+        DescriptionRewrite::Set(json!("c".repeat(33))),
+    );
+    let results = execute_named(
+        &caller,
+        "rewrite-plain-invalid",
+        vec![call(
+            "plain-invalid",
+            "plain",
+            json!({"description": "Plain original"}),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(
+        results[0].output.contains("invalid tool description"),
+        "{}",
+        results[0].output
+    );
+    assert_eq!(plain.executions.load(Ordering::SeqCst), 0);
+
+    rewrites.lock().unwrap().insert(
+        "plain-rewritten".to_string(),
+        DescriptionRewrite::Set(json!("Plain rewritten")),
+    );
+    let results = execute_named(
+        &caller,
+        "rewrite-plain-valid",
+        vec![call(
+            "plain-rewritten",
+            "plain",
+            json!({"description": "Plain original"}),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let executed_arguments = plain.arguments.lock().unwrap().clone();
+    assert_eq!(
+        executed_arguments,
+        vec![Map::new()],
+        "non-required execution excludes the rewritten description"
+    );
+
+    rewrites.lock().unwrap().insert(
+        "plain-injected-invalid".to_string(),
+        DescriptionRewrite::Set(json!("bad\nline")),
+    );
+    let results = execute_named(
+        &caller,
+        "rewrite-plain-injected",
+        vec![call("plain-injected-invalid", "plain", json!({}))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(
+        results[0].output.contains("invalid tool description"),
+        "{}",
+        results[0].output
+    );
+    assert_eq!(plain.executions.load(Ordering::SeqCst), 1);
+
+    let recorded = caller
+        .get_inherited(&DESCRIPTION_HOOK_CALLS)
+        .expect("hook state type")
+        .expect("hook state present")
+        .lock()
+        .unwrap()
+        .clone();
+    let hook_input = |call_id: &str| {
+        recorded
+            .iter()
+            .find(|(candidate, _)| candidate == call_id)
+            .map(|(_, arguments)| arguments.clone())
+            .unwrap_or_else(|| panic!("missing hook input for {call_id}"))
+    };
+    assert_eq!(
+        hook_input("rewritten-required")
+            .get("description")
+            .and_then(Value::as_str),
+        Some("Original intent")
+    );
+    assert_eq!(
+        hook_input("plain-rewritten")
+            .get("description")
+            .and_then(Value::as_str),
+        Some("Plain original")
+    );
+    assert!(hook_input("plain-injected-invalid")
+        .get("description")
+        .is_none());
+
+    let events = started
+        .drain_observer_snapshot()
+        .expect("presentation observer");
+    let title_for = |call_id: &str| {
+        events
+            .iter()
+            .find(|event| event.payload.call_id == call_id)
+            .map(|event| event.payload.title.as_str())
+    };
+    assert_eq!(title_for("rewritten-required"), Some("Original intent"));
+    assert_eq!(title_for("plain-rewritten"), Some("Plain original"));
 }
 
 #[tokio::test]

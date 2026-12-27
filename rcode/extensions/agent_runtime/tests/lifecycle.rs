@@ -17,7 +17,8 @@ use rcode_core::{
 use rcode_protocol::{
     keys, session_metadata_keys, topics, ActivityStatus, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
     Role, SessionController, SessionDeleteStatus, SessionId, SessionMeta, SessionModelPatch,
-    SessionStore, ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind,
+    SessionStore, ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable,
+    ShellOperation, ShellOperationKind,
     StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry,
     TurnCompletionStatus, TurnId,
     OperationSource,
@@ -1985,6 +1986,9 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
             TurnId::new("approval-close"),
             "call-close".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let pending_id = owner
             .snapshot()
@@ -2000,7 +2004,10 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
             .expect("close live session")
             .outcome;
         assert!(closed.closed);
-        assert_eq!(pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(
+            pending.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
         assert!(
             owner.snapshot().is_empty(),
             "closed session owner has no pending approvals"
@@ -2032,6 +2039,9 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
             TurnId::new("approval-delete"),
             "call-delete".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let delete_pending_id = fresh_owner
             .snapshot()
@@ -2046,7 +2056,10 @@ async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_
             .outcome;
         assert_eq!(deleted.status, SessionDeleteStatus::Deleted);
         assert!(deleted.was_live);
-        assert_eq!(delete_pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(
+            delete_pending.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
         assert!(fresh_owner.snapshot().is_empty());
         assert!(fresh_owner.respond(&delete_pending_id, true, None).is_err());
         harness.stop().await;
@@ -2077,6 +2090,9 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             TurnId::new("first-turn"),
             "first-call".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let second_pending = broker.request(
             second.session_id.clone(),
@@ -2084,6 +2100,9 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             TurnId::new("second-turn"),
             "second-call".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let first_pending_id = first_owner
             .snapshot()
@@ -2099,7 +2118,10 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             .await
             .expect("close first session")
             .outcome;
-        assert_eq!(first_pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(
+            first_pending.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
         assert!(first_owner.snapshot().is_empty());
         assert!(first_owner.respond(&first_pending_id, true, None).is_err());
         assert!(
@@ -2129,7 +2151,10 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             .await
             .expect("close second session")
             .outcome;
-        assert_eq!(second_pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(
+            second_pending.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
         assert!(general_owner.snapshot().is_empty());
         assert!(general_owner.respond(&second_pending_id, true, None).is_err());
 
@@ -2139,6 +2164,9 @@ async fn session_close_denies_only_that_sessions_pending_approvals() {
             TurnId::new("probe-turn"),
             "probe-call".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let probe_id = general_owner
             .snapshot()
@@ -2174,6 +2202,9 @@ async fn noop_session_close_does_not_retire_shell_approval_ownership() {
             TurnId::new("ghost-turn"),
             "ghost-call".to_string(),
             &shell_approval_operation(),
+            "git status",
+            "bash",
+            "check status",
         );
         let pending_id = owner
             .snapshot()
@@ -2225,6 +2256,9 @@ async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
             TurnId::new("first-turn"),
             "first-call".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let second_pending = broker.request(
             second.session_id.clone(),
@@ -2232,6 +2266,9 @@ async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
             TurnId::new("second-turn"),
             "second-call".to_string(),
             &operation,
+            "git status",
+            "bash",
+            "check status",
         );
         let first_pending_id = first_owner
             .snapshot()
@@ -2241,8 +2278,14 @@ async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
         assert_eq!(general_owner.snapshot().len(), 1);
 
         harness.stop().await;
-        assert_eq!(first_pending.await, ShellApprovalDecision::Deny(None));
-        assert_eq!(second_pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(
+            first_pending.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
+        assert_eq!(
+            second_pending.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
         assert!(first_owner.snapshot().is_empty());
         assert!(first_owner.respond(&first_pending_id, true, None).is_err());
         assert!(general_owner.snapshot().is_empty());

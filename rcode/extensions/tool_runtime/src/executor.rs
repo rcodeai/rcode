@@ -23,7 +23,8 @@ use rcode_protocol::{
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolErrorHookPayload,
     ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
     ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolPreview,
-    ToolRegistry, ToolResultHookPayload, TurnId, WorkspacePolicy, BACKGROUND_TASK_ARGUMENT,
+    ToolRegistry, ToolResultHookPayload, TurnId, WorkspacePolicy, RESERVED_TOOL_ARGUMENTS,
+    TOOL_DESCRIPTION_ARGUMENT, validate_tool_description,
 };
 use serde_json::{Map, Value};
 use std::future::{poll_fn, Future};
@@ -49,18 +50,48 @@ async fn publish_presentation_start(scope: &Scope, presentation: &ToolPresentati
     .await;
 }
 
-/// Compares invocation arguments while ignoring the reserved framework background option.
+/// Compares invocation arguments while ignoring the reserved framework arguments.
 ///
 /// Spec: TOOL-API-03
 fn hook_arguments_equal(input: &Map<String, Value>, output: &Map<String, Value>) -> bool {
-    let input_framework = usize::from(input.contains_key(BACKGROUND_TASK_ARGUMENT));
-    let output_framework = usize::from(output.contains_key(BACKGROUND_TASK_ARGUMENT));
+    fn is_framework(key: &str) -> bool {
+        RESERVED_TOOL_ARGUMENTS.contains(&key)
+    }
+    let input_framework = input
+        .keys()
+        .filter(|key| is_framework(key.as_str()))
+        .count();
+    let output_framework = output
+        .keys()
+        .filter(|key| is_framework(key.as_str()))
+        .count();
     input.len().saturating_sub(input_framework)
         == output.len().saturating_sub(output_framework)
         && input
             .iter()
-            .filter(|(key, _)| key.as_str() != BACKGROUND_TASK_ARGUMENT)
+            .filter(|(key, _)| !is_framework(key.as_str()))
             .all(|(key, value)| output.get(key) == Some(value))
+}
+
+/// Extracts and validates the reserved top-level invocation description from one boundary.
+///
+/// `None` means the key was absent and the tool allows optional descriptions.
+fn extract_validated_description(
+    arguments: &mut Map<String, Value>,
+    required: bool,
+) -> Result<Option<String>, String> {
+    let value = arguments.remove(TOOL_DESCRIPTION_ARGUMENT);
+    validate_tool_description(value.as_ref(), required)
+        .map(|description| description.map(str::to_string))
+        .map_err(|error| error.to_string())
+}
+
+/// Inserts a validated top-level description into framework-aware invocation arguments.
+fn insert_description(arguments: &mut Map<String, Value>, description: &str) {
+    arguments.insert(
+        TOOL_DESCRIPTION_ARGUMENT.to_string(),
+        Value::String(description.to_string()),
+    );
 }
 
 /// Whether a before-execute hook changed the invocation relative to its hook input.
@@ -777,7 +808,8 @@ impl ToolRuntimeExecutor {
 
         // Capture the resolved provider with the original assistant call after framework
         // extraction (and before normalization or hooks) so display rendering and reports use
-        // the original request rather than post-hook arguments.
+        // the original request rather than post-hook arguments. The top-level description is
+        // retained in the original request for presentation, background identity and replay.
         let mut original_request = Some(ToolCallRequest {
             id: id.clone(),
             name: name.clone(),
@@ -789,6 +821,26 @@ impl ToolRuntimeExecutor {
             original_request.take().expect("original request present")
         };
         presentation.bind_provider(Arc::clone(&tool), bind_request);
+
+        let original_description =
+            match extract_validated_description(&mut arguments, tool.requires_description()) {
+                Ok(description) => description,
+                Err(error) => {
+                    publish_presentation_start(scope, &presentation).await;
+                    return self
+                        .reject_pre_capture(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {error}"),
+                            started,
+                            ToolPresentationStatus::Failed,
+                        )
+                        .await;
+                }
+            };
 
         let arguments = match definition.normalize_arguments(arguments) {
             Ok(arguments) => arguments,
@@ -809,17 +861,46 @@ impl ToolRuntimeExecutor {
             }
         };
 
-        let call = ToolCallRequest { id, name, arguments };
         // Custom display hints are consulted only after authorization and argument normalization;
-        // rejected calls keep the generic collapsible start snapshot.
-        let hints = tool.presentation(&call);
+        // rejected calls keep the generic collapsible start snapshot. Required-description tools
+        // see the validated description alongside normalized arguments; other providers' hints
+        // never receive the framework field.
+        let mut presentation_arguments = arguments.clone();
+        if tool.requires_description() {
+            if let Some(description) = original_description.as_deref() {
+                insert_description(&mut presentation_arguments, description);
+            }
+        }
+        let presentation_call = ToolCallRequest {
+            id: id.clone(),
+            name: name.clone(),
+            arguments: presentation_arguments,
+        };
+        let mut hints = tool.presentation(&presentation_call);
         let summary_hint = hints
             .summary
             .as_deref()
             .filter(|summary| !summary.trim().is_empty())
             .map(str::to_string);
+        let provider_title = hints
+            .title
+            .take()
+            .filter(|title| !title.trim().is_empty());
+        hints.title = provider_title.or_else(|| original_description.clone());
         presentation.configure(hints);
         publish_presentation_start(scope, &presentation).await;
+
+        // Hooks observe the supplied top-level description so they can inspect or rewrite it; the
+        // post-hook boundary revalidates it and only required tools keep it for execution.
+        let mut hook_arguments = arguments;
+        if let Some(description) = original_description.as_deref() {
+            insert_description(&mut hook_arguments, description);
+        }
+        let call = ToolCallRequest {
+            id,
+            name,
+            arguments: hook_arguments,
+        };
 
         // Snapshot the hook input only when a handler actually exists; no-op tool calls never
         // copy arguments for rewrite detection.
@@ -920,8 +1001,38 @@ impl ToolRuntimeExecutor {
                         .await;
                 }
             }
+            let post_description = match extract_validated_description(
+                &mut arguments,
+                tool.requires_description(),
+            ) {
+                Ok(description) => description,
+                Err(error) => {
+                    if before_rewrote_raw {
+                        presentation.mark_hook_rewritten();
+                    }
+                    return self
+                        .reject_pre_capture(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {error}"),
+                            started,
+                            ToolPresentationStatus::Failed,
+                        )
+                        .await;
+                }
+            };
             match definition.normalize_arguments(arguments) {
-                Ok(arguments) => arguments,
+                Ok(mut arguments) => {
+                    if tool.requires_description() {
+                        if let Some(description) = post_description.as_deref() {
+                            insert_description(&mut arguments, description);
+                        }
+                    }
+                    arguments
+                }
                 Err(reason) => {
                     if before_rewrote_raw {
                         presentation.mark_hook_rewritten();
@@ -941,16 +1052,19 @@ impl ToolRuntimeExecutor {
                 }
             }
         } else {
+            if !tool.requires_description() {
+                let _ = arguments.remove(TOOL_DESCRIPTION_ARGUMENT);
+            }
             arguments
         };
         let call = ToolCallRequest { id, name, arguments };
         // Compare the effective post-hook invocation against the hook input so injected
         // defaults and framework-option extraction never count as rewrites.
-        if before_rewrote_raw
-            && before_hook_input
-                .as_ref()
-                .is_some_and(|input| input != &call)
-        {
+        let before_hook_rewrote = before_rewrote_raw
+            && before_hook_input.as_ref().is_some_and(|input| {
+                before_hook_rewrote_call(input, &call.id, &call.name, &call.arguments)
+            });
+        if before_hook_rewrote {
             presentation.mark_hook_rewritten();
         }
 
@@ -1093,29 +1207,28 @@ impl ToolRuntimeExecutor {
                     Value::String(call.id.clone()),
                 );
             }
-            let options = match explicit_background {
-                Some(options) => options,
-                None => match executor_bgtask::default_background_options(
-                    summary_hint.as_deref(),
-                    &call.name,
-                ) {
-                    Ok(options) => options,
-                    Err(error) => {
-                        return self
-                            .reject_post_capture(
-                                scope,
-                                caller,
-                                &presentation,
-                                &call.id,
-                                &call.name,
-                                error.to_string(),
-                                started,
-                                workspace_policy.max_output_bytes,
-                                ToolPresentationStatus::Failed,
-                            )
-                            .await;
-                    }
-                },
+            let options = match executor_bgtask::resolve_background_options(
+                explicit_background.take(),
+                original_description.as_deref(),
+                summary_hint.as_deref(),
+                &call.name,
+            ) {
+                Ok(options) => options,
+                Err(error) => {
+                    return self
+                        .reject_post_capture(
+                            scope,
+                            caller,
+                            &presentation,
+                            &call.id,
+                            &call.name,
+                            error.to_string(),
+                            started,
+                            workspace_policy.max_output_bytes,
+                            ToolPresentationStatus::Failed,
+                        )
+                        .await;
+                }
             };
             let invocation = BgTaskInvocation::new(
                 original_request,
@@ -1148,6 +1261,7 @@ impl ToolRuntimeExecutor {
                     extra,
                     work_meta_inner,
                     handoff_flag,
+                    before_hook_rewrote,
                     resume_limits,
                 )
                 .await
@@ -1429,7 +1543,7 @@ impl ToolRuntimeExecutor {
         if settle_wait_receipt_after_hooks(
             scope,
             &presentation.snapshot().execution_id,
-            after_rewritten,
+            before_hook_rewrote || after_rewritten,
         ) {
             wait_receipt_guard.disarm();
         }
@@ -1474,6 +1588,7 @@ impl ToolRuntimeExecutor {
         mut extra: ExtraWindow,
         meta: Arc<Mutex<Option<ManagedMeta>>>,
         handed_off: Arc<AtomicBool>,
+        before_hook_rewrote: bool,
         resume_limits: SubagentLimits,
     ) -> ToolCallResult {
         let max_output_bytes = policy.max_output_bytes;
@@ -1641,7 +1756,7 @@ impl ToolRuntimeExecutor {
                     if settle_wait_receipt_after_hooks(
                         &scope,
                         &wait_execution_id,
-                        after_rewritten,
+                        before_hook_rewrote || after_rewritten,
                     ) {
                         wait_receipt_guard.disarm();
                     }
@@ -1683,7 +1798,8 @@ impl ToolRuntimeExecutor {
                     CoreError::Cancelled => ToolPresentationStatus::Cancelled,
                     _ => ToolPresentationStatus::Failed,
                 };
-                let (message, truncated) = output::truncate(error.to_string(), max_output_bytes);
+                let (message, truncated) =
+                    output::truncate(error.to_string(), max_output_bytes);
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                 let result = ToolCallResult {
                     call_id,
@@ -1909,7 +2025,11 @@ impl ToolRuntimeExecutor {
             .publish(topic, scope, events::EVENT_SOURCE, None, payload)
             .await
         {
-            tracing::warn!(topic = topic.name(), %error, "failed to publish tool runtime event");
+            tracing::warn!(
+                topic = topic.name(),
+                error = %error.diagnostic(),
+                "failed to publish tool runtime event"
+            );
         }
     }
 }
@@ -1934,6 +2054,10 @@ async fn trigger_tool_error(
         .trigger(&hooks::TOOL_ON_ERROR, scope, &mut payload)
         .await
     {
-        tracing::warn!(call_id, %error, "tool.on_error hook chain failed");
+        tracing::warn!(
+            call_id,
+            error = %error.diagnostic(),
+            "tool.on_error hook chain failed"
+        );
     }
 }
