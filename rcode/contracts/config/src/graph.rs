@@ -285,6 +285,12 @@ pub type Compute<T> = for<'a> fn(&Candidate<'a>, &DeclaredInputs<'a>) -> CoreRes
 /// Safe owner projection from one typed final session value to its stored form (`CQC-INV-90`).
 pub type SessionValueEncoder<T> = fn(&T) -> CoreResult<ConfigValue>;
 
+/// Safe owner projection for a selection projection on a live field (`CQC-INV-90`).
+///
+/// The encoder receives the selected name, or `None` for normal and missing-only capture,
+/// which must encode an explicit absence.
+pub type SessionSelectionEncoder<T> = fn(&T, Option<&str>) -> CoreResult<ConfigValue>;
+
 /// Owner validator for one stored session value, returning a value-free failure (`CQC-INV-90`).
 pub type SessionValueValidator = fn(&ConfigValue) -> CoreResult<()>;
 
@@ -365,17 +371,28 @@ impl Clone for RegisteredFact {
 }
 
 trait ErasedSessionEncoder: Send + Sync {
-    fn encode(&self, value: &ErasedValue) -> CoreResult<ConfigValue>;
+    fn encode(&self, value: &ErasedValue, selection: Option<&str>) -> CoreResult<ConfigValue>;
 }
 
 struct TypedSessionEncoder<T: Send + Sync + 'static>(SessionValueEncoder<T>);
 
 impl<T: Send + Sync + 'static> ErasedSessionEncoder for TypedSessionEncoder<T> {
-    fn encode(&self, value: &ErasedValue) -> CoreResult<ConfigValue> {
+    fn encode(&self, value: &ErasedValue, _: Option<&str>) -> CoreResult<ConfigValue> {
         let value = Arc::clone(value)
             .downcast::<T>()
             .map_err(|_| CoreError::Config("registered session field type mismatch".to_string()))?;
         (self.0)(&value)
+    }
+}
+
+struct TypedSessionSelectionEncoder<T: Send + Sync + 'static>(SessionSelectionEncoder<T>);
+
+impl<T: Send + Sync + 'static> ErasedSessionEncoder for TypedSessionSelectionEncoder<T> {
+    fn encode(&self, value: &ErasedValue, selection: Option<&str>) -> CoreResult<ConfigValue> {
+        let value = Arc::clone(value)
+            .downcast::<T>()
+            .map_err(|_| CoreError::Config("registered session field type mismatch".to_string()))?;
+        (self.0)(&value, selection)
     }
 }
 
@@ -384,6 +401,7 @@ struct RegisteredSessionField {
     type_id: TypeId,
     encode: Arc<dyn ErasedSessionEncoder>,
     validate: SessionValueValidator,
+    selection: bool,
 }
 
 impl Clone for RegisteredSessionField {
@@ -393,6 +411,7 @@ impl Clone for RegisteredSessionField {
             type_id: self.type_id,
             encode: Arc::clone(&self.encode),
             validate: self.validate,
+            selection: self.selection,
         }
     }
 }
@@ -788,6 +807,30 @@ impl OwnerRegistration {
             type_id: TypeId::of::<T>(),
             encode: Arc::new(TypedSessionEncoder(encode)),
             validate,
+            selection: false,
+        });
+        Ok(())
+    }
+
+    /// Binds one live field's final fact to a selection projection and validator (`CQC-INV-90`).
+    ///
+    /// The encoder receives the selected name, or `None` for normal and missing-only capture.
+    pub fn register_session_selection<T: Send + Sync + 'static>(
+        &self,
+        field: FieldKey,
+        encode: SessionSelectionEncoder<T>,
+        validate: SessionValueValidator,
+    ) -> CoreResult<()> {
+        let mut state = lock_recover(&self.registry.state);
+        let Some(owner) = state.owners.iter_mut().find(|owner| Arc::ptr_eq(&owner.token, &self.token)) else {
+            return Err(CoreError::Config("owner registration is not part of this composition".to_string()));
+        };
+        owner.session_fields.push(RegisteredSessionField {
+            field,
+            type_id: TypeId::of::<T>(),
+            encode: Arc::new(TypedSessionSelectionEncoder(encode)),
+            validate,
+            selection: true,
         });
         Ok(())
     }
@@ -830,6 +873,7 @@ struct VerifiedSessionField {
     type_id: TypeId,
     encode: Arc<dyn ErasedSessionEncoder>,
     validate: SessionValueValidator,
+    selection: bool,
 }
 
 struct VerifiedGraph {
@@ -1046,13 +1090,44 @@ impl BindingGraph {
 
     /// Captures every registered `NewSession` field from one effective snapshot (`CQC-INV-90`).
     ///
-    /// Returns no partial document when any field fails to evaluate, encode, or validate.
+    /// Selection projections encode explicit absence (`None`). Returns no partial document when
+    /// any field fails to evaluate, encode, or validate.
     pub fn capture_session_settings(&self, snapshot: Arc<ConfigSnapshot>) -> CoreResult<ConfigDocument> {
         let existing = ConfigDocument::new();
         self.capture_missing_session_settings(snapshot, &existing)
     }
 
-    /// Returns whether every registered `NewSession` path is present in the document (`CQC-INV-90`).
+    /// Captures every registered session setting, passing `selection` only to the projection
+    /// registered at `path` (`CQC-INV-90`).
+    ///
+    /// Every other selection projection encodes explicit absence (`None`). Rejects unknown or
+    /// non-selection paths and encoder failures atomically with no partial document.
+    pub fn capture_session_settings_with_selection(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+        path: FieldPath,
+        selection: &str,
+    ) -> CoreResult<ConfigDocument> {
+        let Some(key) = encode_session_path(path) else {
+            return Err(invalid_session_selection(path));
+        };
+        let Some(target) = self.inner.session_fields.get(&key) else {
+            return Err(invalid_session_selection(path));
+        };
+        if !target.selection {
+            return Err(invalid_session_selection(path));
+        }
+        let mut evaluations: HashMap<usize, OwnerEvaluation> = HashMap::new();
+        let mut document = ConfigDocument::new();
+        for (field_key, session) in &self.inner.session_fields {
+            let selected = (field_key == &key).then_some(selection);
+            let encoded = self.evaluate_session_setting(&mut evaluations, &snapshot, session, selected)?;
+            document.insert(field_key.clone(), encoded);
+        }
+        Ok(document)
+    }
+
+    /// Returns whether every registered session path is present in the document (`CQC-INV-90`).
     pub fn session_settings_complete(&self, document: &ConfigDocument) -> bool {
         self.inner
             .session_fields
@@ -1060,9 +1135,10 @@ impl BindingGraph {
             .all(|key| document.contains_key(key))
     }
 
-    /// Captures only registered `NewSession` paths absent from `existing` (`CQC-INV-90`).
+    /// Captures only registered session paths absent from `existing` (`CQC-INV-90`).
     ///
-    /// Present paths are never evaluated, encoded, or validated. Returns no partial document.
+    /// Present paths are never evaluated, encoded, or validated. Selection projections encode
+    /// explicit absence (`None`). Returns no partial document.
     pub fn capture_missing_session_settings(
         &self,
         snapshot: Arc<ConfigSnapshot>,
@@ -1074,25 +1150,36 @@ impl BindingGraph {
             if existing.contains_key(key) {
                 continue;
             }
-            let evaluation = evaluations.entry(session.owner_index).or_insert_with(|| {
-                OwnerEvaluation::new(
-                    self.clone(),
-                    session.owner_index,
-                    Arc::clone(&snapshot),
-                    None,
-                )
-            });
-            let value = evaluation
-                .get_erased(session.final_fact, session.type_id)
-                .map_err(|_| invalid_session_setting(session.path))?;
-            let encoded = session
-                .encode
-                .encode(&value)
-                .map_err(|_| invalid_session_setting(session.path))?;
-            (session.validate)(&encoded).map_err(|_| invalid_session_setting(session.path))?;
+            let encoded = self.evaluate_session_setting(&mut evaluations, &snapshot, session, None)?;
             document.insert(key.clone(), encoded);
         }
         Ok(document)
+    }
+
+    fn evaluate_session_setting(
+        &self,
+        evaluations: &mut HashMap<usize, OwnerEvaluation>,
+        snapshot: &Arc<ConfigSnapshot>,
+        session: &VerifiedSessionField,
+        selection: Option<&str>,
+    ) -> CoreResult<ConfigValue> {
+        let evaluation = evaluations.entry(session.owner_index).or_insert_with(|| {
+            OwnerEvaluation::new(
+                self.clone(),
+                session.owner_index,
+                Arc::clone(snapshot),
+                None,
+            )
+        });
+        let value = evaluation
+            .get_erased(session.final_fact, session.type_id)
+            .map_err(|_| invalid_session_setting(session.path))?;
+        let encoded = session
+            .encode
+            .encode(&value, selection)
+            .map_err(|_| invalid_session_setting(session.path))?;
+        (session.validate)(&encoded).map_err(|_| invalid_session_setting(session.path))?;
+        Ok(encoded)
     }
 
     /// Validates present registered session values while preserving every unknown path (`CQC-INV-90`).
@@ -1373,6 +1460,7 @@ fn verify_owners(
                     type_id: session.type_id,
                     encode: Arc::clone(&session.encode),
                     validate: session.validate,
+                    selection: session.selection,
                 },
             );
         }
@@ -1855,6 +1943,7 @@ fn validate_session_registrations(
     for (owner_index, owner) in owners.iter().enumerate() {
         let declaration = &owner.declaration;
         let mut registered = BTreeSet::new();
+        let mut session_field_registered = BTreeSet::new();
         for session in &owner.session_fields {
             let Some(field) = declaration
                 .fields
@@ -1882,10 +1971,15 @@ fn validate_session_registrations(
                     ],
                 );
             }
-            if !matches!(field.apply, ApplyTiming::NewSession)
-                || field.restart.is_some()
-                || !session_field_is_safe(field)
-            {
+            if !session.selection {
+                session_field_registered.insert(session.field);
+            }
+            let timing_valid = if session.selection {
+                !matches!(field.apply, ApplyTiming::NewSession)
+            } else {
+                matches!(field.apply, ApplyTiming::NewSession) && field.restart.is_none()
+            };
+            if !timing_valid || !session_field_is_safe(field) {
                 issue(
                     issues,
                     BindingGraphErrorKind::InvalidDeclaration,
@@ -1921,7 +2015,9 @@ fn validate_session_registrations(
             );
         }
         for field in &declaration.fields {
-            if matches!(field.apply, ApplyTiming::NewSession) && !registered.contains(&field.key) {
+            if matches!(field.apply, ApplyTiming::NewSession)
+                && !session_field_registered.contains(&field.key)
+            {
                 issue(
                     issues,
                     BindingGraphErrorKind::InvalidDeclaration,
@@ -2165,6 +2261,12 @@ mod tests {
     const SESSION_SECRET_PATH: FieldPath = FieldPath::new(&["session", "secret"]);
     const SESSION_SECRET_FACT: FactKey<String> = FactKey::new("test.session.secret.final");
     const SESSION_NUMBER_FINAL: FactKey<usize> = FactKey::new("test.session.number.final");
+    const SELECTION_FIELD: FieldKey = FieldKey::new("roles");
+    const SELECTION_PATH: FieldPath = FieldPath::new(&["session", "roles"]);
+    const SELECTION_FINAL: FactKey<String> = FactKey::new("test.session.roles.final");
+    const OTHER_SELECTION_FIELD: FieldKey = FieldKey::new("other");
+    const OTHER_SELECTION_PATH: FieldPath = FieldPath::new(&["session", "other"]);
+    const OTHER_SELECTION_FINAL: FactKey<String> = FactKey::new("test.session.other.final");
 
     fn session_field_decl(
         key: FieldKey,
@@ -2211,6 +2313,71 @@ mod tests {
 
     fn validate_session_string_leaky(_: &ConfigValue) -> CoreResult<()> {
         Err(CoreError::Config("validator-secret-canary".to_string()))
+    }
+
+    fn encode_session_selection(value: &String, selection: Option<&str>) -> CoreResult<ConfigValue> {
+        Ok(match selection {
+            Some(name) => ConfigValue::String(format!("{value}:{name}")),
+            None => ConfigValue::Null,
+        })
+    }
+
+    fn encode_session_selection_rejecting(
+        value: &String,
+        selection: Option<&str>,
+    ) -> CoreResult<ConfigValue> {
+        if selection == Some("invalid") {
+            return Err(CoreError::Config(
+                "selection-encoder-secret-canary".to_string(),
+            ));
+        }
+        encode_session_selection(value, selection)
+    }
+
+    fn encode_session_selection_leaky(
+        _: &String,
+        _: Option<&str>,
+    ) -> CoreResult<ConfigValue> {
+        Err(CoreError::Config(
+            "selection-encoder-secret-canary".to_string(),
+        ))
+    }
+
+    fn validate_session_selection(value: &ConfigValue) -> CoreResult<()> {
+        if value.is_string() || matches!(value, ConfigValue::Null) {
+            Ok(())
+        } else {
+            Err(CoreError::Config(
+                "session selection must be a string or null".to_string(),
+            ))
+        }
+    }
+
+    fn live_selection_field(
+        key: FieldKey,
+        path: FieldPath,
+        final_fact: FactId,
+    ) -> FieldDeclaration {
+        FieldDeclaration::new(
+            key,
+            path,
+            final_fact,
+            None,
+            FieldAbsent::Required,
+            FieldNull::Reject,
+            ApplyTiming::NextTurn,
+            None,
+            DisclosurePolicy::OwnerSafeProjection,
+            PersistenceSensitivity::Ordinary,
+        )
+    }
+
+    fn session_roles_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<String> {
+        Ok("roles".to_string())
+    }
+
+    fn session_other_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<String> {
+        Ok("other".to_string())
     }
 
     fn session_default_string_compute(
@@ -2304,6 +2471,87 @@ mod tests {
             .register_session_field(SESSION_FIELD, encode_session_string, validate_session_string)
             .unwrap();
         registry.verify().unwrap()
+    }
+
+    fn selection_session_graph_with(
+        encode: SessionSelectionEncoder<String>,
+    ) -> BindingGraph {
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "session",
+            "session",
+            vec![
+                session_field_decl(
+                    SESSION_FIELD,
+                    SESSION_PATH,
+                    SESSION_FINAL.id(),
+                    Some(SESSION_DEFAULT.id()),
+                    ApplyTiming::NewSession,
+                    DisclosurePolicy::OwnerSafeProjection,
+                    PersistenceSensitivity::Ordinary,
+                ),
+                live_selection_field(SELECTION_FIELD, SELECTION_PATH, SELECTION_FINAL.id()),
+                live_selection_field(
+                    OTHER_SELECTION_FIELD,
+                    OTHER_SELECTION_PATH,
+                    OTHER_SELECTION_FINAL.id(),
+                ),
+            ],
+        ));
+        registration
+            .register_fact(FactDeclaration::new(
+                SESSION_DEFAULT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                session_default_string_compute,
+            ))
+            .unwrap();
+        registration
+            .register_fact(FactDeclaration::new(
+                SESSION_FINAL,
+                ConfigResolutionContext::new(None),
+                [SESSION_FIELD],
+                [InputDeclaration::required(SESSION_DEFAULT)],
+                session_final_string_compute,
+            ))
+            .unwrap();
+        registration
+            .register_fact(FactDeclaration::new(
+                SELECTION_FINAL,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                session_roles_compute,
+            ))
+            .unwrap();
+        registration
+            .register_fact(FactDeclaration::new(
+                OTHER_SELECTION_FINAL,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                session_other_compute,
+            ))
+            .unwrap();
+        registration
+            .register_session_field(SESSION_FIELD, encode_session_string, validate_session_string)
+            .unwrap();
+        registration
+            .register_session_selection(SELECTION_FIELD, encode, validate_session_selection)
+            .unwrap();
+        registration
+            .register_session_selection(
+                OTHER_SELECTION_FIELD,
+                encode_session_selection,
+                validate_session_selection,
+            )
+            .unwrap();
+        registry.verify().unwrap()
+    }
+
+    fn selection_session_graph() -> BindingGraph {
+        selection_session_graph_with(encode_session_selection)
     }
 
     fn duplicate_graph(reverse: bool) -> BindingGraphError {
@@ -5176,6 +5424,377 @@ mod tests {
         .is_none());
         graph.validate_session_settings(&document).unwrap();
     }
+
+    #[test]
+    fn session_selection_capture_passes_selection_only_to_selected_projection() {
+        let graph = selection_session_graph();
+        let snapshot = || rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+
+        let normal = graph.capture_session_settings(snapshot()).unwrap();
+        assert_eq!(
+            session_setting(&normal, SESSION_PATH),
+            Some(&ConfigValue::String("default".to_string()))
+        );
+        assert_eq!(
+            session_setting(&normal, SELECTION_PATH),
+            Some(&ConfigValue::Null)
+        );
+        assert_eq!(
+            session_setting(&normal, OTHER_SELECTION_PATH),
+            Some(&ConfigValue::Null)
+        );
+        assert!(graph.session_settings_complete(&normal));
+        graph.validate_session_settings(&normal).unwrap();
+
+        let selected = graph
+            .capture_session_settings_with_selection(
+                snapshot(),
+                SELECTION_PATH,
+                "worker",
+            )
+            .unwrap();
+        assert_eq!(
+            session_setting(&selected, SESSION_PATH),
+            Some(&ConfigValue::String("default".to_string()))
+        );
+        assert_eq!(
+            session_setting(&selected, SELECTION_PATH),
+            Some(&ConfigValue::String("roles:worker".to_string()))
+        );
+        assert_eq!(
+            session_setting(&selected, OTHER_SELECTION_PATH),
+            Some(&ConfigValue::Null)
+        );
+        assert!(graph.session_settings_complete(&selected));
+        graph.validate_session_settings(&selected).unwrap();
+    }
+
+    #[test]
+    fn session_selection_missing_capture_encodes_absence_and_skips_present() {
+        let graph = selection_session_graph();
+        let snapshot = || rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+
+        let mut existing = ConfigDocument::new();
+        existing.insert(
+            encode_session_path(SELECTION_PATH).unwrap(),
+            ConfigValue::String("kept".to_string()),
+        );
+        existing.insert(
+            encode_session_path(OTHER_SELECTION_PATH).unwrap(),
+            ConfigValue::Null,
+        );
+        let missing = graph
+            .capture_missing_session_settings(snapshot(), &existing)
+            .unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            session_setting(&missing, SESSION_PATH),
+            Some(&ConfigValue::String("default".to_string()))
+        );
+        assert!(session_setting(&missing, SELECTION_PATH).is_none());
+        assert!(session_setting(&missing, OTHER_SELECTION_PATH).is_none());
+        graph.validate_session_settings(&existing).unwrap();
+
+        let leaky = selection_session_graph_with(encode_session_selection_leaky);
+        let mut complete = ConfigDocument::new();
+        for path in [SESSION_PATH, SELECTION_PATH, OTHER_SELECTION_PATH] {
+            complete.insert(encode_session_path(path).unwrap(), ConfigValue::Null);
+        }
+        assert!(leaky.session_settings_complete(&complete));
+        assert!(leaky
+            .capture_missing_session_settings(snapshot(), &complete)
+            .unwrap()
+            .is_empty());
+        let error = leaky
+            .capture_missing_session_settings(snapshot(), &ConfigDocument::new())
+            .unwrap_err();
+        assert!(!error.to_string().contains("selection-encoder-secret-canary"));
+        assert!(leaky.capture_session_settings(snapshot()).is_err());
+    }
+
+    #[test]
+    fn session_selection_capture_rejects_unknown_and_invalid_atomically() {
+        let graph = selection_session_graph_with(encode_session_selection_rejecting);
+        let snapshot = || rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+
+        let unknown = FieldPath::new(&["session", "unknown"]);
+        assert!(graph
+            .capture_session_settings_with_selection(snapshot(), unknown, "worker")
+            .is_err());
+        assert!(graph
+            .capture_session_settings_with_selection(snapshot(), SESSION_PATH, "worker")
+            .is_err());
+        let invalid_path = FieldPath::new(&["session", ""]);
+        assert!(graph
+            .capture_session_settings_with_selection(snapshot(), invalid_path, "worker")
+            .is_err());
+        let error = graph
+            .capture_session_settings_with_selection(snapshot(), SELECTION_PATH, "invalid")
+            .unwrap_err();
+        assert!(!error.to_string().contains("selection-encoder-secret-canary"));
+        assert!(graph
+            .capture_session_settings_with_selection(snapshot(), SELECTION_PATH, "worker")
+            .is_ok());
+    }
+
+    #[test]
+    fn session_selection_verification_requires_live_safe_distinct_registration() {
+        fn always_equal(_: &ConfigDocument, _: &ConfigDocument, _: &ConfigPath) -> CoreResult<bool> {
+            Ok(true)
+        }
+        let verify = |field: FieldDeclaration,
+                      fact: Option<FactDeclaration<String>>,
+                      register_field: bool,
+                      register_selection: bool|
+         -> Result<BindingGraph, BindingGraphError> {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner("session", "session", vec![field]));
+            if let Some(fact) = fact {
+                registration.register_fact(fact).unwrap();
+            }
+            if register_field {
+                registration
+                    .register_session_field(
+                        SELECTION_FIELD,
+                        encode_session_string,
+                        validate_session_string,
+                    )
+                    .unwrap();
+            }
+            if register_selection {
+                registration
+                    .register_session_selection(
+                        SELECTION_FIELD,
+                        encode_session_selection,
+                        validate_session_selection,
+                    )
+                    .unwrap();
+            }
+            registry.verify()
+        };
+        let fact = || {
+            FactDeclaration::new(
+                SELECTION_FINAL,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                session_roles_compute,
+            )
+        };
+        let field = |apply: ApplyTiming,
+                     sensitivity: PersistenceSensitivity,
+                     restart: Option<RestartDeclaration>| {
+            FieldDeclaration::new(
+                SELECTION_FIELD,
+                SELECTION_PATH,
+                SELECTION_FINAL.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                apply,
+                restart,
+                DisclosurePolicy::OwnerSafeProjection,
+                sensitivity,
+            )
+        };
+
+        assert!(verify(
+            field(ApplyTiming::NextTurn, PersistenceSensitivity::Ordinary, None),
+            Some(fact()),
+            false,
+            true,
+        )
+        .is_ok());
+        let new_session = verify(
+            field(
+                ApplyTiming::NewSession,
+                PersistenceSensitivity::Ordinary,
+                None,
+            ),
+            Some(fact()),
+            false,
+            true,
+        )
+        .err()
+        .expect("selection on NewSession field must fail");
+        assert_eq!(new_session.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        for sensitivity in [
+            PersistenceSensitivity::Sensitive,
+            PersistenceSensitivity::Credential,
+        ] {
+            let error = verify(
+                field(ApplyTiming::NextTurn, sensitivity, None),
+                Some(fact()),
+                false,
+                true,
+            )
+            .err()
+            .expect("sensitive selection field must fail");
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        }
+        assert!(verify(
+            field(
+                ApplyTiming::Restart,
+                PersistenceSensitivity::Ordinary,
+                Some(RestartDeclaration {
+                    path: SELECTION_PATH,
+                    comparator_id: "session.selection.restart",
+                    comparator: always_equal,
+                }),
+            ),
+            Some(fact()),
+            false,
+            true,
+        )
+        .is_ok());
+        let conflict = verify(
+            field(ApplyTiming::NextTurn, PersistenceSensitivity::Ordinary, None),
+            Some(fact()),
+            true,
+            true,
+        )
+        .err()
+        .expect("conflicting field and selection registration must fail");
+        assert_eq!(conflict.kind(), BindingGraphErrorKind::InvalidDeclaration);
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "session",
+            "session",
+            vec![field(
+                ApplyTiming::NextTurn,
+                PersistenceSensitivity::Ordinary,
+                None,
+            )],
+        ));
+        registration.register_fact(fact()).unwrap();
+        registration
+            .register_session_selection(
+                SELECTION_FIELD,
+                encode_session_selection,
+                validate_session_selection,
+            )
+            .unwrap();
+        registration
+            .register_session_selection(
+                SELECTION_FIELD,
+                encode_session_selection,
+                validate_session_selection,
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .verify()
+                .err()
+                .expect("duplicate selection registration must fail")
+                .kind(),
+            BindingGraphErrorKind::InvalidDeclaration
+        );
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "session",
+            "session",
+            vec![FieldDeclaration::new(
+                SELECTION_FIELD,
+                SELECTION_PATH,
+                SESSION_NUMBER_FINAL.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        registration
+            .register_fact(FactDeclaration::new(
+                SESSION_NUMBER_FINAL,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                pure_compute,
+            ))
+            .unwrap();
+        registration
+            .register_session_selection(
+                SELECTION_FIELD,
+                encode_session_selection,
+                validate_session_selection,
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .verify()
+                .err()
+                .expect("selection encoder type mismatch must fail")
+                .kind(),
+            BindingGraphErrorKind::TypeMismatch
+        );
+    }
+
+    #[test]
+    fn session_selection_verification_validates_full_dependency_closure() {
+        let verify = |dependency_sensitivity: PersistenceSensitivity|
+         -> Result<BindingGraph, BindingGraphError> {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner(
+                "session",
+                "session",
+                vec![
+                    live_selection_field(SELECTION_FIELD, SELECTION_PATH, SELECTION_FINAL.id()),
+                    session_field_decl(
+                        SESSION_SECRET_FIELD,
+                        SESSION_SECRET_PATH,
+                        SESSION_SECRET_FACT.id(),
+                        None,
+                        ApplyTiming::Immediate,
+                        DisclosurePolicy::OwnerSafeProjection,
+                        dependency_sensitivity,
+                    ),
+                ],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    SESSION_SECRET_FACT,
+                    ConfigResolutionContext::new(None),
+                    [SESSION_SECRET_FIELD],
+                    [],
+                    session_secret_string_compute,
+                ))
+                .unwrap();
+            registration
+                .register_fact(FactDeclaration::new(
+                    SELECTION_FINAL,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [InputDeclaration::required(SESSION_SECRET_FACT)],
+                    session_input_string_compute,
+                ))
+                .unwrap();
+            registration
+                .register_session_selection(
+                    SELECTION_FIELD,
+                    encode_session_selection,
+                    validate_session_selection,
+                )
+                .unwrap();
+            registry.verify()
+        };
+
+        for sensitivity in [
+            PersistenceSensitivity::Sensitive,
+            PersistenceSensitivity::Credential,
+        ] {
+            let error = verify(sensitivity)
+                .err()
+                .expect("unsafe selection dependency must fail");
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+            assert!(error.ids().contains(&"session.secret".to_string()));
+        }
+        assert!(verify(PersistenceSensitivity::Ordinary).is_ok());
+    }
 }
 
 
@@ -5414,6 +6033,10 @@ fn encode_session_path(path: FieldPath) -> Option<String> {
 
 fn invalid_session_setting(path: FieldPath) -> CoreError {
     CoreError::Config(format!("invalid session setting '{}'", path.display_id()))
+}
+
+fn invalid_session_selection(path: FieldPath) -> CoreError {
+    CoreError::Config(format!("invalid session selection '{}'", path.display_id()))
 }
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
