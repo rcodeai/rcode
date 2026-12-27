@@ -887,6 +887,117 @@ async fn before_hook_argument_rewrite_marks_hook_rewritten() {
     assert!(completed[0].hook_rewritten);
 }
 
+struct RewriteRenderEchoTool {
+    observed: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl Tool for RewriteRenderEchoTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "rewrite_render_echo".to_string(),
+            description: "echo tool that renders its rewrite flag".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "tag".to_string(),
+                description: "text to echo".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: Some(Value::String("default".to_string())),
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+        hook_rewritten: bool,
+    ) -> Option<ToolResultDisplay> {
+        self.observed.lock().unwrap().push(hook_rewritten);
+        Some(ToolResultDisplay::markdown(format!(
+            "read-back:{hook_rewritten}:{}",
+            result.output
+        )))
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        let tag = arguments
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        Ok(format!("echo:{tag}"))
+    }
+}
+
+#[tokio::test]
+async fn hook_rewritten_reaches_provider_callback_for_live_results() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    register_tool(
+        &root,
+        Arc::new(RewriteRenderEchoTool {
+            observed: Arc::clone(&observed),
+        }),
+    )
+    .expect("rewrite render echo registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_argument_before_execute)
+        .expect("before hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let rewritten_results = execute(
+        &caller,
+        vec![call(
+            "rewrite-render",
+            "rewrite_render_echo",
+            json!({ "tag": "value" }),
+        )],
+    )
+    .await;
+    assert_eq!(rewritten_results[0].output, "echo:mutated");
+    let rewritten_completed = drain(&mut completed);
+    assert_eq!(rewritten_completed.len(), 1);
+    assert!(rewritten_completed[0].hook_rewritten);
+    assert_eq!(
+        rewritten_completed[0].result_markdown.as_deref(),
+        Some("read-back:true:echo:mutated")
+    );
+
+    let plain_results = execute(
+        &caller,
+        vec![call(
+            "plain-render",
+            "rewrite_render_echo",
+            json!({ "tag": "mutated" }),
+        )],
+    )
+    .await;
+    assert_eq!(plain_results[0].output, "echo:mutated");
+    let plain_completed = drain(&mut completed);
+    assert_eq!(plain_completed.len(), 1);
+    assert!(!plain_completed[0].hook_rewritten);
+    assert_eq!(
+        plain_completed[0].result_markdown.as_deref(),
+        Some("read-back:false:echo:mutated")
+    );
+    assert_eq!(*observed.lock().unwrap(), vec![true, false]);
+}
+
 #[tokio::test]
 async fn before_hook_invalid_argument_rewrite_preserves_hook_rewritten_on_error() {
     let temp = TempDir::new().expect("temp dir");
@@ -1586,6 +1697,7 @@ impl Tool for PushPreviewTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.call_id == call.id && !result.output.is_empty() {
             Some(ToolResultDisplay::markdown(format!("**{}**", result.output)))
@@ -1832,6 +1944,7 @@ impl Tool for ExtraProviderTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
         let extra = extra?;
@@ -2178,6 +2291,7 @@ impl Tool for RejectRenderTool {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
         Some(ToolResultDisplay::markdown("synthetic frame".to_string()))

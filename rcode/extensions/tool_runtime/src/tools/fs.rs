@@ -62,6 +62,7 @@ impl Tool for ReadFileTool {
         _call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.is_error {
             return None;
@@ -232,6 +233,7 @@ impl Tool for WriteFileTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.is_error {
             return None;
@@ -241,8 +243,13 @@ impl Tool for WriteFileTool {
             .get(CONTENT_ARGUMENT)
             .and_then(Value::as_str)?;
         let diff = additions_only_diff_markdown(requested)?;
+        let markdown = if hook_rewritten {
+            format!("{REQUESTED_ADDITIONS_LABEL}\n\n{diff}")
+        } else {
+            diff
+        };
         Some(ToolResultDisplay {
-            markdown: format!("{REQUESTED_ADDITIONS_LABEL}\n\n{diff}"),
+            markdown,
             max_lines: NonZeroU16::new(8),
             header_suffix: None,
         })

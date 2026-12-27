@@ -4564,6 +4564,7 @@ mod tests {
             call: &ToolCallRequest,
             result: &ToolCallResult,
             _extra: Option<&serde_json::Map<String, Value>>,
+            _hook_rewritten: bool,
         ) -> Option<ToolResultDisplay> {
             (!result.output.is_empty()).then(|| {
                 ToolResultDisplay::markdown(format!("**{}**: {}", call.name, result.output))

@@ -359,8 +359,8 @@ pub trait Tool: Send + Sync {
         self.execute(scope, workspace_policy, args).await
     }
     /// Renders deterministic display-only result hints from the original assistant call, the
-    /// validated canonical tool result after hooks and output limits, and the optional accepted
-    /// provider display object.
+    /// validated canonical tool result after hooks and output limits, the optional accepted
+    /// provider display object, and the framework's persisted rewrite flag for this invocation.
     ///
     /// The default returns `None`, meaning no result frame is rendered. Implementations must be
     /// pure display projection: never re-execute the tool, never mutate execution state, and
@@ -373,6 +373,7 @@ pub trait Tool: Send + Sync {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&serde_json::Map<String, serde_json::Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         None
     }

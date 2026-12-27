@@ -1657,6 +1657,7 @@ struct ReplayProbeTool {
             String,
             String,
             Option<serde_json::Map<String, serde_json::Value>>,
+            bool,
         )>,
     >,
     execute_calls: AtomicUsize,
@@ -1698,6 +1699,7 @@ impl Tool for ReplayProbeTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&serde_json::Map<String, serde_json::Value>>,
+        hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         let tag = call
             .arguments
@@ -1708,6 +1710,7 @@ impl Tool for ReplayProbeTool {
             format!("{tag}:{}", call.id),
             result.output.clone(),
             extra.cloned(),
+            hook_rewritten,
         ));
         let label = extra
             .and_then(|extra| extra.get("label"))
@@ -1752,6 +1755,7 @@ impl Tool for MismatchDisplayTool {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&serde_json::Map<String, serde_json::Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         Some(ToolResultDisplay::markdown(
             "mismatched provider display".to_string(),
@@ -2096,6 +2100,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             "first:call-repeat".to_string(),
             "out:first".to_string(),
             Some(provider_extra("first-extra", "ROOT_EXTRA_SECRET_FIRST")),
+            true,
         )));
         assert!(live_observations.contains(&(
             "second:call-repeat".to_string(),
@@ -2104,6 +2109,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 "second-extra",
                 "ROOT_EXTRA_SECRET_SECOND"
             )),
+            false,
         )));
         let mut presentation_event_count = 0usize;
         let mut live_presentations = Vec::new();
@@ -2387,6 +2393,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             "first:call-repeat".to_string(),
             "out:first".to_string(),
             Some(provider_extra("first-extra", "ROOT_EXTRA_SECRET_FIRST")),
+            true,
         )));
         assert!(replay_observations.contains(&(
             "second:call-repeat".to_string(),
@@ -2395,6 +2402,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 "second-extra",
                 "ROOT_EXTRA_SECRET_SECOND"
             )),
+            false,
         )));
 
         harness
@@ -2478,6 +2486,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                     format!("{tag}:call-repeat"),
                     output.to_string(),
                     Some(provider_extra(label, secret)),
+                    tag == "first",
                 )
             );
             assert_eq!(detail.presentation.call_id, "call-repeat");
@@ -2519,11 +2528,14 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             1,
             "only the matching stable provider ID may invoke the callback"
         );
-        assert!(child_observations.iter().any(|(call, output, extra)| {
-            call == "child-first:child-repeat"
-                && output == "out:child-first"
-                && extra.as_ref() == Some(&child_extra)
-        }));
+        assert!(child_observations.iter().any(
+            |(call, output, extra, hook_rewritten)| {
+                call == "child-first:child-repeat"
+                    && output == "out:child-first"
+                    && extra.as_ref() == Some(&child_extra)
+                    && *hook_rewritten
+            }
+        ));
         let child_json = serde_json::to_string(&child_view).expect("serialize child view");
         assert!(!child_json.contains("\"provider_extra\""));
         assert!(!child_json.contains("\"display_id\""));

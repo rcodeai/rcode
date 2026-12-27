@@ -471,6 +471,7 @@ fn replay_result_display(
     registry: &ToolRegistry,
     request: &ToolCallRequest,
     result: &ToolCallResult,
+    hook_rewritten: bool,
 ) -> ToolResultDisplay {
     let session_id = SessionId::new("session-1");
     let owner = ToolPresentationOwner::new(ToolPresentation::running(
@@ -486,6 +487,9 @@ fn replay_result_display(
     owner
         .handle()
         .bind_provider(Arc::clone(&tool), request.clone());
+    if hook_rewritten {
+        owner.handle().mark_hook_rewritten();
+    }
     owner
         .finish(ToolPresentationStatus::Succeeded, Some(result))
         .expect("sealed replay snapshot");
@@ -532,7 +536,7 @@ async fn write_file_projects_original_requested_content_as_additions_only_diff()
     assert_eq!(write_completed[0].result_max_lines, NonZeroU16::new(8));
     assert_eq!(
         write_completed[0].result_markdown.as_deref(),
-        Some("Requested additions\n\n````diff\n+first\n+\n+```third\n+last\n````")
+        Some("````diff\n+first\n+\n+```third\n+last\n````")
     );
 
     let empty = execute(
@@ -555,10 +559,10 @@ async fn write_file_projects_original_requested_content_as_additions_only_diff()
 
     // The live result replays through persisted presentation metadata and history projection.
     let registry = common::registry(&root);
-    let replay = replay_result_display(&registry, &request, &results[0]);
+    let replay = replay_result_display(&registry, &request, &results[0], false);
     assert_eq!(
         replay.markdown,
-        "Requested additions\n\n````diff\n+first\n+\n+```third\n+last\n````"
+        "````diff\n+first\n+\n+```third\n+last\n````"
     );
     assert_eq!(replay.max_lines, NonZeroU16::new(8));
     assert_eq!(replay.header_suffix, None);
@@ -673,7 +677,7 @@ async fn read_file_suffix_distinguishes_whole_and_partial_reads() {
         truncated: false,
     };
     let display = tool
-        .render_result(&request, &result, None)
+        .render_result(&request, &result, None, false)
         .expect("whole read display");
     assert_eq!(display.markdown, "");
     assert_eq!(display.max_lines, None);
@@ -683,7 +687,7 @@ async fn read_file_suffix_distinguishes_whole_and_partial_reads() {
         ..result
     };
     let display = tool
-        .render_result(&request, &partial_result, None)
+        .render_result(&request, &partial_result, None, false)
         .expect("partial read display");
     assert_eq!(display.header_suffix.as_deref(), Some("2 lines shown (partial)"));
 }

@@ -447,6 +447,7 @@ impl Tool for RenderEchoTool {
         call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         *self.rendered_arguments.lock().unwrap() = Some(call.arguments.clone());
         Some(ToolResultDisplay::markdown("rendered".to_string()))
@@ -512,6 +513,7 @@ impl Tool for ExtraGatedTool {
         _call: &ToolCallRequest,
         _result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.rendered.fetch_add(1, Ordering::SeqCst);
         Some(ToolResultDisplay::markdown("rendered".to_string()))

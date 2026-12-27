@@ -94,6 +94,7 @@ impl Tool for ShellTool {
         _call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
             markdown,

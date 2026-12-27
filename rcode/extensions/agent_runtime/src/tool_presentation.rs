@@ -693,6 +693,7 @@ mod tests {
             _call: &ToolCallRequest,
             result: &ToolCallResult,
             extra: Option<&serde_json::Map<String, serde_json::Value>>,
+            _hook_rewritten: bool,
         ) -> Option<ToolResultDisplay> {
             let marker = extra
                 .and_then(|extra| extra.get("kind"))

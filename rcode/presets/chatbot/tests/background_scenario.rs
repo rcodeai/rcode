@@ -153,6 +153,7 @@ impl Tool for ManagedTool {
         call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         self.render_calls
             .lock()

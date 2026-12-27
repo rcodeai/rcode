@@ -189,6 +189,7 @@ impl Tool for BgtaskListTool {
         _call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
             markdown,
@@ -247,6 +248,7 @@ impl Tool for BgtaskGetTool {
         _call: &ToolCallRequest,
         result: &ToolCallResult,
         _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         fenced_literal_markdown(&result.output).map(|markdown| ToolResultDisplay {
             markdown,

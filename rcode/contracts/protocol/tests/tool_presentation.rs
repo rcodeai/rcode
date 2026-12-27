@@ -6,6 +6,7 @@ use rcode_protocol::*;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::num::NonZeroU16;
+use std::sync::{Arc, Mutex};
 
 fn tool_call(id: &str, name: &str) -> ToolCallRequest {
     ToolCallRequest {
@@ -2192,5 +2193,204 @@ fn handle_hook_rewritten_propagates_to_metadata_and_backgrounded_provenance() {
         bg_handle.snapshot(),
         ack,
         "late mark leaves the published acknowledgement unchanged"
+    );
+}
+
+struct RewriteProbeTool {
+    observed: Arc<Mutex<Vec<(String, bool)>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for RewriteProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "rewrite_probe".to_string(),
+            description: "records the persisted rewrite flag".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("rewrite-probe-v1")
+    }
+
+    async fn execute(
+        &self,
+        _scope: &rcode_core::Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _args: Map<String, Value>,
+    ) -> rcode_core::CoreResult<String> {
+        Ok(String::new())
+    }
+
+    fn render_result(
+        &self,
+        call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+        hook_rewritten: bool,
+    ) -> Option<ToolResultDisplay> {
+        self.observed
+            .lock()
+            .unwrap()
+            .push((result.output.clone(), hook_rewritten));
+        Some(ToolResultDisplay::markdown(format!(
+            "md:{}:{hook_rewritten}",
+            call.id
+        )))
+    }
+}
+
+#[test]
+fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
+    let session = session_id();
+    let root_agent = AgentId::new(format!("{}.agent-0", session.0));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(ToolRegistry::new());
+    registry
+        .register(Arc::new(RewriteProbeTool {
+            observed: Arc::clone(&observed),
+        }))
+        .expect("register rewrite probe");
+    let probe_tool = registry.get("rewrite_probe").expect("registered probe");
+
+    let live_call = tool_call("call-live-rewrite", "rewrite_probe");
+    let live_owner = ToolPresentationOwner::new(running_root(&live_call, "exec-live-rewrite"));
+    let live_handle = live_owner.handle();
+    live_handle.bind_provider(Arc::clone(&probe_tool), live_call.clone());
+    live_handle.mark_hook_rewritten();
+    let live_result = result_for("call-live-rewrite", "rewrite_probe", "live", false, false);
+    let finished = live_owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&live_result))
+        .expect("live seal");
+    assert_eq!(
+        finished.result_markdown.as_deref(),
+        Some("md:call-live-rewrite:true")
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![("live".to_string(), true)]
+    );
+
+    observed.lock().unwrap().clear();
+    let mut live_message = DialogMessage::tool_result(&live_result, 21);
+    live_owner.write_metadata(&mut live_message);
+    let replay_messages = vec![
+        DialogMessage::assistant("calling", vec![live_call], 20),
+        live_message,
+    ];
+    let replayed = ToolPresentation::history_results(&session, &replay_messages, &registry);
+    assert_eq!(
+        replayed.get(&1).map(|display| display.markdown.as_str()),
+        Some("md:call-live-rewrite:true")
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![("live".to_string(), true)]
+    );
+
+    observed.lock().unwrap().clear();
+    let legacy_call = tool_call("call-legacy-rewrite", "rewrite_probe");
+    let legacy_result = result_for(
+        "call-legacy-rewrite",
+        "rewrite_probe",
+        "legacy",
+        false,
+        false,
+    );
+    let legacy_messages = vec![
+        DialogMessage::assistant("calling", vec![legacy_call], 22),
+        DialogMessage::tool_result(&legacy_result, 23),
+    ];
+    let legacy = ToolPresentation::history_results(&session, &legacy_messages, &registry);
+    assert_eq!(
+        legacy.get(&1).map(|display| display.markdown.as_str()),
+        Some("md:call-legacy-rewrite:false")
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![("legacy".to_string(), false)]
+    );
+
+    observed.lock().unwrap().clear();
+    let bg_call = tool_call("call-bg-rewrite", "rewrite_probe");
+    let bg_result = result_for("call-bg-rewrite", "rewrite_probe", "report", false, false);
+    let mut assistant_arguments = bg_call.arguments.clone();
+    assistant_arguments.insert(
+        BACKGROUND_TASK_ARGUMENT.to_string(),
+        json!({"description": "background rewrite"}),
+    );
+    let assistant_call = ToolCallRequest {
+        id: bg_call.id.clone(),
+        name: bg_call.name.clone(),
+        arguments: assistant_arguments,
+    };
+    let origin = BgTaskOrigin {
+        session_id: session.clone(),
+        agent_id: root_agent,
+        turn_id: TurnId::new("turn-bg-rewrite"),
+        execution_id: "exec-bg-rewrite".to_string(),
+        call_id: bg_call.id.clone(),
+        tool_name: bg_call.name.clone(),
+        is_root: true,
+        parent_execution_id: None,
+    };
+    let ack = BgTaskAck {
+        version: BGTASK_RECORD_VERSION,
+        task_id: BgTaskId::new("rewrite-probe-1"),
+        description: "background rewrite".to_string(),
+        policy: BgTaskPolicy::Always,
+        origin: origin.clone(),
+    };
+    let report = BgTaskReport {
+        version: BGTASK_RECORD_VERSION,
+        task_id: ack.task_id.clone(),
+        description: ack.description.clone(),
+        policy: ack.policy,
+        status: BgTaskStatus::Succeeded,
+        origin: origin.clone(),
+        request: bg_call.clone(),
+        result: Some(bg_result.clone()),
+        provider_extra: None,
+        display_eligible: true,
+        display_id: Some("rewrite-probe-v1".to_string()),
+        hook_rewritten: true,
+        duration_ms: Some(3),
+    };
+    report.validate().expect("valid report");
+    let original_owner = ToolPresentationOwner::new(ToolPresentation::running(
+        session.clone(),
+        origin.agent_id.clone(),
+        origin.turn_id.clone(),
+        origin.execution_id.clone(),
+        None,
+        true,
+        &bg_call,
+    ));
+    assert!(original_owner.mark_backgrounded());
+    original_owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&bg_result))
+        .expect("backgrounded ack seals");
+    let mut ack_message = DialogMessage::tool_result(&ack.tool_result(), 29);
+    original_owner.write_metadata(&mut ack_message);
+    ack.write_to_message(&mut ack_message).expect("ack extra");
+    let mut report_message = DialogMessage::system("report body", 30);
+    report
+        .write_to_message(&mut report_message)
+        .expect("report extra");
+    let report_messages = vec![
+        DialogMessage::assistant("calling", vec![assistant_call], 28),
+        ack_message,
+        report_message,
+    ];
+    let rendered = ToolPresentation::history_results(&session, &report_messages, &registry);
+    assert_eq!(
+        rendered.get(&2).map(|display| display.markdown.as_str()),
+        Some("md:call-bg-rewrite:true")
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![("report".to_string(), true)]
     );
 }

@@ -1458,6 +1458,7 @@ impl ToolPresentationOwner {
                 pre_render_eligible,
             )
         };
+        let hook_rewritten = staged.hook_rewritten;
         let (rendered, rendered_eligible, declared_display_id) = if pre_render_eligible {
             match (provider.as_ref(), result) {
                 (Some(bound), Some(result)) => {
@@ -1469,6 +1470,7 @@ impl ToolPresentationOwner {
                         frozen_extra.as_ref(),
                         status,
                         rendered_mode,
+                        hook_rewritten,
                     );
                     (
                         projection.display,
@@ -2036,6 +2038,7 @@ fn history_result_display(
         is_error,
         truncated: presentation.is_some_and(|presentation| presentation.truncated),
     };
+    let hook_rewritten = presentation.is_some_and(|presentation| presentation.hook_rewritten);
     project_render_result(
         tool.as_ref(),
         call,
@@ -2043,6 +2046,7 @@ fn history_result_display(
         extra.as_ref(),
         status,
         mode,
+        hook_rewritten,
     )
     .display
 }
@@ -2059,6 +2063,7 @@ fn project_render_result(
     extra: Option<&Map<String, Value>>,
     status: ToolPresentationStatus,
     mode: ToolPresentationMode,
+    hook_rewritten: bool,
 ) -> RenderProjection {
     if !status.is_terminal()
         || status == ToolPresentationStatus::OutcomeUnknown
@@ -2082,7 +2087,7 @@ fn project_render_result(
             };
         }
         let display = tool
-            .render_result(call, result, extra)
+            .render_result(call, result, extra, hook_rewritten)
             .and_then(normalize_result_display);
         RenderProjection {
             display,
@@ -2708,6 +2713,7 @@ fn report_result_display(report: &BgTaskReport, provider: &dyn Tool) -> Option<T
         report.provider_extra.as_ref(),
         report.presentation_status(),
         ToolPresentationMode::Collapsible,
+        report.hook_rewritten,
     )
     .display
 }
@@ -3069,6 +3075,7 @@ mod tests {
             &ToolCallRequest,
             &ToolCallResult,
             Option<&Map<String, Value>>,
+            bool,
         ) -> Option<ToolResultDisplay>
         + Send
         + Sync
@@ -3108,6 +3115,7 @@ mod tests {
                     &ToolCallRequest,
                     &ToolCallResult,
                     Option<&Map<String, Value>>,
+                    bool,
                 ) -> Option<ToolResultDisplay>
                 + Send
                 + Sync
@@ -3160,10 +3168,11 @@ mod tests {
             call: &ToolCallRequest,
             result: &ToolCallResult,
             extra: Option<&Map<String, Value>>,
+            hook_rewritten: bool,
         ) -> Option<ToolResultDisplay> {
             self.render
                 .as_ref()
-                .and_then(|render| render(call, result, extra))
+                .and_then(|render| render(call, result, extra, hook_rewritten))
         }
 
         fn display_id(&self) -> Option<&str> {
@@ -3367,7 +3376,7 @@ mod tests {
         let seen_result_capture = Arc::clone(&seen_result);
         let callback_status_capture = Arc::clone(&callback_status);
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
-            move |call, result, _extra| {
+            move |call, result, _extra, _| {
                 *seen_call_capture.lock().unwrap() = Some(call.clone());
                 *seen_result_capture.lock().unwrap() = Some(result.clone());
                 *callback_status_capture.lock().unwrap() =
@@ -3404,7 +3413,7 @@ mod tests {
         handle.bind_provider(
             Arc::new(
                 ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-                    .with_render(|_, _, _| Some(markdown_display("late"))),
+                    .with_render(|_, _, _, _| Some(markdown_display("late"))),
             ),
             request,
         );
@@ -3456,7 +3465,7 @@ mod tests {
             });
             let calls = Arc::new(AtomicUsize::new(0));
             let call_count = Arc::clone(&calls);
-            let tool = ProviderTool::new("renderer", case.mode).with_render(move |_, _, _| {
+            let tool = ProviderTool::new("renderer", case.mode).with_render(move |_, _, _, _| {
                 call_count.fetch_add(1, Ordering::SeqCst);
                 Some(markdown_display("**must-not-render**"))
             });
@@ -3484,7 +3493,7 @@ mod tests {
             let owner = ToolPresentationOwner::new(running(&request, "exec-empty"));
             let handle = owner.handle();
             let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-                .with_render(move |_, _, _| display.clone());
+                .with_render(move |_, _, _, _| display.clone());
             handle.bind_provider(Arc::new(tool), request.clone());
             let canonical = result_for("call-empty", "renderer", "body", false, false);
             let finished = owner
@@ -3500,7 +3509,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let call_count = Arc::clone(&calls);
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-            .with_render(move |_, _, _| {
+            .with_render(move |_, _, _, _| {
                 call_count.fetch_add(1, Ordering::SeqCst);
                 Some(markdown_display("**no**"))
             });
@@ -3519,7 +3528,7 @@ mod tests {
         let owner = ToolPresentationOwner::new(running(&request, "exec-panic"));
         let handle = owner.handle();
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-            .with_render(|_, _, _| panic!("display callback failure"));
+            .with_render(|_, _, _, _| panic!("display callback failure"));
         handle.bind_provider(Arc::new(tool), request.clone());
         let canonical = result_for("call-panic", "renderer", "body", true, true);
         let finished = owner
@@ -3764,11 +3773,14 @@ mod tests {
         let registry = Arc::new(ToolRegistry::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_capture = Arc::clone(&calls);
+        let flags = Arc::new(Mutex::new(Vec::new()));
+        let flags_capture = Arc::clone(&flags);
         let tool = Arc::new(
             ProviderTool::new("read_file", ToolPresentationMode::Stream)
                 .with_display_id("read_file-v1")
-                .with_render(move |_call, _result, _extra| {
+                .with_render(move |_call, _result, _extra, hook_rewritten| {
                     calls_capture.fetch_add(1, Ordering::SeqCst);
+                    flags_capture.lock().unwrap().push(hook_rewritten);
                     Some(ToolResultDisplay {
                         markdown: "**1-8 of 8**".to_string(),
                         max_lines: NonZeroU16::new(8),
@@ -3786,14 +3798,17 @@ mod tests {
             summary: Some("reading".to_string()),
         });
         handle.bind_provider(tool, request.clone());
+        handle.mark_hook_rewritten();
         let result = result_for("call-live-display", "read_file", "content", false, false);
         let finished = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&result))
             .expect("live seal");
+        assert!(finished.hook_rewritten);
         assert_eq!(finished.result_markdown.as_deref(), Some("**1-8 of 8**"));
         assert_eq!(finished.result_max_lines, NonZeroU16::new(8));
         assert_eq!(finished.result_header_suffix.as_deref(), Some("8 lines"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*flags.lock().unwrap(), vec![true]);
 
         let mut message = DialogMessage::tool_result(&result, 1);
         owner.write_metadata(&mut message);
@@ -3818,6 +3833,7 @@ mod tests {
             })
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2, "live and replay each invoke once");
+        assert_eq!(*flags.lock().unwrap(), vec![true, true]);
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 1),
             replayed.get(&1).cloned()
@@ -3827,6 +3843,7 @@ mod tests {
             3,
             "history_result_at invokes only its requested frame once"
         );
+        assert_eq!(*flags.lock().unwrap(), vec![true, true, true]);
     }
 
     #[test]
@@ -3911,7 +3928,7 @@ mod tests {
         registry
             .register(Arc::new(
                 ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
-                    move |call, result, _extra| {
+                    move |call, result, _extra, _| {
                         assert!(
                             registry_probe
                                 .reserve(&format!(
@@ -3986,7 +4003,7 @@ mod tests {
         registry
             .register(Arc::new(
                 ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
-                    move |call, result, _extra| {
+                    move |call, result, _extra, _| {
                         assert!(registry_probe
                             .reserve(&format!("probe-{}:{}", call.id, result.output))
                             .is_ok());
@@ -4004,7 +4021,7 @@ mod tests {
                 &hidden_reservation,
                 Arc::new(
                     ProviderTool::new("hidden", ToolPresentationMode::Collapsible)
-                        .with_render(|_, _, _| Some(markdown_display("hidden"))),
+                        .with_render(|_, _, _, _| Some(markdown_display("hidden"))),
                 ),
                 ToolVisibility::Hidden,
             )
@@ -4014,20 +4031,20 @@ mod tests {
             .register(Arc::new(
                 ProviderTool::new("invalid", ToolPresentationMode::Collapsible)
                     .with_valid(Arc::clone(&invalid_flag))
-                    .with_render(|_, _, _| Some(markdown_display("invalid"))),
+                    .with_render(|_, _, _, _| Some(markdown_display("invalid"))),
             ))
             .expect("register invalid");
         invalid_flag.store(false, Ordering::SeqCst);
         registry
             .register(Arc::new(
                 ProviderTool::new("bridge", ToolPresentationMode::Reference)
-                    .with_render(|_, _, _| Some(markdown_display("bridge"))),
+                    .with_render(|_, _, _, _| Some(markdown_display("bridge"))),
             ))
             .expect("register bridge");
         registry
             .register(Arc::new(
                 ProviderTool::new("empty", ToolPresentationMode::Collapsible)
-                    .with_render(|_, _, _| Some(markdown_display(String::new()))),
+                    .with_render(|_, _, _, _| Some(markdown_display(String::new()))),
             ))
             .expect("register empty");
         registry
@@ -4223,7 +4240,7 @@ mod tests {
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
             .with_render(
-            move |_call, _result, extra| {
+            move |_call, _result, extra, _| {
                 call_count.fetch_add(1, Ordering::SeqCst);
                 let late_rejected = callback_handle
                     .submit_extra(extra_map(json!({"late": true})))
@@ -4328,7 +4345,7 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_capture = Arc::clone(&seen);
             let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
-                .with_render(move |_, _, extra| {
+                .with_render(move |_, _, extra, _| {
                     seen_capture.lock().unwrap().push(extra.cloned());
                     Some(markdown_display("**must-not-render**"))
                 });
@@ -4360,7 +4377,7 @@ mod tests {
         let seen_capture = Arc::clone(&seen);
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
-            .with_render(move |_, _, extra| {
+            .with_render(move |_, _, extra, _| {
                 seen_capture.lock().unwrap().push(extra.cloned());
                 Some(markdown_display("**rendered**"))
             });
@@ -4387,11 +4404,14 @@ mod tests {
         let registry = Arc::new(ToolRegistry::new());
         let seen_extras = Arc::new(Mutex::new(Vec::new()));
         let seen_capture = Arc::clone(&seen_extras);
+        let seen_flags = Arc::new(Mutex::new(Vec::new()));
+        let seen_flags_capture = Arc::clone(&seen_flags);
         let live_tool = Arc::new(
             ProviderTool::new("render", ToolPresentationMode::Collapsible)
                 .with_display_id("render-v1")
-                .with_render(move |_call, _result, extra| {
+                .with_render(move |_call, _result, extra, hook_rewritten| {
                     seen_capture.lock().unwrap().push(extra.cloned());
+                    seen_flags_capture.lock().unwrap().push(hook_rewritten);
                     let tag = extra
                         .and_then(|extra| extra.get("tag"))
                         .and_then(Value::as_str)
@@ -4411,10 +4431,12 @@ mod tests {
         let live_handle = live_owner.handle();
         assert!(live_handle.submit_extra(accepted.clone()).is_ok());
         live_handle.bind_provider(live_tool, live_call.clone());
+        live_handle.mark_hook_rewritten();
         let live_result = result_for("call-live-extra", "render", "body", false, false);
         let live_sealed = live_owner
             .finish(ToolPresentationStatus::Succeeded, Some(&live_result))
             .expect("live finish");
+        assert!(live_sealed.hook_rewritten);
         assert_eq!(live_sealed.result_markdown.as_deref(), Some("md:v1"));
         let mut live_message = DialogMessage::tool_result(&live_result, 10);
         live_owner.write_metadata(&mut live_message);
@@ -4499,15 +4521,18 @@ mod tests {
             *seen_extras.lock().unwrap(),
             vec![Some(accepted), None, None]
         );
+        assert_eq!(*seen_flags.lock().unwrap(), vec![true, false, false]);
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 5)
                 .map(|display| display.markdown),
             Some("md:none".to_string())
         );
+        assert_eq!(*seen_flags.lock().unwrap(), vec![true, false, false, false]);
         assert_eq!(
             ToolPresentation::history_result_at(&session, &messages, &registry, 7),
             None
         );
+        assert_eq!(*seen_flags.lock().unwrap(), vec![true, false, false, false]);
         let decoded_history = ToolPresentation::history(&session, &messages[6..8]);
         assert_eq!(
             decoded_history[0].execution_id, "exec-oversized-meta",
@@ -4580,7 +4605,7 @@ mod tests {
         let tool = Arc::new(
             ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
                 .with_display_id("renderer-v1")
-                .with_render(move |_, _, _| {
+                .with_render(move |_, _, _, _| {
                     call_count.fetch_add(1, Ordering::SeqCst);
                     Some(markdown_display("**must-not-render**"))
                 }),
@@ -4635,7 +4660,7 @@ mod tests {
             Arc::new(
                 ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
                     .with_display_id("renderer-v1")
-                    .with_render(move |_, _, _| {
+                    .with_render(move |_, _, _, _| {
                         second_call_count.fetch_add(1, Ordering::SeqCst);
                         Some(markdown_display("**must-not-render**"))
                     }),
@@ -4704,7 +4729,7 @@ mod tests {
             .register(Arc::new(
                 ProviderTool::new("bridge", ToolPresentationMode::Reference)
                     .with_display_id("bridge-v1")
-                    .with_render(move |_, _, _| {
+                    .with_render(move |_, _, _, _| {
                         call_count.fetch_add(1, Ordering::SeqCst);
                         Some(markdown_display("**bridge**"))
                     }),
@@ -4732,7 +4757,7 @@ mod tests {
             .register(Arc::new(
                 ProviderTool::new("render", ToolPresentationMode::Collapsible)
                     .with_display_id("render-v1")
-                    .with_render(move |call, _, _| {
+                    .with_render(move |call, _, _, _| {
                         observed_capture.lock().unwrap().push(call.id.clone());
                         Some(markdown_display(format!("md:{}", call.id)))
                     }),
@@ -4877,7 +4902,7 @@ mod tests {
         let live_tool = Arc::new(
             ProviderTool::new("render", ToolPresentationMode::Collapsible)
                 .with_display_id("render-v1")
-                .with_render(move |_call, _result, extra| {
+                .with_render(move |_call, _result, extra, _| {
                     seen_capture.lock().unwrap().push(extra.cloned());
                     Some(markdown_display("md"))
                 }),
@@ -4924,7 +4949,7 @@ mod tests {
             .register(Arc::new(
                 ProviderTool::new("render", ToolPresentationMode::Collapsible)
                     .with_display_id("render-v2")
-                    .with_render(move |_call, _result, extra| {
+                    .with_render(move |_call, _result, extra, _| {
                         mismatch_capture.lock().unwrap().push(extra.cloned());
                         Some(markdown_display("md"))
                     }),
@@ -4987,7 +5012,7 @@ mod tests {
         let no_id_capture = Arc::clone(&no_id_seen);
         let no_id_tool = Arc::new(
             ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
-                move |_call, _result, extra| {
+                move |_call, _result, extra, _| {
                     no_id_capture.lock().unwrap().push(extra.cloned());
                     Some(markdown_display("md:none"))
                 },
@@ -5066,7 +5091,7 @@ mod tests {
         let tool = Arc::new(
             ProviderTool::new("render", ToolPresentationMode::Collapsible)
                 .with_display_id("render-cap")
-                .with_render(move |_call, _result, _extra| {
+                .with_render(move |_call, _result, _extra, _| {
                     Some(markdown_display(render_source.as_ref().clone()))
                 }),
         );
@@ -5111,7 +5136,7 @@ mod tests {
         let handle = owner.handle();
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
-            .with_render(|_, _, _| Some(markdown_display("**rendered**")));
+            .with_render(|_, _, _, _| Some(markdown_display("**rendered**")));
         handle.bind_provider(Arc::new(tool), request);
         let wrong_name = result_for("call-raw", "other-tool", "foreign-body", false, true);
         let finished = owner
@@ -5133,7 +5158,7 @@ mod tests {
         let handle = owner.handle();
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
-            .with_render(|_, _, _| Some(markdown_display("**rendered**")));
+            .with_render(|_, _, _, _| Some(markdown_display("**rendered**")));
         handle.bind_provider(Arc::new(tool), request);
         let matching = result_for("call-raw-ok", "renderer", "canonical-body", false, true);
         let finished = owner
@@ -5177,7 +5202,7 @@ mod tests {
         let callback_count = Arc::clone(&callbacks);
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
             .with_display_id("renderer-v1")
-            .with_render(move |_call, result, extra| {
+            .with_render(move |_call, result, extra, _| {
                 callback_count.fetch_add(1, Ordering::SeqCst);
                 assert!(extra.is_none(), "backgrounded ack never renders provider extra");
                 Some(markdown_display(format!("**{}**", result.output)))
@@ -5250,7 +5275,7 @@ mod tests {
         let replay_tool: Arc<dyn Tool> = Arc::new(
             ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
                 .with_display_id("renderer-v1")
-                .with_render(|_, _, _| panic!("replay must not render a backgrounded ack")),
+                .with_render(|_, _, _, _| panic!("replay must not render a backgrounded ack")),
         );
         registry.register(replay_tool).expect("register replay provider");
         let history = ToolPresentation::history(&session, &messages);
@@ -5332,7 +5357,7 @@ mod tests {
         let callbacks = Arc::new(AtomicUsize::new(0));
         let callback_count = Arc::clone(&callbacks);
         let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
-            move |_call, _result, _extra| {
+            move |_call, _result, _extra, _| {
                 callback_count.fetch_add(1, Ordering::SeqCst);
                 Some(markdown_display("**backgrounded**"))
             },
@@ -5354,7 +5379,7 @@ mod tests {
         let direct_count = Arc::clone(&direct_callbacks);
         let direct_tool =
             ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
-                move |_call, _result, _extra| {
+                move |_call, _result, _extra, _| {
                     direct_count.fetch_add(1, Ordering::SeqCst);
                     Some(markdown_display("**must-not-render**"))
                 },
@@ -5429,13 +5454,16 @@ mod tests {
 
         let callbacks = Arc::new(AtomicUsize::new(0));
         let callback_count = Arc::clone(&callbacks);
+        let hook_flags = Arc::new(Mutex::new(Vec::new()));
+        let hook_flags_capture = Arc::clone(&hook_flags);
         let registry = Arc::new(ToolRegistry::new());
         registry
             .register(Arc::new(
                 ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
                     .with_display_id("renderer-v1")
-                    .with_render(move |_call, result, extra| {
+                    .with_render(move |_call, result, extra, hook_rewritten| {
                         callback_count.fetch_add(1, Ordering::SeqCst);
+                        hook_flags_capture.lock().unwrap().push(hook_rewritten);
                         Some(markdown_display(format!(
                             "md:{}:{}",
                             result.output,
@@ -5513,6 +5541,7 @@ mod tests {
             Some("md:real result:v1".to_string())
         );
         assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+        assert_eq!(*hook_flags.lock().unwrap(), vec![true, true]);
 
         let mut unknown = report.clone();
         unknown.status = BgTaskStatus::OutcomeUnknown;
