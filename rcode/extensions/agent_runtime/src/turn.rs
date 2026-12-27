@@ -265,6 +265,20 @@ pub(crate) fn continuation_error(message: impl Into<String>) -> CoreError {
     }
 }
 
+/// Trusted pre-hook acceptance shared by response intervals, reply anchors, and real-completion
+/// `llm_call_id` assignment.
+///
+/// Stop is accepted for both shapes, tool-call responses require ToolCalls (or Stop), tool-free
+/// visible replies additionally accept MaxTokens truncation, and failed finishes never qualify.
+fn trusted_display_accepts(finish_reason: FinishReason, tool_free: bool) -> bool {
+    match finish_reason {
+        FinishReason::Stop => true,
+        FinishReason::ToolCalls => !tool_free,
+        FinishReason::MaxTokens => tool_free,
+        FinishReason::Error | FinishReason::Cancelled => false,
+    }
+}
+
 async fn append_history_message(
     turn_scope: &Scope,
     session: &SessionHandle,
@@ -2820,15 +2834,18 @@ impl RuntimeCore {
             let provider_usage = response.usage.measured;
             let trusted_finish_reason = response.finish_reason;
             if !response.message.tool_calls.is_empty()
-                && !matches!(
-                    trusted_finish_reason,
-                    FinishReason::Stop | FinishReason::ToolCalls
-                )
+                && !trusted_display_accepts(trusted_finish_reason, false)
             {
                 return TurnOutcome::failed(
                     "provider returned tool calls with an incomplete or failed finish reason",
                 );
             }
+            let real_response = attempt.is_some();
+            let trusted_completion_accepted = real_response
+                && trusted_display_accepts(
+                    trusted_finish_reason,
+                    response.message.tool_calls.is_empty(),
+                );
             if let Some(attempt) = attempt.as_ref() {
                 execution_metrics.observe_provider_with_request_output(
                     provider_usage,
@@ -2900,13 +2917,8 @@ impl RuntimeCore {
                 );
             }
             if !response.message.tool_calls.is_empty()
-                && (!matches!(
-                    trusted_finish_reason,
-                    FinishReason::Stop | FinishReason::ToolCalls
-                ) || !matches!(
-                    response.finish_reason,
-                    FinishReason::Stop | FinishReason::ToolCalls
-                ))
+                && (!trusted_display_accepts(trusted_finish_reason, false)
+                    || !trusted_display_accepts(response.finish_reason, false))
             {
                 return TurnOutcome::failed(
                     "tool-call response has an incomplete or failed finish reason",
@@ -3077,14 +3089,21 @@ impl RuntimeCore {
                 }
                 return TurnOutcome::cancelled(total_usage);
             }
-            let final_reply_anchor = if continuation_injections.is_none()
-                && trusted_finish_reason == FinishReason::Stop
+            let final_reply_display_accepted = real_response
+                && trusted_display_accepts(trusted_finish_reason, true)
                 && assistant.role == Role::Assistant
                 && !assistant.content.is_empty()
                 && !has_tool_calls
-                && assistant.tool_call_id.is_none()
-            {
-                match execution_metrics.final_reply_anchor(&session.session_id) {
+                && assistant.tool_call_id.is_none();
+            if real_response && !has_tool_calls && !final_reply_display_accepted {
+                execution_metrics.discard_pending_interval();
+            }
+            let final_reply_anchor = if final_reply_display_accepted {
+                let interval_index = match execution_metrics.next_interval_index() {
+                    Ok(index) => index,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                match execution_metrics.final_reply_anchor(&session.session_id, interval_index) {
                     Ok(anchor) => {
                         if let Err(error) = set_turn_display_anchor(&mut assistant, &anchor) {
                             return TurnOutcome::failed(error);
@@ -3112,8 +3131,24 @@ impl RuntimeCore {
             {
                 return TurnOutcome::failed(error);
             }
-            if final_reply_anchor.is_some() {
-                execution_metrics.freeze_interval(None);
+            if let Some(anchor) = final_reply_anchor.as_ref() {
+                let interval_index = match anchor.interval_index {
+                    Some(index) => index,
+                    None => {
+                        return TurnOutcome::failed(
+                            "final reply anchor is missing its response interval index",
+                        )
+                    }
+                };
+                match execution_metrics.freeze_reply_interval(interval_index) {
+                    Ok(interval) if interval.index == interval_index => {}
+                    Ok(_) => {
+                        return TurnOutcome::failed(
+                            "final reply anchor does not match the frozen response interval",
+                        )
+                    }
+                    Err(error) => return TurnOutcome::failed(error),
+                }
             }
             crate::child_display::record(
                 turn_scope,
@@ -3174,7 +3209,10 @@ impl RuntimeCore {
                     session_id: session.session_id.clone(),
                     agent_id: agent.agent_id.clone(),
                     turn_id: turn_id.clone(),
-                    llm_call_id: attempt.as_ref().map(|attempt| attempt.llm_call_id),
+                    llm_call_id: attempt
+                        .as_ref()
+                        .filter(|_| trusted_completion_accepted)
+                        .map(|attempt| attempt.llm_call_id),
                     message: assistant,
                     finish_reason: response.finish_reason,
                     usage: response.usage,

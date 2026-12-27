@@ -90,6 +90,11 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Reliable,
     );
     assert_topic(
+        &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+        "turn.injection.system_committed",
+        DeliveryMode::Reliable,
+    );
+    assert_topic(
         &topics::AGENT_SUBAGENT_SPAWNED,
         "agent.subagent.spawned",
         DeliveryMode::Reliable,
@@ -206,6 +211,7 @@ fn event_topics_match_ctr_evt_02() {
         topics::SESSION_TURN_COMPLETED.name(),
         topics::TURN_INJECTION_UPDATED.name(),
         topics::TURN_INJECTION_USER_COMMITTED.name(),
+        topics::TURN_INJECTION_SYSTEM_COMMITTED.name(),
         topics::AGENT_SUBAGENT_SPAWNED.name(),
         topics::AGENT_SUBAGENT_COMPLETED.name(),
         topics::AGENT_MAILBOX_MESSAGE.name(),
@@ -247,6 +253,15 @@ fn turn_injection_user_committed_topic_matches_ctr_evt_02() {
     assert_topic(
         &topics::TURN_INJECTION_USER_COMMITTED,
         "turn.injection.user_committed",
+        DeliveryMode::Reliable,
+    );
+}
+
+#[test]
+fn turn_injection_system_committed_topic_matches_ctr_evt_02() {
+    assert_topic(
+        &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+        "turn.injection.system_committed",
         DeliveryMode::Reliable,
     );
 }

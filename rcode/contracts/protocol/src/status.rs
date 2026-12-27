@@ -837,6 +837,7 @@ mod tests {
                 completed_at_ms,
                 duration_ms,
                 totals,
+                response_ledger: false,
                 intervals: Vec::new(),
             },
             total_tokens,
@@ -1100,6 +1101,7 @@ mod tests {
                 completed_at_ms: 1,
                 duration_ms: 1,
                 totals: TurnMetricsTotals::default(),
+                response_ledger: false,
                 intervals: Vec::new(),
             }),
         };
@@ -1382,6 +1384,7 @@ mod tests {
                 completed_at_ms: 123,
                 duration_ms: 45,
                 totals: TurnMetricsTotals::default(),
+                response_ledger: false,
                 intervals: Vec::new(),
             }),
         };
@@ -2142,6 +2145,7 @@ mod tests {
                 }),
                 ..TurnMetricsTotals::default()
             },
+            response_ledger: false,
             intervals: vec![crate::TurnInterval {
                 record_id: "record".to_string(),
                 index: 0,
@@ -2170,6 +2174,127 @@ mod tests {
             project_turn_status_value(&selected, "turn_cache_rate"),
             Some("0.2".to_string())
         );
+    }
+
+    #[test]
+    fn response_status_projection_uses_selected_new_interval_and_rejects_new_empty_fallback() {
+        let interval =
+            |index, tool_execution_id: Option<&str>, completed_at_ms, duration_ms, input, output| {
+                crate::TurnInterval {
+                    record_id: "record".to_string(),
+                    index,
+                    tool_execution_id: tool_execution_id.map(str::to_string),
+                    duration_ms,
+                    completed_at_ms,
+                    totals: TurnMetricsTotals {
+                        completed_responses: 1,
+                        input_tokens: TurnMetricCount {
+                            known_sum: input,
+                            reported_responses: 1,
+                            overflowed: false,
+                        },
+                        output_tokens: TurnMetricCount {
+                            known_sum: output,
+                            reported_responses: 1,
+                            overflowed: false,
+                        },
+                        ..TurnMetricsTotals::default()
+                    },
+                }
+            };
+        let mut record = TurnMetricsRecord {
+            record_id: "record".to_string(),
+            parent_record_id: None,
+            agent_id: AgentId("agent".to_string()),
+            turn_id: TurnId("turn".to_string()),
+            status: TurnCompletionStatus::Failed,
+            completed_at_ms: 999,
+            duration_ms: 999,
+            totals: TurnMetricsTotals::default(),
+            response_ledger: true,
+            intervals: vec![
+                interval(0, Some("exec-0"), 20, 10, 4, 2),
+                interval(1, None, 50, 30, 8, 6),
+            ],
+        };
+        let view = crate::TurnMetricsView::from(record.clone());
+        let latest = view.select_interval(None).expect("latest response");
+        assert_eq!(latest.record.status, TurnCompletionStatus::Completed);
+        assert!(latest.record.response_ledger);
+        assert_eq!(latest.record.completed_at_ms, 50);
+        assert_eq!(latest.record.duration_ms, 30);
+        assert_eq!(
+            project_turn_status_value(&latest, "turn_completed_at_ms").as_deref(),
+            Some("50")
+        );
+        assert_eq!(
+            project_turn_status_value(&latest, "turn_duration_seconds").as_deref(),
+            Some("30")
+        );
+        assert_eq!(
+            project_turn_status_value(&latest, "turn_input_tokens").as_deref(),
+            Some("8")
+        );
+        assert_eq!(
+            project_turn_status_value(&latest, "turn_output_tokens").as_deref(),
+            Some("6")
+        );
+        assert_eq!(
+            project_turn_status_value(&latest, "turn_total_tokens").as_deref(),
+            Some("14")
+        );
+        let first = view.select_interval(Some(0)).expect("first response");
+        assert_eq!(first.record.status, TurnCompletionStatus::Completed);
+        assert_eq!(first.record.completed_at_ms, 20);
+        assert_eq!(first.record.duration_ms, 10);
+        assert_eq!(
+            project_turn_status_value(&first, "turn_total_tokens").as_deref(),
+            Some("6")
+        );
+        assert_eq!(
+            project_turn_status_value(&first, "turn_estimated_output_tokens_per_second"),
+            None
+        );
+        assert_eq!(view.select_interval(Some(2)), None);
+        assert_eq!(view.select_interval(Some(u32::MAX)), None);
+
+        record.intervals.clear();
+        let empty_new = crate::TurnMetricsView::from(record);
+        assert_eq!(empty_new.select_interval(None), None);
+        assert_eq!(empty_new.select_interval(Some(0)), None);
+        assert_eq!(
+            project_turn_status_value(&empty_new, "turn_output_tokens"),
+            None
+        );
+
+        let mut legacy = empty_new.record.clone();
+        legacy.response_ledger = false;
+        legacy.completed_at_ms = 77;
+        legacy.duration_ms = 33;
+        legacy.totals = TurnMetricsTotals {
+            completed_responses: 1,
+            output_tokens: TurnMetricCount {
+                known_sum: 5,
+                reported_responses: 1,
+                overflowed: false,
+            },
+            ..TurnMetricsTotals::default()
+        };
+        let legacy_view = crate::TurnMetricsView::from(legacy);
+        let fallback = legacy_view
+            .select_interval(None)
+            .expect("legacy whole-execution fallback");
+        assert!(!fallback.record.response_ledger);
+        assert_eq!(fallback.record.status, TurnCompletionStatus::Failed);
+        assert_eq!(
+            project_turn_status_value(&fallback, "turn_duration_seconds").as_deref(),
+            Some("33")
+        );
+        assert_eq!(
+            project_turn_status_value(&fallback, "turn_output_tokens").as_deref(),
+            Some("5")
+        );
+        assert_eq!(legacy_view.select_interval(Some(0)), None);
     }
 
 }

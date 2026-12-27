@@ -272,6 +272,10 @@ pub struct TurnDisplayAnchor {
     /// Present only on a child `FinalReply`; unique and nonwrapping within `root_record_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_reply_ordinal: Option<u64>,
+    /// Exact zero-based response interval for a new real final reply; absent on inputs and legacy
+    /// anchors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_index: Option<u32>,
 }
 
 impl TurnDisplayAnchor {
@@ -297,6 +301,7 @@ impl TurnDisplayAnchor {
         match self.kind {
             TurnDisplayAnchorKind::ExecutionInput => {
                 self.root_reply_ordinal.is_none()
+                    && self.interval_index.is_none()
                     && message.role == Role::User
                     && message.tool_calls.is_empty()
                     && message.tool_call_id.is_none()
@@ -346,6 +351,7 @@ impl TurnDisplayAnchor {
                     | "parent_agent_id"
                     | "kind"
                     | "root_reply_ordinal"
+                    | "interval_index"
             )
         }) {
             return None;
@@ -375,6 +381,10 @@ impl TurnDisplayAnchor {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_u64()?),
         };
+        let interval_index = match object.get("interval_index") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(u32::try_from(value.as_u64()?).ok()?),
+        };
 
         Some(Self {
             session_id,
@@ -386,6 +396,7 @@ impl TurnDisplayAnchor {
             parent_agent_id,
             kind,
             root_reply_ordinal,
+            interval_index,
         })
     }
 }

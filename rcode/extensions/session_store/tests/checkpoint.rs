@@ -295,6 +295,7 @@ fn metrics_record(
         duration_ms: 10,
         totals,
         intervals: Vec::new(),
+        response_ledger: false,
     }
 }
 
@@ -2639,6 +2640,7 @@ async fn memory_checkpoint_v3_round_trips_recovery_records_and_invalidates_fresh
         parent_agent_id: None,
         kind: TurnDisplayAnchorKind::ExecutionInput,
         root_reply_ordinal: None,
+        interval_index: None,
     });
     record.retry.eligible = true;
     record.retry.block_reason = None;
@@ -3312,6 +3314,7 @@ async fn jsonl_checkpoint_v3_rejects_unresolved_and_unsettled_tool_histories() {
         parent_agent_id: None,
         kind: TurnDisplayAnchorKind::ExecutionInput,
         root_reply_ordinal: None,
+        interval_index: None,
     };
     let mut dispatching = unpaired.clone();
     dispatching.history_binding = history_binding(&paired_history);

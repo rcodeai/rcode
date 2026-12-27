@@ -22,6 +22,10 @@ pub const TURN_METRICS_PAGE_DEFAULT_LIMIT: usize = 32;
 /// Maximum number of records returned by a turn-metrics page.
 pub const TURN_METRICS_PAGE_MAX_LIMIT: usize = 64;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A normalized count with per-dimension response coverage.
 ///
 /// Spec: PROTO-API-06
@@ -412,8 +416,9 @@ pub struct TurnInterval {
 impl TurnInterval {
     /// Projects this frozen interval as one standalone turn-metrics view.
     ///
-    /// The projected record carries no nested intervals; derived fields are recomputed from the
-    /// interval's exclusive totals.
+    /// The projected record is a modern response-ledger view and carries no nested intervals;
+    /// derived fields are recomputed from the interval's exclusive totals. A caller selecting an
+    /// interval from a legacy record restores that record's original ledger flag.
     ///
     /// Spec: PROTO-API-06
     pub fn to_view(
@@ -431,6 +436,7 @@ impl TurnInterval {
             completed_at_ms: self.completed_at_ms,
             duration_ms: self.duration_ms,
             totals: self.totals,
+            response_ledger: true,
             intervals: Vec::new(),
         })
     }
@@ -449,6 +455,8 @@ pub struct TurnMetricsRecord {
     pub completed_at_ms: u64,
     pub duration_ms: u64,
     pub totals: TurnMetricsTotals,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response_ledger: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intervals: Vec<TurnInterval>,
 }
@@ -456,10 +464,13 @@ pub struct TurnMetricsRecord {
 impl TurnMetricsRecord {
     /// Validates ordered, zero-based display intervals for this exact execution record.
     ///
-    /// Empty intervals are valid legacy data. Every interval must carry this record's exact
-    /// `record_id` and its contiguous zero-based position as `index`, which also rejects
-    /// duplicate or out-of-order indexes. Present `tool_execution_id` values must be nonblank and
-    /// unique. An interval without a `tool_execution_id` is the final reply and must be last.
+    /// Empty intervals are valid for both legacy and response-ledger records. Every interval must
+    /// carry this record's exact `record_id` and its contiguous zero-based position as `index`,
+    /// which also rejects duplicate or out-of-order indexes. Any interval may omit
+    /// `tool_execution_id`; multiple tool-free responses are valid and a tool-free interval need
+    /// not be last. Present `tool_execution_id` values must be nonblank and unique. Every interval
+    /// of a response-ledger record must carry exactly one accepted response in its exclusive
+    /// totals; legacy records retain their original interval meaning.
     ///
     /// Spec: PROTO-API-06
     pub fn validate_intervals(&self) -> CoreResult<()> {
@@ -483,32 +494,27 @@ impl TurnMetricsRecord {
                         .to_string(),
                 });
             }
-            let is_last = position + 1 == self.intervals.len();
-            match &interval.tool_execution_id {
-                None if !is_last => {
-                    return Err(CoreError::External {
-                        extension: "rcode-protocol".to_string(),
-                        message: "a turn interval without a tool execution must be the last interval"
-                            .to_string(),
-                    });
-                }
-                None => {}
-                Some(tool_execution_id) if tool_execution_id.trim().is_empty() => {
-                    return Err(CoreError::External {
-                        extension: "rcode-protocol".to_string(),
-                        message: "turn interval tool execution identity must not be blank"
-                            .to_string(),
-                    });
-                }
-                Some(tool_execution_id) => {
-                    if !tool_execution_ids.insert(tool_execution_id.as_str()) {
-                        return Err(CoreError::External {
-                            extension: "rcode-protocol".to_string(),
-                            message: "turn interval tool execution identities must be unique"
-                                .to_string(),
-                        });
-                    }
-                }
+            if self.response_ledger && interval.totals.completed_responses != 1 {
+                return Err(CoreError::External {
+                    extension: "rcode-protocol".to_string(),
+                    message: "each new turn interval must carry exactly one completed response"
+                        .to_string(),
+                });
+            }
+            let Some(tool_execution_id) = &interval.tool_execution_id else {
+                continue;
+            };
+            if tool_execution_id.trim().is_empty() {
+                return Err(CoreError::External {
+                    extension: "rcode-protocol".to_string(),
+                    message: "turn interval tool execution identity must not be blank".to_string(),
+                });
+            }
+            if !tool_execution_ids.insert(tool_execution_id.as_str()) {
+                return Err(CoreError::External {
+                    extension: "rcode-protocol".to_string(),
+                    message: "turn interval tool execution identities must be unique".to_string(),
+                });
             }
         }
         Ok(())
@@ -530,15 +536,21 @@ pub struct TurnMetricsView {
 impl TurnMetricsView {
     /// Selects one frozen display interval and recomputes derived fields.
     ///
-    /// `interval_index == None` selects the latest interval, or projects the whole execution for
-    /// legacy rows with no intervals. An explicit index selects only that zero-based interval and
-    /// is unavailable on legacy rows. Malformed intervals yield `None` rather than falling back to
-    /// whole-turn totals. The returned view carries no nested intervals.
+    /// `interval_index == None` selects the latest interval. A response-ledger record with no
+    /// intervals has no selectable response and never falls back to whole-execution totals; only a
+    /// legacy row with no intervals projects the whole execution, and only for an absent index.
+    /// An explicit index selects only that zero-based interval and is unavailable on legacy rows
+    /// without intervals. Malformed intervals yield `None` rather than falling back to whole-turn
+    /// totals. The returned view carries no nested intervals, preserves the source ledger flag, and
+    /// keeps each response-ledger interval completed regardless of the execution's terminal status.
     ///
     /// Spec: PROTO-API-06
     pub fn select_interval(&self, interval_index: Option<u32>) -> Option<Self> {
         if self.record.intervals.is_empty() {
-            return interval_index.is_none().then(|| Self::from(self.record.clone()));
+            if self.record.response_ledger || interval_index.is_some() {
+                return None;
+            }
+            return Some(Self::from(self.record.clone()));
         }
         if self.record.validate_intervals().is_err() {
             return None;
@@ -556,7 +568,10 @@ impl TurnMetricsView {
             &self.record.turn_id,
             self.record.parent_record_id.clone(),
         );
-        view.record.status = self.record.status;
+        view.record.response_ledger = self.record.response_ledger;
+        if !self.record.response_ledger {
+            view.record.status = self.record.status;
+        }
         Some(view)
     }
 }
@@ -1258,12 +1273,12 @@ pub trait SessionController: Send + Sync {
         Ok(None)
     }
     /// Loads one exact same-session execution status projection for the latest or selected frozen
-    /// display interval. `interval_index` is zero-based; `None` selects the latest interval, or
-    /// the whole-execution projection for legacy rows without intervals. Active snapshots are
-    /// preferred without lease reacquisition; otherwise the exact journal row is projected by
-    /// [`load_turn_metrics_by_record_ids`](Self::load_turn_metrics_by_record_ids). Legacy rows
-    /// accept only an absent index. `None` means unsupported, absent, or not exactly one matching
-    /// record.
+    /// display interval. `interval_index` is zero-based; `None` selects the latest interval.
+    /// Response-ledger rows with no intervals never fall back to whole-execution totals; only
+    /// legacy rows without intervals project the whole execution, and only for an absent index.
+    /// Active snapshots are preferred without lease reacquisition; otherwise the exact journal row
+    /// is projected by [`load_turn_metrics_by_record_ids`](Self::load_turn_metrics_by_record_ids).
+    /// `None` means unsupported, absent, or not exactly one matching record.
     ///
     /// Spec: PROTO-API-06
     async fn load_turn_status(
@@ -1678,6 +1693,7 @@ mod tests {
             completed_at_ms: 1,
             duration_ms: 1,
             totals: legacy_record_totals,
+            response_ledger: false,
             intervals: Vec::new(),
         };
         assert_eq!(

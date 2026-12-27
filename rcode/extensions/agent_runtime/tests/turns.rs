@@ -268,6 +268,7 @@ fn forged_turn_metrics_view() -> TurnMetricsView {
         duration_ms: 0,
         totals: TurnMetricsTotals::default(),
         intervals: Vec::new(),
+        response_ledger: false,
     })
 }
 
@@ -2695,6 +2696,7 @@ async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shap
 
         let meta = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut responses = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
         for (turn_id, input, expected) in [
             ("provider-error", "error input", "filtered response"),
             ("provider-max-tokens", "incomplete input", "incomplete response"),
@@ -2707,6 +2709,16 @@ async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shap
                 Harness::next_completion(&mut completed, &TurnId::new(turn_id)).await;
             assert_eq!(done.status, TurnCompletionStatus::Completed);
             assert_eq!(done.final_content.as_deref(), Some(expected));
+            let response = responses
+                .recv()
+                .await
+                .expect("llm response completed event");
+            assert_eq!(response.payload.turn_id, TurnId::new(turn_id));
+            assert_eq!(
+                response.payload.llm_call_id,
+                (turn_id != "provider-error").then_some(0),
+                "trusted pre-hook finish acceptance controls the completion ID"
+            );
         }
 
         let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
@@ -2723,9 +2735,9 @@ async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shap
                 message.role == Role::Assistant && message.content == "incomplete response"
             })
             .expect("incomplete response remains in ordinary history");
-        assert!(!retained_incomplete
-            .extra
-            .contains_key(TURN_DISPLAY_ANCHOR_KEY));
+        let incomplete_anchor = turn_display_anchor(retained_incomplete);
+        assert_eq!(incomplete_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(incomplete_anchor.interval_index, Some(0));
 
         let hook_forged_shape = messages
             .iter()
@@ -2753,6 +2765,28 @@ async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shap
         assert_eq!(
             turn_display_anchor(eligible).kind,
             TurnDisplayAnchorKind::FinalReply
+        );
+        let records = store.turn_metrics(&meta.session_id);
+        assert_eq!(records.len(), 5);
+        let record_for = |turn: &str| {
+            records
+                .iter()
+                .find(|record| record.turn_id.0.as_str() == turn)
+                .expect("turn metrics record")
+        };
+        assert!(record_for("provider-error").intervals.is_empty());
+        let truncated = record_for("provider-max-tokens");
+        assert!(truncated.response_ledger);
+        assert_eq!(truncated.intervals.len(), 1);
+        assert_eq!(truncated.intervals[0].index, 0);
+        assert_eq!(truncated.intervals[0].totals.completed_responses, 1);
+        assert!(record_for("hook-tool-id").intervals.is_empty());
+        assert!(record_for("hook-wrong-role").intervals.is_empty());
+        let eligible_record = record_for("eligible-final");
+        assert_eq!(eligible_record.intervals.len(), 1);
+        assert_eq!(
+            eligible_record.intervals[0].totals.completed_responses,
+            1
         );
         assert_eq!(provider.call_count(), 5);
         harness.stop().await;

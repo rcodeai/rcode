@@ -693,12 +693,26 @@ async fn execute_transferred(run: BackgroundRun) {
         &provider,
         Some(duration_ms),
     );
+    let accepted_receipt = if delivered_result {
+        rcode_protocol::accepted_bgtask_wait_report_execution_ids(&scope, &execution_id)
+    } else {
+        None
+    };
+    let (consumed_report_execution_ids, wait_receipt_execution_id) = match accepted_receipt {
+        Some(report_execution_ids) => (
+            report_execution_ids,
+            Some(execution_id.clone()),
+        ),
+        None => (Vec::new(), None),
+    };
     let persisted = AssertUnwindSafe(book.persistence.complete(
         runtime,
         handle,
         report,
         scope.clone(),
         provider,
+        consumed_report_execution_ids,
+        wait_receipt_execution_id,
         participant,
         wake_delay_ms,
     ))
@@ -706,9 +720,7 @@ async fn execute_transferred(run: BackgroundRun) {
     .await;
     match persisted {
         Ok(Ok(())) => {
-            if delivered_result {
-                rcode_protocol::commit_bgtask_wait_receipt(&scope, &execution_id);
-            } else {
+            if !delivered_result {
                 rcode_protocol::release_bgtask_wait_receipt(&scope, &execution_id);
             }
         }
@@ -1148,6 +1160,7 @@ impl BgTaskOwner for BgSupervisor {
                 .insert(origin.execution_id.clone(), ack.clone());
             (pending, claimed_registry, ack)
         };
+        rcode_protocol::own_bgtask_wait_receipts(&admission.scope, &admission.origin.execution_id);
         self.book.notify_changed();
         let PendingEntry {
             participant,
@@ -1423,7 +1436,7 @@ impl BgTaskOwner for BgSupervisor {
                 } else {
                     let book = Arc::clone(&self.book);
                     let agent_id = self.agent_id.clone();
-                    let receipt = BgTaskWaitReceipt::new(move |committed| {
+                    let receipt = BgTaskWaitReceipt::for_snapshots(&outcome.tasks, move |committed| {
                         if committed {
                             for task_id in &consumable {
                                 book.mark_consumed(&agent_id, task_id);
@@ -2952,6 +2965,11 @@ mod tests {
             vec![&ids[0], &ids[1], &ids[2]]);
         assert!(!env.handle.background.result_consumed(&env.agent_id, &ids[0]));
         let receipt = take_bgtask_wait_receipt(&scope).expect("partial receipt");
+        assert_eq!(
+            receipt.report_execution_ids().to_vec(),
+            vec!["bgtask-report:a@exec-a".to_string()],
+            "only terminal result snapshots in returned order contribute report links"
+        );
         receipt.accept();
         assert!(!env.handle.background.result_consumed(&env.agent_id, &ids[0]));
         receipt.commit();
@@ -3018,6 +3036,11 @@ mod tests {
             .expect("first wait");
         assert!(outcome.matched);
         let receipt = take_bgtask_wait_receipt(&wait_scope).expect("first wait receipt");
+        assert_eq!(
+            receipt.report_execution_ids().to_vec(),
+            vec!["bgtask-report:job-wait-receipt@exec-wait-receipt".to_string()],
+            "a terminal result snapshot links its independent report presentation identity"
+        );
         assert!(!env
             .handle
             .background
@@ -3078,6 +3101,92 @@ mod tests {
             .background
             .persistence
             .wake_suppressed(&env.agent_id, &ack.task_id));
+    }
+
+    #[tokio::test]
+    async fn transferred_wait_receipt_survives_batch_release_and_commits_once() {
+        let env = test_env("background-wait-transfer-owner").await;
+        let scope = query_scope(&env);
+        rcode_protocol::install_bgtask_wait_receipts(&scope);
+        let (inv, pres) = make_invocation(
+            &env,
+            "exec-wait-transfer-owner",
+            "call-wait-transfer-owner",
+            Some("job-wait-transfer-owner"),
+        );
+        let origin = inv.origin().expect("invocation origin");
+        let snapshot = BgTaskSnapshot {
+            task_id: BgTaskId::new("job-wait-transfer-owner"),
+            description: inv.options.description.clone(),
+            policy: inv.options.policy,
+            status: BgTaskStatus::Succeeded,
+            origin: origin.clone(),
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            result: Some(result_for(
+                &origin.call_id,
+                &origin.tool_name,
+                "done",
+            )),
+        };
+        let committed = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let committed_in = Arc::clone(&committed);
+        let released_in = Arc::clone(&released);
+        let receipt = BgTaskWaitReceipt::for_snapshots(&[snapshot], move |value| {
+            if value {
+                committed_in.store(true, Ordering::SeqCst);
+            } else {
+                released_in.store(true, Ordering::SeqCst);
+            }
+        });
+        let wait_scope = scope.fork();
+        publish_bgtask_wait_receipt(&wait_scope, receipt);
+        let receipt = take_bgtask_wait_receipt(&wait_scope).expect("wait receipt");
+        rcode_protocol::register_bgtask_wait_receipt(
+            &scope,
+            &origin.execution_id,
+            receipt,
+        )
+        .expect("register batch wait receipt");
+        rcode_protocol::accept_bgtask_wait_receipt(&scope, &origin.execution_id);
+
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![pres.clone()],
+        );
+        let admission = owner.admit(&scope, &inv).expect("admit");
+        let worker_scope = admission.scope.fork();
+        let work = BgTaskWork::Future(Box::pin(
+            std::future::pending::<ToolCallResult>(),
+        ));
+        let _ack = owner.transfer(admission, inv, work).expect("transfer");
+        release_wait_receipts(&scope, &[pres]);
+        assert_eq!(
+            rcode_protocol::accepted_bgtask_wait_report_execution_ids(
+                &worker_scope,
+                &origin.execution_id
+            ),
+            Some(vec![
+                "bgtask-report:job-wait-transfer-owner@exec-wait-transfer-owner".to_string()
+            ]),
+            "interrupted batch cleanup must not release the transferred worker's receipt"
+        );
+        assert!(!committed.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+
+        rcode_protocol::commit_bgtask_wait_receipt(&worker_scope, &origin.execution_id);
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+        assert_eq!(
+            rcode_protocol::accepted_bgtask_wait_report_execution_ids(
+                &worker_scope,
+                &origin.execution_id
+            ),
+            None
+        );
     }
 
     #[tokio::test]

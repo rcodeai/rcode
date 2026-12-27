@@ -64,6 +64,7 @@ struct BatchState {
 struct AppendState {
     write: Option<AppendFuture>,
     failure: Option<String>,
+    reply_interval: Option<(ExecutionMetrics, u32)>,
 }
 
 struct StandaloneAppendEntry {
@@ -442,6 +443,16 @@ impl SettlementRegistry {
         lease: &Arc<dyn SessionLease>,
         message: DialogMessage,
     ) -> CoreResult<()> {
+        let reply_interval = scope
+            .get_inherited(&EXECUTION_METRICS)
+            .ok()
+            .flatten()
+            .and_then(|metrics| {
+                let anchor = message.turn_display_anchor()?;
+                metrics
+                    .reply_interval_index(&anchor)
+                    .map(|index| (metrics, index))
+            });
         let fence = self
             .background
             .as_ref()
@@ -463,6 +474,7 @@ impl SettlementRegistry {
             state: Mutex::new(AppendState {
                 write: Some(write),
                 failure: None,
+                reply_interval,
             }),
             polling: AtomicBool::new(false),
             wakeup: Notify::new(),
@@ -543,6 +555,7 @@ impl SettlementRegistry {
             state: Mutex::new(AppendState {
                 write: Some(write),
                 failure: None,
+                reply_interval: None,
             }),
             polling: AtomicBool::new(false),
             wakeup: Notify::new(),
@@ -1335,7 +1348,7 @@ impl ToolBatch {
         let mut writes = Vec::with_capacity(results.len());
         let mut acks = Vec::new();
         for (result, owner) in results.iter().zip(&self.entry.presentations) {
-            let built = match background_ack(&self.entry, owner) {
+            let (message, sealed, ack, wait_commit) = match background_ack(&self.entry, owner) {
                 Some(ack) => {
                     let (message, sealed) = match settle_background_ack(owner, &ack, now_ms()) {
                         Ok(built) => built,
@@ -1349,23 +1362,60 @@ impl ToolBatch {
                             return Err(error);
                         }
                     };
-                    (message, sealed, Some(ack))
+                    (message, sealed, Some(ack), None)
                 }
                 None => {
                     if !record_metrics {
                         owner.handle().discard_extra();
                     }
+                    let execution_id = owner.handle().snapshot().execution_id;
+                    let accepted_report_execution_ids =
+                        rcode_protocol::accepted_bgtask_wait_report_execution_ids(
+                            &self.entry.scope,
+                            &execution_id,
+                        );
                     let sealed = crate::tool_presentation::seal_invocation(
                         owner,
                         crate::tool_presentation::status_for_result(result),
                         Some(result),
                     );
                     let mut message = DialogMessage::tool_result(result, now_ms());
-                    owner.write_metadata(&mut message);
-                    (message, sealed, None)
+                    // Links stay provisional in the queued metadata only; live handles and child
+                    // capture remain link-free until this paired row append succeeds.
+                    let wait_commit = match accepted_report_execution_ids {
+                        Some(report_execution_ids) if !report_execution_ids.is_empty() => {
+                            match owner.write_metadata_with_consumed_report_execution_ids(
+                                &mut message,
+                                &report_execution_ids,
+                            ) {
+                                Ok(()) => Some((execution_id, report_execution_ids)),
+                                Err(error) => {
+                                    rcode_protocol::release_bgtask_wait_receipt(
+                                        &self.entry.scope,
+                                        &execution_id,
+                                    );
+                                    tracing::warn!(
+                                        execution_id = %execution_id,
+                                        error = %error.diagnostic(),
+                                        "failed to link consumed background reports to wait result"
+                                    );
+                                    owner.write_metadata(&mut message);
+                                    None
+                                }
+                            }
+                        }
+                        Some(report_execution_ids) => {
+                            owner.write_metadata(&mut message);
+                            Some((execution_id, report_execution_ids))
+                        }
+                        None => {
+                            owner.write_metadata(&mut message);
+                            None
+                        }
+                    };
+                    (message, sealed, None, wait_commit)
                 }
             };
-            let (message, sealed, ack) = built;
             if let Some(ack) = ack {
                 acks.push(ack);
             }
@@ -1376,11 +1426,23 @@ impl ToolBatch {
                 );
                 pending.push(snapshot);
             }
-            writes.push(append_owned(
-                Arc::clone(lease),
-                self.entry.identity.agent_id.clone(),
-                message,
-            ));
+            let write = match wait_commit {
+                Some((execution_id, report_execution_ids)) => append_wait_result(
+                    Arc::clone(lease),
+                    self.entry.identity.agent_id.clone(),
+                    message,
+                    Arc::clone(&self.entry),
+                    owner.clone(),
+                    execution_id,
+                    report_execution_ids,
+                ),
+                None => append_owned(
+                    Arc::clone(lease),
+                    self.entry.identity.agent_id.clone(),
+                    message,
+                ),
+            };
+            writes.push(write);
         }
         let observe;
         {
@@ -1465,6 +1527,48 @@ fn append_owned(
     Box::pin(async move { lease.append_message(&agent_id, message).await })
 }
 
+/// Appends one accepted wait result row and commits its report links and receipt only after the
+/// exact row becomes durable. Live handles and child capture were link-free until this point.
+fn append_wait_result(
+    lease: Arc<dyn SessionLease>,
+    agent_id: AgentId,
+    message: DialogMessage,
+    entry: Arc<ToolBatchEntry>,
+    owner: ToolPresentationOwner,
+    execution_id: String,
+    report_execution_ids: Vec<String>,
+) -> AppendFuture {
+    Box::pin(async move {
+        lease.append_message(&agent_id, message).await?;
+        if !report_execution_ids.is_empty() {
+            match owner.commit_consumed_report_execution_ids(report_execution_ids) {
+                Ok(snapshot) => {
+                    {
+                        let mut state = lock_or_recover(&entry.state);
+                        if let Some(pending) = state
+                            .pending_presentations
+                            .iter_mut()
+                            .find(|pending| pending.execution_id == snapshot.execution_id)
+                        {
+                            *pending = snapshot.clone();
+                        }
+                    }
+                    crate::child_display::apply_settled_presentation(&entry.scope, &snapshot);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        error = %error.diagnostic(),
+                        "failed to commit consumed report links on durable wait result"
+                    );
+                }
+            }
+        }
+        rcode_protocol::commit_bgtask_wait_receipt(&entry.scope, &execution_id);
+        Ok(())
+    })
+}
+
 async fn publish_pending_presentations(entry: &Arc<ToolBatchEntry>) {
     loop {
         let next = {
@@ -1500,13 +1604,16 @@ async fn publish_completed_batch(entry: &Arc<ToolBatchEntry>) {
             if !state.turn_interval_frozen && !state.pending_presentations.is_empty() {
                 state.turn_interval_frozen = true;
                 if let Some(metrics) = metrics.as_ref() {
-                    let interval = metrics.freeze_interval(Some(last_execution_id.clone()));
-                    if let Some(presentation) = state
-                        .pending_presentations
-                        .iter_mut()
-                        .find(|presentation| presentation.execution_id == last_execution_id)
+                    if let Some(interval) =
+                        metrics.freeze_interval(Some(last_execution_id.clone()))
                     {
-                        presentation.turn_interval = Some(interval);
+                        if let Some(presentation) = state
+                            .pending_presentations
+                            .iter_mut()
+                            .find(|presentation| presentation.execution_id == last_execution_id)
+                        {
+                            presentation.turn_interval = Some(interval);
+                        }
                     }
                 }
             }
@@ -1540,6 +1647,8 @@ async fn publish_interrupted_presentations(entry: &Arc<ToolBatchEntry>) {
         }
     }
     for presentation in presentations {
+        // Wait links are committed only after their exact paired row append succeeds, so any
+        // links here are already durable; uncommitted rows remain link-free.
         crate::child_display::apply_settled_presentation(&entry.scope, &presentation);
         crate::tool_presentation::publish_completed(&entry.scope, presentation).await;
     }
@@ -1767,10 +1876,24 @@ async fn drive_append(entry: &Arc<StandaloneAppendEntry>) -> CoreResult<()> {
                 state.write = Some(write);
                 Poll::Pending
             }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(())) => {
+                let reply_interval = {
+                    let mut state = lock_or_recover(&entry.state);
+                    state.reply_interval.take()
+                };
+                if let Some((metrics, interval_index)) = reply_interval {
+                    if let Err(error) = metrics.freeze_reply_interval(interval_index) {
+                        let mut state = lock_or_recover(&entry.state);
+                        state.failure = Some(error.to_string());
+                        return Poll::Ready(Err(error));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
             Poll::Ready(Err(error)) => {
                 let mut state = lock_or_recover(&entry.state);
                 state.failure = Some(error.to_string());
+                state.reply_interval = None;
                 Poll::Ready(Err(error))
             }
         }
@@ -1778,25 +1901,26 @@ async fn drive_append(entry: &Arc<StandaloneAppendEntry>) -> CoreResult<()> {
     .await
 }
 
-async fn poll_next_write(entry: &ToolBatchEntry) -> CoreResult<bool> {
+async fn poll_next_write(entry: &Arc<ToolBatchEntry>) -> CoreResult<bool> {
     std::future::poll_fn(|cx| {
-        let mut state = lock_or_recover(&entry.state);
-        if let Some(message) = &state.failure {
-            return Poll::Ready(Err(previous_write_error(message)));
-        }
-        let result = match state.writes.front_mut() {
-            Some(write) => write.as_mut().poll(cx),
-            None => return Poll::Ready(Ok(false)),
-        };
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-                state.writes.pop_front();
-                Poll::Ready(Ok(true))
+        let mut write = {
+            let mut state = lock_or_recover(&entry.state);
+            if let Some(message) = &state.failure {
+                return Poll::Ready(Err(previous_write_error(message)));
             }
+            match state.writes.pop_front() {
+                Some(write) => write,
+                None => return Poll::Ready(Ok(false)),
+            }
+        };
+        match write.as_mut().poll(cx) {
+            Poll::Pending => {
+                lock_or_recover(&entry.state).writes.push_front(write);
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(true)),
             Poll::Ready(Err(error)) => {
-                state.writes.pop_front();
-                state.failure = Some(error.to_string());
+                lock_or_recover(&entry.state).failure = Some(error.to_string());
                 Poll::Ready(Err(error))
             }
         }
@@ -2068,11 +2192,13 @@ mod tests {
         topics, InjectionRequest, InjectionRole, InjectionTarget, SessionId, TurnId,
         TurnInjectionStatus, TurnMetricsRecord,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
     struct TestLease {
         session_id: SessionId,
         records: StdMutex<Vec<TurnMetricsRecord>>,
+        messages: StdMutex<Vec<DialogMessage>>,
     }
 
     impl TestLease {
@@ -2080,11 +2206,16 @@ mod tests {
             Self {
                 session_id,
                 records: StdMutex::new(Vec::new()),
+                messages: StdMutex::new(Vec::new()),
             }
         }
 
         fn records(&self) -> Vec<TurnMetricsRecord> {
             self.records.lock().unwrap().clone()
+        }
+
+        fn messages(&self) -> Vec<DialogMessage> {
+            self.messages.lock().unwrap().clone()
         }
     }
 
@@ -2097,13 +2228,14 @@ mod tests {
         async fn append_message(
             &self,
             _agent_id: &AgentId,
-            _message: DialogMessage,
+            message: DialogMessage,
         ) -> CoreResult<()> {
+            self.messages.lock().unwrap().push(message);
             Ok(())
         }
 
         async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
-            Ok(Vec::new())
+            Ok(self.messages())
         }
 
         async fn fork_messages(
@@ -2137,6 +2269,16 @@ mod tests {
         sealed_results: bool,
     ) -> (Arc<ToolBatchEntry>, ExecutionMetrics) {
         let session_id = SessionId::new("settlement-session");
+        let lease: Arc<dyn SessionLease> = Arc::new(TestLease::new(session_id.clone()));
+        batch_entry_with_lease(outcome, sealed_results, lease)
+    }
+
+    fn batch_entry_with_lease(
+        outcome: BatchOutcome,
+        sealed_results: bool,
+        lease: Arc<dyn SessionLease>,
+    ) -> (Arc<ToolBatchEntry>, ExecutionMetrics) {
+        let session_id = SessionId::new("settlement-session");
         let agent_id = AgentId::new("settlement-session.agent-0");
         let turn_id = TurnId::new("settlement-turn");
         let scope = Scope::new_root(ConfigDocument::new());
@@ -2145,6 +2287,10 @@ mod tests {
             turn_id.clone(),
             session_id.clone(),
             Arc::new(crate::execution_metrics::ActiveTurnIntervals::default()),
+        );
+        metrics.observe_provider_with_request_output(
+            rcode_protocol::TokenMeasurements::default(),
+            None,
         );
         scope.set_local(&EXECUTION_METRICS, metrics.clone());
         let calls = vec![call("first-call"), call("second-call")];
@@ -2189,7 +2335,6 @@ mod tests {
             .map(|call| call.id.clone())
             .collect::<Vec<_>>()
             .into();
-        let lease: Arc<dyn SessionLease> = Arc::new(TestLease::new(session_id));
         let entry = Arc::new(ToolBatchEntry {
             identity: BatchIdentity {
                 scope_id: scope.id(),
@@ -2409,7 +2554,13 @@ mod tests {
         child_scope.set_local(&EXECUTION_METRICS, child_metrics.clone());
 
         let settlement = registry.enroll_child_recovery(&child_scope, &child_agent);
-        let frozen = child_metrics.freeze_interval(Some("last-tool-execution".to_string()));
+        child_metrics.observe_provider_with_request_output(
+            rcode_protocol::TokenMeasurements::default(),
+            None,
+        );
+        let frozen = child_metrics
+            .freeze_interval(Some("last-tool-execution".to_string()))
+            .expect("accepted response interval");
         assert_eq!(frozen.index, 0);
         assert_eq!(
             frozen.tool_execution_id.as_deref(),
@@ -2424,6 +2575,7 @@ mod tests {
         let records = lease.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, TurnCompletionStatus::Cancelled);
+        assert!(records[0].response_ledger);
         assert_eq!(records[0].intervals, vec![frozen]);
 
         registry
@@ -2700,6 +2852,7 @@ mod tests {
             parent_agent_id: None,
             kind: rcode_protocol::TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         };
         let provenance = rcode_protocol::AgentRetryProvenance {
             original_input_anchor: anchor.clone(),
@@ -2762,6 +2915,130 @@ mod tests {
         drop(held);
         append.await.expect("standalone append commits");
         assert_eq!(lease.messages.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retained_reply_append_freezes_stamped_interval_after_dropped_waiter() {
+        let session_id = SessionId::new("retained-reply");
+        let agent_id = AgentId::new("retained-reply.agent-0");
+        let turn_id = TurnId::new("retained-reply-turn");
+        let root = Scope::new_root(ConfigDocument::new());
+        let scope = root.fork();
+        let metrics = ExecutionMetrics::root(
+            agent_id.clone(),
+            turn_id,
+            session_id.clone(),
+            Arc::new(crate::execution_metrics::ActiveTurnIntervals::default()),
+        );
+        metrics.observe_provider_with_request_output(
+            rcode_protocol::TokenMeasurements {
+                input_tokens: Some(11),
+                output_tokens: Some(4),
+                ..rcode_protocol::TokenMeasurements::default()
+            },
+            None,
+        );
+        scope.set_local(&EXECUTION_METRICS, metrics.clone());
+        let interval_index = metrics.next_interval_index().expect("pending interval index");
+        let anchor = metrics
+            .final_reply_anchor(&session_id, interval_index)
+            .expect("reply anchor");
+        let mut message = DialogMessage::assistant("retained reply", Vec::new(), 2);
+        message.extra.insert(
+            rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(&anchor).expect("anchor json"),
+        );
+        let lease = Arc::new(GatedAppendLease {
+            session_id,
+            release: tokio::sync::Semaphore::new(0),
+            messages: StdMutex::new(Vec::new()),
+            removed_positions: Vec::new(),
+            receipt_plan: None,
+        });
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let registry = SettlementRegistry::new(None);
+        let mut waiter = Box::pin(registry.append_message(
+            &scope,
+            &agent_id,
+            &lease_dyn,
+            message,
+        ));
+        assert!(waiter.as_mut().now_or_never().is_none());
+        assert!(
+            metrics
+                .record(TurnCompletionStatus::Completed)
+                .expect("recordable root")
+                .intervals
+                .is_empty(),
+            "reply interval must wait for the retained append commit"
+        );
+        drop(waiter);
+        lease.release.add_permits(1);
+        registry
+            .settle_scope_tree(&scope, &root)
+            .await
+            .expect("settle retained reply append");
+        assert_eq!(lease.messages.lock().unwrap().len(), 1);
+        let record = metrics
+            .record(TurnCompletionStatus::Completed)
+            .expect("recordable root");
+        assert!(record.response_ledger);
+        assert_eq!(record.intervals.len(), 1);
+        assert_eq!(record.intervals[0].index, interval_index);
+        assert_eq!(record.intervals[0].totals.completed_responses, 1);
+        assert_eq!(record.intervals[0].totals.input_tokens.known_sum, 11);
+        assert_eq!(record.intervals[0].totals.output_tokens.known_sum, 4);
+        assert!(record.intervals[0].tool_execution_id.is_none());
+        record.validate_intervals().expect("valid retained interval");
+    }
+
+    #[tokio::test]
+    async fn retained_reply_append_failure_keeps_usage_out_of_intervals() {
+        let session_id = SessionId::new("retained-reply-failure");
+        let agent_id = AgentId::new("retained-reply-failure.agent-0");
+        let turn_id = TurnId::new("retained-reply-failure-turn");
+        let root = Scope::new_root(ConfigDocument::new());
+        let scope = root.fork();
+        let metrics = ExecutionMetrics::root(
+            agent_id.clone(),
+            turn_id.clone(),
+            session_id.clone(),
+            Arc::new(crate::execution_metrics::ActiveTurnIntervals::default()),
+        );
+        metrics.observe_provider_with_request_output(
+            rcode_protocol::TokenMeasurements {
+                input_tokens: Some(7),
+                output_tokens: Some(3),
+                ..rcode_protocol::TokenMeasurements::default()
+            },
+            None,
+        );
+        scope.set_local(&EXECUTION_METRICS, metrics.clone());
+        let anchor = metrics
+            .final_reply_anchor(&session_id, 0)
+            .expect("reply anchor");
+        let mut message = DialogMessage::assistant("failed reply", Vec::new(), 2);
+        message.extra.insert(
+            rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(&anchor).expect("anchor json"),
+        );
+        let lease: Arc<dyn SessionLease> = Arc::new(FailingAppendLease {
+            session_id: session_id.clone(),
+        });
+        let registry = SettlementRegistry::new(None);
+        registry
+            .append_message(&scope, &agent_id, &lease, message)
+            .await
+            .expect_err("failed retained reply append must fail");
+        let record = metrics
+            .record(TurnCompletionStatus::Failed)
+            .expect("recordable root");
+        assert!(record.response_ledger);
+        assert!(record.intervals.is_empty());
+        assert_eq!(record.totals.completed_responses, 1);
+        assert_eq!(record.totals.input_tokens.known_sum, 7);
+        assert_eq!(record.totals.output_tokens.known_sum, 3);
+        record.validate_intervals().expect("valid failure totals");
     }
 
     #[tokio::test]
@@ -2904,6 +3181,7 @@ mod tests {
             parent_agent_id: None,
             kind: rcode_protocol::TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         };
         let provenance = rcode_protocol::AgentRetryProvenance {
             original_input_anchor: anchor.clone(),
@@ -3315,5 +3593,328 @@ mod tests {
             .expect("settle interrupted parent iteration");
         assert!(lock_or_recover(&registry.entries).is_empty());
         assert!(!turn_scope.cancellation().is_cancelled());
+    }
+
+    fn wait_snapshot(task: &str) -> rcode_protocol::BgTaskSnapshot {
+        rcode_protocol::BgTaskSnapshot {
+            task_id: rcode_protocol::BgTaskId::new(task),
+            description: format!("task {task}"),
+            policy: rcode_protocol::BgTaskPolicy::Always,
+            status: rcode_protocol::BgTaskStatus::Succeeded,
+            origin: rcode_protocol::BgTaskOrigin {
+                session_id: SessionId::new("settlement-session"),
+                agent_id: AgentId::new("settlement-session.agent-0"),
+                turn_id: TurnId::new("settlement-turn"),
+                execution_id: format!("origin-{task}"),
+                call_id: format!("call-{task}"),
+                tool_name: "tool".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            result: Some(ToolCallResult {
+                call_id: format!("call-{task}"),
+                name: "tool".to_string(),
+                output: "done".to_string(),
+                is_error: false,
+                truncated: false,
+            }),
+        }
+    }
+
+    fn observed_wait_receipt(
+        snapshots: &[rcode_protocol::BgTaskSnapshot],
+    ) -> (
+        rcode_protocol::BgTaskWaitReceipt,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let committed = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let committed_in = Arc::clone(&committed);
+        let released_in = Arc::clone(&released);
+        let receipt = rcode_protocol::BgTaskWaitReceipt::for_snapshots(
+            snapshots,
+            move |value| {
+                if value {
+                    committed_in.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    released_in.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+        (receipt, committed, released)
+    }
+
+    fn wait_results(entry: &Arc<ToolBatchEntry>) -> Vec<ToolCallResult> {
+        entry
+            .calls
+            .iter()
+            .map(|call| ToolCallResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: format!("output-{}", call.id),
+                is_error: false,
+                truncated: false,
+            })
+            .collect()
+    }
+
+    fn failed_write() -> AppendFuture {
+        Box::pin(async {
+            Err::<(), CoreError>(CoreError::External {
+                extension: "test".to_string(),
+                message: "append failed".to_string(),
+            })
+        })
+    }
+
+    fn drain_presentations(
+        receiver: &mut rcode_core::EventReceiver<ToolPresentation>,
+    ) -> Vec<Arc<ToolPresentation>> {
+        let mut published = Vec::new();
+        while let Some(envelope) = receiver.recv().now_or_never() {
+            published.push(envelope.expect("receiver open").payload);
+        }
+        published
+    }
+
+    #[tokio::test]
+    async fn accepted_wait_report_links_commit_only_after_paired_row_append() {
+        let session_id = SessionId::new("settlement-session");
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let lease_handle: Arc<dyn SessionLease> = lease.clone();
+        let (entry, metrics) =
+            batch_entry_with_lease(BatchOutcome::Dispatched, false, lease_handle);
+        let first_execution = entry.presentations[0].handle().snapshot().execution_id;
+        rcode_protocol::install_bgtask_wait_receipts(&entry.scope);
+        let accepted_ids = vec![
+            "bgtask-report:first@origin-first".to_string(),
+            "bgtask-report:second@origin-second".to_string(),
+        ];
+        let snapshots = vec![wait_snapshot("first"), wait_snapshot("second")];
+        let (accepted, committed, released) = observed_wait_receipt(&snapshots);
+        rcode_protocol::register_bgtask_wait_receipt(
+            &entry.scope,
+            &first_execution,
+            accepted,
+        )
+        .expect("register accepted receipt");
+        rcode_protocol::accept_bgtask_wait_receipt(&entry.scope, &first_execution);
+
+        let results = wait_results(&entry);
+        let registry = SettlementRegistry::new(None);
+        let batch = ToolBatch {
+            registry,
+            entry: Arc::clone(&entry),
+        };
+        batch
+            .record_results(&results, &entry.lease, &metrics, true)
+            .expect("record wait results");
+
+        let before = entry.presentations[0].handle().snapshot();
+        assert_eq!(before.status, ToolPresentationStatus::Succeeded);
+        assert!(
+            before.consumed_report_execution_ids.is_empty(),
+            "accepted links must not appear on live handles before append"
+        );
+        {
+            let state = lock_or_recover(&entry.state);
+            let pending = state
+                .pending_presentations
+                .iter()
+                .find(|presentation| presentation.execution_id == first_execution)
+                .expect("pending terminal wait presentation");
+            assert!(
+                pending.consumed_report_execution_ids.is_empty(),
+                "accepted links must not appear in terminal pending state before append"
+            );
+        }
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe completions");
+        drive_entry(&entry, false, true)
+            .await
+            .expect("settle accepted wait results");
+
+        assert_eq!(committed.load(Ordering::SeqCst), 1);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        let committed_snapshot = entry.presentations[0].handle().snapshot();
+        assert_eq!(
+            committed_snapshot.consumed_report_execution_ids,
+            accepted_ids
+        );
+        let history = lease.messages();
+        let wait_row = history
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("first-call"))
+            .expect("durable wait result row");
+        assert_eq!(
+            wait_row
+                .extra
+                .get(rcode_protocol::TOOL_PRESENTATION_KEY)
+                .and_then(|metadata| metadata.get("consumed_report_execution_ids"))
+                .cloned(),
+            Some(serde_json::json!(accepted_ids))
+        );
+        let hydrated = ToolPresentation::history_indexed(
+            &session_id,
+            &[
+                DialogMessage::assistant("calling", vec![entry.calls[0].clone()], 1),
+                wait_row.clone(),
+            ],
+        );
+        assert_eq!(
+            hydrated
+                .get(&1)
+                .expect("hydrated wait presentation")
+                .consumed_report_execution_ids,
+            accepted_ids
+        );
+        let published = drain_presentations(&mut receiver);
+        let terminal = published
+            .iter()
+            .find(|presentation| presentation.execution_id == first_execution)
+            .expect("terminal wait publication");
+        assert_eq!(terminal.consumed_report_execution_ids, accepted_ids);
+    }
+
+    #[tokio::test]
+    async fn wait_links_stay_committed_when_later_sibling_append_fails() {
+        let lease = Arc::new(TestLease::new(SessionId::new("settlement-session")));
+        let lease_handle: Arc<dyn SessionLease> = lease.clone();
+        let (entry, metrics) =
+            batch_entry_with_lease(BatchOutcome::Dispatched, false, lease_handle);
+        let first_execution = entry.presentations[0].handle().snapshot().execution_id;
+        let second_execution = entry.presentations[1].handle().snapshot().execution_id;
+        rcode_protocol::install_bgtask_wait_receipts(&entry.scope);
+        let accepted_ids = vec!["bgtask-report:first@origin-first".to_string()];
+        let (accepted, committed, released) =
+            observed_wait_receipt(&[wait_snapshot("first")]);
+        rcode_protocol::register_bgtask_wait_receipt(
+            &entry.scope,
+            &first_execution,
+            accepted,
+        )
+        .expect("register accepted receipt");
+        rcode_protocol::accept_bgtask_wait_receipt(&entry.scope, &first_execution);
+
+        let results = wait_results(&entry);
+        let registry = SettlementRegistry::new(None);
+        let batch = ToolBatch {
+            registry,
+            entry: Arc::clone(&entry),
+        };
+        batch
+            .record_results(&results, &entry.lease, &metrics, true)
+            .expect("record wait results");
+        {
+            let mut state = entry.state.lock().unwrap();
+            assert_eq!(state.writes.len(), 2);
+            let _ = state.writes.pop_back();
+            state.writes.push_back(failed_write());
+            drop(state);
+        }
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe completions");
+        assert!(
+            drive_entry(&entry, false, true).await.is_err(),
+            "second result append failure must fail durable settlement"
+        );
+
+        assert_eq!(committed.load(Ordering::SeqCst), 1);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            entry.presentations[0]
+                .handle()
+                .snapshot()
+                .consumed_report_execution_ids,
+            accepted_ids
+        );
+        let history = lease.messages();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0]
+                .extra
+                .get(rcode_protocol::TOOL_PRESENTATION_KEY)
+                .and_then(|metadata| metadata.get("consumed_report_execution_ids"))
+                .cloned(),
+            Some(serde_json::json!(accepted_ids))
+        );
+        let published = drain_presentations(&mut receiver);
+        let first = published
+            .iter()
+            .find(|presentation| presentation.execution_id == first_execution)
+            .expect("first terminal presentation");
+        assert_eq!(first.consumed_report_execution_ids, accepted_ids);
+        let second = published
+            .iter()
+            .find(|presentation| presentation.execution_id == second_execution)
+            .expect("second terminal presentation");
+        assert!(second.consumed_report_execution_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_links_stay_absent_when_paired_row_append_fails() {
+        let lease = Arc::new(TestLease::new(SessionId::new("settlement-session")));
+        let lease_handle: Arc<dyn SessionLease> = lease.clone();
+        let (entry, metrics) =
+            batch_entry_with_lease(BatchOutcome::Dispatched, false, lease_handle);
+        let first_execution = entry.presentations[0].handle().snapshot().execution_id;
+        rcode_protocol::install_bgtask_wait_receipts(&entry.scope);
+        let (accepted, committed, released) =
+            observed_wait_receipt(&[wait_snapshot("first")]);
+        rcode_protocol::register_bgtask_wait_receipt(
+            &entry.scope,
+            &first_execution,
+            accepted,
+        )
+        .expect("register accepted receipt");
+        rcode_protocol::accept_bgtask_wait_receipt(&entry.scope, &first_execution);
+
+        let results = wait_results(&entry);
+        let registry = SettlementRegistry::new(None);
+        let batch = ToolBatch {
+            registry,
+            entry: Arc::clone(&entry),
+        };
+        batch
+            .record_results(&results, &entry.lease, &metrics, true)
+            .expect("record wait results");
+        entry.state.lock().unwrap().writes.push_front(failed_write());
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe completions");
+        assert!(
+            drive_entry(&entry, false, true).await.is_err(),
+            "failed first row append must fail durable settlement"
+        );
+
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert!(
+            entry.presentations[0]
+                .handle()
+                .snapshot()
+                .consumed_report_execution_ids
+                .is_empty()
+        );
+        assert!(lease.messages().is_empty());
+        let published = drain_presentations(&mut receiver);
+        let interrupted = published
+            .iter()
+            .find(|presentation| presentation.execution_id == first_execution)
+            .expect("interrupted terminal presentation");
+        assert!(interrupted.consumed_report_execution_ids.is_empty());
     }
 }

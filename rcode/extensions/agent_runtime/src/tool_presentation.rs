@@ -5,10 +5,10 @@
 use crate::util::lock_or_recover;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::{
-    keys, strip_bgtask_extra, topics, AgentId, BgTaskReport, DialogMessage, Role, SessionId,
-    Tool, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationHandle,
-    ToolPresentationOwner, ToolPresentationStatus, ToolReference, ToolRegistry, ToolResultDisplay,
-    TurnId, TOOL_PRESENTATION_KEY,
+    keys, strip_bgtask_extra, tool_invocation_execution_id, topics, AgentId, BgTaskReport,
+    DialogMessage, Role, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolPresentation,
+    ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus, ToolReference,
+    ToolRegistry, ToolResultDisplay, TurnId, TOOL_PRESENTATION_KEY,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -79,25 +79,6 @@ pub(crate) fn install_parent_tool_execution_id(scope: &Scope, parent_execution_i
     scope.set_local(&TOOL_PARENT_EXECUTION_ID, parent_execution_id);
 }
 
-/// Allocates an independent invocation identity from fresh execution provenance and call position.
-///
-/// The execution record id is freshly generated for every root or child turn execution, so the
-/// identity remains unique even when a restored session reuses a turn id and process-local scope
-/// counters repeat. Iteration and call position separate repeated call ids within one execution.
-pub(crate) fn invocation_execution_id(
-    execution_record_id: &str,
-    iteration: u32,
-    position: usize,
-) -> String {
-    format!(
-        "tool:{}:{}:{}:{}",
-        execution_record_id.len(),
-        execution_record_id,
-        iteration,
-        position
-    )
-}
-
 /// Creates one initial running invocation owner for an ordered call position.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_invocation_owner(
@@ -111,7 +92,7 @@ pub(crate) fn new_invocation_owner(
     is_root: bool,
     call: &ToolCallRequest,
 ) -> ToolPresentationOwner {
-    let execution_id = invocation_execution_id(execution_record_id, iteration, position);
+    let execution_id = tool_invocation_execution_id(execution_record_id, iteration, position);
     ToolPresentationOwner::new(ToolPresentation::running(
         session_id.clone(),
         agent_id.clone(),
@@ -501,10 +482,10 @@ mod tests {
 
     #[test]
     fn invocation_identities_distinguish_parallel_nested_and_repeated_turns() {
-        let first = invocation_execution_id("record-a", 1, 0);
-        let parallel = invocation_execution_id("record-a", 1, 1);
-        let later_iteration = invocation_execution_id("record-a", 2, 0);
-        let repeated_turn_restored = invocation_execution_id("record-b", 1, 0);
+        let first = tool_invocation_execution_id("record-a", 1, 0);
+        let parallel = tool_invocation_execution_id("record-a", 1, 1);
+        let later_iteration = tool_invocation_execution_id("record-a", 2, 0);
+        let repeated_turn_restored = tool_invocation_execution_id("record-b", 1, 0);
 
         let all = [
             &first,
@@ -517,7 +498,11 @@ mod tests {
                 assert_ne!(left, right);
             }
         }
-        assert_eq!(first, invocation_execution_id("record-a", 1, 0));
+        assert_eq!(first, tool_invocation_execution_id("record-a", 1, 0));
+        assert_eq!(
+            rcode_protocol::parse_tool_invocation_execution_id(&first),
+            Some(("record-a", 1, 0))
+        );
     }
 
     #[test]

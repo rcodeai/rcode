@@ -119,11 +119,11 @@ impl SubagentMessage {
                     )
                 }
                 None => message.bg_task_report().and_then(|report| {
-                    ToolPresentation::from_bg_task_report(
-                        &report,
+                    crate::tool_presentation::report_projection(
                         &report.origin.session_id,
                         &report.origin.agent_id,
-                        None,
+                        message,
+                        true,
                     )
                 }),
             },

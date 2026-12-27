@@ -2767,6 +2767,7 @@ async fn crashed_child_model_phase_without_settlement_rejects_omitted_task_resum
             parent_agent_id: Some(root_agent.clone()),
             kind: rcode_protocol::TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         });
         recovery.phase = rcode_protocol::AgentRecoveryPhase::ModelDispatching;
         recovery.retry.remaining_budget = 2;

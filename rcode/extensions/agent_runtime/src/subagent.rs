@@ -3004,6 +3004,7 @@ mod report_continuation_quota_tests {
             parent_agent_id: Some(root_agent_id.clone()),
             kind: TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         };
         let mut task_message = DialogMessage::user("child task", 1);
         task_message.extra.insert(

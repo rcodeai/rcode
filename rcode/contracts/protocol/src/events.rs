@@ -183,6 +183,21 @@ pub struct UserInjectionCommittedEvent {
     pub content: String,
 }
 
+/// Committed ordinary system injection content after durable append, before the next model
+/// request.
+///
+/// Publish once per committed ordinary system entry. Pending, withdrawn, failed, mandatory report,
+/// or user content is never represented by this event. Consumers deduplicate by target and ID.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemInjectionCommittedEvent {
+    pub target: InjectionTarget,
+    pub id: String,
+    pub source_id: String,
+    pub content: String,
+}
+
 /// Published when a child subagent scope is forked under its parent.
 ///
 /// Spec: PROTO-API-03
@@ -547,6 +562,8 @@ pub mod topics {
         EventTopic::new("turn.injection.updated", DeliveryMode::Broadcast);
     pub const TURN_INJECTION_USER_COMMITTED: EventTopic<UserInjectionCommittedEvent> =
         EventTopic::new("turn.injection.user_committed", DeliveryMode::Reliable);
+    pub const TURN_INJECTION_SYSTEM_COMMITTED: EventTopic<SystemInjectionCommittedEvent> =
+        EventTopic::new("turn.injection.system_committed", DeliveryMode::Reliable);
     pub const AGENT_SUBAGENT_SPAWNED: EventTopic<SubagentSpawnedEvent> =
         EventTopic::new("agent.subagent.spawned", DeliveryMode::Reliable);
     pub const AGENT_SUBAGENT_COMPLETED: EventTopic<SubagentCompletedEvent> =

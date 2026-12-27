@@ -1,6 +1,7 @@
 //! Runtime turn-injection integration coverage (`PROTO-API-03`, `PROTO-API-06`, `AGT-API-04`):
-//! final-answer continuation, system-then-user delivery ordering, pending pop, stale closed
-//! targets, provider/tool timeout interruption, and child-execution target isolation.
+//! final-answer continuation, system-then-user delivery ordering, ordinary user/system committed
+//! events, independent per-response ledger intervals and display anchors, pending pop, stale
+//! closed targets, provider/tool timeout interruption, and child-execution target isolation.
 
 mod common;
 
@@ -12,10 +13,12 @@ use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, Scope};
 use rcode_protocol::{
     topics, AgentId, ContextMode, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
-    LlmRequest, LlmResponse, Role, SessionId, SubagentResult,
-    SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, TurnCompletionStatus,
-    TurnInjectionStatus, TurnInjectionUpdatedEvent, TurnId, UserInjectionCommittedEvent,
-    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    LlmRequest, LlmResponse, Role, SessionId, SubagentActivity, SubagentResult,
+    SubagentSpawner, SystemInjectionCommittedEvent, TokenMeasurements, TokenUsage,
+    ToolCallRequest, ToolCallResult, ToolExecutor, TurnCompletionStatus, TurnDisplayAnchor,
+    TurnDisplayAnchorKind, TurnInjectionStatus, TurnInjectionUpdatedEvent, TurnId,
+    UserInjectionCommittedEvent, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
+    TOOL_RESULT_OUTCOME_UNKNOWN, TURN_DISPLAY_ANCHOR_KEY,
 };
 use std::sync::{Arc, Mutex};
 
@@ -104,6 +107,46 @@ async fn next_user_committed(
         .await
         .expect("user committed event receiver remains open");
     (*envelope.payload).clone()
+}
+
+async fn next_system_committed(
+    receiver: &mut EventReceiver<SystemInjectionCommittedEvent>,
+) -> SystemInjectionCommittedEvent {
+    let envelope = within(receiver.recv())
+        .await
+        .expect("system committed event receiver remains open");
+    (*envelope.payload).clone()
+}
+
+fn turn_display_anchor(message: &DialogMessage) -> TurnDisplayAnchor {
+    serde_json::from_value(
+        message
+            .extra
+            .get(TURN_DISPLAY_ANCHOR_KEY)
+            .expect("runtime display anchor persisted")
+            .clone(),
+    )
+    .expect("valid runtime display anchor")
+}
+
+fn measured_text_response(
+    content: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+) -> LlmResponse {
+    let mut response = text_response(content);
+    response.usage = TokenUsage {
+        input_tokens,
+        output_tokens,
+        measured: TokenMeasurements {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cache_read_input_tokens: Some(cache_read_input_tokens),
+            cache_write_input_tokens: None,
+        },
+    };
+    response
 }
 
 async fn assert_no_event<T: Send + Sync + 'static>(receiver: &mut EventReceiver<T>, what: &str) {
@@ -315,6 +358,7 @@ async fn injection_role_ordering_is_system_fifo_then_user_fifo() {
         let meta = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let mut committed = harness.subscribe(&topics::TURN_INJECTION_USER_COMMITTED);
+        let mut system_committed = harness.subscribe(&topics::TURN_INJECTION_SYSTEM_COMMITTED);
 
         harness
             .submit(&meta.session_id, "ordering", "start")
@@ -394,6 +438,10 @@ async fn injection_role_ordering_is_system_fifo_then_user_fifo() {
             assert_eq!(message.role, *role);
             assert_eq!(message.content, *content);
             assert_injection_marker(message, &receipt.id, &receipt.source_id);
+            assert!(
+                message.extra.get(TURN_DISPLAY_ANCHOR_KEY).is_none(),
+                "ordinary injection must not carry a display anchor"
+            );
         }
         assert_eq!(history[6].role, Role::Assistant);
         assert_eq!(history[6].content, "ordered-final");
@@ -428,6 +476,279 @@ async fn injection_role_ordering_is_system_fifo_then_user_fifo() {
             "system or duplicate user injection committed event",
         )
         .await;
+        for (receipt, content) in [(&receipts[1], "sys-alpha"), (&receipts[3], "sys-beta")] {
+            let event = next_system_committed(&mut system_committed).await;
+            assert_eq!(event.target, target);
+            assert_eq!(event.id, receipt.id);
+            assert_eq!(event.source_id, receipt.source_id);
+            assert_eq!(event.content, content);
+        }
+        assert_no_event(
+            &mut system_committed,
+            "user or duplicate system injection committed event",
+        )
+        .await;
+
+        wait_for_no_injection_targets(&harness, &meta.session_id).await;
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn injection_ab_responses_have_independent_ledger_intervals_and_anchors() {
+    within(async {
+        let config = fake_config();
+        let entered = Gate::new();
+        let release = Gate::new();
+        let responder: Respond = Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    if index == 0 {
+                        entered.open();
+                        release.wait().await;
+                        Ok(measured_text_response("ab-first", 11, 7, 2))
+                    } else if request_contains(&request, "ab-system")
+                        && request_contains(&request, "ab-user")
+                    {
+                        Ok(measured_text_response("ab-second", 23, 13, 5))
+                    } else {
+                        Ok(text_response("ab-missing-injection"))
+                    }
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut user_committed = harness.subscribe(&topics::TURN_INJECTION_USER_COMMITTED);
+        let mut system_committed = harness.subscribe(&topics::TURN_INJECTION_SYSTEM_COMMITTED);
+
+        harness
+            .submit(&meta.session_id, "ab-ledger", "ab-start")
+            .await;
+        within(entered.wait()).await;
+        let target = root_injection_target(&harness, &meta.session_id).await;
+
+        let admitted = harness
+            .controller
+            .enqueue_injections(
+                common::operation_context(),
+                &target,
+                vec![
+                    injection_request(InjectionRole::User, "ab-user", None),
+                    injection_request(InjectionRole::System, "ab-system", None),
+                ],
+            )
+            .await
+            .expect("enqueue A/B injections")
+            .outcome;
+        assert_eq!(admitted.len(), 2);
+        let user_receipt = &admitted[0];
+        let system_receipt = &admitted[1];
+        assert_eq!(user_receipt.content, "ab-user");
+        assert_eq!(system_receipt.content, "ab-system");
+
+        release.open();
+        let done = Harness::next_completion(&mut completed, &TurnId::new("ab-ledger")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("ab-second"));
+        assert_eq!(provider.call_count(), 2);
+        assert!(!request_contains(&provider.request(0), "ab-user"));
+        assert!(!request_contains(&provider.request(0), "ab-system"));
+
+        let injected_request = provider.request(1);
+        assert_system_notice(&injected_request, "ab-system");
+        assert_user_injection_message(&injected_request, "ab-user");
+        let system_position = position_of(&injected_request, "ab-system")
+            .expect("projected system injection present");
+        let user_position =
+            position_of(&injected_request, "ab-user").expect("user injection present");
+        assert!(system_position < user_position);
+        assert!(
+            injected_request
+                .messages
+                .iter()
+                .all(|message| !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)),
+            "provider-bound request must strip display anchors"
+        );
+
+        let system_event = next_system_committed(&mut system_committed).await;
+        assert_eq!(system_event.target, target);
+        assert_eq!(system_event.id, system_receipt.id);
+        assert_eq!(system_event.source_id, system_receipt.source_id);
+        assert_eq!(system_event.content, "ab-system");
+        assert_no_event(
+            &mut system_committed,
+            "duplicate or user injection on system committed topic",
+        )
+        .await;
+        let user_event = next_user_committed(&mut user_committed).await;
+        assert_eq!(user_event.target, target);
+        assert_eq!(user_event.id, user_receipt.id);
+        assert_eq!(user_event.source_id, user_receipt.source_id);
+        assert_eq!(user_event.content, "ab-user");
+        assert_no_event(
+            &mut user_committed,
+            "duplicate or system injection on user committed topic",
+        )
+        .await;
+
+        let summary = harness
+            .controller
+            .load_turn_metrics_summary(&meta.session_id)
+            .await
+            .expect("load turn metrics summary")
+            .expect("fallback store supports metrics");
+        assert_eq!(summary.root_turns, 1);
+        assert_eq!(summary.subagent_turns, 0);
+        let record = summary
+            .last_root_turn
+            .expect("one root execution metrics record");
+        assert!(
+            record.response_ledger,
+            "new production execution record must opt into the response ledger"
+        );
+        record.validate_intervals().expect("valid response intervals");
+        assert_eq!(record.totals.completed_responses, 2);
+        assert_eq!(record.totals.input_tokens.known_sum, 34);
+        assert_eq!(record.totals.input_tokens.reported_responses, 2);
+        assert_eq!(record.totals.output_tokens.known_sum, 20);
+        assert_eq!(record.totals.output_tokens.reported_responses, 2);
+        assert_eq!(record.totals.cache_read_input_tokens.known_sum, 7);
+        assert_eq!(record.totals.tool_successes, 0);
+        assert_eq!(record.totals.tool_failures, 0);
+        assert_eq!(record.intervals.len(), 2);
+
+        let interval_a = &record.intervals[0];
+        assert_eq!(interval_a.record_id, record.record_id);
+        assert_eq!(interval_a.index, 0);
+        assert_eq!(interval_a.tool_execution_id, None);
+        assert_eq!(interval_a.totals.completed_responses, 1);
+        assert_eq!(interval_a.totals.input_tokens.known_sum, 11);
+        assert_eq!(interval_a.totals.input_tokens.reported_responses, 1);
+        assert_eq!(interval_a.totals.output_tokens.known_sum, 7);
+        assert_eq!(interval_a.totals.cache_read_input_tokens.known_sum, 2);
+        assert_eq!(interval_a.totals.tool_successes, 0);
+        assert_eq!(interval_a.totals.tool_failures, 0);
+
+        let interval_b = &record.intervals[1];
+        assert_eq!(interval_b.record_id, record.record_id);
+        assert_eq!(interval_b.index, 1);
+        assert_eq!(interval_b.tool_execution_id, None);
+        assert_eq!(interval_b.totals.completed_responses, 1);
+        assert_eq!(interval_b.totals.input_tokens.known_sum, 23);
+        assert_eq!(interval_b.totals.input_tokens.reported_responses, 1);
+        assert_eq!(interval_b.totals.output_tokens.known_sum, 13);
+        assert_eq!(interval_b.totals.cache_read_input_tokens.known_sum, 5);
+        assert_eq!(interval_b.totals.tool_successes, 0);
+        assert_eq!(interval_b.totals.tool_failures, 0);
+        assert_ne!(interval_a.totals, interval_b.totals);
+        assert_ne!(interval_a.totals, record.totals);
+        assert_ne!(interval_b.totals, record.totals);
+
+        let completion_metrics = done
+            .turn_metrics
+            .as_ref()
+            .expect("root completion carries trusted metrics view");
+        assert!(completion_metrics.record.response_ledger);
+        assert_eq!(completion_metrics.record.record_id, record.record_id);
+        assert_eq!(completion_metrics.record.intervals, record.intervals);
+
+        let interval_a_view = harness
+            .controller
+            .load_turn_status(&meta.session_id, &record.record_id, Some(0))
+            .await
+            .expect("load interval 0 status")
+            .expect("interval 0 view");
+        assert_eq!(interval_a_view.record.record_id, record.record_id);
+        assert_eq!(interval_a_view.record.totals.completed_responses, 1);
+        assert_eq!(interval_a_view.record.totals.input_tokens.known_sum, 11);
+        assert_eq!(interval_a_view.record.totals.output_tokens.known_sum, 7);
+        assert_eq!(interval_a_view.total_tokens, Some(18));
+        let interval_b_view = harness
+            .controller
+            .load_turn_status(&meta.session_id, &record.record_id, Some(1))
+            .await
+            .expect("load interval 1 status")
+            .expect("interval 1 view");
+        assert_eq!(interval_b_view.record.record_id, record.record_id);
+        assert_eq!(interval_b_view.record.totals.completed_responses, 1);
+        assert_eq!(interval_b_view.record.totals.input_tokens.known_sum, 23);
+        assert_eq!(interval_b_view.record.totals.output_tokens.known_sum, 13);
+        assert_eq!(interval_b_view.total_tokens, Some(36));
+        let latest_view = harness
+            .controller
+            .load_turn_status(&meta.session_id, &record.record_id, None)
+            .await
+            .expect("load latest status")
+            .expect("latest interval view");
+        assert_eq!(latest_view.record.totals.completed_responses, 1);
+        assert_eq!(latest_view.record.totals.input_tokens.known_sum, 23);
+        assert_eq!(latest_view.total_tokens, Some(36));
+
+        let history = harness
+            .controller
+            .load_session_messages(&meta.session_id)
+            .await
+            .expect("load committed history");
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[0].content, "ab-start");
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[1].content, "ab-first");
+        assert_eq!(history[2].role, Role::System);
+        assert_eq!(history[2].content, "ab-system");
+        assert_injection_marker(&history[2], &system_receipt.id, &system_receipt.source_id);
+        assert_eq!(history[3].role, Role::User);
+        assert_eq!(history[3].content, "ab-user");
+        assert_injection_marker(&history[3], &user_receipt.id, &user_receipt.source_id);
+        assert_eq!(history[4].role, Role::Assistant);
+        assert_eq!(history[4].content, "ab-second");
+        for injected in [&history[2], &history[3]] {
+            assert!(
+                injected.extra.get(TURN_DISPLAY_ANCHOR_KEY).is_none(),
+                "injected message must not carry any display anchor"
+            );
+        }
+
+        let input_anchor = turn_display_anchor(&history[0]);
+        assert_eq!(input_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(input_anchor.agent_id, target.agent_id);
+        assert_eq!(input_anchor.turn_id, TurnId::new("ab-ledger"));
+        assert_eq!(input_anchor.record_id, record.record_id);
+        assert_eq!(input_anchor.root_record_id, record.record_id);
+        assert_eq!(input_anchor.parent_record_id, None);
+        assert_eq!(input_anchor.parent_agent_id, None);
+        assert_eq!(input_anchor.root_reply_ordinal, None);
+        assert_eq!(input_anchor.interval_index, None);
+
+        let first_anchor = turn_display_anchor(&history[1]);
+        assert_eq!(first_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(first_anchor.record_id, record.record_id);
+        assert_eq!(first_anchor.root_record_id, record.record_id);
+        assert_eq!(first_anchor.parent_record_id, None);
+        assert_eq!(first_anchor.parent_agent_id, None);
+        assert_eq!(first_anchor.root_reply_ordinal, None);
+        assert_eq!(first_anchor.interval_index, Some(0));
+
+        let second_anchor = turn_display_anchor(&history[4]);
+        assert_eq!(second_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(second_anchor.record_id, record.record_id);
+        assert_eq!(second_anchor.root_record_id, record.record_id);
+        assert_eq!(second_anchor.root_reply_ordinal, None);
+        assert_eq!(second_anchor.interval_index, Some(1));
 
         wait_for_no_injection_targets(&harness, &meta.session_id).await;
         harness.stop().await;
@@ -471,6 +792,7 @@ async fn injection_queued_pop_withdraws_newest_pending_per_role() {
         let meta = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let mut committed = harness.subscribe(&topics::TURN_INJECTION_USER_COMMITTED);
+        let mut system_committed = harness.subscribe(&topics::TURN_INJECTION_SYSTEM_COMMITTED);
 
         harness.submit(&meta.session_id, "pop", "start").await;
         within(entered.wait()).await;
@@ -580,6 +902,16 @@ async fn injection_queued_pop_withdraws_newest_pending_per_role() {
         assert_no_event(
             &mut committed,
             "withdrawn or system injection published user committed event",
+        )
+        .await;
+        let system_event = next_system_committed(&mut system_committed).await;
+        assert_eq!(system_event.target, target);
+        assert_eq!(system_event.id, receipts[1].id);
+        assert_eq!(system_event.source_id, receipts[1].source_id);
+        assert_eq!(system_event.content, "sys-keep");
+        assert_no_event(
+            &mut system_committed,
+            "withdrawn or duplicate system injection committed event",
         )
         .await;
 

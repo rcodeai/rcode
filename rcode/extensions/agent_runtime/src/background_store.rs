@@ -171,6 +171,10 @@ struct ReportDeliveryCommit {
     handle: Arc<SessionHandle>,
     scope: Scope,
     provider: Option<Arc<dyn Tool>>,
+    /// Ordered report presentation identities consumed by a durably accepted backgrounded wait.
+    consumed_report_execution_ids: Vec<String>,
+    /// Wait invocation execution identity whose accepted receipt commits with this durable report.
+    wait_receipt_execution_id: Option<String>,
     wake_delay_ms: u64,
     appended: AtomicBool,
 }
@@ -181,7 +185,13 @@ impl MandatoryReportCommit for ReportDeliveryCommit {
     }
 
     fn is_committed(&self) -> bool {
-        self.store.is_published(&self.key)
+        let committed = self.store.is_published(&self.key);
+        if committed {
+            if let Some(execution_id) = self.wait_receipt_execution_id.as_deref() {
+                rcode_protocol::commit_bgtask_wait_receipt(&self.scope, execution_id);
+            }
+        }
+        committed
     }
 
     fn mark_committed(&self, appended: bool) {
@@ -190,6 +200,9 @@ impl MandatoryReportCommit for ReportDeliveryCommit {
             .insert(self.key.clone());
         if appended {
             self.appended.store(true, Ordering::Release);
+        }
+        if let Some(execution_id) = self.wait_receipt_execution_id.as_deref() {
+            rcode_protocol::commit_bgtask_wait_receipt(&self.scope, execution_id);
         }
     }
 
@@ -213,10 +226,19 @@ impl MandatoryReportCommit for ReportDeliveryCommit {
                     "failed to rebind committed background report recovery boundary"
                 );
             }
-            let presentation = crate::tool_presentation::report_presentation(
+            let mut presentation = crate::tool_presentation::report_presentation(
                 &self.report,
                 self.provider.as_deref(),
             );
+            if let Err(error) = presentation
+                .set_consumed_report_execution_ids(self.consumed_report_execution_ids.clone())
+            {
+                tracing::warn!(
+                    task = %self.report.task_id.0,
+                    error = %error.diagnostic(),
+                    "skipped invalid consumed report links on live report presentation"
+                );
+            }
             let published = ReportPublished {
                 runtime: Arc::clone(&self.runtime),
                 handle: Arc::clone(&self.handle),
@@ -340,6 +362,8 @@ impl ReportStore {
         lease: Arc<dyn SessionLease>,
         report: BgTaskReport,
         provider: Option<Arc<dyn Tool>>,
+        consumed_report_execution_ids: Vec<String>,
+        wait_receipt_execution_id: Option<String>,
         wake_delay_ms: u64,
     ) -> Arc<ReportDeliveryCommit> {
         let key = ReportKey::from_report(&report);
@@ -352,6 +376,8 @@ impl ReportStore {
             handle,
             scope,
             provider,
+            consumed_report_execution_ids,
+            wait_receipt_execution_id,
             wake_delay_ms,
             appended: AtomicBool::new(false),
         })
@@ -376,6 +402,8 @@ impl ReportStore {
         report: BgTaskReport,
         scope: Scope,
         provider: Arc<dyn Tool>,
+        consumed_report_execution_ids: Vec<String>,
+        wait_receipt_execution_id: Option<String>,
         participant: SessionLeaseParticipant,
         wake_delay_ms: u64,
     ) -> CoreResult<()> {
@@ -384,11 +412,15 @@ impl ReportStore {
         let outcome = async move {
             Self::validate_owner_scope(&scope, &handle.session_id, &report)?;
             if self.is_published(&key) {
+                if let Some(execution_id) = wait_receipt_execution_id.as_deref() {
+                    rcode_protocol::commit_bgtask_wait_receipt(&scope, execution_id);
+                }
                 return Ok(());
             }
             let entry = self.ack_entry(&key);
             wait_for_ack(&entry).await?;
-            let message = report_message(&report)?;
+            let message =
+                report_message_with_links(&report, &consumed_report_execution_ids)?;
             let registry = scope.require_service::<crate::settlement::SettlementRegistry>()?;
             let commit = self.delivery_commit(
                 runtime,
@@ -397,6 +429,8 @@ impl ReportStore {
                 Arc::clone(&lease),
                 report,
                 Some(provider),
+                consumed_report_execution_ids,
+                wait_receipt_execution_id,
                 wake_delay_ms,
             );
             let agent_id = commit.report().origin.agent_id.clone();
@@ -498,6 +532,8 @@ impl ReportStore {
                 Arc::clone(lease),
                 report.clone(),
                 None,
+                Vec::new(),
+                None,
                 BGTASK_WAKE_DELAY_MS_DEFAULT,
             );
             registry
@@ -581,6 +617,52 @@ pub(crate) fn report_message(report: &BgTaskReport) -> CoreResult<DialogMessage>
         crate::injection_projection::TURN_INJECTION_KEY.to_string(),
         serde_json::Value::Object(marker),
     );
+    Ok(message)
+}
+
+/// Builds the persisted report message carrying compact runtime-owned presentation metadata for
+/// consumed report links when a backgrounded wait settled with accepted consumption.
+///
+/// The model-visible System body and private report provenance remain unchanged; the compact
+/// metadata is display-only, stripped from provider requests and preserved for replay hydration.
+///
+/// Spec: PROTO-API-13, AGT-API-04
+fn report_message_with_links(
+    report: &BgTaskReport,
+    consumed_report_execution_ids: &[String],
+) -> CoreResult<DialogMessage> {
+    let mut message = report_message(report)?;
+    if consumed_report_execution_ids.is_empty() {
+        return Ok(message);
+    }
+    let Some(mut presentation) = ToolPresentation::from_bg_task_report(
+        report,
+        &report.origin.session_id,
+        &report.origin.agent_id,
+        None,
+    ) else {
+        tracing::warn!(
+            task = %report.task_id.0,
+            "skipped consumed report links with invalid report presentation provenance"
+        );
+        return Ok(message);
+    };
+    if let Err(error) =
+        presentation.set_consumed_report_execution_ids(consumed_report_execution_ids.to_vec())
+    {
+        tracing::warn!(
+            task = %report.task_id.0,
+            error = %error.diagnostic(),
+            "skipped invalid consumed report links on persisted report metadata"
+        );
+        return Ok(message);
+    }
+    if !presentation.write_report_replay_metadata(&mut message) {
+        tracing::warn!(
+            task = %report.task_id.0,
+            "failed to write consumed report links on persisted report metadata"
+        );
+    }
     Ok(message)
 }
 
@@ -812,6 +894,8 @@ mod tests {
                     report,
                     self.scope.clone(),
                     Arc::new(StubTool),
+                    Vec::new(),
+                    None,
                     participant,
                     wake_delay_ms,
                 )
@@ -925,6 +1009,8 @@ mod tests {
                         report,
                         scope,
                         Arc::new(StubTool),
+                        Vec::new(),
+                        None,
                         participant,
                         BGTASK_WAKE_DELAY_MS_DEFAULT,
                     )
@@ -1018,6 +1104,8 @@ mod tests {
                         report,
                         scope,
                         Arc::new(StubTool),
+                        Vec::new(),
+                        None,
                         participant,
                         BGTASK_WAKE_DELAY_MS_DEFAULT,
                     )
@@ -1062,6 +1150,8 @@ mod tests {
                         report,
                         scope,
                         Arc::new(StubTool),
+                        Vec::new(),
+                        None,
                         participant,
                         BGTASK_WAKE_DELAY_MS_DEFAULT,
                     )
@@ -1224,6 +1314,99 @@ mod tests {
         assert_eq!(
             message.extra.get(crate::injection_projection::TURN_INJECTION_KEY),
             Some(&serde_json::json!({"id": "job-big", "source_id": "background_task"}))
+        );
+    }
+
+    #[test]
+    fn backgrounded_wait_report_metadata_preserves_consumed_links_and_model_content() {
+        let ack = make_ack("job-wait");
+        let report = report_from_ack(&ack, BgTaskStatus::Succeeded, "done");
+        let links = vec![
+            "bgtask-report:job-a@exec-1".to_string(),
+            "bgtask-report:job-b@exec-2".to_string(),
+        ];
+        let message = report_message_with_links(&report, &links).expect("linked report message");
+        assert_eq!(message.content, report_content(&report));
+        assert_eq!(message.bg_task_report(), Some(report.clone()));
+        assert_eq!(
+            message
+                .extra
+                .get(rcode_protocol::TOOL_PRESENTATION_KEY)
+                .and_then(|metadata| metadata.get("consumed_report_execution_ids"))
+                .cloned(),
+            Some(serde_json::json!(links))
+        );
+
+        let (session_id, _) = session_agent();
+        let rows = ToolPresentation::history_indexed(&session_id, &[message]);
+        assert_eq!(
+            rows.get(&0)
+                .expect("hydrated report presentation")
+                .consumed_report_execution_ids,
+            links
+        );
+    }
+
+    #[tokio::test]
+    async fn backgrounded_wait_report_commits_receipt_at_durable_append() {
+        let env = test_env("bg-wait-commit").await;
+        let ack = make_ack_for(&env, "job-wait-commit");
+        let report = report_from_ack(&ack, BgTaskStatus::Succeeded, "done");
+        env.store.settled(&ack);
+        rcode_protocol::install_bgtask_wait_receipts(&env.scope);
+        let committed = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let committed_in = Arc::clone(&committed);
+        let released_in = Arc::clone(&released);
+        let receipt = rcode_protocol::BgTaskWaitReceipt::new(move |value| {
+            if value {
+                committed_in.store(true, Ordering::SeqCst);
+            } else {
+                released_in.store(true, Ordering::SeqCst);
+            }
+        });
+        rcode_protocol::register_bgtask_wait_receipt(&env.scope, "wait-exec-1", receipt)
+            .expect("register wait receipt");
+        rcode_protocol::accept_bgtask_wait_receipt(&env.scope, "wait-exec-1");
+        let links = vec!["bgtask-report:linked@exec-linked".to_string()];
+        let participant = env
+            .runtime
+            .acquire_worker_lease_participant(&env.handle)
+            .expect("participant");
+        env.store
+            .complete(
+                Arc::clone(&env.runtime),
+                Arc::clone(&env.handle),
+                report.clone(),
+                env.scope.clone(),
+                Arc::new(StubTool),
+                links.clone(),
+                Some("wait-exec-1".to_string()),
+                participant,
+                BGTASK_WAKE_DELAY_MS_DEFAULT,
+            )
+            .await
+            .expect("complete linked backgrounded wait report");
+
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+        assert_eq!(
+            rcode_protocol::accepted_bgtask_wait_report_execution_ids(
+                &env.scope,
+                "wait-exec-1"
+            ),
+            None
+        );
+        let history = env.history().await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, report_content(&report));
+        assert_eq!(
+            history[0]
+                .extra
+                .get(rcode_protocol::TOOL_PRESENTATION_KEY)
+                .and_then(|metadata| metadata.get("consumed_report_execution_ids"))
+                .cloned(),
+            Some(serde_json::json!(links))
         );
     }
 }

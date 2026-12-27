@@ -26,6 +26,7 @@ fn child_anchor(session_id: &SessionId, agent_id: &AgentId) -> TurnDisplayAnchor
         parent_agent_id: Some(AgentId::new("agent-parent")),
         kind: TurnDisplayAnchorKind::ExecutionInput,
         root_reply_ordinal: None,
+        interval_index: None,
     }
 }
 
@@ -613,6 +614,7 @@ fn recovery_progress_is_monotonic_and_sticky_blocks_hold() {
         parent_agent_id: None,
         kind: TurnDisplayAnchorKind::ExecutionInput,
         root_reply_ordinal: None,
+        interval_index: None,
     };
     let mut root_previous = child_recovery();
     root_previous.launch_kind = AgentLaunchKind::Root;

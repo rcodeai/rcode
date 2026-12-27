@@ -55,6 +55,16 @@ pub const BGTASK_WAKE_DELAY_MS_DEFAULT: u64 = 5_000;
 /// Spec: PROTO-API-13
 pub const BGTASK_REPORT_EXECUTION_PREFIX: &str = "bgtask-report:";
 
+/// Builds the independent report presentation identity for one task invocation identity.
+///
+/// Spec: PROTO-API-13
+fn report_execution_id(task_id: &BgTaskId, origin: &BgTaskOrigin) -> String {
+    format!(
+        "{}{}@{}",
+        BGTASK_REPORT_EXECUTION_PREFIX, task_id.0, origin.execution_id
+    )
+}
+
 fn bgtask_error(message: &str) -> CoreError {
     CoreError::External {
         extension: "rcode-protocol".to_string(),
@@ -693,10 +703,7 @@ impl BgTaskReport {
     ///
     /// Spec: PROTO-API-13
     pub fn presentation_execution_id(&self) -> String {
-        format!(
-            "{}{}@{}",
-            BGTASK_REPORT_EXECUTION_PREFIX, self.task_id.0, self.origin.execution_id
-        )
+        report_execution_id(&self.task_id, &self.origin)
     }
 
     /// Shared tool-presentation lifecycle status for the report row.
@@ -806,6 +813,21 @@ impl BgTaskSnapshot {
             }
         }
         Ok(())
+    }
+
+    /// Independent report presentation identity linked by a terminal result snapshot.
+    ///
+    /// Only a validated terminal snapshot carrying a confirmed result produces a link; running,
+    /// cancelled-without-result, unknown and malformed snapshots link nothing. The identity stays
+    /// bound to this snapshot's original task and invocation identity.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-04
+    pub fn report_presentation_execution_id(&self) -> Option<String> {
+        self.validate().ok()?;
+        if !self.status.is_terminal() || self.result.is_none() {
+            return None;
+        }
+        Some(report_execution_id(&self.task_id, &self.origin))
     }
 
     /// Projects the body-free summary for list queries.
@@ -930,6 +952,9 @@ pub struct BgTaskWaitOutcome {
 #[doc(hidden)]
 pub struct BgTaskWaitReceipt {
     state: Mutex<BgTaskWaitReceiptState>,
+    /// Ordered independent report presentation identities derived from the returned terminal
+    /// result snapshots, bound by original task and invocation identity.
+    report_execution_ids: Vec<String>,
 }
 
 struct BgTaskWaitReceiptState {
@@ -944,13 +969,56 @@ impl BgTaskWaitReceipt {
     where
         F: FnOnce(bool) + Send + 'static,
     {
+        Self::with_report_execution_ids(Vec::new(), on_settle)
+    }
+
+    /// Builds a receipt linked to the returned wait snapshots' terminal report identities.
+    ///
+    /// Only validated terminal snapshots with confirmed results contribute links, in snapshot
+    /// order, deduplicated by original task and invocation identity. Running, unknown, invalid
+    /// and result-free snapshots contribute nothing; rendered output is never inspected.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-04
+    #[doc(hidden)]
+    pub fn for_snapshots<F>(snapshots: &[BgTaskSnapshot], on_settle: F) -> Self
+    where
+        F: FnOnce(bool) + Send + 'static,
+    {
+        let mut report_execution_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for snapshot in snapshots {
+            if let Some(execution_id) = snapshot.report_presentation_execution_id() {
+                if seen.insert(execution_id.clone()) {
+                    report_execution_ids.push(execution_id);
+                }
+            }
+        }
+        Self::with_report_execution_ids(report_execution_ids, on_settle)
+    }
+
+    fn with_report_execution_ids<F>(report_execution_ids: Vec<String>, on_settle: F) -> Self
+    where
+        F: FnOnce(bool) + Send + 'static,
+    {
         Self {
             state: Mutex::new(BgTaskWaitReceiptState {
                 accepted: false,
                 settled: false,
                 on_settle: Some(Box::new(on_settle)),
             }),
+            report_execution_ids,
         }
+    }
+
+    /// Ordered report presentation identities linked to this receipt's wait result.
+    #[doc(hidden)]
+    pub fn report_execution_ids(&self) -> &[String] {
+        &self.report_execution_ids
+    }
+
+    fn accepted_report_execution_ids(&self) -> Option<Vec<String>> {
+        let state = self.lock();
+        (state.accepted && !state.settled).then(|| self.report_execution_ids.clone())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BgTaskWaitReceiptState> {
@@ -1036,6 +1104,17 @@ impl BgTaskWaitReceiptRegistry {
         }
     }
 
+    fn accepted_report_execution_ids(&self, execution_id: &str) -> Option<Vec<String>> {
+        let receipts = self.lock();
+        receipts
+            .get(execution_id)
+            .and_then(BgTaskWaitReceipt::accepted_report_execution_ids)
+    }
+
+    fn take(&self, execution_id: &str) -> Option<BgTaskWaitReceipt> {
+        self.lock().remove(execution_id)
+    }
+
     fn release(&self, execution_id: &str) {
         let receipt = {
             let mut receipts = self.lock();
@@ -1085,6 +1164,33 @@ pub fn install_bgtask_wait_receipts(scope: &Scope) {
     let _ = wait_receipt_registry(scope);
 }
 
+/// Moves one invocation's wait receipt into a local registry owned by its transferred worker.
+///
+/// Installs a local registry service that shadows any inherited batch registry, then migrates any
+/// already-registered receipt for `execution_id` without settling it. Later registrations,
+/// lookups, and commits on this scope lineage operate only on the local owner.
+///
+/// Spec: PROTO-API-06, PROTO-API-13
+#[doc(hidden)]
+pub fn own_bgtask_wait_receipts(scope: &Scope, execution_id: &str) {
+    let inherited = scope.service::<BgTaskWaitReceiptRegistry>();
+    let fresh = Arc::new(BgTaskWaitReceiptRegistry::default());
+    let local = match scope.register_service(Arc::clone(&fresh)) {
+        Ok(()) => fresh,
+        Err(_) => match scope.service::<BgTaskWaitReceiptRegistry>() {
+            Some(existing) => existing,
+            None => return,
+        },
+    };
+    if let Some(inherited) = inherited {
+        if !Arc::ptr_eq(&inherited, &local) {
+            if let Some(receipt) = inherited.take(execution_id) {
+                let _ = local.register(execution_id.to_string(), receipt);
+            }
+        }
+    }
+}
+
 /// Stores the invocation's private wait receipt on its private wait scope.
 #[doc(hidden)]
 pub fn publish_bgtask_wait_receipt(scope: &Scope, receipt: BgTaskWaitReceipt) {
@@ -1113,6 +1219,23 @@ pub fn accept_bgtask_wait_receipt(scope: &Scope, execution_id: &str) {
     if let Some(registry) = scope.service::<BgTaskWaitReceiptRegistry>() {
         registry.accept(execution_id);
     }
+}
+
+/// Returns the ordered report presentation identities of an accepted, still-pending wait receipt.
+///
+/// Returns `None` when no receipt is registered for the invocation, or when its wait result was
+/// not accepted unmodified. Reading never consumes the receipt; durable settlement commits or
+/// releases it exactly once.
+///
+/// Spec: PROTO-API-13, TOOL-API-04
+#[doc(hidden)]
+pub fn accepted_bgtask_wait_report_execution_ids(
+    scope: &Scope,
+    execution_id: &str,
+) -> Option<Vec<String>> {
+    scope
+        .service::<BgTaskWaitReceiptRegistry>()
+        .and_then(|registry| registry.accepted_report_execution_ids(execution_id))
 }
 
 /// Releases one invocation's pending wait suppression without durable consumption.
@@ -1458,6 +1581,7 @@ mod tests {
     use crate::{ToolDefinition, ToolPresentationOwner, WorkspacePolicy};
     use rcode_core::{ConfigDocument, CoreError};
     use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
@@ -2089,5 +2213,158 @@ mod tests {
         let state = state.lock().unwrap();
         assert!(state.admitted.is_empty());
         assert!(state.transferred.is_empty());
+    }
+
+    #[test]
+    fn wait_receipt_links_ordered_terminal_result_snapshots_once() {
+        let snapshot = |id: &str, status: BgTaskStatus, result: Option<ToolCallResult>| {
+            BgTaskSnapshot {
+                task_id: BgTaskId::new(id),
+                description: format!("task {id}"),
+                policy: BgTaskPolicy::Always,
+                status,
+                origin: BgTaskOrigin {
+                    execution_id: format!("exec-{id}"),
+                    call_id: format!("call-{id}"),
+                    ..origin()
+                },
+                started_at_ms: 1,
+                finished_at_ms: status.is_terminal().then_some(2),
+                result,
+            }
+        };
+        let result = |id: &str, is_error: bool| ToolCallResult {
+            call_id: format!("call-{id}"),
+            name: "mock".to_string(),
+            output: "real output".to_string(),
+            is_error,
+            truncated: false,
+        };
+        let running = snapshot("run", BgTaskStatus::Running, None);
+        let succeeded = snapshot(
+            "done",
+            BgTaskStatus::Succeeded,
+            Some(result("done", false)),
+        );
+        let failed = snapshot("fail", BgTaskStatus::Failed, Some(result("fail", true)));
+        let cancelled = snapshot("cancel", BgTaskStatus::Cancelled, None);
+        let unknown = snapshot("unknown", BgTaskStatus::OutcomeUnknown, None);
+        let mut invalid = snapshot(
+            "bad",
+            BgTaskStatus::Succeeded,
+            Some(result("bad", false)),
+        );
+        invalid.description = "   ".to_string();
+
+        assert_eq!(
+            succeeded.report_presentation_execution_id().as_deref(),
+            Some("bgtask-report:done@exec-done")
+        );
+        assert!(running.report_presentation_execution_id().is_none());
+        assert!(cancelled.report_presentation_execution_id().is_none());
+        assert!(unknown.report_presentation_execution_id().is_none());
+        assert!(invalid.report_presentation_execution_id().is_none());
+
+        let snapshots = vec![
+            running,
+            succeeded.clone(),
+            failed,
+            cancelled,
+            unknown,
+            invalid,
+            succeeded,
+        ];
+        let expected = vec![
+            "bgtask-report:done@exec-done".to_string(),
+            "bgtask-report:fail@exec-fail".to_string(),
+        ];
+        let receipt = BgTaskWaitReceipt::for_snapshots(&snapshots, |_| {});
+        assert_eq!(receipt.report_execution_ids(), expected.as_slice());
+        drop(receipt);
+
+        let scope = scope();
+        install_bgtask_wait_receipts(&scope);
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_in_callback = Arc::clone(&committed);
+        let receipt = BgTaskWaitReceipt::for_snapshots(&snapshots, move |value| {
+            committed_in_callback.store(value, Ordering::SeqCst);
+        });
+        let wait_scope = scope.fork();
+        publish_bgtask_wait_receipt(&wait_scope, receipt);
+        let receipt = take_bgtask_wait_receipt(&wait_scope).expect("wait receipt");
+        register_bgtask_wait_receipt(&scope, "exec-wait", receipt).expect("register receipt");
+        assert_eq!(
+            accepted_bgtask_wait_report_execution_ids(&scope, "exec-wait"),
+            None,
+            "unaccepted receipts expose no links"
+        );
+        accept_bgtask_wait_receipt(&scope, "exec-wait");
+        assert_eq!(
+            accepted_bgtask_wait_report_execution_ids(&scope, "exec-wait"),
+            Some(expected.clone()),
+            "accepted receipts expose ordered links without consuming them"
+        );
+        assert_eq!(
+            accepted_bgtask_wait_report_execution_ids(&scope, "exec-wait"),
+            Some(expected),
+            "reading accepted links is non-consuming"
+        );
+        commit_bgtask_wait_receipt(&scope, "exec-wait");
+        assert!(committed.load(Ordering::SeqCst));
+        assert_eq!(
+            accepted_bgtask_wait_report_execution_ids(&scope, "exec-wait"),
+            None
+        );
+    }
+
+    #[test]
+    fn transferred_wait_receipt_moves_to_worker_owner_without_release() {
+        let caller = scope().fork();
+        install_bgtask_wait_receipts(&caller);
+        let snapshot = BgTaskSnapshot {
+            task_id: BgTaskId::new("linked"),
+            description: "linked task".to_string(),
+            policy: BgTaskPolicy::Always,
+            status: BgTaskStatus::Succeeded,
+            origin: origin(),
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            result: Some(result("done")),
+        };
+        let committed = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let committed_in = Arc::clone(&committed);
+        let released_in = Arc::clone(&released);
+        let receipt = BgTaskWaitReceipt::for_snapshots(&[snapshot], move |value| {
+            if value {
+                committed_in.store(true, Ordering::SeqCst);
+            } else {
+                released_in.store(true, Ordering::SeqCst);
+            }
+        });
+        let wait_scope = caller.fork();
+        publish_bgtask_wait_receipt(&wait_scope, receipt);
+        let receipt = take_bgtask_wait_receipt(&wait_scope).expect("wait receipt");
+        register_bgtask_wait_receipt(&caller, "exec-1", receipt).expect("register receipt");
+        accept_bgtask_wait_receipt(&caller, "exec-1");
+
+        let worker = caller.fork();
+        own_bgtask_wait_receipts(&worker, "exec-1");
+        release_bgtask_wait_receipt(&caller, "exec-1");
+        assert_eq!(
+            accepted_bgtask_wait_report_execution_ids(&worker, "exec-1"),
+            Some(vec!["bgtask-report:linked@exec-1".to_string()]),
+            "batch cleanup must not release a transferred worker's receipt"
+        );
+        assert!(!committed.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+
+        commit_bgtask_wait_receipt(&worker, "exec-1");
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(!released.load(Ordering::SeqCst));
+        assert_eq!(
+            accepted_bgtask_wait_report_execution_ids(&worker, "exec-1"),
+            None
+        );
     }
 }

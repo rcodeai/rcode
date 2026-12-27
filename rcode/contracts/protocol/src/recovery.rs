@@ -974,6 +974,7 @@ impl AgentRecovery {
     fn validate_input_anchor(&self, anchor: &TurnDisplayAnchor) -> CoreResult<()> {
         if anchor.kind != TurnDisplayAnchorKind::ExecutionInput
             || anchor.root_reply_ordinal.is_some()
+            || anchor.interval_index.is_some()
         {
             return Err(recovery_error(
                 "request anchor must identify a persisted execution input",
@@ -1095,6 +1096,7 @@ mod tests {
                 parent_agent_id: None,
                 kind: TurnDisplayAnchorKind::ExecutionInput,
                 root_reply_ordinal: None,
+                interval_index: None,
             }),
             history_binding: AgentHistoryBinding::new(1, "0".repeat(64)).unwrap(),
             phase: AgentRecoveryPhase::Prepared,

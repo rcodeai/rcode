@@ -35,8 +35,8 @@ use rcode_protocol::{
     SubagentActivity, SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
     ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
     ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor,
-    TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsSummary, TurnMetricsView,
-    TurnSubmittedEvent,
+    TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsView, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -1274,6 +1274,37 @@ fn attach_active_tool_interval(
         &presentation.execution_id,
     ) {
         presentation.turn_interval = Some(interval);
+    }
+}
+
+/// Merges frozen active intervals into one journal child metric row without replacing terminal
+/// identity, totals, or duplicate interval indexes.
+fn merge_active_intervals(target: &mut TurnMetricsRecord, active: &TurnMetricsRecord) {
+    if !target.response_ledger || !active.response_ledger {
+        return;
+    }
+    if target.validate_intervals().is_err() || active.validate_intervals().is_err() {
+        return;
+    }
+    let original = target.intervals.clone();
+    let mut changed = false;
+    for interval in &active.intervals {
+        if target
+            .intervals
+            .iter()
+            .any(|existing| existing.index == interval.index)
+        {
+            continue;
+        }
+        target.intervals.push(interval.clone());
+        changed = true;
+    }
+    if !changed {
+        return;
+    }
+    target.intervals.sort_by_key(|interval| interval.index);
+    if target.validate_intervals().is_err() {
+        target.intervals = original;
     }
 }
 
@@ -5100,6 +5131,8 @@ async fn build_session_replay(
     let mut ambiguous_child_inputs = HashSet::new();
     let mut seen_final_keys = HashSet::new();
     let mut ambiguous_final_keys = HashSet::new();
+    let mut seen_indexed_final_keys: HashSet<(ReplayExecutionKey, u32)> = HashSet::new();
+    let mut ambiguous_indexed_final_keys: HashSet<(ReplayExecutionKey, u32)> = HashSet::new();
     let mut finals = Vec::new();
     let mut pending_child_links: Vec<(ReplayExecutionKey, AgentRetryProvenance)> = Vec::new();
     for registration in registration_by_child.values() {
@@ -5137,7 +5170,12 @@ async fn build_session_replay(
                     agent_id: anchor.agent_id.clone(),
                     record_id: anchor.record_id.clone(),
                 };
-                if !seen_final_keys.insert(key.clone()) {
+                if let Some(interval_index) = anchor.interval_index {
+                    let indexed_key = (key, interval_index);
+                    if !seen_indexed_final_keys.insert(indexed_key.clone()) {
+                        ambiguous_indexed_final_keys.insert(indexed_key);
+                    }
+                } else if !seen_final_keys.insert(key.clone()) {
                     ambiguous_final_keys.insert(key);
                 }
                 let Some(ordinal) = anchor.root_reply_ordinal else {
@@ -5282,7 +5320,11 @@ async fn build_session_replay(
             agent_id: candidate.anchor.agent_id.clone(),
             record_id: candidate.anchor.record_id.clone(),
         };
+        let ambiguous_indexed = candidate.anchor.interval_index.is_some_and(|interval_index| {
+            ambiguous_indexed_final_keys.contains(&(key.clone(), interval_index))
+        });
         if ambiguous_final_keys.contains(&key)
+            || ambiguous_indexed
             || ambiguous_child_inputs.contains(&key)
             || ambiguous_child_links.contains(&key)
             || ambiguous_record_ids.contains(&candidate.anchor.record_id)
@@ -6340,6 +6382,7 @@ impl SessionController for RuntimeCore {
 
                 let mut metric_owners = HashMap::with_capacity(record_ids.len());
                 let mut ambiguous_metric_ids = HashSet::new();
+                let mut final_reply_record_ids = HashSet::new();
                 for message in messages.iter().chain(live.iter().filter_map(|activity| {
                     match activity {
                         SubagentActivity::Message(message) => Some(message),
@@ -6352,6 +6395,9 @@ impl SessionController for RuntimeCore {
                     if selected_record_ids.contains(&anchor.record_id)
                         && is_child_anchor(anchor)
                     {
+                        if anchor.kind == TurnDisplayAnchorKind::FinalReply {
+                            final_reply_record_ids.insert(anchor.record_id.clone());
+                        }
                         note_record_owner(
                             anchor,
                             &mut metric_owners,
@@ -6363,8 +6409,13 @@ impl SessionController for RuntimeCore {
                     metric_owners.contains_key(record_id)
                         && !ambiguous_metric_ids.contains(record_id)
                 });
+                let active_record_ids = record_ids
+                    .iter()
+                    .filter(|record_id| final_reply_record_ids.contains(*record_id))
+                    .cloned()
+                    .collect::<Vec<_>>();
 
-                let metrics = if record_ids.is_empty() {
+                let mut metrics: Vec<TurnMetricsView> = if record_ids.is_empty() {
                     Vec::new()
                 } else {
                     inspection_lease
@@ -6386,6 +6437,37 @@ impl SessionController for RuntimeCore {
                         })
                         .collect()
                 };
+                for active_view in self
+                    .active_turn_intervals
+                    .scoped_record_views(session_id, &active_record_ids)
+                {
+                    let identity_matches = {
+                        let record = &active_view.record;
+                        metric_owners.get(&record.record_id).is_some_and(|owner| {
+                            !ambiguous_metric_ids.contains(&record.record_id)
+                                && owner.session_id == *session_id
+                                && owner.agent_id == registration.child_agent_id
+                                && record.agent_id == registration.child_agent_id
+                                && owner.turn_id == record.turn_id
+                                && owner.parent_record_id == record.parent_record_id
+                        })
+                    };
+                    if !identity_matches {
+                        continue;
+                    }
+                    let active_record_id = active_view.record.record_id.clone();
+                    if let Some(position) = metrics
+                        .iter()
+                        .position(|metric| metric.record.record_id == active_record_id)
+                    {
+                        merge_active_intervals(
+                            &mut metrics[position].record,
+                            &active_view.record,
+                        );
+                    } else {
+                        metrics.push(active_view);
+                    }
+                }
                 if !handle
                     .child_displays
                     .is_current_generation(child_agent_id, &display_generation)
@@ -7560,6 +7642,7 @@ mod child_inspection_tests {
             parent_agent_id: Some(root_agent.clone()),
             kind: TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         };
         let mut input_message = DialogMessage::user("retryable task", 1);
         input_message.extra.insert(
@@ -7715,6 +7798,7 @@ mod replay_tests {
             parent_agent_id: parent.map(|(agent_id, _)| agent_id.clone()),
             kind,
             root_reply_ordinal,
+            interval_index: None,
         }
     }
 
@@ -7794,6 +7878,36 @@ mod replay_tests {
                 TurnDisplayAnchorKind::FinalReply,
                 Some(ordinal),
             ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn indexed_child_final(
+        session_id: &SessionId,
+        child_agent_id: &AgentId,
+        parent_agent_id: &AgentId,
+        turn_id: &str,
+        record_id: &str,
+        root_record_id: &str,
+        parent_record_id: &str,
+        ordinal: u64,
+        interval_index: u32,
+        content: &str,
+    ) -> DialogMessage {
+        let mut anchor = display_anchor(
+            session_id,
+            child_agent_id,
+            turn_id,
+            record_id,
+            root_record_id,
+            Some((parent_agent_id, parent_record_id)),
+            TurnDisplayAnchorKind::FinalReply,
+            Some(ordinal),
+        );
+        anchor.interval_index = Some(interval_index);
+        anchored_message(
+            DialogMessage::assistant(content, Vec::new(), 2),
+            anchor,
         )
     }
 
@@ -8612,6 +8726,126 @@ mod replay_tests {
     }
 
     #[tokio::test]
+    async fn replay_allows_multiple_indexed_replies_per_execution_and_rejects_duplicate_index() {
+        let (runtime, session_id, root_agent_id, lease) =
+            new_replay_session("replay-indexed-replies").await;
+        let root = root_input(&session_id, &root_agent_id, "root-turn", "root-exec");
+        lease
+            .append_message(&root_agent_id, root)
+            .await
+            .expect("append root input");
+
+        let child = AgentId::new("indexed-child");
+        register_child(lease.as_ref(), &child, &root_agent_id).await;
+        lease
+            .append_message(
+                &child,
+                child_input(
+                    &session_id,
+                    &child,
+                    &root_agent_id,
+                    "child-turn",
+                    "child-exec",
+                    "root-exec",
+                    "root-exec",
+                ),
+            )
+            .await
+            .expect("append indexed child task");
+        for (ordinal, interval_index, content) in [
+            (1, 0, "first indexed reply"),
+            (2, 1, "second indexed reply"),
+        ] {
+            lease
+                .append_message(
+                    &child,
+                    indexed_child_final(
+                        &session_id,
+                        &child,
+                        &root_agent_id,
+                        "child-turn",
+                        "child-exec",
+                        "root-exec",
+                        "root-exec",
+                        ordinal,
+                        interval_index,
+                        content,
+                    ),
+                )
+                .await
+                .expect("append indexed child reply");
+        }
+
+        let duplicate = AgentId::new("duplicate-indexed-child");
+        register_child(lease.as_ref(), &duplicate, &root_agent_id).await;
+        lease
+            .append_message(
+                &duplicate,
+                child_input(
+                    &session_id,
+                    &duplicate,
+                    &root_agent_id,
+                    "duplicate-turn",
+                    "duplicate-exec",
+                    "root-exec",
+                    "root-exec",
+                ),
+            )
+            .await
+            .expect("append duplicate-index child task");
+        for (ordinal, content) in [(3, "duplicate first"), (4, "duplicate second")] {
+            lease
+                .append_message(
+                    &duplicate,
+                    indexed_child_final(
+                        &session_id,
+                        &duplicate,
+                        &root_agent_id,
+                        "duplicate-turn",
+                        "duplicate-exec",
+                        "root-exec",
+                        "root-exec",
+                        ordinal,
+                        0,
+                        content,
+                    ),
+                )
+                .await
+                .expect("append duplicate-index child reply");
+        }
+        lease.release().await.expect("release fixture lease");
+
+        let replay = runtime
+            .load_session_replay(&session_id, 10)
+            .await
+            .expect("load indexed replay")
+            .expect("runtime supports replay");
+        assert_eq!(
+            replay
+                .child_replies
+                .iter()
+                .map(|reply| reply.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first indexed reply", "second indexed reply"]
+        );
+        assert_eq!(
+            replay
+                .child_replies
+                .iter()
+                .map(|reply| (
+                    reply.anchor.record_id.as_str(),
+                    reply.anchor.interval_index,
+                    reply.anchor.root_reply_ordinal,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("child-exec", Some(0), Some(1)),
+                ("child-exec", Some(1), Some(2)),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn replay_rejects_unregistered_copied_duplicate_malformed_and_unanchored_lineage() {
         let (runtime, session_id, root_agent_id, lease) =
             new_replay_session("replay-filtering").await;
@@ -8991,6 +9225,7 @@ mod replay_tests {
             duration_ms: 1,
             totals: Default::default(),
             intervals: Vec::new(),
+            response_ledger: false,
         }
     }
 
@@ -9302,7 +9537,7 @@ mod turn_status_tests {
     use crate::execution_metrics::ExecutionMetrics;
     use rcode_protocol::{
         TokenMeasurements, ToolCallResult, ToolReference, TurnInterval, TurnMetricCount,
-        TurnMetricsRecord, TurnMetricsTotals,
+        TurnMetricsTotals,
     };
 
     fn status_totals(completed: u64, input: u64, output: u64) -> TurnMetricsTotals {
@@ -9360,6 +9595,7 @@ mod turn_status_tests {
             duration_ms,
             totals,
             intervals,
+            response_ledger: false,
         }
     }
 
@@ -9452,7 +9688,9 @@ mod turn_status_tests {
             },
             None,
         );
-        let first_interval = root_metrics.freeze_interval(Some("tool-root-1".to_string()));
+        let first_interval = root_metrics
+            .freeze_interval(Some("tool-root-1".to_string()))
+            .expect("first root interval");
         root_metrics.observe_provider_with_request_output(
             TokenMeasurements {
                 input_tokens: Some(20),
@@ -9461,7 +9699,9 @@ mod turn_status_tests {
             },
             None,
         );
-        let second_interval = root_metrics.freeze_interval(None);
+        let second_interval = root_metrics
+            .freeze_interval(None)
+            .expect("second root interval");
         assert_eq!(first_interval.index, 0);
         assert_eq!(second_interval.index, 1);
         let root_record_id = root_metrics.execution_record_id().to_string();
@@ -9474,6 +9714,7 @@ mod turn_status_tests {
             session_id.clone(),
             Arc::clone(&runtime.active_turn_intervals),
         );
+        child_metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
         child_metrics.observe_tools(&[ToolCallResult {
             call_id: "child-call".to_string(),
             name: "tool".to_string(),
@@ -9481,7 +9722,9 @@ mod turn_status_tests {
             is_error: false,
             truncated: false,
         }]);
-        child_metrics.freeze_interval(Some("tool-child-1".to_string()));
+        child_metrics
+            .freeze_interval(Some("tool-child-1".to_string()))
+            .expect("child interval");
         let child_record_id = child_metrics.execution_record_id().to_string();
 
         let latest = tokio::time::timeout(
@@ -9777,7 +10020,9 @@ mod turn_status_tests {
             },
             None,
         );
-        metrics.freeze_interval(None);
+        metrics
+            .freeze_interval(None)
+            .expect("handoff response interval");
         let record_id = metrics.execution_record_id().to_string();
         let active = runtime
             .load_turn_status(&session_id, &record_id, None)
@@ -9839,7 +10084,9 @@ mod turn_status_tests {
             },
             None,
         );
-        metrics.freeze_interval(None);
+        metrics
+            .freeze_interval(None)
+            .expect("close-retire response interval");
         let record_id = metrics.execution_record_id().to_string();
         assert!(runtime
             .load_turn_status(&session_id, &record_id, None)
@@ -9926,7 +10173,10 @@ mod turn_status_tests {
             session_a.clone(),
             Arc::clone(&active),
         );
-        let root_interval = root.freeze_interval(Some("exec-last".to_string()));
+        root.observe_provider_with_request_output(TokenMeasurements::default(), None);
+        let root_interval = root
+            .freeze_interval(Some("exec-last".to_string()))
+            .expect("root interval");
         let child_agent = AgentId::new("attach-child");
         let child_turn = TurnId::new("attach-child-turn");
         let child = ExecutionMetrics::child(
@@ -9936,7 +10186,10 @@ mod turn_status_tests {
             session_a.clone(),
             Arc::clone(&active),
         );
-        let child_interval = child.freeze_interval(Some("child-exec-last".to_string()));
+        child.observe_provider_with_request_output(TokenMeasurements::default(), None);
+        let child_interval = child
+            .freeze_interval(Some("child-exec-last".to_string()))
+            .expect("child interval");
 
         let mut exact = projected_tool_presentation(
             &session_a,
@@ -10043,7 +10296,10 @@ mod turn_status_tests {
             session_a.clone(),
             Arc::clone(&active),
         );
-        let child_interval = child.freeze_interval(Some("live-child-exec".to_string()));
+        child.observe_provider_with_request_output(TokenMeasurements::default(), None);
+        let child_interval = child
+            .freeze_interval(Some("live-child-exec".to_string()))
+            .expect("live child interval");
         let terminal = projected_tool_presentation(
             &session_a,
             &child_agent,
@@ -10206,6 +10462,7 @@ mod turn_status_tests {
             session_a.clone(),
             Arc::clone(&runtime.active_turn_intervals),
         );
+        metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
         metrics.observe_tools(&[ToolCallResult {
             call_id: "call-2".to_string(),
             name: "tool".to_string(),
@@ -10213,7 +10470,9 @@ mod turn_status_tests {
             is_error: false,
             truncated: false,
         }]);
-        let interval = metrics.freeze_interval(Some("exec-a-last".to_string()));
+        let interval = metrics
+            .freeze_interval(Some("exec-a-last".to_string()))
+            .expect("tool list response interval");
 
         let held = runtime
             .fallback_store
@@ -10343,6 +10602,7 @@ mod turn_status_tests {
             session_id.clone(),
             Arc::clone(&runtime.active_turn_intervals),
         );
+        child_metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
         child_metrics.observe_tools(&[ToolCallResult {
             call_id: "child-call".to_string(),
             name: "tool".to_string(),
@@ -10350,7 +10610,9 @@ mod turn_status_tests {
             is_error: false,
             truncated: false,
         }]);
-        let interval = child_metrics.freeze_interval(Some("exec-child-last".to_string()));
+        let interval = child_metrics
+            .freeze_interval(Some("exec-child-last".to_string()))
+            .expect("child inspection response interval");
 
         let held = runtime
             .fallback_store
@@ -10389,6 +10651,120 @@ mod turn_status_tests {
             .release_worker_turn_lease(&handle, &root_turn, Some(held))
             .await;
         runtime.clear_worker_turn(&handle, &root_turn);
+    }
+
+    #[tokio::test]
+    async fn inspect_subagent_merges_active_and_journal_reply_metrics_by_index() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, root_agent, _handle) =
+            live_status_session(&runtime, "active-reply-metrics").await;
+        let child = AgentId::new("active-reply-child");
+        let child_turn = TurnId::new("active-reply-turn");
+        let lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("lease child session");
+        lease
+            .register_child_conversation(&ChildConversation {
+                child_agent_id: child.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
+            })
+            .await
+            .expect("register child conversation");
+        let root_metrics = ExecutionMetrics::root(
+            root_agent.clone(),
+            TurnId::new("active-reply-root-turn"),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        let child_metrics = ExecutionMetrics::child(
+            child.clone(),
+            child_turn.clone(),
+            Some(&root_metrics),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        child_metrics.observe_provider_with_request_output(
+            TokenMeasurements {
+                input_tokens: Some(9),
+                output_tokens: Some(3),
+                ..TokenMeasurements::default()
+            },
+            None,
+        );
+        let interval = child_metrics
+            .freeze_reply_interval(0)
+            .expect("active child reply interval");
+        let anchor = child_metrics
+            .final_reply_anchor(&session_id, 0)
+            .expect("child reply anchor");
+        let mut message = DialogMessage::assistant("active child answer", Vec::new(), 2);
+        message.extra.insert(
+            rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(&anchor).expect("child anchor json"),
+        );
+        lease
+            .append_message(&child, message)
+            .await
+            .expect("append child reply");
+        lease.release().await.expect("release child session");
+
+        let active_view = runtime
+            .inspect_subagent(&session_id, &child)
+            .await
+            .expect("inspect active child")
+            .expect("registered active child");
+        assert_eq!(active_view.metrics.len(), 1);
+        let active_record = &active_view.metrics[0].record;
+        assert_eq!(active_record.record_id, child_metrics.execution_record_id());
+        assert_eq!(active_record.agent_id, child);
+        assert_eq!(active_record.turn_id, child_turn);
+        assert!(active_record.response_ledger);
+        assert_eq!(active_record.intervals, vec![interval.clone()]);
+        let selected = active_view.metrics[0]
+            .select_interval(Some(0))
+            .expect("active selected reply interval");
+        assert_eq!(selected.record.totals.input_tokens.known_sum, 9);
+        assert_eq!(selected.record.totals.output_tokens.known_sum, 3);
+
+        let terminal_record = child_metrics
+            .record(TurnCompletionStatus::Completed)
+            .expect("terminal child metrics");
+        let lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("lease child session for journal");
+        lease
+            .record_turn_metrics(&terminal_record)
+            .await
+            .expect("record child journal row");
+        lease.release().await.expect("release journal child session");
+
+        let journal_view = runtime
+            .inspect_subagent(&session_id, &child)
+            .await
+            .expect("inspect journal child")
+            .expect("registered journal child");
+        assert_eq!(journal_view.metrics.len(), 1);
+        assert_eq!(
+            journal_view.metrics[0].record.record_id,
+            child_metrics.execution_record_id()
+        );
+        assert_eq!(
+            journal_view.metrics[0].record.intervals,
+            vec![interval]
+        );
+
+        child_metrics.retire_active();
+        root_metrics.retire_active();
     }
 
     #[test]

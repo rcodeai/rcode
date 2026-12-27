@@ -2146,6 +2146,7 @@ fn turn_metrics_service_methods_default_to_unsupported() {
         completed_at_ms: 10,
         duration_ms: 1,
         totals: TurnMetricsTotals::default(),
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -2257,6 +2258,7 @@ fn turn_status_default_projects_only_one_exact_journal_row() {
         completed_at_ms: 99,
         duration_ms: 999,
         totals: TurnMetricsTotals::default(),
+        response_ledger: false,
         intervals: vec![
             TurnInterval {
                 record_id: "record-1".to_string(),
@@ -2376,6 +2378,105 @@ fn turn_status_default_projects_only_one_exact_journal_row() {
             None
         );
     }
+}
+
+#[test]
+fn turn_status_response_ledger_rejects_new_empty_fallback_and_keeps_selected_response() {
+    let session_id = SessionId::new("session-ledger-status");
+    let totals = |completed_responses, input, output| TurnMetricsTotals {
+        completed_responses,
+        input_tokens: TurnMetricCount {
+            known_sum: input,
+            reported_responses: completed_responses,
+            overflowed: false,
+        },
+        output_tokens: TurnMetricCount {
+            known_sum: output,
+            reported_responses: completed_responses,
+            overflowed: false,
+        },
+        ..TurnMetricsTotals::default()
+    };
+    let record = TurnMetricsRecord {
+        record_id: "record-1".to_string(),
+        parent_record_id: None,
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        status: TurnCompletionStatus::Failed,
+        completed_at_ms: 99,
+        duration_ms: 999,
+        totals: totals(2, 3, 2),
+        response_ledger: true,
+        intervals: vec![
+            TurnInterval {
+                record_id: "record-1".to_string(),
+                index: 0,
+                tool_execution_id: Some("exec-1".to_string()),
+                duration_ms: 10,
+                completed_at_ms: 20,
+                totals: totals(1, 1, 1),
+            },
+            TurnInterval {
+                record_id: "record-1".to_string(),
+                index: 1,
+                tool_execution_id: None,
+                duration_ms: 30,
+                completed_at_ms: 50,
+                totals: totals(1, 2, 1),
+            },
+        ],
+    };
+    assert!(record.validate_intervals().is_ok());
+    let view = TurnMetricsView::from(record);
+    let supported = Arc::new(RecordingController::default());
+    *supported
+        .metrics_by_record_ids
+        .lock()
+        .expect("metrics result lock") = Some(vec![view.clone()]);
+    let controller: Arc<dyn SessionController> = supported.clone();
+
+    let latest = poll_ready(controller.load_turn_status(&session_id, "record-1", None))
+        .expect("status lookup succeeds")
+        .expect("latest response interval");
+    assert_eq!(latest.record.status, TurnCompletionStatus::Completed);
+    assert!(latest.record.response_ledger);
+    assert_eq!(latest.record.duration_ms, 30);
+    assert_eq!(latest.record.completed_at_ms, 50);
+    assert_eq!(latest.record.totals, totals(1, 2, 1));
+    assert_eq!(latest.total_tokens, Some(3));
+    assert!(latest.record.intervals.is_empty());
+
+    let first = poll_ready(controller.load_turn_status(&session_id, "record-1", Some(0)))
+        .expect("selected status lookup succeeds")
+        .expect("first response interval");
+    assert_eq!(first.record.status, TurnCompletionStatus::Completed);
+    assert_eq!(first.record.totals, totals(1, 1, 1));
+    assert_eq!(first.total_tokens, Some(2));
+
+    assert_eq!(
+        poll_ready(controller.load_turn_status(&session_id, "record-1", Some(2)))
+            .expect("missing selected interval is absent"),
+        None
+    );
+
+    let mut empty_record = view.record.clone();
+    empty_record.intervals.clear();
+    let empty_new = TurnMetricsView::from(empty_record);
+    *supported
+        .metrics_by_record_ids
+        .lock()
+        .expect("metrics result lock") = Some(vec![empty_new]);
+    assert_eq!(
+        poll_ready(controller.load_turn_status(&session_id, "record-1", None))
+            .expect("new empty ledger lookup succeeds"),
+        None,
+        "a response-ledger row with no intervals never falls back to execution totals"
+    );
+    assert_eq!(
+        poll_ready(controller.load_turn_status(&session_id, "record-1", Some(0)))
+            .expect("new empty ledger index lookup succeeds"),
+        None
+    );
 }
 
 #[test]

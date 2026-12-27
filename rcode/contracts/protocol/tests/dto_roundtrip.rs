@@ -103,6 +103,7 @@ fn turn_metrics_record(totals: TurnMetricsTotals) -> TurnMetricsRecord {
         completed_at_ms: 10,
         duration_ms: 1,
         totals,
+        response_ledger: false,
         intervals: Vec::new(),
     }
 }
@@ -129,6 +130,7 @@ fn root_turn_display_anchor(kind: TurnDisplayAnchorKind) -> TurnDisplayAnchor {
         parent_agent_id: None,
         kind,
         root_reply_ordinal: None,
+        interval_index: None,
     }
 }
 
@@ -619,6 +621,68 @@ fn turn_display_anchor_shape_origin_and_legacy_handling() {
         5,
     )));
 
+    let mut indexed_final = final_anchor.clone();
+    indexed_final.interval_index = Some(1);
+    assert!(indexed_final.is_valid_for_message(&assistant));
+    assert_roundtrip(indexed_final.clone());
+    let encoded_indexed =
+        serde_json::to_value(&indexed_final).expect("serialize indexed final anchor");
+    assert_eq!(encoded_indexed["interval_index"], json!(1));
+    let mut indexed_message = DialogMessage::assistant("indexed final", Vec::new(), 7);
+    indexed_message.extra.insert(
+        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        encoded_indexed.clone(),
+    );
+    assert_eq!(
+        indexed_message.turn_display_anchor(),
+        Some(indexed_final.clone())
+    );
+
+    let mut legacy_anchored = DialogMessage::assistant("legacy final", Vec::new(), 8);
+    legacy_anchored.extra.insert(
+        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        serde_json::to_value(&final_anchor).expect("serialize legacy final anchor"),
+    );
+    assert_eq!(
+        legacy_anchored.turn_display_anchor(),
+        Some(final_anchor.clone())
+    );
+
+    let mut indexed_input = anchor.clone();
+    indexed_input.interval_index = Some(0);
+    let input_message = DialogMessage::user("new input", 9);
+    assert!(!indexed_input.is_valid_for_message(&input_message));
+    let mut indexed_input_message = input_message;
+    indexed_input_message.extra.insert(
+        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        serde_json::to_value(&indexed_input).expect("serialize indexed input anchor"),
+    );
+    assert_eq!(indexed_input_message.turn_display_anchor(), None);
+
+    for malformed_index in [
+        json!(-1),
+        json!(1.5),
+        json!("0"),
+        json!(true),
+        json!([0]),
+        json!(u64::from(u32::MAX) + 1),
+    ] {
+        let mut malformed_anchor = encoded_indexed.clone();
+        malformed_anchor
+            .as_object_mut()
+            .expect("anchor serializes as object")
+            .insert("interval_index".to_string(), malformed_index);
+        assert!(
+            serde_json::from_value::<TurnDisplayAnchor>(malformed_anchor.clone()).is_err(),
+            "interval_index must be a u32"
+        );
+        let mut malformed_final = DialogMessage::assistant("final", Vec::new(), 10);
+        malformed_final
+            .extra
+            .insert(TURN_DISPLAY_ANCHOR_KEY.to_string(), malformed_anchor);
+        assert_eq!(malformed_final.turn_display_anchor(), None);
+    }
+
     let child_final = TurnDisplayAnchor {
         agent_id: AgentId::new("agent/child"),
         record_id: "record/child:1".to_string(),
@@ -628,6 +692,11 @@ fn turn_display_anchor_shape_origin_and_legacy_handling() {
         ..final_anchor
     };
     assert!(child_final.is_valid_for_message(&assistant));
+    let child_indexed = TurnDisplayAnchor {
+        interval_index: Some(2),
+        ..child_final.clone()
+    };
+    assert!(child_indexed.is_valid_for_message(&assistant));
     let child_without_ordinal = TurnDisplayAnchor {
         root_reply_ordinal: None,
         ..child_final.clone()
@@ -935,10 +1004,16 @@ fn all_event_payloads_roundtrip() {
         status: TurnInjectionStatus::Closed,
     });
     assert_roundtrip(UserInjectionCommittedEvent {
-        target: injection_target,
+        target: injection_target.clone(),
         id: "injection-1".to_string(),
         source_id: "tui:1".to_string(),
         content: "committed user input".to_string(),
+    });
+    assert_roundtrip(SystemInjectionCommittedEvent {
+        target: injection_target,
+        id: "injection-2".to_string(),
+        source_id: "tui:1".to_string(),
+        content: "committed system notice".to_string(),
     });
     assert_lifecycle_roundtrip(
         SubagentSpawnedEvent {
@@ -2122,6 +2197,7 @@ fn turn_metrics_summary_merges_request_output_across_legacy_unreported_and_child
         completed_at_ms: 0,
         duration_ms: 0,
         totals,
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -2303,6 +2379,7 @@ fn turn_metrics_summary_preserves_unknown_and_known_zero_subagent_totals() {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: TurnMetricsTotals::default(),
+        response_ledger: false,
         intervals: Vec::new(),
     };
     legacy.push(&child);
@@ -2337,6 +2414,7 @@ fn turn_metrics_summary_merges_nested_subagents_with_partial_overflow() {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: child_totals,
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -2355,6 +2433,7 @@ fn turn_metrics_summary_merges_nested_subagents_with_partial_overflow() {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: nested_totals,
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -2395,6 +2474,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
         completed_at_ms: 50,
         duration_ms: 10,
         totals: root_totals,
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -2414,6 +2494,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
         completed_at_ms: 60,
         duration_ms: 20,
         totals: child_totals,
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -2433,6 +2514,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
         completed_at_ms: 40,
         duration_ms: 30,
         totals: later_root_totals,
+        response_ledger: false,
         intervals: Vec::new(),
     };
 
@@ -3679,9 +3761,30 @@ fn turn_interval_serde_is_additive_and_omits_empty_or_absent_fields() {
     let encoded_legacy_record =
         serde_json::to_value(&record).expect("serialize legacy record");
     assert!(encoded_legacy_record.get("intervals").is_none());
+    assert!(encoded_legacy_record.get("response_ledger").is_none());
     let decoded_legacy_record: TurnMetricsRecord =
         serde_json::from_value(encoded_legacy_record).expect("legacy record deserializes");
     assert!(decoded_legacy_record.intervals.is_empty());
+    assert!(!decoded_legacy_record.response_ledger);
+
+    let mut ledger_record = turn_metrics_record(totals);
+    ledger_record.response_ledger = true;
+    let encoded_ledger_record =
+        serde_json::to_value(&ledger_record).expect("serialize response-ledger record");
+    assert_eq!(encoded_ledger_record["response_ledger"], json!(true));
+    assert!(encoded_ledger_record.get("intervals").is_none());
+    let decoded_ledger_record: TurnMetricsRecord =
+        serde_json::from_value(encoded_ledger_record).expect("response-ledger record deserializes");
+    assert!(decoded_ledger_record.response_ledger);
+    assert_roundtrip(ledger_record.clone());
+    let ledger_view = TurnMetricsView::from(ledger_record);
+    let encoded_ledger_view =
+        serde_json::to_value(&ledger_view).expect("serialize response-ledger view");
+    assert_eq!(encoded_ledger_view["response_ledger"], json!(true));
+    assert!(encoded_ledger_view.get("record").is_none());
+    let decoded_ledger_view: TurnMetricsView = serde_json::from_value(encoded_ledger_view)
+        .expect("response-ledger view deserializes");
+    assert!(decoded_ledger_view.record.response_ledger);
 
     record.intervals = vec![with_execution.clone(), without_execution.clone()];
     let encoded_record =
@@ -3691,11 +3794,13 @@ fn turn_interval_serde_is_additive_and_omits_empty_or_absent_fields() {
         encoded_record["intervals"][1]["record_id"],
         json!("record-1")
     );
+    assert!(encoded_record.get("response_ledger").is_none());
     assert_roundtrip(record.clone());
 
     let view = TurnMetricsView::from(record);
     let encoded_view = serde_json::to_value(&view).expect("serialize view with intervals");
     assert!(encoded_view.get("record").is_none());
+    assert!(encoded_view.get("response_ledger").is_none());
     assert_eq!(
         encoded_view["intervals"][0]["tool_execution_id"],
         json!("exec-1")
@@ -3708,9 +3813,11 @@ fn turn_interval_serde_is_additive_and_omits_empty_or_absent_fields() {
     let legacy_view_json =
         serde_json::to_value(sample_turn_metrics_view()).expect("serialize legacy view");
     assert!(legacy_view_json.get("intervals").is_none());
+    assert!(legacy_view_json.get("response_ledger").is_none());
     let decoded_view: TurnMetricsView =
         serde_json::from_value(legacy_view_json).expect("legacy view deserializes");
     assert!(decoded_view.record.intervals.is_empty());
+    assert!(!decoded_view.record.response_ledger);
 }
 
 #[test]
@@ -3786,6 +3893,7 @@ fn turn_interval_selection_projects_exclusive_totals_without_aggregate_leakage()
     assert_eq!(latest.record.parent_record_id.as_deref(), Some("parent-1"));
     assert_eq!(latest.record.agent_id, AgentId::new("agent-root"));
     assert_eq!(latest.record.turn_id, TurnId::new("turn-1"));
+    assert!(!latest.record.response_ledger);
     assert_eq!(latest.record.status, TurnCompletionStatus::Failed);
     assert_eq!(latest.record.completed_at_ms, 50);
     assert_eq!(latest.record.duration_ms, 200);
@@ -3803,6 +3911,7 @@ fn turn_interval_selection_projects_exclusive_totals_without_aggregate_leakage()
     assert_eq!(selected_first.record.totals, first_totals);
     assert!(selected_first.record.intervals.is_empty());
     assert_eq!(selected_first.total_tokens, Some(12));
+    assert!(!selected_first.record.response_ledger);
     assert_eq!(selected_first.record.status, TurnCompletionStatus::Failed);
     assert_eq!(view.select_interval(Some(2)), None);
     assert_eq!(view.select_interval(Some(u32::MAX)), None);
@@ -3819,6 +3928,7 @@ fn turn_interval_selection_projects_exclusive_totals_without_aggregate_leakage()
     );
     assert_eq!(live_view.record.agent_id, AgentId::new("agent-child"));
     assert_eq!(live_view.record.turn_id, TurnId::new("turn-child"));
+    assert!(live_view.record.response_ledger);
     assert_eq!(live_view.record.status, TurnCompletionStatus::Completed);
     assert_eq!(live_view.record.duration_ms, 100);
     assert_eq!(live_view.record.completed_at_ms, 20);
@@ -3865,6 +3975,88 @@ fn turn_interval_selection_uses_whole_execution_only_for_legacy_default() {
 }
 
 #[test]
+fn turn_interval_selection_uses_exact_new_response_and_keeps_completed_status() {
+    let totals = |completed_responses, input, output| TurnMetricsTotals {
+        completed_responses,
+        input_tokens: metric_count(input, completed_responses, false),
+        output_tokens: metric_count(output, completed_responses, false),
+        ..TurnMetricsTotals::default()
+    };
+    let make_interval =
+        |index, tool_execution_id: Option<&str>, completed_at_ms, duration_ms, totals| {
+            TurnInterval {
+                record_id: "record-1".to_string(),
+                index,
+                tool_execution_id: tool_execution_id.map(str::to_string),
+                duration_ms,
+                completed_at_ms,
+                totals,
+            }
+        };
+    let mut record = turn_metrics_record(totals(2, 12, 4));
+    record.status = TurnCompletionStatus::Failed;
+    record.completed_at_ms = 90;
+    record.duration_ms = 800;
+    record.response_ledger = true;
+    record.intervals = vec![
+        make_interval(0, Some("exec-1"), 20, 100, totals(1, 4, 1)),
+        make_interval(1, None, 50, 300, totals(1, 8, 3)),
+    ];
+    assert!(record.validate_intervals().is_ok());
+    let view = TurnMetricsView::from(record.clone());
+    assert_eq!(view.total_tokens, Some(16));
+
+    let latest = view.select_interval(None).expect("latest response");
+    assert_eq!(latest.record.status, TurnCompletionStatus::Completed);
+    assert!(latest.record.response_ledger);
+    assert_eq!(latest.record.completed_at_ms, 50);
+    assert_eq!(latest.record.duration_ms, 300);
+    assert_eq!(latest.record.totals, totals(1, 8, 3));
+    assert!(latest.record.intervals.is_empty());
+    assert_eq!(latest.total_tokens, Some(11));
+
+    let first = view.select_interval(Some(0)).expect("first response");
+    assert_eq!(first.record.status, TurnCompletionStatus::Completed);
+    assert!(first.record.response_ledger);
+    assert_eq!(first.record.completed_at_ms, 20);
+    assert_eq!(first.record.duration_ms, 100);
+    assert_eq!(first.record.totals, totals(1, 4, 1));
+    assert_eq!(first.total_tokens, Some(5));
+    assert_eq!(view.select_interval(Some(2)), None);
+    assert_eq!(view.select_interval(Some(u32::MAX)), None);
+
+    let mut multiple_tool_free = record.clone();
+    multiple_tool_free.intervals = vec![
+        make_interval(0, None, 10, 5, totals(1, 2, 1)),
+        make_interval(1, None, 20, 7, totals(1, 3, 2)),
+    ];
+    assert!(multiple_tool_free.validate_intervals().is_ok());
+    let tool_free_view = TurnMetricsView::from(multiple_tool_free);
+    assert_eq!(
+        tool_free_view
+            .select_interval(Some(0))
+            .expect("first tool-free response")
+            .record
+            .completed_at_ms,
+        10
+    );
+    assert_eq!(
+        tool_free_view
+            .select_interval(Some(1))
+            .expect("second tool-free response")
+            .record
+            .completed_at_ms,
+        20
+    );
+
+    let mut empty_new = record.clone();
+    empty_new.intervals = Vec::new();
+    let empty_new = TurnMetricsView::from(empty_new);
+    assert_eq!(empty_new.select_interval(None), None);
+    assert_eq!(empty_new.select_interval(Some(0)), None);
+}
+
+#[test]
 fn turn_interval_validation_rejects_mismatched_identity_order_and_duplicate_indexes() {
     let interval = |record_id: &str, index: u32, tool_execution_id: Option<&str>| TurnInterval {
         record_id: record_id.to_string(),
@@ -3893,6 +4085,58 @@ fn turn_interval_validation_rejects_mismatched_identity_order_and_duplicate_inde
     let mut only_final = valid.clone();
     only_final.intervals = vec![interval("record-1", 0, None)];
     assert!(only_final.validate_intervals().is_ok());
+    let mut tool_free_before_tool = valid.clone();
+    tool_free_before_tool.intervals = vec![
+        interval("record-1", 0, None),
+        interval("record-1", 1, Some("exec-2")),
+    ];
+    assert!(
+        tool_free_before_tool.validate_intervals().is_ok(),
+        "a tool-free response interval need not be last"
+    );
+    let mut multiple_tool_free = valid.clone();
+    multiple_tool_free.intervals = vec![
+        interval("record-1", 0, None),
+        interval("record-1", 1, None),
+    ];
+    assert!(
+        multiple_tool_free.validate_intervals().is_ok(),
+        "multiple tool-free response intervals are valid"
+    );
+
+    let mut ledger = turn_metrics_record(TurnMetricsTotals::default());
+    ledger.response_ledger = true;
+    let mut ledger_interval = interval("record-1", 0, None);
+    ledger_interval.totals.completed_responses = 1;
+    ledger.intervals = vec![ledger_interval.clone()];
+    assert!(
+        ledger.validate_intervals().is_ok(),
+        "a new interval carries exactly one accepted response"
+    );
+    let mut ledger_multiple_tool_free = ledger.clone();
+    let mut second_ledger_interval = ledger_interval.clone();
+    second_ledger_interval.index = 1;
+    ledger_multiple_tool_free.intervals = vec![ledger_interval, second_ledger_interval];
+    assert!(
+        ledger_multiple_tool_free.validate_intervals().is_ok(),
+        "new response-ledger records permit multiple tool-free intervals"
+    );
+    let mut missing_response = ledger.clone();
+    missing_response.intervals[0].totals.completed_responses = 0;
+    assert!(
+        missing_response.validate_intervals().is_err(),
+        "a new interval without an accepted response is rejected"
+    );
+    assert_eq!(
+        TurnMetricsView::from(missing_response).select_interval(None),
+        None
+    );
+    let mut double_response = ledger.clone();
+    double_response.intervals[0].totals.completed_responses = 2;
+    assert!(
+        double_response.validate_intervals().is_err(),
+        "a new interval with two accepted responses is rejected"
+    );
 
     let mut duplicate_execution = valid.clone();
     duplicate_execution.intervals[1] = interval("record-1", 1, Some("exec-1"));
@@ -3912,10 +4156,6 @@ fn turn_interval_validation_rejects_mismatched_identity_order_and_duplicate_inde
         vec![
             interval("record-1", 1, Some("exec-1")),
             interval("record-1", 0, Some("exec-2")),
-        ],
-        vec![
-            interval("record-1", 0, None),
-            interval("record-1", 1, Some("exec-2")),
         ],
         vec![interval("record-1", 0, Some(""))],
         vec![interval("record-1", 0, Some("   "))],
@@ -4092,6 +4332,34 @@ fn user_injection_committed_event_roundtrip_and_wire_shape() {
             "id": "injection-1",
             "source_id": "tui:1",
             "content": "continue with the one-line fix"
+        })
+    );
+}
+
+#[test]
+fn system_injection_committed_event_roundtrip_and_wire_shape() {
+    let event = SystemInjectionCommittedEvent {
+        target: InjectionTarget {
+            session_id: SessionId::new("session/inject"),
+            agent_id: AgentId::new("agent/root"),
+            execution_id: "execution-1".to_string(),
+        },
+        id: "injection-2".to_string(),
+        source_id: "tui:1".to_string(),
+        content: "system notice committed".to_string(),
+    };
+    assert_roundtrip(event.clone());
+    assert_eq!(
+        serde_json::to_value(&event).expect("serialize committed system injection"),
+        json!({
+            "target": {
+                "session_id": "session/inject",
+                "agent_id": "agent/root",
+                "execution_id": "execution-1"
+            },
+            "id": "injection-2",
+            "source_id": "tui:1",
+            "content": "system notice committed"
         })
     );
 }

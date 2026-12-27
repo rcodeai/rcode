@@ -2116,18 +2116,19 @@ impl RecoveryExecution {
         Ok(InjectionAppendOutcome::Pruned)
     }
 
-    /// Stages one successful injection delivery until the complete claim has appended.
+    /// Stages one successful injection delivery until the committed history boundary verifies
+    /// the complete claim.
     ///
-    /// Returns all ordered deliveries for publication once this receipt completes the batch.
-    /// Failure or abort fails every staged guard without publishing user content.
+    /// Verified deliveries are released in append order only by
+    /// [`Self::commit_injection_boundary`]. Failure, pruning, or abort fails every staged guard
+    /// without publishing injection content.
     pub(crate) async fn stage_injection_delivery(
         &self,
         injection_id: &str,
         delivery: PendingInjectionDelivery,
-    ) -> CoreResult<Vec<PendingInjectionDelivery>> {
+    ) -> CoreResult<()> {
         let mut delivery = Some(delivery);
         let mut staged_prior = Vec::new();
-        let mut ready = Vec::new();
         let mut error = None;
         {
             let mut state = self.inner.state.lock().await;
@@ -2163,11 +2164,6 @@ impl RecoveryExecution {
                         error = Some(recovery_error(reason));
                     } else if let Some(delivery) = delivery.take() {
                         pending.deliveries.push(delivery);
-                        if pending.receipts.len() == pending.messages.len()
-                            && pending.deliveries.len() == pending.messages.len()
-                        {
-                            ready = std::mem::take(&mut pending.deliveries);
-                        }
                     }
                 }
             }
@@ -2181,7 +2177,7 @@ impl RecoveryExecution {
             }
             return Err(error);
         }
-        Ok(ready)
+        Ok(())
     }
 
     /// Persists the durable barrier before appending claimed live-injected history input.
@@ -2241,8 +2237,11 @@ impl RecoveryExecution {
 
     /// Verifies and persists the committed boundary after all claimed injected messages append.
     ///
-    /// `debit_iteration` consumes one logical iteration only for a tool-free final-answer
-    /// continuation; tool-batch iterations were already debited by `commit_tool_boundary`.
+    /// Staged ordinary committed deliveries are published and resolved in append order only after
+    /// reconciliation and boundary persistence succeed; a rejected boundary fails them without
+    /// publication. `debit_iteration` consumes one logical iteration only for a tool-free
+    /// final-answer continuation; tool-batch iterations were already debited by
+    /// `commit_tool_boundary`.
     pub(crate) async fn commit_injection_boundary(
         &self,
         history: &[DialogMessage],
@@ -3736,13 +3735,14 @@ pub(crate) async fn prepare_report_continuation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_core::ConfigDocument;
+    use crate::injection::{live_delivery_under_fence, ClaimOutcome, InjectionQueue};
+    use rcode_core::{ConfigDocument, ScopeFilter};
     use futures_util::FutureExt;
     use rcode_protocol::{
-        AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, BgTaskId, BgTaskOrigin,
-        BgTaskPolicy, ChildConversation, DialogMessage, InjectionRole, ModelSpec,
-        PendingInjection, SessionId, ToolCallRequest, ToolCallResult, TurnDisplayAnchorKind,
-        TurnId, BGTASK_RECORD_VERSION,
+        topics, AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, BgTaskId, BgTaskOrigin,
+        BgTaskPolicy, ChildConversation, DialogMessage, InjectionRequest, InjectionRole,
+        InjectionTarget, ModelSpec, PendingInjection, SessionId, ToolCallRequest, ToolCallResult,
+        TurnDisplayAnchorKind, TurnInjectionStatus, TurnId, BGTASK_RECORD_VERSION,
     };
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -3901,6 +3901,7 @@ mod tests {
             parent_agent_id: None,
             kind: TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         }
     }
 
@@ -5624,6 +5625,260 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn injection_commit_boundary_releases_staged_commits_only_after_reconciliation() {
+        // Success: staged user/system events publish in append order only after the boundary
+        // commits.
+        let session_id = SessionId::new("session-injection-boundary-staged");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let mut system_committed = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_SYSTEM_COMMITTED, ScopeFilter::All)
+            .expect("subscribe system committed");
+        let mut user_committed = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe user committed");
+        let mut injection_updates = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe injection updates");
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        let target = InjectionTarget {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            execution_id: "execution-injection-boundary".to_string(),
+        };
+        let (queue, close_guard) = InjectionQueue::open(target.clone(), scope.clone());
+        let admitted = queue
+            .enqueue_batch(
+                vec![
+                    InjectionRequest {
+                        role: InjectionRole::User,
+                        content: "boundary user".to_string(),
+                        timeout_ms: None,
+                    },
+                    InjectionRequest {
+                        role: InjectionRole::System,
+                        content: "boundary notice".to_string(),
+                        timeout_ms: None,
+                    },
+                ],
+                "cli:1".to_string(),
+            )
+            .unwrap();
+        assert_eq!(admitted.len(), 2);
+        let entries = match queue.claim_or_close(false).unwrap() {
+            ClaimOutcome::Claimed(entries) => entries,
+            ClaimOutcome::Closed => panic!("injection queue closed before claim"),
+        };
+        assert_eq!(
+            entries.iter().map(|entry| entry.role).collect::<Vec<_>>(),
+            vec![InjectionRole::System, InjectionRole::User],
+            "claims keep system FIFO before user FIFO"
+        );
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 3))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        let lease_dyn = lease.as_lease();
+        for (entry, message) in entries.iter().zip(&messages) {
+            let guard = queue.begin_append(&entry.id).unwrap();
+            live_delivery_under_fence(
+                scope.clone(),
+                Arc::clone(&lease_dyn),
+                agent_id.clone(),
+                message.clone(),
+                guard,
+                Some(execution.clone()),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            system_committed.recv().now_or_never().is_none(),
+            "staged system committed event must wait for history reconciliation"
+        );
+        assert!(
+            user_committed.recv().now_or_never().is_none(),
+            "staged user committed event must wait for history reconciliation"
+        );
+        {
+            let state = execution.inner.state.lock().await;
+            let pending = state
+                .pending_injections
+                .as_ref()
+                .expect("pending injection barrier");
+            assert_eq!(pending.receipts.len(), 2);
+            assert_eq!(pending.deliveries.len(), 2);
+        }
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(history.len(), 4);
+        execution
+            .commit_injection_boundary(&history, true)
+            .await
+            .unwrap();
+        assert!(execution.inner.state.lock().await.pending_injections.is_none());
+        let committed_system = system_committed
+            .recv()
+            .now_or_never()
+            .expect("system committed event published at boundary")
+            .expect("system committed receiver remains open");
+        assert_eq!(committed_system.payload.target, target);
+        assert_eq!(committed_system.payload.id, entries[0].id);
+        assert_eq!(committed_system.payload.source_id, "cli:1");
+        assert_eq!(committed_system.payload.content, "boundary notice");
+        let committed_user = user_committed
+            .recv()
+            .now_or_never()
+            .expect("user committed event published at boundary")
+            .expect("user committed receiver remains open");
+        assert_eq!(committed_user.payload.target, target);
+        assert_eq!(committed_user.payload.id, entries[1].id);
+        assert_eq!(committed_user.payload.source_id, "cli:1");
+        assert_eq!(committed_user.payload.content, "boundary user");
+        let mut inserted = Vec::new();
+        while let Some(event) = injection_updates.recv().now_or_never() {
+            let event = event.expect("injection update receiver remains open");
+            if event.payload.status == TurnInjectionStatus::Inserted {
+                inserted.push(event.payload.id.clone().expect("inserted entry id"));
+            }
+        }
+        assert_eq!(
+            inserted,
+            vec![entries[0].id.clone(), entries[1].id.clone()],
+            "verified deliveries publish and resolve in append order"
+        );
+        drop(close_guard);
+
+        // Rejection: mismatched committed history fails staged guards without publication.
+        let session_id = SessionId::new("session-injection-boundary-rejected");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let mut system_committed = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_SYSTEM_COMMITTED, ScopeFilter::All)
+            .expect("subscribe system committed");
+        let mut user_committed = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe user committed");
+        let mut injection_updates = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe injection updates");
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        let target = InjectionTarget {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            execution_id: "execution-injection-rejected".to_string(),
+        };
+        let (queue, close_guard) = InjectionQueue::open(target, scope.clone());
+        queue
+            .enqueue_batch(
+                vec![
+                    InjectionRequest {
+                        role: InjectionRole::User,
+                        content: "rejected user".to_string(),
+                        timeout_ms: None,
+                    },
+                    InjectionRequest {
+                        role: InjectionRole::System,
+                        content: "rejected notice".to_string(),
+                        timeout_ms: None,
+                    },
+                ],
+                "cli:2".to_string(),
+            )
+            .unwrap();
+        let entries = match queue.claim_or_close(false).unwrap() {
+            ClaimOutcome::Claimed(entries) => entries,
+            ClaimOutcome::Closed => panic!("injection queue closed before claim"),
+        };
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 3))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        let before = execution.snapshot().await;
+        let lease_dyn = lease.as_lease();
+        for (entry, message) in entries.iter().zip(&messages) {
+            let guard = queue.begin_append(&entry.id).unwrap();
+            live_delivery_under_fence(
+                scope.clone(),
+                Arc::clone(&lease_dyn),
+                agent_id.clone(),
+                message.clone(),
+                guard,
+                Some(execution.clone()),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(system_committed.recv().now_or_never().is_none());
+        assert!(user_committed.recv().now_or_never().is_none());
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(history.len(), 4);
+        let missing_history = history[..history.len() - entries.len()].to_vec();
+        assert!(execution
+            .commit_injection_boundary(&missing_history, true)
+            .await
+            .is_err());
+        assert!(
+            system_committed.recv().now_or_never().is_none(),
+            "rejected history must not publish a system committed event"
+        );
+        assert!(
+            user_committed.recv().now_or_never().is_none(),
+            "rejected history must not publish a user committed event"
+        );
+        let after = execution.snapshot().await;
+        assert_eq!(after.phase, before.phase);
+        assert_eq!(after.history_binding, before.history_binding);
+        assert_eq!(
+            after.retry.remaining_iterations,
+            before.retry.remaining_iterations
+        );
+        {
+            let state = execution.inner.state.lock().await;
+            let pending = state
+                .pending_injections
+                .as_ref()
+                .expect("rejected barrier remains for finalization");
+            assert!(
+                pending.deliveries.is_empty(),
+                "rejected staged deliveries must be failed and released"
+            );
+        }
+        let mut failed = Vec::new();
+        while let Some(event) = injection_updates.recv().now_or_never() {
+            let event = event.expect("injection update receiver remains open");
+            if event.payload.status == TurnInjectionStatus::Failed {
+                failed.push(event.payload.id.clone().expect("failed entry id"));
+            }
+        }
+        assert_eq!(
+            failed,
+            vec![entries[0].id.clone(), entries[1].id.clone()],
+            "rejected staged deliveries fail in append order"
+        );
+        drop(close_guard);
+    }
+
+    #[tokio::test]
     async fn injection_barrier_finalize_accepts_partial_prefix_and_rejects_mismatch() {
         let session_id = SessionId::new("session-injection-partial");
         let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
@@ -6766,6 +7021,7 @@ mod tests {
             parent_agent_id: Some(parent_id.clone()),
             kind: TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         };
         let history = vec![anchored_user(&anchor, "task")];
         let mut record = placeholder_child_record(
@@ -6798,6 +7054,7 @@ mod tests {
             parent_agent_id: Some(parent_id.clone()),
             kind: TurnDisplayAnchorKind::FinalReply,
             root_reply_ordinal: Some(2),
+            interval_index: None,
         };
         let final_message = anchored_message(
             DialogMessage::assistant("done", Vec::new(), 3),

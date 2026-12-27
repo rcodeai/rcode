@@ -442,6 +442,7 @@ fn turn_metrics_record(
         duration_ms: 25,
         totals,
         intervals: Vec::new(),
+        response_ledger: false,
     }
 }
 
@@ -8536,6 +8537,7 @@ fn recovery_anchor(session_id: &SessionId, agent_id: &AgentId) -> TurnDisplayAnc
         parent_agent_id: None,
         kind: TurnDisplayAnchorKind::ExecutionInput,
         root_reply_ordinal: None,
+        interval_index: None,
     }
 }
 

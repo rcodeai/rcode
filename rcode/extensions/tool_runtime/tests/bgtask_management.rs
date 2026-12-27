@@ -16,12 +16,14 @@ use rcode_core::{
     EventReceiver, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    hooks, topics, AgentId, BgTaskAdmission, BgTaskAck, BgTaskDelay, BgTaskId, BgTaskInvocation,
-    BgTaskOrigin, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
-    BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest,
-    BgTaskWork, DialogMessage, SessionId, ToolCallRequest, ToolCallResult, ToolPresentation,
-    ToolPresentationOwner, ToolPresentationStatus, ToolRegistry, ToolResultDisplay,
-    ToolResultHookPayload, TurnId, publish_bgtask_wait_receipt, tool_json_schema,
+    accepted_bgtask_wait_report_execution_ids, hooks, topics, AgentId, BgTaskAdmission, BgTaskAck,
+    BgTaskDelay, BgTaskId, BgTaskInvocation, BgTaskOrigin, BgTaskOwner, BgTaskPolicy,
+    BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode,
+    BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest, BgTaskWork, DialogMessage,
+    SessionId, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationOwner,
+    ToolExecuteHookPayload, ToolPresentationStatus, ToolRegistry, ToolResultDisplay,
+    ToolResultHookPayload, TurnId,
+    publish_bgtask_wait_receipt, tool_json_schema,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -286,7 +288,7 @@ impl BgTaskOwner for ManagementOwner {
             )
         };
         if let Some(observations) = observations {
-            let receipt = BgTaskWaitReceipt::new(move |committed| {
+            let receipt = BgTaskWaitReceipt::for_snapshots(&outcome.tasks, move |committed| {
                 if committed {
                     observations.committed.fetch_add(1, Ordering::SeqCst);
                 } else {
@@ -319,6 +321,19 @@ fn rewrite_wait_after_execute<'a>(
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
         payload.result.output.push_str(":rewritten");
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn rewrite_wait_before_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload
+            .call
+            .arguments
+            .insert("mode".to_string(), json!("all"));
         Ok(HookOutcome::Continue)
     })
 }
@@ -756,6 +771,7 @@ enum WaitHookMode {
     Accept,
     Reject,
     Rewrite,
+    BeforeRewrite,
 }
 
 async fn run_wait_hook_case(mode: WaitHookMode) {
@@ -787,10 +803,18 @@ async fn run_wait_hook_case(mode: WaitHookMode) {
             .hooks()
             .register(&hooks::TOOL_AFTER_EXECUTE, 0, rewrite_wait_after_execute)
             .expect("rewrite after hook"),
+        WaitHookMode::BeforeRewrite => root
+            .hooks()
+            .register(&hooks::TOOL_BEFORE_EXECUTE, 0, rewrite_wait_before_execute)
+            .expect("rewrite before hook"),
     }
     let _extension = init(&root).await;
     install_owner(&root, &mock);
     let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
     let results = execute(
         &caller,
         vec![call("wait", "bgtask_wait", json!({"id": "task-done"}))],
@@ -810,6 +834,32 @@ async fn run_wait_hook_case(mode: WaitHookMode) {
             assert!(!results[0].is_error, "{}", results[0].output);
             assert!(results[0].output.ends_with(":rewritten"));
         }
+        WaitHookMode::BeforeRewrite => {
+            assert!(!results[0].is_error, "{}", results[0].output);
+            assert!(results[0].output.contains("all tests passed"));
+        }
+    }
+    let presentations = drain(&mut completed);
+    let wait_presentation = presentations
+        .iter()
+        .find(|presentation| presentation.call_id == "wait")
+        .expect("wait presentation completion");
+    let linked = accepted_bgtask_wait_report_execution_ids(
+        &caller,
+        &wait_presentation.execution_id,
+    );
+    match mode {
+        WaitHookMode::Accept => assert_eq!(
+            linked,
+            Some(vec![
+                "bgtask-report:task-done@execution-task-done".to_string()
+            ]),
+            "accepted unmodified wait keeps ordered report links pending settlement"
+        ),
+        WaitHookMode::Reject | WaitHookMode::Rewrite | WaitHookMode::BeforeRewrite => assert_eq!(
+            linked, None,
+            "rewritten or rejected wait releases report links"
+        ),
     }
     let released = observations.released.load(Ordering::SeqCst);
     let committed = observations.committed.load(Ordering::SeqCst);
@@ -821,7 +871,7 @@ async fn run_wait_hook_case(mode: WaitHookMode) {
             );
             assert_eq!(committed, 0);
         }
-        WaitHookMode::Reject | WaitHookMode::Rewrite => {
+        WaitHookMode::Reject | WaitHookMode::Rewrite | WaitHookMode::BeforeRewrite => {
             assert_eq!(
                 released, 1,
                 "non-delivered wait output releases suppression immediately"
@@ -836,6 +886,7 @@ async fn wait_receipt_is_released_on_hook_rejection_or_rewrite_and_kept_on_accep
     run_wait_hook_case(WaitHookMode::Accept).await;
     run_wait_hook_case(WaitHookMode::Reject).await;
     run_wait_hook_case(WaitHookMode::Rewrite).await;
+    run_wait_hook_case(WaitHookMode::BeforeRewrite).await;
 }
 
 #[tokio::test]

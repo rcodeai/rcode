@@ -860,6 +860,7 @@ mod tests {
                 request_output: None,
             },
             intervals: Vec::new(),
+            response_ledger: false,
         }
     }
     fn external_identity(error: &CoreError) -> &str {

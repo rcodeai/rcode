@@ -4,7 +4,9 @@
 //! Mandatory background reports use durable owner-context identity without entering those
 //! withdrawable queues. Both policies share the per-agent history write fence, the retained
 //! ordered write path in `SettlementRegistry`, append-receipt reconciliation, and commit
-//! authority; mandatory report publication occurs outside all store and fence locks.
+//! authority; mandatory report publication occurs outside all store and fence locks. Ordinary
+//! committed entries stage and publish role-specific user or system committed events only after
+//! history reconciliation verifies the complete claim; mandatory reports never take that path.
 //!
 //! Spec: PROTO-API-01, PROTO-API-03, PROTO-API-06, AGT-API-04
 
@@ -15,8 +17,8 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::topics;
 use rcode_protocol::{
     AgentId, BgTaskReport, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
-    PendingInjection, Role, SessionLease, TurnInjectionStatus, TurnInjectionUpdatedEvent,
-    UserInjectionCommittedEvent,
+    PendingInjection, Role, SessionLease, SystemInjectionCommittedEvent, TurnInjectionStatus,
+    TurnInjectionUpdatedEvent, UserInjectionCommittedEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -464,7 +466,7 @@ pub(crate) fn retained_delivery_future(
     })
 }
 
-async fn live_delivery_under_fence(
+pub(crate) async fn live_delivery_under_fence(
     scope: Scope,
     lease: Arc<dyn SessionLease>,
     agent_id: AgentId,
@@ -473,7 +475,7 @@ async fn live_delivery_under_fence(
     recovery: Option<crate::recovery::RecoveryExecution>,
 ) -> CoreResult<()> {
     let injection_id = commit_guard.id().to_string();
-    let committed_event = user_injection_committed_event(&commit_guard, &message);
+    let committed_event = ordinary_injection_committed_event(&commit_guard, &message);
     let fallback_message = recovery.is_none().then(|| message.clone());
     let receipt = match lease
         .append_message_with_receipt(&agent_id, message)
@@ -501,12 +503,9 @@ async fn live_delivery_under_fence(
             return Err(injection_pruned_error());
         }
         let delivery = PendingInjectionDelivery::new(scope, commit_guard, committed_event);
-        let deliveries = recovery
+        recovery
             .stage_injection_delivery(&injection_id, delivery)
             .await?;
-        for delivery in deliveries {
-            delivery.commit().await;
-        }
         return Ok(());
     }
     if !receipt.removed_positions.is_empty() {
@@ -533,7 +532,7 @@ async fn live_delivery_under_fence(
         }
     }
     if let Some(event) = committed_event {
-        publish_user_injection_committed(&scope, event).await;
+        publish_ordinary_injection_committed(&scope, event).await;
     }
     commit_guard.finish(true);
     Ok(())
@@ -576,20 +575,31 @@ fn injection_pruned_error() -> CoreError {
     )
 }
 
-/// One committed injection notification retained until the complete claim commits.
+/// One committed ordinary injection notification awaiting history-boundary verification.
 ///
-/// Dropping before `commit` fails the queue guard without publishing user content.
+/// User and ordinary system content publish on distinct Reliable topics only after the committed
+/// history boundary verifies the complete claim. Mandatory report deliveries never construct this
+/// notification.
+pub(crate) enum OrdinaryInjectionCommitted {
+    User(UserInjectionCommittedEvent),
+    System(SystemInjectionCommittedEvent),
+}
+
+/// One committed injection notification retained until the committed history boundary verifies
+/// the complete claim.
+///
+/// Dropping before `commit` fails the queue guard without publishing committed injection content.
 pub(crate) struct PendingInjectionDelivery {
     scope: Scope,
     guard: Option<AppendCommitGuard>,
-    committed_event: Option<UserInjectionCommittedEvent>,
+    committed_event: Option<OrdinaryInjectionCommitted>,
 }
 
 impl PendingInjectionDelivery {
     pub(crate) fn new(
         scope: Scope,
         guard: AppendCommitGuard,
-        committed_event: Option<UserInjectionCommittedEvent>,
+        committed_event: Option<OrdinaryInjectionCommitted>,
     ) -> Self {
         Self {
             scope,
@@ -600,7 +610,7 @@ impl PendingInjectionDelivery {
 
     pub(crate) async fn commit(mut self) {
         if let Some(event) = self.committed_event.take() {
-            publish_user_injection_committed(&self.scope, event).await;
+            publish_ordinary_injection_committed(&self.scope, event).await;
         }
         if let Some(guard) = self.guard.take() {
             guard.finish(true);
@@ -622,34 +632,74 @@ impl Drop for PendingInjectionDelivery {
     }
 }
 
-fn user_injection_committed_event(
+fn ordinary_injection_committed_event(
     commit_guard: &AppendCommitGuard,
     message: &DialogMessage,
-) -> Option<UserInjectionCommittedEvent> {
-    if message.role != Role::User {
+) -> Option<OrdinaryInjectionCommitted> {
+    if !matches!(message.role, Role::User | Role::System) {
         return None;
     }
-    Some(UserInjectionCommittedEvent {
-        target: commit_guard.target().clone(),
-        id: commit_guard.id().to_string(),
-        source_id: commit_guard.source_id().to_string(),
-        content: message.content.clone(),
+    let target = commit_guard.target().clone();
+    let id = commit_guard.id().to_string();
+    let source_id = commit_guard.source_id().to_string();
+    let content = message.content.clone();
+    Some(match message.role {
+        Role::User => OrdinaryInjectionCommitted::User(UserInjectionCommittedEvent {
+            target,
+            id,
+            source_id,
+            content,
+        }),
+        Role::System => OrdinaryInjectionCommitted::System(SystemInjectionCommittedEvent {
+            target,
+            id,
+            source_id,
+            content,
+        }),
+        Role::Assistant | Role::Tool => return None,
     })
 }
 
-async fn publish_user_injection_committed(scope: &Scope, event: UserInjectionCommittedEvent) {
-    if let Err(error) = scope
-        .event_bus()
-        .publish(
-            &topics::TURN_INJECTION_USER_COMMITTED,
-            scope,
-            crate::SOURCE,
-            None,
-            event,
-        )
-        .await
-    {
-        tracing::warn!(%error, "failed to publish committed user injection");
+async fn publish_ordinary_injection_committed(scope: &Scope, event: OrdinaryInjectionCommitted) {
+    match event {
+        OrdinaryInjectionCommitted::User(event) => {
+            crate::child_display::record_committed_injection(scope, Role::User, &event.content);
+            if let Err(error) = scope
+                .event_bus()
+                .publish(
+                    &topics::TURN_INJECTION_USER_COMMITTED,
+                    scope,
+                    crate::SOURCE,
+                    None,
+                    event,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "failed to publish committed user injection"
+                );
+            }
+        }
+        OrdinaryInjectionCommitted::System(event) => {
+            crate::child_display::record_committed_injection(scope, Role::System, &event.content);
+            if let Err(error) = scope
+                .event_bus()
+                .publish(
+                    &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+                    scope,
+                    crate::SOURCE,
+                    None,
+                    event,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %error.diagnostic(),
+                    "failed to publish committed system injection"
+                );
+            }
+        }
     }
 }
 
@@ -2654,6 +2704,14 @@ mod tests {
         let scope = test_scope();
         let target = test_target();
         let agent = target.agent_id.clone();
+        let mut system_committed = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_SYSTEM_COMMITTED, ScopeFilter::All)
+            .expect("subscribe system committed");
+        let mut user_committed = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe user committed");
         let fence = Arc::new(HistoryWriteFence::default());
         let lease: Arc<dyn SessionLease> = Arc::new(TestDeliveryLease::new(
             target.session_id.clone(),
@@ -2737,6 +2795,23 @@ mod tests {
         assert!(commit.was_appended());
         assert!(commit.is_committed());
         assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
+        let committed = system_committed
+            .recv()
+            .now_or_never()
+            .expect("ordinary system injection published its committed event")
+            .expect("system committed receiver remains open");
+        assert_eq!(committed.payload.target, target);
+        assert_eq!(committed.payload.id, admitted.id);
+        assert_eq!(committed.payload.source_id, "cli:1");
+        assert_eq!(committed.payload.content, "ordinary notice");
+        assert!(
+            system_committed.recv().now_or_never().is_none(),
+            "mandatory report delivery must not publish a system injection committed event"
+        );
+        assert!(
+            user_committed.recv().now_or_never().is_none(),
+            "ordinary system content must never publish a user injection committed event"
+        );
 
         retained_delivery_future(
             scope.clone(),
@@ -2749,6 +2824,11 @@ mod tests {
         .expect("duplicate report delivery must skip");
         assert_eq!(lease.load_messages(&agent).await.unwrap().len(), 2);
         assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
+        assert!(
+            system_committed.recv().now_or_never().is_none(),
+            "duplicate mandatory report delivery must not publish a second committed event"
+        );
+        assert!(user_committed.recv().now_or_never().is_none());
         drop(close_guard);
     }
 

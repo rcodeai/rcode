@@ -742,7 +742,19 @@ impl CaptureState {
                 anchor = None;
             }
         }
+        self.push_activity_message(role, text, anchor);
+    }
 
+    fn push_injected_message(&mut self, role: Role, text: &str) {
+        self.push_activity_message(role, text, None);
+    }
+
+    fn push_activity_message(
+        &mut self,
+        role: Role,
+        text: &str,
+        anchor: Option<TurnDisplayAnchor>,
+    ) {
         let base_size = size_of::<SubagentActivity>()
             .saturating_add(size_of::<Option<u64>>())
             .saturating_add(size_of::<SubagentMessage>())
@@ -2083,6 +2095,9 @@ fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
                 ToolReference::Subagent { child_agent_id } => child_agent_id.0.len(),
             });
     }
+    for execution_id in &presentation.consumed_report_execution_ids {
+        bytes = bytes.saturating_add(execution_id.len());
+    }
     bytes
 }
 
@@ -2140,6 +2155,7 @@ fn bounded_presentation(
             presentation.result_header_suffix.clone()
         },
         hook_rewritten: presentation.hook_rewritten,
+        consumed_report_execution_ids: presentation.consumed_report_execution_ids.clone(),
     };
     let base = tool_presentation_base_size(&copy);
     if base > max_bytes {
@@ -2281,6 +2297,23 @@ fn json_value_size(value: &Value) -> usize {
 pub(crate) fn record(scope: &Scope, event: ChildDisplayEvent<'_>) {
     if let Ok(Some(sink)) = scope.get_inherited(&keys::CHILD_DISPLAY_SINK) {
         sink.record(event);
+    }
+}
+
+/// Captures one verified ordinary committed injection in the inherited child display before its
+/// committed event is published.
+///
+/// Only running child executions hold a capture; root executions and mandatory reports never
+/// reach this path. The projected role and content match the settled history replay.
+pub(crate) fn record_committed_injection(scope: &Scope, role: Role, content: &str) {
+    if !matches!(role, Role::User | Role::System) {
+        return;
+    }
+    if let Ok(Some(execution)) = scope.get_inherited(&CHILD_DISPLAY_CAPTURE) {
+        let mut state = lock_or_recover(&execution.state);
+        if state.running {
+            state.push_injected_message(role, content);
+        }
     }
 }
 
@@ -2459,6 +2492,7 @@ mod tests {
             parent_agent_id: Some(parent),
             kind: TurnDisplayAnchorKind::ExecutionInput,
             root_reply_ordinal: None,
+            interval_index: None,
         };
         let mut task = DialogMessage::user("current task", 3);
         task.extra.insert(

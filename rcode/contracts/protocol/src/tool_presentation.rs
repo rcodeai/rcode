@@ -185,6 +185,14 @@ pub struct ToolPresentation {
     pub mode: ToolPresentationMode,
     pub status: ToolPresentationStatus,
     pub references: Vec<ToolReference>,
+    /// Ordered report presentation identities consumed by an accepted wait result.
+    ///
+    /// Runtime-authored only; never provider-authored, model-visible, or used for request
+    /// identity. Omitted when empty and missing metadata defaults empty.
+    ///
+    /// Spec: PROTO-API-13
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_report_execution_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +251,7 @@ impl ToolPresentation {
             mode: ToolPresentationMode::Collapsible,
             status,
             references: Vec::new(),
+            consumed_report_execution_ids: Vec::new(),
             parent_execution_id,
             content: None,
             duration_ms: None,
@@ -292,6 +301,23 @@ impl ToolPresentation {
         }
     }
 
+    /// Replaces this snapshot's ordered consumed report presentation identities.
+    ///
+    /// Validates unique nonempty report presentation identities
+    /// (`bgtask-report:<task_id>@<origin_execution_id>`); an empty list clears any links.
+    /// Used by runtime report metadata projection; provider-facing handles remain unable to
+    /// author links.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn set_consumed_report_execution_ids(
+        &mut self,
+        report_execution_ids: Vec<String>,
+    ) -> CoreResult<()> {
+        validate_consumed_report_execution_ids(&report_execution_ids)?;
+        self.consumed_report_execution_ids = report_execution_ids;
+        Ok(())
+    }
+
     /// Writes this snapshot as compact version-1 metadata onto its canonical tool message.
     ///
     /// The canonical message body is never copied into metadata, unrelated `extra` entries are
@@ -308,12 +334,12 @@ impl ToolPresentation {
         &self,
         message: &mut DialogMessage,
         display: Option<&SealedDisplayRecord>,
-    ) {
+    ) -> bool {
         if message.role != Role::Tool
             || message.tool_call_id.as_deref() != Some(self.call_id.as_str())
             || !self.is_valid_linkage()
         {
-            return;
+            return false;
         }
         let backgrounded = self.status == ToolPresentationStatus::Backgrounded;
         let display_eligible = display.map(|display| display.eligible);
@@ -339,6 +365,7 @@ impl ToolPresentation {
             mode: self.mode,
             status: self.status,
             references: &self.references,
+            consumed_report_execution_ids: &self.consumed_report_execution_ids,
             parent_execution_id: self.parent_execution_id.as_deref(),
             duration_ms: self.duration_ms,
             hook_rewritten: self.hook_rewritten,
@@ -350,6 +377,9 @@ impl ToolPresentation {
             message
                 .extra
                 .insert(TOOL_PRESENTATION_KEY.to_string(), value);
+            true
+        } else {
+            false
         }
     }
 
@@ -376,10 +406,12 @@ impl ToolPresentation {
         )
     }
 
-    /// Writes sanitized public presentation metadata onto a replay copy of one report system row.
+    /// Writes sanitized public presentation metadata onto one report system row.
     ///
-    /// Private display provenance is never written, content and rendered Markdown remain absent
-    /// from metadata, and unrelated messages or non-report identities are left unchanged.
+    /// Valid consumed report links are included; when this snapshot has none, valid matching
+    /// same-message compact links are preserved. Private display provenance is never written,
+    /// content and rendered Markdown remain absent from metadata, and unrelated messages or
+    /// non-report identities are left unchanged.
     ///
     /// Spec: PROTO-API-13, PROTO-API-01
     pub fn write_report_replay_metadata(&self, message: &mut DialogMessage) -> bool {
@@ -392,6 +424,12 @@ impl ToolPresentation {
         {
             return false;
         }
+        let consumed_report_execution_ids = if self.consumed_report_execution_ids.is_empty() {
+            report_metadata_consumed_report_execution_ids(message, self)
+                .unwrap_or_default()
+        } else {
+            self.consumed_report_execution_ids.clone()
+        };
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -408,6 +446,7 @@ impl ToolPresentation {
             mode: self.mode,
             status: self.status,
             references: &self.references,
+            consumed_report_execution_ids: &consumed_report_execution_ids,
             parent_execution_id: self.parent_execution_id.as_deref(),
             duration_ms: self.duration_ms,
             hook_rewritten: self.hook_rewritten,
@@ -663,12 +702,18 @@ impl ToolPresentation {
             return false;
         }
         let mut seen = HashSet::with_capacity(self.references.len());
-        self.references.iter().all(|reference| match reference {
+        if !self.references.iter().all(|reference| match reference {
             ToolReference::Subagent { child_agent_id } => {
                 !child_agent_id.0.is_empty()
                     && *child_agent_id != self.agent_id
                     && seen.insert(child_agent_id.0.as_str())
             }
+        }) {
+            return false;
+        }
+        let mut seen_reports = HashSet::with_capacity(self.consumed_report_execution_ids.len());
+        self.consumed_report_execution_ids.iter().all(|id| {
+            is_valid_report_execution_id(id) && seen_reports.insert(id.as_str())
         })
     }
 }
@@ -1156,6 +1201,33 @@ impl ToolPresentationOwner {
         inner.backgrounded || inner.presentation.status == ToolPresentationStatus::Backgrounded
     }
 
+    /// Replaces the ordered report presentation identities consumed by an accepted wait result.
+    ///
+    /// Owner-only trusted setter; provider-facing handles have no such method. The ordered list
+    /// must contain unique nonempty report presentation identities
+    /// (`bgtask-report:<task_id>@<origin_execution_id>`); an empty list clears any links.
+    /// Rejected without change while sealing or after any terminal seal. Accepted links survive
+    /// the terminal transition, compact metadata serialization, and history hydration.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn set_consumed_report_execution_ids(
+        &self,
+        report_execution_ids: Vec<String>,
+    ) -> CoreResult<()> {
+        validate_consumed_report_execution_ids(&report_execution_ids)?;
+        let mut inner = self.handle.lock();
+        if inner.sealed || inner.finishing {
+            return Err(tool_presentation_error(
+                "tool presentation is sealed",
+            ));
+        }
+        if inner.presentation.consumed_report_execution_ids != report_execution_ids {
+            inner.presentation.consumed_report_execution_ids = report_execution_ids;
+            inner.presentation.revision = inner.presentation.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Writes compact version-1 metadata from the sealed snapshot and sealed private display
     /// record onto the canonical tool message.
     ///
@@ -1183,6 +1255,77 @@ impl ToolPresentationOwner {
             (inner.presentation.clone(), record)
         };
         presentation.write_metadata_with_display(message, Some(&record));
+    }
+
+    /// Writes compact version-1 metadata for this sealed invocation with supplied validated
+    /// consumed report links, without mutating the owner's shared snapshot or display record.
+    ///
+    /// Invalid or duplicate links are rejected without changing the message, as are an
+    /// unsealed owner and a message whose role or call identity does not match. Accepted
+    /// display record provenance is preserved exactly as in [`Self::write_metadata`], so a
+    /// queued result row can carry durable links while live snapshots and child capture remain
+    /// link-free until [`Self::commit_consumed_report_execution_ids`] runs after append
+    /// acceptance.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn write_metadata_with_consumed_report_execution_ids(
+        &self,
+        message: &mut DialogMessage,
+        report_execution_ids: &[String],
+    ) -> CoreResult<()> {
+        validate_consumed_report_execution_ids(report_execution_ids)?;
+        let (mut presentation, record) = {
+            let inner = self.handle.lock();
+            if !inner.sealed {
+                return Err(tool_presentation_error(
+                    "tool presentation is not sealed",
+                ));
+            }
+            let record = inner
+                .display_record
+                .clone()
+                .unwrap_or(SealedDisplayRecord {
+                    eligible: false,
+                    display_id: None,
+                    provider_extra: None,
+                });
+            (inner.presentation.clone(), record)
+        };
+        presentation.consumed_report_execution_ids = report_execution_ids.to_vec();
+        if !presentation.write_metadata_with_display(message, Some(&record)) {
+            return Err(tool_presentation_error(
+                "tool presentation metadata was not written",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commits validated consumed report links onto an already sealed owner after durable
+    /// append acceptance, updating the shared snapshot and revision for post-append live and
+    /// terminal publication.
+    ///
+    /// Invalid or duplicate links are rejected without changing the sealed snapshot. The
+    /// committed snapshot is returned; an identical list is idempotent without a revision
+    /// change. Links are not written into this owner's state by the metadata-only path, so
+    /// callers apply this only after the paired result append succeeds.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn commit_consumed_report_execution_ids(
+        &self,
+        report_execution_ids: Vec<String>,
+    ) -> CoreResult<ToolPresentation> {
+        validate_consumed_report_execution_ids(&report_execution_ids)?;
+        let mut inner = self.handle.lock();
+        if inner.finishing || !inner.sealed {
+            return Err(tool_presentation_error(
+                "tool presentation is not sealed",
+            ));
+        }
+        if inner.presentation.consumed_report_execution_ids != report_execution_ids {
+            inner.presentation.consumed_report_execution_ids = report_execution_ids;
+            inner.presentation.revision = inner.presentation.revision.saturating_add(1);
+        }
+        Ok(inner.presentation.clone())
     }
 
     /// Seals this invocation once with a terminal status and elapsed milliseconds.
@@ -1384,6 +1527,78 @@ impl Deref for ToolPresentationOwner {
     }
 }
 
+/// Encodes one managed invocation's stable execution identity.
+///
+/// Format: `tool:<UTF-8 byte length>:<record_id>:<iteration>:<position>` with canonical
+/// unsigned decimal numbers. Record IDs must be nonempty and may contain colons.
+///
+/// Spec: PROTO-API-13
+pub fn tool_invocation_execution_id(record_id: &str, iteration: u32, position: usize) -> String {
+    format!(
+        "tool:{}:{}:{}:{}",
+        record_id.len(),
+        record_id,
+        iteration,
+        position
+    )
+}
+
+/// Parses one managed invocation execution identity produced by
+/// [`tool_invocation_execution_id`].
+///
+/// The length prefix counts the record ID's UTF-8 bytes, so record IDs containing colons and
+/// multi-byte characters round-trip without ambiguity. Malformed, overflowing, noncanonical
+/// and unrelated IDs return `None`.
+///
+/// Spec: PROTO-API-13
+pub fn parse_tool_invocation_execution_id(id: &str) -> Option<(&str, u32, usize)> {
+    let rest = id.strip_prefix("tool:")?;
+    let (length_text, rest) = rest.split_once(':')?;
+    let record_len = parse_canonical_decimal_usize(length_text)?;
+    if record_len == 0 || record_len > rest.len() || !rest.is_char_boundary(record_len) {
+        return None;
+    }
+    let record_id = &rest[..record_len];
+    let rest = rest[record_len..].strip_prefix(':')?;
+    let (iteration_text, position_text) = rest.split_once(':')?;
+    let iteration = parse_canonical_decimal_u32(iteration_text)?;
+    let position = parse_canonical_decimal_usize(position_text)?;
+    Some((record_id, iteration, position))
+}
+
+fn parse_canonical_decimal_bytes(text: &str) -> Option<&[u8]> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty()
+        || (bytes.len() > 1 && bytes[0] == b'0')
+        || !bytes.iter().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn parse_canonical_decimal_u32(text: &str) -> Option<u32> {
+    let bytes = parse_canonical_decimal_bytes(text)?;
+    let mut value = 0u32;
+    for &byte in bytes {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u32::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+fn parse_canonical_decimal_usize(text: &str) -> Option<usize> {
+    let bytes = parse_canonical_decimal_bytes(text)?;
+    let mut value = 0usize;
+    for &byte in bytes {
+        value = value
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
 /// Returns whether a live snapshot carries captured root ownership matching the session's
 /// deterministic root agent and a valid root presentation identity.
 ///
@@ -1571,6 +1786,7 @@ fn without_body(row: &ToolPresentation) -> ToolPresentation {
         mode: row.mode,
         status: row.status,
         references: row.references.clone(),
+        consumed_report_execution_ids: row.consumed_report_execution_ids.clone(),
         parent_execution_id: row.parent_execution_id.clone(),
         content: None,
         duration_ms: row.duration_ms,
@@ -1952,6 +2168,79 @@ fn safe_display_id(tool: &dyn Tool) -> Option<String> {
     }
 }
 
+fn is_valid_report_execution_id(id: &str) -> bool {
+    let Some(remainder) = id.strip_prefix(BGTASK_REPORT_EXECUTION_PREFIX) else {
+        return false;
+    };
+    let Some((task_id, origin_execution_id)) = remainder.split_once('@') else {
+        return false;
+    };
+    !task_id.trim().is_empty() && !origin_execution_id.is_empty()
+}
+
+fn validate_consumed_report_execution_ids(ids: &[String]) -> CoreResult<()> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    if ids
+        .iter()
+        .any(|id| !is_valid_report_execution_id(id) || !seen.insert(id.as_str()))
+    {
+        return Err(tool_presentation_error(
+            "invalid consumed report execution identity",
+        ));
+    }
+    Ok(())
+}
+
+fn is_empty_consumed_report_ids(ids: &[String]) -> bool {
+    ids.is_empty()
+}
+
+/// Reads report-consumed links from same-message compact metadata only when the metadata
+/// matches this exact validated report presentation identity.
+fn report_metadata_consumed_report_execution_ids(
+    message: &DialogMessage,
+    expected: &ToolPresentation,
+) -> Option<Vec<String>> {
+    if !expected.status.is_terminal()
+        || !expected
+            .execution_id
+            .starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+    {
+        return None;
+    }
+    let value = message.extra.get(TOOL_PRESENTATION_KEY)?;
+    let metadata: ToolPresentationMetadata = serde_json::from_value(value.clone()).ok()?;
+    if metadata.version != 1
+        || metadata.session_id != expected.session_id
+        || metadata.agent_id != expected.agent_id
+        || metadata.turn_id != expected.turn_id
+        || metadata.execution_id != expected.execution_id
+        || metadata.call_id != expected.call_id
+        || metadata.name != expected.name
+        || metadata.is_root != expected.is_root
+        || metadata.parent_execution_id != expected.parent_execution_id
+        || metadata.status != expected.status
+        || metadata._display_eligible.is_some()
+        || metadata._display_id.is_some()
+        || metadata._provider_extra.is_some()
+    {
+        return None;
+    }
+    validate_consumed_report_execution_ids(&metadata.consumed_report_execution_ids).ok()?;
+    Some(metadata.consumed_report_execution_ids)
+}
+
+fn apply_report_consumed_report_execution_ids(
+    presentation: &mut ToolPresentation,
+    message: &DialogMessage,
+) {
+    if let Some(ids) = report_metadata_consumed_report_execution_ids(message, presentation) {
+        if !ids.is_empty() {
+            presentation.consumed_report_execution_ids = ids;
+        }
+    }
+}
+
 fn append_utf8_tail(target: &mut String, text: &str, max_bytes: usize) {
     if text.len() >= max_bytes {
         let mut start = text.len() - max_bytes;
@@ -1989,6 +2278,8 @@ struct ToolPresentationMetadataRef<'a> {
     mode: ToolPresentationMode,
     status: ToolPresentationStatus,
     references: &'a [ToolReference],
+    #[serde(skip_serializing_if = "is_empty_consumed_report_ids")]
+    consumed_report_execution_ids: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_execution_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2022,6 +2313,8 @@ struct ToolPresentationMetadata {
     mode: ToolPresentationMode,
     status: ToolPresentationStatus,
     references: Vec<ToolReference>,
+    #[serde(default)]
+    consumed_report_execution_ids: Vec<String>,
     #[serde(default)]
     parent_execution_id: Option<String>,
     #[serde(default)]
@@ -2210,13 +2503,15 @@ pub(crate) fn report_projection(
     }
     if message.extra.contains_key(BGTASK_REPORT_KEY) {
         let report = message.bg_task_report()?;
-        return report_presentation_inner(
+        let mut presentation = report_presentation_inner(
             &report,
             expected_session,
             expected_agent,
             None,
             include_body,
-        );
+        )?;
+        apply_report_consumed_report_execution_ids(&mut presentation, message);
+        return Some(presentation);
     }
     if !message.extra.contains_key(TOOL_PRESENTATION_KEY) {
         return None;
@@ -2237,13 +2532,14 @@ fn report_detail_projection(
     }
     if message.extra.contains_key(BGTASK_REPORT_KEY) {
         let report = message.bg_task_report()?;
-        let presentation = report_presentation_inner(
+        let mut presentation = report_presentation_inner(
             &report,
             expected_session,
             expected_agent,
             None,
             false,
         )?;
+        apply_report_consumed_report_execution_ids(&mut presentation, message);
         let body = report.result.as_ref().map(|result| result.output.clone());
         return Some((presentation, body));
     }
@@ -2289,6 +2585,7 @@ fn system_report_metadata_presentation(
         mode: metadata.mode,
         status: metadata.status,
         references: metadata.references,
+        consumed_report_execution_ids: metadata.consumed_report_execution_ids,
         parent_execution_id: metadata.parent_execution_id,
         content: None,
         duration_ms: metadata.duration_ms,
@@ -2579,6 +2876,7 @@ fn metadata_details(
         mode: metadata.mode,
         status: metadata.status,
         references: metadata.references,
+        consumed_report_execution_ids: metadata.consumed_report_execution_ids,
         parent_execution_id: metadata.parent_execution_id,
         content: None,
         duration_ms: metadata.duration_ms,
@@ -2663,6 +2961,7 @@ fn legacy_presentation(
         mode: ToolPresentationMode::Collapsible,
         status,
         references: Vec::new(),
+        consumed_report_execution_ids: Vec::new(),
         parent_execution_id: None,
         content: if include_body {
             Some(message.content.clone())

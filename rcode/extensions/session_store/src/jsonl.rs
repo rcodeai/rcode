@@ -3470,6 +3470,7 @@ mod turn_metrics_append_tests {
             duration_ms: 5,
             totals: TurnMetricsTotals::default(),
             intervals: Vec::new(),
+            response_ledger: false,
         }
     }
 

@@ -23,9 +23,10 @@ use rcode_protocol::{
     LlmEventStream, LlmProvider, LlmRequest, LlmResponse, OperationContext, OperationIdIssuer,
     Role, SessionController, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus,
-    ToolRegistry, ToolResultDisplay, TokenUsage, TurnCompletedEvent, TurnCompletionStatus, TurnId,
-    WorkspacePolicy,
+    ToolRegistry, ToolResultDisplay, TokenMeasurements, TokenUsage, TurnCompletedEvent,
+    TurnCompletionStatus, TurnDisplayAnchorKind, TurnId, TurnMetricsTotals, WorkspacePolicy,
     BGTASK_KEY, BGTASK_REPORT_EXECUTION_PREFIX, BGTASK_REPORT_KEY, TOOL_PRESENTATION_KEY,
+    TURN_DISPLAY_ANCHOR_KEY,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -502,6 +503,57 @@ fn tool_call_response(content: &str, calls: Vec<ToolCallRequest>) -> LlmResponse
     }
 }
 
+fn measured_usage(input_tokens: u64, output_tokens: u64) -> TokenUsage {
+    TokenUsage {
+        input_tokens,
+        output_tokens,
+        measured: TokenMeasurements {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: None,
+        },
+    }
+}
+
+fn measured_text_response(content: &str, input_tokens: u64, output_tokens: u64) -> LlmResponse {
+    let mut response = text_response(content);
+    response.usage = measured_usage(input_tokens, output_tokens);
+    response
+}
+
+fn measured_tool_call_response(
+    content: &str,
+    calls: Vec<ToolCallRequest>,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> LlmResponse {
+    let mut response = tool_call_response(content, calls);
+    response.usage = measured_usage(input_tokens, output_tokens);
+    response
+}
+
+fn assert_response_totals(
+    totals: &TurnMetricsTotals,
+    completed_responses: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+) {
+    assert_eq!(totals.completed_responses, completed_responses);
+    assert_eq!(totals.input_tokens.known_sum, input_tokens);
+    assert_eq!(
+        totals.input_tokens.reported_responses,
+        completed_responses
+    );
+    assert!(!totals.input_tokens.overflowed);
+    assert_eq!(totals.output_tokens.known_sum, output_tokens);
+    assert_eq!(
+        totals.output_tokens.reported_responses,
+        completed_responses
+    );
+    assert!(!totals.output_tokens.overflowed);
+}
+
 fn provider_extra(badge: &str) -> Map<String, Value> {
     let mut extra = Map::new();
     extra.insert("badge".to_string(), json!(badge));
@@ -569,10 +621,10 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
                     "bg-call",
                     TOOL_NAME,
                     json!({
+                        "description": "auto background job",
                         "bgtask": {
                             "mode": "auto",
                             "id": "auto-job",
-                            "description": "auto background job",
                             "policy": "always",
                         }
                     }),
@@ -1044,9 +1096,9 @@ async fn forced_foreground_ignores_auto_threshold_and_never_wakes() {
                     "fg-call",
                     TOOL_NAME,
                     json!({
+                        "description": "foreground job",
                         "bgtask": {
                             "mode": "foreground",
-                            "description": "foreground job",
                         }
                     }),
                 )],
@@ -1180,9 +1232,12 @@ async fn forced_foreground_ignores_auto_threshold_and_never_wakes() {
     scenario.stop().await;
 }
 
-/// `TOOL-API-04`, `AGT-API-04`, `PROTO-API-04`: a model-issued `bgtask_wait` consumes the
-/// terminal snapshot of a running managed task; the durable System report is still persisted,
-/// but the consumed result suppresses the extra autonomous wake for the quiet window.
+/// `TOOL-API-04`, `AGT-API-04`, `PROTO-API-04`, `PROTO-API-06`, `PROTO-API-13`: a model-issued
+/// `bgtask_wait` consumes the terminal snapshot of a running managed task; the durable System
+/// report is still persisted independently, but the consumed result suppresses the extra
+/// autonomous wake for the quiet window. Live and persisted list/detail rows link the wait
+/// result to the exact report presentation identity, the report renders once through the real
+/// provider callback with no injected tokens, and the response ledger intervals stay stable.
 #[tokio::test]
 async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     const OUTPUT: &str = "final-wait-output";
@@ -1196,36 +1251,41 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
 
     let temporary = tempfile::tempdir().expect("create isolated data directory");
     let expected_extra = provider_extra(BADGE);
+    let rendered = format!("RENDERED:{OUTPUT}:{BADGE}\nline-two\nline-three");
     let tool = Arc::new(ManagedTool::new(OUTPUT, expected_extra.clone()));
     let provider = Arc::new(
         ScriptedProvider::new(
             PROVIDER_ID,
             Box::new(|_request, index| match index {
-                0 => Ok(tool_call_response(
+                0 => Ok(measured_tool_call_response(
                     "starting background tool",
                     vec![tool_call(
                         "bg-wait-call",
                         TOOL_NAME,
                         json!({
+                            "description": "wait background job",
                             "bgtask": {
                                 "mode": "background",
                                 "id": "wait-job",
-                                "description": "wait background job",
                                 "policy": "always",
                             }
                         }),
                     )],
+                    10,
+                    4,
                 )),
-                1 => Ok(text_response(FIRST_FINAL)),
-                2 => Ok(tool_call_response(
+                1 => Ok(measured_text_response(FIRST_FINAL, 20, 6)),
+                2 => Ok(measured_tool_call_response(
                     "waiting for managed task",
                     vec![tool_call(
                         "wait-call",
                         "bgtask_wait",
                         json!({ "id": "wait-job" }),
                     )],
+                    30,
+                    8,
                 )),
-                3 => Ok(text_response(SECOND_FINAL)),
+                3 => Ok(measured_text_response(SECOND_FINAL, 40, 10)),
                 _ => Ok(text_response("unexpected-autonomous-call")),
             }),
         )
@@ -1240,8 +1300,14 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     )
     .await;
     let session_id = create_session(&scenario.controller, &scenario.root).await;
+    let root_agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
     let first_turn = TurnId::new("wait-bg-first-turn");
     let second_turn = TurnId::new("wait-bg-second-turn");
+    let mut presentation_completed = scenario
+        .root
+        .event_bus()
+        .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("subscribe to tool presentation completions");
 
     let first = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1258,6 +1324,45 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     .expect("first turn result");
     assert_eq!(first.outcome.status, TurnCompletionStatus::Completed);
     assert_eq!(first.outcome.final_content.as_deref(), Some(FIRST_FINAL));
+    assert_eq!(first.outcome.total_usage.input_tokens, 30);
+    assert_eq!(first.outcome.total_usage.output_tokens, 10);
+    let first_metrics = first
+        .outcome
+        .turn_metrics
+        .clone()
+        .expect("first completion carries trusted metrics");
+    assert!(first_metrics.record.response_ledger);
+    assert_eq!(first_metrics.record.agent_id, root_agent_id);
+    assert_eq!(first_metrics.record.turn_id, first_turn);
+    assert_eq!(
+        first_metrics.record.status,
+        TurnCompletionStatus::Completed
+    );
+    assert_eq!(first_metrics.total_tokens, Some(40));
+    assert_eq!(first_metrics.record.intervals.len(), 2);
+    first_metrics
+        .record
+        .validate_intervals()
+        .expect("first turn carries ordered response intervals");
+    assert_response_totals(&first_metrics.record.totals, 2, 30, 10);
+    assert_response_totals(&first_metrics.record.intervals[0].totals, 1, 10, 4);
+    assert_eq!(first_metrics.record.intervals[0].index, 0);
+    assert_eq!(
+        first_metrics.record.intervals[0].record_id,
+        first_metrics.record.record_id
+    );
+    let ack_execution_id = first_metrics.record.intervals[0]
+        .tool_execution_id
+        .clone()
+        .expect("background tool interval carries its exact invocation identity");
+    assert_eq!(first_metrics.record.intervals[1].index, 1);
+    assert_eq!(
+        first_metrics.record.intervals[1].record_id,
+        first_metrics.record.record_id
+    );
+    assert!(first_metrics.record.intervals[1].tool_execution_id.is_none());
+    assert_response_totals(&first_metrics.record.intervals[1].totals, 1, 20, 6);
+    let first_record = first_metrics.record.clone();
     tokio::time::timeout(Duration::from_secs(5), tool.started.wait())
         .await
         .expect("managed background tool starts within the deadline");
@@ -1302,6 +1407,72 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         Some(&json!("wait-job"))
     );
 
+    // While the wait tool is still pending, passive inspection exposes the persisted ack and
+    // the live wait invocation together, without premature links or callback rendering.
+    let live_page = tokio::time::timeout(
+        Duration::from_secs(5),
+        scenario
+            .controller
+            .list_tool_presentations(&session_id, None, 100),
+    )
+    .await
+    .expect("live tool presentation list deadline")
+    .expect("live tool presentation list")
+    .expect("tool presentation listing supported");
+    assert_eq!(
+        live_page.items.len(),
+        2,
+        "persisted acknowledgement and live wait invocation are visible together"
+    );
+    assert!(live_page
+        .items
+        .iter()
+        .all(|item| item.content.is_none() && item.turn_interval.is_none()));
+    assert!(live_page
+        .items
+        .iter()
+        .all(|item| item.consumed_report_execution_ids.is_empty()));
+    let live_ack = live_page
+        .items
+        .iter()
+        .find(|item| item.call_id == "bg-wait-call")
+        .expect("persisted acknowledgement visible while the wait runs");
+    assert_eq!(live_ack.execution_id, ack_execution_id);
+    assert_eq!(live_ack.status, ToolPresentationStatus::Backgrounded);
+    let live_wait = live_page
+        .items
+        .iter()
+        .find(|item| item.call_id == "wait-call")
+        .expect("live wait invocation listed while running");
+    assert_eq!(live_wait.status, ToolPresentationStatus::Running);
+    assert_eq!(live_wait.name, "bgtask_wait");
+    let live_wait_execution_id = live_wait.execution_id.clone();
+    assert_ne!(live_wait_execution_id, ack_execution_id);
+    let live_wait_detail = tokio::time::timeout(
+        Duration::from_secs(5),
+        scenario.controller.view_tool_presentation(
+            &session_id,
+            &live_wait_execution_id,
+            0,
+            16_384,
+        ),
+    )
+    .await
+    .expect("live wait presentation detail deadline")
+    .expect("live wait presentation detail")
+    .expect("tool presentation detail supported");
+    assert_eq!(
+        live_wait_detail.presentation.status,
+        ToolPresentationStatus::Running
+    );
+    assert_eq!(live_wait_detail.presentation.content, None);
+    assert!(live_wait_detail
+        .presentation
+        .consumed_report_execution_ids
+        .is_empty());
+    assert_eq!(live_wait_detail.presentation.turn_interval, None);
+    assert_eq!(live_wait_detail.next_offset, None);
+
     // Release the managed task only after the wait tool has started; the wait consumes the
     // terminal snapshot, which must suppress the extra automatic wake even though the report is
     // still persisted.
@@ -1316,6 +1487,116 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         second_completed.outcome.final_content.as_deref(),
         Some(SECOND_FINAL)
     );
+    assert_eq!(second_completed.outcome.total_usage.input_tokens, 70);
+    assert_eq!(second_completed.outcome.total_usage.output_tokens, 18);
+    let second_metrics = second_completed
+        .outcome
+        .turn_metrics
+        .clone()
+        .expect("second completion carries trusted metrics");
+    assert!(second_metrics.record.response_ledger);
+    assert_eq!(second_metrics.record.agent_id, root_agent_id);
+    assert_eq!(second_metrics.record.turn_id, second_turn);
+    assert_eq!(
+        second_metrics.record.status,
+        TurnCompletionStatus::Completed
+    );
+    assert_eq!(second_metrics.total_tokens, Some(88));
+    assert_eq!(second_metrics.record.intervals.len(), 2);
+    second_metrics
+        .record
+        .validate_intervals()
+        .expect("second turn carries ordered response intervals");
+    assert_response_totals(&second_metrics.record.totals, 2, 70, 18);
+    assert_response_totals(&second_metrics.record.intervals[0].totals, 1, 30, 8);
+    assert_eq!(second_metrics.record.intervals[0].index, 0);
+    assert_eq!(
+        second_metrics.record.intervals[0].record_id,
+        second_metrics.record.record_id
+    );
+    assert_eq!(
+        second_metrics.record.intervals[0]
+            .tool_execution_id
+            .as_deref(),
+        Some(live_wait_execution_id.as_str())
+    );
+    assert_eq!(second_metrics.record.intervals[1].index, 1);
+    assert_eq!(
+        second_metrics.record.intervals[1].record_id,
+        second_metrics.record.record_id
+    );
+    assert!(second_metrics.record.intervals[1].tool_execution_id.is_none());
+    assert_response_totals(&second_metrics.record.intervals[1].totals, 1, 40, 10);
+    let second_record = second_metrics.record.clone();
+
+    let (live_wait_presentation, live_report_presentation) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut wait_presentation = None;
+            let mut report_presentation = None;
+            while wait_presentation.is_none() || report_presentation.is_none() {
+                let envelope = presentation_completed
+                    .recv()
+                    .await
+                    .expect("tool presentation completion channel remains open");
+                let presentation = (*envelope.payload).clone();
+                if presentation.call_id == "wait-call"
+                    && presentation.execution_id.as_str() == live_wait_execution_id.as_str()
+                {
+                    wait_presentation = Some(presentation);
+                } else if presentation
+                    .execution_id
+                    .starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+                {
+                    report_presentation = Some(presentation);
+                }
+            }
+            (
+                wait_presentation.expect("live wait presentation completion"),
+                report_presentation.expect("live report presentation completion"),
+            )
+        })
+        .await
+        .expect("live wait and report presentation completions within the deadline");
+    assert_eq!(
+        live_wait_presentation.status,
+        ToolPresentationStatus::Succeeded
+    );
+    assert_eq!(live_wait_presentation.execution_id, live_wait_execution_id);
+    assert_eq!(live_wait_presentation.call_id, "wait-call");
+    assert_eq!(live_wait_presentation.name, "bgtask_wait");
+    assert_eq!(
+        live_wait_presentation.turn_interval.as_ref(),
+        Some(&second_record.intervals[0]),
+        "live wait presentation carries the exact frozen response interval"
+    );
+    assert_eq!(live_wait_presentation.consumed_report_execution_ids.len(), 1);
+    assert!(live_wait_presentation.consumed_report_execution_ids[0]
+        .starts_with(BGTASK_REPORT_EXECUTION_PREFIX));
+    assert_eq!(
+        live_report_presentation.status,
+        ToolPresentationStatus::Succeeded
+    );
+    assert_eq!(live_report_presentation.call_id, "bg-wait-call");
+    assert_eq!(live_report_presentation.name, TOOL_NAME);
+    assert_eq!(live_report_presentation.title, "wait background job");
+    assert_eq!(live_report_presentation.turn_interval, None);
+    assert_eq!(
+        live_report_presentation.content.as_deref(),
+        Some(OUTPUT)
+    );
+    assert_eq!(
+        live_report_presentation.result_markdown.as_deref(),
+        Some(rendered.as_str())
+    );
+    assert_eq!(
+        live_report_presentation.result_max_lines,
+        NonZeroU16::new(2)
+    );
+    assert_eq!(
+        live_report_presentation.result_header_suffix.as_deref(),
+        Some("rendered suffix")
+    );
+    assert!(!live_report_presentation.hook_rewritten);
 
     let messages = scenario
         .controller
@@ -1326,11 +1607,43 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     assert_eq!(
         messages
             .iter()
+            .map(|message| message.role)
+            .collect::<Vec<_>>(),
+        vec![
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::Assistant,
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::System,
+            Role::Assistant
+        ],
+        "the wait result precedes the independent report before the final answer"
+    );
+    assert_eq!(
+        messages
+            .iter()
             .filter(|message| message.role == Role::User)
             .map(|message| message.content.as_str())
             .collect::<Vec<_>>(),
         vec![START_INPUT, WAIT_INPUT],
         "stored history contains only the two submitted user inputs"
+    );
+    let wait_result_index = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Tool && message.tool_call_id.as_deref() == Some("wait-call")
+        })
+        .expect("stored wait result row");
+    let report_index = messages
+        .iter()
+        .position(|message| message.role == Role::System)
+        .expect("stored independent report row");
+    assert!(
+        wait_result_index < report_index,
+        "the wait result updates durable links before the report lands"
     );
 
     let ack_index = messages
@@ -1349,6 +1662,8 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     assert_eq!(ack_row.tool_call_id.as_deref(), Some("bg-wait-call"));
     let ack = ack_row.bg_task_ack().expect("durable acknowledgement");
     assert_eq!(ack.task_id, BgTaskId::new("wait-job"));
+    assert_eq!(ack.description, "wait background job");
+    assert_eq!(ack.origin.execution_id, ack_execution_id);
     assert_eq!(ack_row.content, ack.tool_result().output);
     assert!(!ack_row.content.contains(OUTPUT));
 
@@ -1384,6 +1699,7 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         .bg_task_report()
         .expect("valid durable System report");
     assert_eq!(stored_report.task_id, BgTaskId::new("wait-job"));
+    assert_eq!(stored_report.description, "wait background job");
     assert_eq!(stored_report.status, BgTaskStatus::Succeeded);
     assert_eq!(stored_report.origin, ack.origin);
     assert_eq!(
@@ -1391,9 +1707,372 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         Some(OUTPUT)
     );
     assert_eq!(stored_report.provider_extra.as_ref(), Some(&expected_extra));
+    let report_message = report_messages[0];
+    assert!(report_message.tool_calls.is_empty());
+    assert!(report_message.tool_call_id.is_none());
+    assert!(
+        !report_message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)
+            && report_message.turn_display_anchor().is_none(),
+        "the independent report carries no reply anchor"
+    );
+    let report_execution_id = format!(
+        "{BGTASK_REPORT_EXECUTION_PREFIX}wait-job@{}",
+        ack.origin.execution_id
+    );
+    assert_eq!(stored_report.presentation_execution_id(), report_execution_id);
+    assert_ne!(report_execution_id, ack.origin.execution_id);
+    assert_ne!(report_execution_id, live_wait_execution_id);
+    assert_eq!(live_report_presentation.execution_id, report_execution_id);
+    assert_eq!(
+        live_wait_presentation.consumed_report_execution_ids,
+        vec![report_execution_id.clone()]
+    );
+    let ack_metadata = ack_row
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object)
+        .expect("acknowledgement presentation metadata");
+    assert_eq!(
+        ack_metadata.get("status").and_then(Value::as_str),
+        Some("backgrounded")
+    );
+    assert!(!ack_metadata.contains_key("consumed_report_execution_ids"));
+    let wait_metadata = wait_result_row
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object)
+        .expect("wait result presentation metadata");
+    assert_eq!(
+        wait_metadata.get("execution_id").and_then(Value::as_str),
+        Some(live_wait_execution_id.as_str())
+    );
+    assert_eq!(
+        wait_metadata.get("status").and_then(Value::as_str),
+        Some("succeeded")
+    );
+    assert_eq!(
+        wait_metadata
+            .get("consumed_report_execution_ids")
+            .cloned(),
+        Some(json!([report_execution_id.clone()])),
+        "the wait result persists the exact ordered report presentation identity"
+    );
 
-    // Loading the stored history waited for the report participant to release the shared lease,
-    // so any eligible wake timer has been scheduled; the quiet window must expire with no wake.
+    let first_final_message = messages
+        .iter()
+        .find(|message| message.role == Role::Assistant && message.content == FIRST_FINAL)
+        .expect("stored first final reply");
+    let first_final_anchor = first_final_message
+        .turn_display_anchor()
+        .expect("first final reply anchor");
+    assert_eq!(first_final_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+    assert_eq!(first_final_anchor.record_id, first_record.record_id);
+    assert_eq!(first_final_anchor.turn_id, first_turn);
+    assert_eq!(first_final_anchor.interval_index, Some(1));
+    let second_final_message = messages
+        .iter()
+        .find(|message| message.role == Role::Assistant && message.content == SECOND_FINAL)
+        .expect("stored second final reply");
+    let second_final_anchor = second_final_message
+        .turn_display_anchor()
+        .expect("second final reply anchor");
+    assert_eq!(second_final_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+    assert_eq!(second_final_anchor.record_id, second_record.record_id);
+    assert_eq!(second_final_anchor.turn_id, second_turn);
+    assert_eq!(
+        second_final_anchor.interval_index,
+        Some(1),
+        "injected report before the final answer does not shift its response interval"
+    );
+
+    let page = scenario
+        .controller
+        .list_tool_presentations(&session_id, None, 100)
+        .await
+        .expect("list persisted tool presentations")
+        .expect("tool presentation listing supported");
+    assert_eq!(
+        page.items.len(),
+        3,
+        "acknowledgement, wait result and independent report project once each"
+    );
+    assert_eq!(page.items[0].execution_id, ack.origin.execution_id);
+    assert_eq!(page.items[1].execution_id, live_wait_execution_id);
+    assert_eq!(page.items[2].execution_id, report_execution_id);
+    assert!(page
+        .items
+        .iter()
+        .all(|item| item.content.is_none() && item.turn_interval.is_none()));
+    let listed_ack = &page.items[0];
+    assert_eq!(listed_ack.call_id, "bg-wait-call");
+    assert_eq!(listed_ack.status, ToolPresentationStatus::Backgrounded);
+    assert!(listed_ack.consumed_report_execution_ids.is_empty());
+    assert_eq!(listed_ack.result_markdown, None);
+    assert_eq!(listed_ack.result_max_lines, None);
+    assert_eq!(listed_ack.result_header_suffix, None);
+    assert!(!listed_ack.hook_rewritten);
+    let listed_wait = &page.items[1];
+    assert_eq!(listed_wait.call_id, "wait-call");
+    assert_eq!(listed_wait.name, "bgtask_wait");
+    assert_eq!(listed_wait.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(
+        listed_wait.consumed_report_execution_ids,
+        vec![report_execution_id.clone()]
+    );
+    assert_eq!(listed_wait.result_markdown, None);
+    assert_eq!(listed_wait.result_max_lines, None);
+    assert_eq!(listed_wait.result_header_suffix, None);
+    let listed_report = &page.items[2];
+    assert_eq!(listed_report.call_id, "bg-wait-call");
+    assert_eq!(listed_report.name, TOOL_NAME);
+    assert_eq!(listed_report.title, "wait background job");
+    assert_eq!(listed_report.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(listed_report.result_markdown, None);
+    assert_eq!(listed_report.result_max_lines, None);
+    assert_eq!(listed_report.result_header_suffix, None);
+    assert!(!listed_report.hook_rewritten);
+
+    let ack_detail = scenario
+        .controller
+        .view_tool_presentation(&session_id, &ack.origin.execution_id, 0, 16_384)
+        .await
+        .expect("view persisted acknowledgement")
+        .expect("acknowledgement detail");
+    assert_eq!(
+        ack_detail.presentation.status,
+        ToolPresentationStatus::Backgrounded
+    );
+    assert_eq!(ack_detail.presentation.content, None);
+    assert!(ack_detail
+        .presentation
+        .consumed_report_execution_ids
+        .is_empty());
+    assert_eq!(ack_detail.presentation.turn_interval, None);
+    assert_eq!(ack_detail.presentation.result_markdown, None);
+    let wait_detail = scenario
+        .controller
+        .view_tool_presentation(&session_id, &live_wait_execution_id, 0, 16_384)
+        .await
+        .expect("view persisted wait result")
+        .expect("wait detail");
+    assert_eq!(
+        wait_detail.presentation.status,
+        ToolPresentationStatus::Succeeded
+    );
+    assert_eq!(wait_detail.presentation.call_id, "wait-call");
+    let wait_detail_content = wait_detail
+        .presentation
+        .content
+        .as_deref()
+        .expect("wait detail exposes its canonical result body");
+    assert!(wait_detail_content.contains("wait-job"));
+    assert!(wait_detail_content.contains(OUTPUT));
+    assert_eq!(
+        wait_detail.presentation.consumed_report_execution_ids,
+        vec![report_execution_id.clone()]
+    );
+    assert_eq!(wait_detail.presentation.turn_interval, None);
+    let report_detail = scenario
+        .controller
+        .view_tool_presentation(&session_id, &report_execution_id, 0, 16_384)
+        .await
+        .expect("view persisted report")
+        .expect("report detail");
+    assert_eq!(
+        report_detail.presentation.status,
+        ToolPresentationStatus::Succeeded
+    );
+    assert_eq!(report_detail.presentation.call_id, "bg-wait-call");
+    assert_eq!(report_detail.presentation.name, TOOL_NAME);
+    assert_eq!(report_detail.presentation.title, "wait background job");
+    assert_eq!(
+        report_detail.presentation.content.as_deref(),
+        Some(OUTPUT)
+    );
+    assert_eq!(
+        report_detail.presentation.result_markdown.as_deref(),
+        Some(rendered.as_str())
+    );
+    assert_eq!(
+        report_detail.presentation.result_max_lines,
+        NonZeroU16::new(2)
+    );
+    assert_eq!(
+        report_detail.presentation.result_header_suffix.as_deref(),
+        Some("rendered suffix")
+    );
+    assert_eq!(report_detail.presentation.turn_interval, None);
+    assert!(!report_detail.presentation.hook_rewritten);
+
+    let render_calls = tool.render_calls();
+    assert!(
+        !render_calls.is_empty(),
+        "the independent report renders through the real provider callback"
+    );
+    for call in &render_calls {
+        assert_eq!(call.call_id, "bg-wait-call");
+        assert_eq!(
+            call.output, OUTPUT,
+            "only the report executes the provider result callback"
+        );
+        assert_eq!(
+            call.extra.as_ref(),
+            Some(&expected_extra),
+            "report rendering uses the accepted provider extra"
+        );
+    }
+
+    let summary = scenario
+        .controller
+        .load_turn_metrics_summary(&session_id)
+        .await
+        .expect("load turn metrics summary")
+        .expect("JSONL turn metrics supported");
+    assert_eq!(summary.root_turns, 2);
+    assert_eq!(summary.subagent_turns, 0);
+    assert_response_totals(
+        &summary.totals,
+        4,
+        100,
+        28
+    );
+    assert_eq!(
+        summary.totals.completed_responses, 4,
+        "the injected report adds no provider response or tokens"
+    );
+    let last_root = summary.last_root_turn.expect("last root metrics record");
+    assert_eq!(last_root.record_id, second_record.record_id);
+    assert_eq!(last_root.intervals, second_record.intervals);
+    assert_eq!(last_root.totals, second_record.totals);
+    let metrics_page = scenario
+        .controller
+        .load_turn_metrics_page(&session_id, None, 64)
+        .await
+        .expect("load turn metrics page")
+        .expect("JSONL turn metrics page supported");
+    assert_eq!(metrics_page.records.len(), 2);
+    assert_eq!(metrics_page.next_cursor, None);
+    assert_eq!(metrics_page.records[0].record.record_id, first_record.record_id);
+    assert_eq!(
+        metrics_page.records[1].record.record_id,
+        second_record.record_id
+    );
+    assert_eq!(
+        metrics_page.records[0].record.intervals,
+        first_record.intervals
+    );
+    assert_eq!(
+        metrics_page.records[1].record.intervals,
+        second_record.intervals
+    );
+    assert!(metrics_page
+        .records
+        .iter()
+        .all(|view| view.record.response_ledger));
+    let exact_metrics = scenario
+        .controller
+        .load_turn_metrics_by_record_ids(
+            &session_id,
+            &[
+                second_record.record_id.clone(),
+                first_record.record_id.clone(),
+                "unknown-record".to_string(),
+            ],
+        )
+        .await
+        .expect("load exact turn metrics")
+        .expect("JSONL exact metrics lookup supported");
+    assert_eq!(exact_metrics.len(), 2);
+    assert_eq!(exact_metrics[0].record.record_id, first_record.record_id);
+    assert_eq!(exact_metrics[1].record.record_id, second_record.record_id);
+    assert_eq!(exact_metrics[0].record.intervals, first_record.intervals);
+    assert_eq!(exact_metrics[1].record.intervals, second_record.intervals);
+    assert!(exact_metrics
+        .iter()
+        .all(|view| view.record.response_ledger));
+    let first_interval_zero = scenario
+        .controller
+        .load_turn_status(&session_id, &first_record.record_id, Some(0))
+        .await
+        .expect("load first turn interval 0")
+        .expect("first turn interval 0 view");
+    assert_eq!(first_interval_zero.record.record_id, first_record.record_id);
+    assert_eq!(
+        first_interval_zero.record.totals,
+        first_record.intervals[0].totals
+    );
+    assert_eq!(first_interval_zero.total_tokens, Some(14));
+    assert!(first_interval_zero.record.response_ledger);
+    assert!(first_interval_zero.record.intervals.is_empty());
+    assert_eq!(
+        first_interval_zero.record.status,
+        TurnCompletionStatus::Completed
+    );
+    let first_latest = scenario
+        .controller
+        .load_turn_status(&session_id, &first_record.record_id, None)
+        .await
+        .expect("load first turn latest interval")
+        .expect("first turn latest interval view");
+    assert_eq!(
+        first_latest.record.totals,
+        first_record.intervals[1].totals
+    );
+    assert_eq!(first_latest.total_tokens, Some(26));
+    assert!(first_latest.record.response_ledger);
+    assert!(first_latest.record.intervals.is_empty());
+    let first_missing = scenario
+        .controller
+        .load_turn_status(&session_id, &first_record.record_id, Some(2))
+        .await
+        .expect("load absent first turn interval");
+    assert!(
+        first_missing.is_none(),
+        "response-ledger rows never fall back to whole-execution totals"
+    );
+    let second_interval_zero = scenario
+        .controller
+        .load_turn_status(&session_id, &second_record.record_id, Some(0))
+        .await
+        .expect("load second turn interval 0")
+        .expect("second turn interval 0 view");
+    assert_eq!(
+        second_interval_zero.record.record_id,
+        second_record.record_id
+    );
+    assert_eq!(
+        second_interval_zero.record.totals,
+        second_record.intervals[0].totals
+    );
+    assert_eq!(second_interval_zero.total_tokens, Some(38));
+    assert!(second_interval_zero.record.response_ledger);
+    assert!(second_interval_zero.record.intervals.is_empty());
+    let second_latest = scenario
+        .controller
+        .load_turn_status(&session_id, &second_record.record_id, Some(1))
+        .await
+        .expect("load second turn interval 1")
+        .expect("second turn interval 1 view");
+    assert_eq!(
+        second_latest.record.totals,
+        second_record.intervals[1].totals
+    );
+    assert_eq!(second_latest.total_tokens, Some(50));
+    assert!(second_latest.record.response_ledger);
+    assert!(second_latest.record.intervals.is_empty());
+    let second_missing = scenario
+        .controller
+        .load_turn_status(&session_id, &second_record.record_id, Some(2))
+        .await
+        .expect("load absent second turn interval");
+    assert!(
+        second_missing.is_none(),
+        "response-ledger rows keep exact interval availability"
+    );
+
+    // Loading stored history and views waited for the report participant to release the shared
+    // lease, so any eligible wake timer has been scheduled; the quiet window must expire with no
+    // wake.
     let wait_ignored = [first_turn.clone(), second_turn.clone()];
     let extra_wake = tokio::time::timeout(Duration::from_millis(WAKE_DELAY_MS * 3), async {
         await_completion_excluding(&mut scenario.completed, &wait_ignored).await
@@ -1409,6 +2088,17 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         4,
         "two turns with one tool call each invoke the provider four times"
     );
+    for request in &requests {
+        let serialized = serde_json::to_string(request).expect("serialize provider request");
+        assert!(
+            !serialized.contains("consumed_report_execution_ids"),
+            "report links never reach the model"
+        );
+        assert!(
+            !serialized.contains(BGTASK_REPORT_EXECUTION_PREFIX),
+            "report presentation identity never reaches the model"
+        );
+    }
     let wait_request = &requests[3];
     let wait_row = wait_request
         .messages
@@ -1420,6 +2110,41 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
     assert!(wait_row.content.contains("wait-job"));
     assert!(wait_row.content.contains(OUTPUT));
     assert_no_private_extras(wait_row);
+    for message in &wait_request.messages {
+        assert_no_private_extras(message);
+    }
+    let wait_row_position = wait_request
+        .messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Tool && message.tool_call_id.as_deref() == Some("wait-call")
+        })
+        .expect("wait result position in provider request");
+    let request_report = wait_request
+        .messages
+        .iter()
+        .find(|message| message.role == Role::System)
+        .expect("independent System report in the next provider request");
+    assert_eq!(
+        request_report.content, report_message.content,
+        "positional provider receives the canonical independent report body"
+    );
+    assert!(!request_report.content.contains("RENDERED:"));
+    let request_report_position = wait_request
+        .messages
+        .iter()
+        .position(|message| message.role == Role::System)
+        .expect("report position in provider request");
+    assert_eq!(
+        wait_request
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .count(),
+        1,
+        "the report is delivered independently exactly once"
+    );
+    assert!(wait_row_position < request_report_position);
     assert_eq!(
         wait_request
             .messages

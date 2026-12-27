@@ -5,7 +5,7 @@ use rcode_protocol::{
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnInterval, TurnMetricsRecord,
     TurnMetricsTotals, TurnMetricsView,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,9 +21,12 @@ struct ActiveTurnSnapshot {
     turn_id: TurnId,
     parent_record_id: Option<String>,
     intervals: Vec<TurnInterval>,
+    totals: TurnMetricsTotals,
+    duration_ms: u64,
+    completed_at_ms: u64,
 }
 
-/// Session-scoped frozen interval snapshots for active `load_turn_status` reads.
+/// Session-scoped frozen interval snapshots for active `load_turn_status` and child view reads.
 ///
 /// Entries are keyed by exact session and execution record identity so identical record IDs in
 /// different sessions never mix, and are retired after the terminal journal append attempt.
@@ -33,6 +36,7 @@ pub(crate) struct ActiveTurnIntervals {
 }
 
 impl ActiveTurnIntervals {
+    #[cfg(test)]
     fn publish(
         &self,
         session_id: &SessionId,
@@ -42,16 +46,90 @@ impl ActiveTurnIntervals {
         parent_record_id: Option<&str>,
         intervals: &[TurnInterval],
     ) {
+        let last = intervals.last();
+        self.publish_snapshot(
+            session_id,
+            record_id,
+            agent_id,
+            turn_id,
+            parent_record_id,
+            intervals,
+            last.map(|interval| interval.totals).unwrap_or_default(),
+            last.map_or(0, |interval| interval.duration_ms),
+            last.map_or(0, |interval| interval.completed_at_ms),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_snapshot(
+        &self,
+        session_id: &SessionId,
+        record_id: &str,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        parent_record_id: Option<&str>,
+        intervals: &[TurnInterval],
+        totals: TurnMetricsTotals,
+        duration_ms: u64,
+        completed_at_ms: u64,
+    ) {
         let snapshot = ActiveTurnSnapshot {
             agent_id: agent_id.clone(),
             turn_id: turn_id.clone(),
             parent_record_id: parent_record_id.map(str::to_string),
             intervals: intervals.to_vec(),
+            totals,
+            duration_ms,
+            completed_at_ms,
         };
         lock_or_recover(&self.entries)
             .entry(session_id.clone())
             .or_default()
             .insert(record_id.to_string(), snapshot);
+    }
+
+    /// Takes one bounded session-scoped snapshot of full record views for exact requested record
+    /// IDs. Entries are cloned only for those IDs, preserve frozen intervals, and are omitted if
+    /// their interval identity is malformed.
+    pub(crate) fn scoped_record_views(
+        &self,
+        session_id: &SessionId,
+        record_ids: &[String],
+    ) -> Vec<TurnMetricsView> {
+        if record_ids.is_empty() {
+            return Vec::new();
+        }
+        let entries = lock_or_recover(&self.entries);
+        let Some(session_entries) = entries.get(session_id) else {
+            return Vec::new();
+        };
+        let mut views = Vec::new();
+        let mut seen = HashSet::new();
+        for record_id in record_ids {
+            if !seen.insert(record_id.as_str()) {
+                continue;
+            }
+            let Some(snapshot) = session_entries.get(record_id) else {
+                continue;
+            };
+            let record = TurnMetricsRecord {
+                record_id: record_id.clone(),
+                parent_record_id: snapshot.parent_record_id.clone(),
+                agent_id: snapshot.agent_id.clone(),
+                turn_id: snapshot.turn_id.clone(),
+                status: TurnCompletionStatus::Completed,
+                completed_at_ms: snapshot.completed_at_ms,
+                duration_ms: snapshot.duration_ms,
+                totals: snapshot.totals,
+                response_ledger: true,
+                intervals: snapshot.intervals.clone(),
+            };
+            if record.validate_intervals().is_err() {
+                continue;
+            }
+            views.push(TurnMetricsView::from(record));
+        }
+        views
     }
 
     fn retire(&self, session_id: &SessionId, record_id: &str) {
@@ -148,10 +226,12 @@ pub(crate) enum ActiveIntervalLookup {
 #[derive(Default)]
 struct ExecutionMetricsState {
     totals: TurnMetricsTotals,
-    interval_totals: TurnMetricsTotals,
+    /// Exclusive measurements for the one currently pending accepted real provider response.
+    /// `None` means no response interval is open, so tool outcomes are kept in execution totals
+    /// only and cannot bleed into the next response interval.
+    pending: Option<TurnMetricsTotals>,
     intervals: Vec<TurnInterval>,
     last_elapsed_ms: u64,
-    final_interval: Option<TurnInterval>,
 }
 
 /// Returns the process-local ordinal allocator shared by restored child continuations for one
@@ -303,19 +383,25 @@ impl ExecutionMetrics {
         &self,
         session_id: &SessionId,
     ) -> CoreResult<TurnDisplayAnchor> {
-        self.display_anchor(session_id, TurnDisplayAnchorKind::ExecutionInput, None)
+        self.display_anchor(session_id, TurnDisplayAnchorKind::ExecutionInput, None, None)
     }
 
     pub(crate) fn final_reply_anchor(
         &self,
         session_id: &SessionId,
+        interval_index: u32,
     ) -> CoreResult<TurnDisplayAnchor> {
         let ordinal = if self.parent_record_id.is_some() {
             Some(self.next_root_reply_ordinal()?)
         } else {
             None
         };
-        self.display_anchor(session_id, TurnDisplayAnchorKind::FinalReply, ordinal)
+        self.display_anchor(
+            session_id,
+            TurnDisplayAnchorKind::FinalReply,
+            ordinal,
+            Some(interval_index),
+        )
     }
 
     fn display_anchor(
@@ -323,6 +409,7 @@ impl ExecutionMetrics {
         session_id: &SessionId,
         kind: TurnDisplayAnchorKind,
         root_reply_ordinal: Option<u64>,
+        interval_index: Option<u32>,
     ) -> CoreResult<TurnDisplayAnchor> {
         let root_record_id = self.root_record_id.clone().ok_or_else(|| {
             CoreError::Config("turn display anchor ancestry is unavailable".to_string())
@@ -348,6 +435,11 @@ impl ExecutionMetrics {
                 "turn display anchor reply ordinal is invalid".to_string(),
             ));
         }
+        if (kind == TurnDisplayAnchorKind::FinalReply) != interval_index.is_some() {
+            return Err(CoreError::Config(
+                "turn display anchor interval index is invalid".to_string(),
+            ));
+        }
         if !is_child && root_record_id != self.record_id {
             return Err(CoreError::Config(
                 "root turn display anchor has inconsistent execution identity".to_string(),
@@ -363,6 +455,7 @@ impl ExecutionMetrics {
             parent_agent_id,
             kind,
             root_reply_ordinal,
+            interval_index,
         })
     }
 
@@ -396,26 +489,105 @@ impl ExecutionMetrics {
             completed_at_ms: now_ms(),
             duration_ms,
             totals: state.totals,
+            response_ledger: true,
             intervals: state.intervals.clone(),
         })
     }
 
-    /// Freezes one exclusive interval window since the previous freeze, or from execution origin
-    /// for the first interval. The final reply freeze is idempotent so it occurs at most once.
-    pub(crate) fn freeze_interval(&self, tool_execution_id: Option<String>) -> TurnInterval {
-        let is_final = tool_execution_id.is_none();
-        let mut state = lock_or_recover(&self.state);
-        if is_final {
-            if let Some(existing) = state.final_interval.as_ref() {
-                return existing.clone();
-            }
+    /// Returns the zero-based index that the pending accepted response interval will receive.
+    pub(crate) fn next_interval_index(&self) -> CoreResult<u32> {
+        let state = lock_or_recover(&self.state);
+        if state.pending.is_none() {
+            return Err(CoreError::Config(
+                "no accepted provider response interval is pending".to_string(),
+            ));
         }
+        u32::try_from(state.intervals.len()).map_err(|_| CoreError::LimitExceeded {
+            resource: "turn_interval".to_string(),
+            limit: u32::MAX as usize,
+        })
+    }
+
+    /// Verifies one runtime-authored reply anchor against this execution and returns its
+    /// stamped response interval index.
+    pub(crate) fn reply_interval_index(&self, anchor: &TurnDisplayAnchor) -> Option<u32> {
+        if anchor.kind != TurnDisplayAnchorKind::FinalReply
+            || anchor.session_id != self.session_id
+            || anchor.agent_id != self.agent_id
+            || anchor.turn_id != self.turn_id
+            || anchor.record_id != self.record_id
+            || self.root_record_id.as_deref() != Some(anchor.root_record_id.as_str())
+            || anchor.parent_record_id.as_deref() != self.parent_record_id.as_deref()
+            || anchor.parent_agent_id.as_ref() != self.parent_agent_id.as_ref()
+        {
+            return None;
+        }
+        anchor.interval_index
+    }
+
+    /// Freezes one exclusive interval window since the previous freeze, or from execution origin
+    /// for the first interval.
+    ///
+    /// Returns `None` when no accepted real provider response is pending, so synthetic or
+    /// non-response work creates no response interval and its pending usage cannot merge into a
+    /// later response.
+    pub(crate) fn freeze_interval(&self, tool_execution_id: Option<String>) -> Option<TurnInterval> {
+        let mut state = lock_or_recover(&self.state);
+        let index = u32::try_from(state.intervals.len()).ok()?;
+        let pending = state.pending.take()?;
+        Some(self.push_interval(&mut state, index, pending, tool_execution_id))
+    }
+
+    /// Freezes a displayed reply at its exact stamped interval index. Calling this after the
+    /// retained append already froze the reply returns the existing interval; a failed append
+    /// never calls this, retaining its usage only in execution totals.
+    pub(crate) fn freeze_reply_interval(
+        &self,
+        expected_index: u32,
+    ) -> CoreResult<TurnInterval> {
+        let mut state = lock_or_recover(&self.state);
+        if let Some(existing) = state.intervals.get(expected_index as usize) {
+            if existing.index != expected_index {
+                return Err(CoreError::Config(
+                    "stamped response interval identity is inconsistent".to_string(),
+                ));
+            }
+            return Ok(existing.clone());
+        }
+        let next_index = u32::try_from(state.intervals.len()).map_err(|_| {
+            CoreError::LimitExceeded {
+                resource: "turn_interval".to_string(),
+                limit: u32::MAX as usize,
+            }
+        })?;
+        if next_index != expected_index {
+            return Err(CoreError::Config(
+                "stamped response interval index does not match the next interval".to_string(),
+            ));
+        }
+        let pending = state.pending.take().ok_or_else(|| {
+            CoreError::Config("accepted provider response interval is unavailable".to_string())
+        })?;
+        Ok(self.push_interval(&mut state, expected_index, pending, None))
+    }
+
+    /// Drops the pending accepted response from interval accumulation while retaining its
+    /// measurements in execution totals.
+    pub(crate) fn discard_pending_interval(&self) {
+        lock_or_recover(&self.state).pending = None;
+    }
+
+    fn push_interval(
+        &self,
+        state: &mut ExecutionMetricsState,
+        index: u32,
+        totals: TurnMetricsTotals,
+        tool_execution_id: Option<String>,
+    ) -> TurnInterval {
         let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let duration_ms = elapsed_ms.saturating_sub(state.last_elapsed_ms);
         state.last_elapsed_ms = elapsed_ms;
         let completed_at_ms = self.started_at_ms.saturating_add(elapsed_ms);
-        let totals = std::mem::take(&mut state.interval_totals);
-        let index = u32::try_from(state.intervals.len()).unwrap_or(u32::MAX);
         let interval = TurnInterval {
             record_id: self.record_id.clone(),
             index,
@@ -425,17 +597,17 @@ impl ExecutionMetrics {
             totals,
         };
         state.intervals.push(interval.clone());
-        if is_final {
-            state.final_interval = Some(interval.clone());
-        }
         if self.recordable {
-            self.active_intervals.publish(
+            self.active_intervals.publish_snapshot(
                 &self.session_id,
                 &self.record_id,
                 &self.agent_id,
                 &self.turn_id,
                 self.parent_record_id.as_deref(),
                 &state.intervals,
+                state.totals,
+                elapsed_ms,
+                completed_at_ms,
             );
         }
         interval
@@ -458,15 +630,19 @@ impl ExecutionMetrics {
         state
             .totals
             .observe_provider_with_request_output(measurements, request_output_duration_ns);
-        state
-            .interval_totals
-            .observe_provider_with_request_output(measurements, request_output_duration_ns);
+        // Every accepted real provider response starts its own interval. Any prior pending
+        // response stays in execution totals only, never attributed to this response.
+        let mut pending = TurnMetricsTotals::default();
+        pending.observe_provider_with_request_output(measurements, request_output_duration_ns);
+        state.pending = Some(pending);
     }
 
     pub(crate) fn observe_tools(&self, results: &[ToolCallResult]) {
         let mut state = lock_or_recover(&self.state);
         observe_tool_results(&mut state.totals, results);
-        observe_tool_results(&mut state.interval_totals, results);
+        if let Some(pending) = state.pending.as_mut() {
+            observe_tool_results(pending, results);
+        }
     }
 }
 
@@ -526,11 +702,12 @@ mod tests {
             .expect("root reply sequence")
             .store(u64::MAX - 1, Ordering::Relaxed);
         let last = child
-            .final_reply_anchor(&session_id)
+            .final_reply_anchor(&session_id, 0)
             .expect("maximum nonwrapping ordinal");
         assert_eq!(last.root_reply_ordinal, Some(u64::MAX));
+        assert_eq!(last.interval_index, Some(0));
         assert!(matches!(
-            child.final_reply_anchor(&session_id),
+            child.final_reply_anchor(&session_id, 0),
             Err(CoreError::LimitExceeded { .. })
         ));
         assert_eq!(
@@ -563,7 +740,9 @@ mod tests {
         );
         metrics.observe_tools(&[tool_result("c1", false), tool_result("c2", true)]);
 
-        let first = metrics.freeze_interval(Some("execution-1".to_string()));
+        let first = metrics
+            .freeze_interval(Some("execution-1".to_string()))
+            .expect("accepted response interval");
         assert_eq!(first.record_id, metrics.execution_record_id());
         assert_eq!(first.index, 0);
         assert_eq!(first.tool_execution_id.as_deref(), Some("execution-1"));
@@ -586,7 +765,9 @@ mod tests {
 
         metrics.observe_provider_with_request_output(provider_measurements(5, 2), None);
         metrics.observe_tools(&[tool_result("c3", false)]);
-        let second = metrics.freeze_interval(Some("execution-2".to_string()));
+        let second = metrics
+            .freeze_interval(Some("execution-2".to_string()))
+            .expect("second accepted response interval");
         assert_eq!(second.record_id, metrics.execution_record_id());
         assert_eq!(second.index, 1);
         assert_eq!(second.tool_execution_id.as_deref(), Some("execution-2"));
@@ -632,6 +813,7 @@ mod tests {
         assert_eq!(request_output.output_tokens, 4);
         assert_eq!(request_output.duration_ns, 2_000_000_000);
         assert_eq!(request_output.reported_responses, 1);
+        assert!(record.response_ledger);
         assert_eq!(record.intervals, vec![first, second]);
         record.validate_intervals().expect("ordered interval identity");
     }
@@ -647,25 +829,64 @@ mod tests {
             Arc::clone(&active),
         );
         metrics.observe_provider_with_request_output(provider_measurements(7, 3), None);
-        let first = metrics.freeze_interval(Some("execution-last".to_string()));
+        let first = metrics
+            .freeze_interval(Some("execution-last".to_string()))
+            .expect("first interval");
 
+        // Real tool outcomes without a pending accepted response belong to execution totals only.
+        metrics.observe_tools(&[tool_result("synthetic", false)]);
         metrics.observe_provider_with_request_output(provider_measurements(4, 2), None);
-        let final_interval = metrics.freeze_interval(None);
+        let final_interval = metrics
+            .freeze_reply_interval(first.index + 1)
+            .expect("final stamped interval");
         assert_eq!(final_interval.index, first.index + 1);
         assert!(final_interval.tool_execution_id.is_none());
         assert_eq!(final_interval.totals.completed_responses, 1);
         assert_eq!(final_interval.totals.input_tokens.known_sum, 4);
         assert_eq!(final_interval.totals.output_tokens.known_sum, 2);
+        assert_eq!(final_interval.totals.tool_successes, 0);
+        assert_eq!(
+            metrics
+                .freeze_reply_interval(final_interval.index)
+                .expect("existing stamped interval"),
+            final_interval
+        );
 
-        let duplicate = metrics.freeze_interval(None);
-        assert_eq!(duplicate, final_interval);
+        assert!(metrics.freeze_reply_interval(final_interval.index + 1).is_err());
+        assert_eq!(metrics.freeze_interval(None), None);
         let record = metrics
             .record(TurnCompletionStatus::Completed)
             .expect("recordable root");
+        assert_eq!(record.totals.tool_successes, 1);
         assert_eq!(record.intervals.len(), 2);
         assert_eq!(record.intervals[0], first);
         assert_eq!(record.intervals[1], final_interval);
         assert_eq!(record.intervals[1].index, 1);
+    }
+
+    #[test]
+    fn discarded_pending_response_remains_only_in_execution_totals() {
+        let session_id = SessionId::new("session");
+        let active = Arc::new(ActiveTurnIntervals::default());
+        let metrics = ExecutionMetrics::root(
+            AgentId::new("root"),
+            TurnId::new("turn"),
+            session_id,
+            active,
+        );
+        metrics.observe_provider_with_request_output(provider_measurements(6, 2), None);
+        metrics.discard_pending_interval();
+        assert_eq!(metrics.freeze_interval(None), None);
+
+        let record = metrics
+            .record(TurnCompletionStatus::Failed)
+            .expect("recordable root");
+        assert!(record.response_ledger);
+        assert!(record.intervals.is_empty());
+        assert_eq!(record.totals.completed_responses, 1);
+        assert_eq!(record.totals.input_tokens.known_sum, 6);
+        assert_eq!(record.totals.output_tokens.known_sum, 2);
+        record.validate_intervals().expect("valid empty response ledger");
     }
 
     #[test]
@@ -680,9 +901,12 @@ mod tests {
             Arc::clone(&active),
         );
         metrics_a.observe_provider_with_request_output(provider_measurements(9, 4), None);
-        let first = metrics_a.freeze_interval(Some("execution-a".to_string()));
+        let first = metrics_a
+            .freeze_interval(Some("execution-a".to_string()))
+            .expect("first active interval");
+        metrics_a.observe_provider_with_request_output(provider_measurements(3, 1), None);
         metrics_a.observe_tools(&[tool_result("c1", false)]);
-        let second = metrics_a.freeze_interval(None);
+        let second = metrics_a.freeze_interval(None).expect("second active interval");
 
         let selected_latest = match active.lookup(
             &session_a,
@@ -696,6 +920,7 @@ mod tests {
         assert_eq!(selected_latest.record.agent_id, AgentId::new("agent-a"));
         assert_eq!(selected_latest.record.turn_id, TurnId::new("turn-a"));
         assert_eq!(selected_latest.record.status, TurnCompletionStatus::Completed);
+        assert!(selected_latest.record.response_ledger);
         assert_eq!(selected_latest.record.totals, second.totals);
         assert_eq!(selected_latest.record.completed_at_ms, second.completed_at_ms);
         assert_eq!(selected_latest.record.duration_ms, second.duration_ms);
@@ -710,6 +935,7 @@ mod tests {
             _ => panic!("active indexed snapshot must be selected"),
         };
         assert_eq!(selected_old.record.totals, first.totals);
+        assert!(selected_old.record.response_ledger);
 
         assert!(matches!(
             active.lookup(&session_a, metrics_a.execution_record_id(), Some(2)),
@@ -719,6 +945,34 @@ mod tests {
             active.lookup(&session_b, metrics_a.execution_record_id(), None),
             ActiveIntervalLookup::Absent
         ));
+
+        let scoped = active.scoped_record_views(
+            &session_a,
+            &[
+                metrics_a.execution_record_id().to_string(),
+                metrics_a.execution_record_id().to_string(),
+                "missing-record".to_string(),
+            ],
+        );
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].record.record_id, metrics_a.execution_record_id());
+        assert!(scoped[0].record.response_ledger);
+        assert_eq!(
+            scoped[0].record.intervals,
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(scoped[0].record.totals.completed_responses, 2);
+        assert_eq!(scoped[0].record.totals.input_tokens.known_sum, 12);
+        assert_eq!(scoped[0].record.totals.output_tokens.known_sum, 5);
+        assert!(active
+            .scoped_record_views(
+                &session_b,
+                &[metrics_a.execution_record_id().to_string()],
+            )
+            .is_empty());
+        assert!(active
+            .scoped_record_views(&session_a, &["missing-record".to_string()])
+            .is_empty());
 
         // Identical record IDs in distinct sessions stay isolated.
         let shared_a = TurnInterval {
@@ -805,18 +1059,23 @@ mod tests {
             started_at_ms: 1_000_000,
             state: Arc::new(Mutex::new(ExecutionMetricsState {
                 totals: TurnMetricsTotals::default(),
-                interval_totals: TurnMetricsTotals::default(),
+                pending: None,
                 intervals: Vec::new(),
                 last_elapsed_ms: 0,
-                final_interval: None,
             })),
             recordable: true,
         };
-        let first = metrics.freeze_interval(Some("tool-1".to_string()));
+        metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
+        let first = metrics
+            .freeze_interval(Some("tool-1".to_string()))
+            .expect("first timed interval");
         assert!(first.duration_ms >= 40);
         assert_eq!(first.completed_at_ms, 1_000_000 + first.duration_ms);
 
-        let second = metrics.freeze_interval(Some("tool-2".to_string()));
+        metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
+        let second = metrics
+            .freeze_interval(Some("tool-2".to_string()))
+            .expect("second timed interval");
         assert!(second.completed_at_ms >= first.completed_at_ms);
         assert_eq!(
             second.completed_at_ms.saturating_sub(second.duration_ms),
@@ -841,7 +1100,10 @@ mod tests {
             session_a.clone(),
             Arc::clone(&active),
         );
-        let root_tool = root.freeze_interval(Some("root-tool-1".to_string()));
+        root.observe_provider_with_request_output(provider_measurements(1, 1), None);
+        let root_tool = root
+            .freeze_interval(Some("root-tool-1".to_string()))
+            .expect("root tool interval");
         let child_agent = AgentId::new("match-child");
         let child_turn = TurnId::new("match-child-turn");
         let child = ExecutionMetrics::child(
@@ -851,7 +1113,11 @@ mod tests {
             session_a.clone(),
             Arc::clone(&active),
         );
-        let child_tool = child.freeze_interval(Some("child-tool-1".to_string()));
+        child.observe_provider_with_request_output(provider_measurements(1, 1), None);
+        let child_tool = child
+            .freeze_interval(Some("child-tool-1".to_string()))
+            .expect("child tool interval");
+        child.observe_provider_with_request_output(provider_measurements(1, 1), None);
         child.freeze_interval(None);
 
         assert_eq!(
@@ -1019,7 +1285,10 @@ mod tests {
             session_id.clone(),
             Arc::clone(&active),
         );
-        let interval = child.freeze_interval(Some("execution".to_string()));
+        child.observe_provider_with_request_output(provider_measurements(1, 1), None);
+        let interval = child
+            .freeze_interval(Some("execution".to_string()))
+            .expect("non-recordable interval");
         assert_eq!(interval.record_id, child.execution_record_id());
         assert!(child.record(TurnCompletionStatus::Cancelled).is_none());
         assert!(matches!(
@@ -1053,10 +1322,10 @@ mod tests {
             Arc::clone(&active),
         );
         let first_anchor = first
-            .final_reply_anchor(&session_id)
+            .final_reply_anchor(&session_id, 0)
             .expect("first restored child anchor");
         let second_anchor = second
-            .final_reply_anchor(&session_id)
+            .final_reply_anchor(&session_id, 0)
             .expect("second restored child anchor");
         assert_eq!(first_anchor.root_record_id, "root-exec");
         assert_eq!(first_anchor.parent_record_id.as_deref(), Some("parent-exec"));
@@ -1080,8 +1349,9 @@ mod tests {
             Arc::clone(&active),
         );
         let raised_anchor = raised
-            .final_reply_anchor(&session_id)
+            .final_reply_anchor(&session_id, 1)
             .expect("raised seed anchor");
+        assert_eq!(raised_anchor.interval_index, Some(1));
         assert_eq!(raised_anchor.root_reply_ordinal, Some(6));
 
         // A live root execution and its restored child continuations share one allocator, so a
@@ -1101,7 +1371,7 @@ mod tests {
             Arc::clone(&active),
         );
         let live_anchor = live_child
-            .final_reply_anchor(&live_session)
+            .final_reply_anchor(&live_session, 0)
             .expect("live child anchor");
         assert_eq!(live_anchor.root_reply_ordinal, Some(1));
         let root_record_id = root.execution_record_id().to_string();
@@ -1116,7 +1386,7 @@ mod tests {
             Arc::clone(&active),
         );
         let restored_anchor = restored
-            .final_reply_anchor(&live_session)
+            .final_reply_anchor(&live_session, 2)
             .expect("restored child anchor after live allocation");
         assert_eq!(restored_anchor.root_reply_ordinal, Some(2));
     }

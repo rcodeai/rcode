@@ -119,6 +119,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert!(initial_json.get("result_max_lines").is_none());
     assert!(initial_json.get("result_header_suffix").is_none());
     assert!(initial_json.get("hook_rewritten").is_none());
+    assert!(initial_json.get("consumed_report_execution_ids").is_none());
 
     for (kind, wire) in [
         (ToolPreviewKind::Status, "status"),
@@ -147,6 +148,10 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         mode: ToolPresentationMode::Reference,
         status: ToolPresentationStatus::OutcomeUnknown,
         references: vec![reference],
+        consumed_report_execution_ids: vec![
+            "bgtask-report:job-1@exec-bg-1".to_string(),
+            "bgtask-report:job-2@exec-bg-2".to_string(),
+        ],
         parent_execution_id: Some("exec-parent".to_string()),
         content: Some("body".to_string()),
         duration_ms: Some(25),
@@ -172,6 +177,13 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert_eq!(encoded_value["duration_ms"], json!(25));
     assert_eq!(encoded_value["parent_execution_id"], json!("exec-parent"));
     assert_eq!(
+        encoded_value["consumed_report_execution_ids"],
+        json!([
+            "bgtask-report:job-1@exec-bg-1",
+            "bgtask-report:job-2@exec-bg-2"
+        ])
+    );
+    assert_eq!(
         encoded_value["preview"],
         json!({
             "title": "Child",
@@ -195,6 +207,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
             object.remove("result_max_lines");
             object.remove("result_header_suffix");
             object.remove("hook_rewritten");
+            object.remove("consumed_report_execution_ids");
             value
         })
         .expect("legacy presentation without display fields deserializes");
@@ -203,6 +216,89 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert_eq!(legacy_without_display_fields.result_max_lines, None);
     assert_eq!(legacy_without_display_fields.result_header_suffix, None);
     assert!(!legacy_without_display_fields.hook_rewritten);
+    assert!(legacy_without_display_fields
+        .consumed_report_execution_ids
+        .is_empty());
+}
+
+#[test]
+fn tool_invocation_execution_id_codec_roundtrips_and_rejects_malformed_ids() {
+    let cases = [
+        ("record-a", 0u32, 0usize),
+        ("record:with:colons", 2, 3),
+        ("007", u32::MAX, usize::MAX),
+        ("é:😀", 5, 9),
+    ];
+    for (record_id, iteration, position) in cases {
+        let encoded = tool_invocation_execution_id(record_id, iteration, position);
+        assert_eq!(
+            encoded,
+            format!(
+                "tool:{}:{}:{}:{}",
+                record_id.len(),
+                record_id,
+                iteration,
+                position
+            )
+        );
+        assert_eq!(
+            parse_tool_invocation_execution_id(&encoded),
+            Some((record_id, iteration, position))
+        );
+    }
+
+    assert_eq!(tool_invocation_execution_id("é", 1, 2), "tool:2:é:1:2");
+    assert_eq!(
+        parse_tool_invocation_execution_id("tool:2:é:1:2"),
+        Some(("é", 1, 2))
+    );
+    assert_eq!(
+        parse_tool_invocation_execution_id(&tool_invocation_execution_id(
+            "rec:a:é😀",
+            4,
+            7
+        )),
+        Some(("rec:a:é😀", 4, 7))
+    );
+
+    let malformed = [
+        "",
+        "tool:",
+        "tool:2",
+        "tool:2:",
+        "tool:2:ab",
+        "tool:2:ab:0",
+        "tool:2:ab:0:",
+        "tool:0::0:0",
+        "tool:1:é:0:0",
+        "tool:1:😀:0:0",
+        "tool:2:é:0",
+        "tool:4:é:0:0",
+        "tool:2:a:b:0:0",
+        "tool:02:ab:0:0",
+        "tool:2:ab:00:0",
+        "tool:2:ab:0:00",
+        "tool:2:ab:+0:0",
+        "tool:2:ab:-1:0",
+        "tool:2:ab:0:-1",
+        "tool:2:ab:0:+0",
+        "tool:2:ab:0: 0",
+        "tool:2:ab:4294967296:0",
+        "tool:2:ab:0:18446744073709551616",
+        "tool:999999999999999999999999999999:ab:0:0",
+        "tool:3:abc:0:0:0",
+        "tool:3:abc:0:0 ",
+        "other:3:abc:0:0",
+        "legacy-0000000000000001",
+        "tool:２:ab:0:0",
+    ];
+    for id in malformed {
+        assert_eq!(
+            parse_tool_invocation_execution_id(id),
+            None,
+            "expected rejection for {id:?}"
+        );
+    }
 }
 
 #[test]
@@ -601,6 +697,440 @@ fn metadata_is_versioned_body_free_and_history_restores_full_bodies_except_refer
         ToolPresentation::history(&session_id(), &[parentless_message]),
         vec![parentless_finished]
     );
+}
+
+#[test]
+fn consumed_report_links_are_owner_trusted_ordered_and_survive_terminal_serialization() {
+    let session = session_id();
+    let call = tool_call("call-wait", "bgtask_wait");
+    let result = result_for("call-wait", "bgtask_wait", "wait body", false, false);
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-wait"));
+    let ids = vec![
+        "bgtask-report:job-a@exec-a".to_string(),
+        "bgtask-report:job-b@exec-b".to_string(),
+    ];
+
+    for invalid in [
+        vec![String::new()],
+        vec!["plain-report".to_string()],
+        vec!["bgtask-report:@exec-a".to_string()],
+        vec!["bgtask-report:job-a@".to_string()],
+        vec!["bgtask-report:   @exec-a".to_string()],
+        vec![ids[0].clone(), ids[0].clone()],
+    ] {
+        assert!(owner.set_consumed_report_execution_ids(invalid).is_err());
+    }
+    assert!(owner.snapshot().consumed_report_execution_ids.is_empty());
+
+    let initial_revision = owner.snapshot().revision;
+    owner
+        .set_consumed_report_execution_ids(ids.clone())
+        .expect("valid ordered links accepted");
+    assert_eq!(owner.snapshot().consumed_report_execution_ids, ids);
+    assert_eq!(owner.snapshot().revision, initial_revision + 1);
+    owner
+        .set_consumed_report_execution_ids(ids.clone())
+        .expect("identical links are idempotent");
+    assert_eq!(owner.snapshot().revision, initial_revision + 1);
+
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("finish");
+    assert_eq!(finished.consumed_report_execution_ids, ids);
+    assert_eq!(finished.content.as_deref(), Some("wait body"));
+    assert_eq!(finished.revision, initial_revision + 2);
+    assert!(owner.set_consumed_report_execution_ids(ids.clone()).is_err());
+    assert_eq!(owner.snapshot().consumed_report_execution_ids, ids);
+
+    let mut message = DialogMessage::tool_result(&result, 50);
+    finished.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("metadata written");
+    assert_eq!(metadata["consumed_report_execution_ids"], json!(&ids));
+    assert!(metadata.get("content").is_none());
+    assert_eq!(message.content, "wait body");
+
+    let history = ToolPresentation::history(&session, &[message.clone()]);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].consumed_report_execution_ids, ids);
+    assert_eq!(history[0].content.as_deref(), Some("wait body"));
+    let summaries = ToolPresentation::history_summaries(&session, &[message.clone()]);
+    assert_eq!(summaries[0].consumed_report_execution_ids, ids);
+    assert_eq!(summaries[0].content, None);
+    let indexed = ToolPresentation::history_indexed_summaries(&session, &[message.clone()]);
+    assert_eq!(indexed[&0].consumed_report_execution_ids, ids);
+    let detail = ToolPresentation::history_detail(
+        &session,
+        &[message.clone()],
+        &finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("detail")
+    .expect("row");
+    assert_eq!(detail.presentation.consumed_report_execution_ids, ids);
+    assert_eq!(detail.presentation.content.as_deref(), Some("wait body"));
+
+    let encoded = serde_json::to_value(&finished).expect("serialize finished");
+    assert_eq!(encoded["consumed_report_execution_ids"], json!(&ids));
+    let decoded: ToolPresentation =
+        serde_json::from_value(encoded).expect("decode finished presentation");
+    assert_eq!(decoded, finished);
+
+    let mut invalid_message = message.clone();
+    invalid_message
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert(
+            "consumed_report_execution_ids".to_string(),
+            json!(["bgtask-report:job-x"]),
+        );
+    let fallback = ToolPresentation::history(&session, &[invalid_message]);
+    assert_eq!(fallback.len(), 1);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+    assert!(fallback[0].consumed_report_execution_ids.is_empty());
+    assert_eq!(fallback[0].content.as_deref(), Some("wait body"));
+
+    let mut duplicate_message = message.clone();
+    duplicate_message
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert(
+            "consumed_report_execution_ids".to_string(),
+            json!([ids[0].clone(), ids[0].clone()]),
+        );
+    let fallback = ToolPresentation::history(&session, &[duplicate_message]);
+    assert_eq!(fallback.len(), 1);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+    assert!(fallback[0].consumed_report_execution_ids.is_empty());
+
+    let mut legacy_message = message.clone();
+    legacy_message
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .remove("consumed_report_execution_ids");
+    let hydrated = ToolPresentation::history(&session, &[legacy_message]);
+    assert_eq!(hydrated.len(), 1);
+    assert_eq!(hydrated[0].execution_id, finished.execution_id);
+    assert!(hydrated[0].consumed_report_execution_ids.is_empty());
+    assert_eq!(hydrated[0].content.as_deref(), Some("wait body"));
+
+    let mut tampered = finished.clone();
+    tampered.consumed_report_execution_ids = vec!["plain-report".to_string()];
+    let mut tampered_message = DialogMessage::tool_result(&result, 51);
+    tampered.write_metadata(&mut tampered_message);
+    assert!(!tampered_message.extra.contains_key(TOOL_PRESENTATION_KEY));
+
+    let clear_owner = ToolPresentationOwner::new(running_root(&call, "exec-clear"));
+    clear_owner
+        .set_consumed_report_execution_ids(vec!["bgtask-report:job-c@exec-c".to_string()])
+        .expect("set links");
+    clear_owner
+        .set_consumed_report_execution_ids(Vec::new())
+        .expect("clear links");
+    assert!(clear_owner.snapshot().consumed_report_execution_ids.is_empty());
+    let empty = finished_root("call-empty", "bgtask_wait", "exec-empty", "body");
+    let empty_value = serde_json::to_value(&empty).expect("serialize empty");
+    assert!(empty_value.get("consumed_report_execution_ids").is_none());
+}
+
+#[test]
+fn deferred_consumed_links_write_metadata_without_mutation_and_commit_after_append() {
+    let session = session_id();
+    let call = tool_call("call-deferred-wait", "bgtask_wait");
+    let result = result_for(
+        "call-deferred-wait",
+        "bgtask_wait",
+        "wait deferred body",
+        false,
+        false,
+    );
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-deferred-wait"));
+    let ids = vec![
+        "bgtask-report:job-d1@exec-d1".to_string(),
+        "bgtask-report:job-d2@exec-d2".to_string(),
+    ];
+
+    let mut early = DialogMessage::tool_result(&result, 70);
+    assert!(owner
+        .write_metadata_with_consumed_report_execution_ids(&mut early, &ids)
+        .is_err());
+    assert!(!early.extra.contains_key(TOOL_PRESENTATION_KEY));
+    assert!(owner.commit_consumed_report_execution_ids(ids.clone()).is_err());
+    assert!(owner
+        .snapshot()
+        .consumed_report_execution_ids
+        .is_empty());
+
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("finish");
+    assert!(finished.consumed_report_execution_ids.is_empty());
+    let sealed_revision = finished.revision;
+    let handle = owner.handle();
+
+    let mut invalid_message = DialogMessage::tool_result(&result, 71);
+    assert!(owner
+        .write_metadata_with_consumed_report_execution_ids(
+            &mut invalid_message,
+            &["bad".to_string()],
+        )
+        .is_err());
+    assert!(!invalid_message.extra.contains_key(TOOL_PRESENTATION_KEY));
+
+    let mut mismatched = DialogMessage::tool_result(
+        &result_for("other-call", "bgtask_wait", "other", false, false),
+        72,
+    );
+    assert!(owner
+        .write_metadata_with_consumed_report_execution_ids(&mut mismatched, &ids)
+        .is_err());
+    assert!(!mismatched.extra.contains_key(TOOL_PRESENTATION_KEY));
+
+    let mut baseline = DialogMessage::tool_result(&result, 73);
+    owner.write_metadata(&mut baseline);
+    let mut deferred_empty = DialogMessage::tool_result(&result, 73);
+    owner
+        .write_metadata_with_consumed_report_execution_ids(&mut deferred_empty, &[])
+        .expect("empty deferred metadata");
+    assert_eq!(
+        baseline.extra.get(TOOL_PRESENTATION_KEY),
+        deferred_empty.extra.get(TOOL_PRESENTATION_KEY)
+    );
+
+    let mut queued = DialogMessage::tool_result(&result, 74);
+    queued
+        .extra
+        .insert("opaque".to_string(), json!({"kept": true}));
+    owner
+        .write_metadata_with_consumed_report_execution_ids(&mut queued, &ids)
+        .expect("deferred metadata with links");
+    let metadata = queued
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("metadata written");
+    assert_eq!(metadata["consumed_report_execution_ids"], json!(&ids));
+    assert_eq!(queued.extra["opaque"], json!({"kept": true}));
+    assert!(owner
+        .snapshot()
+        .consumed_report_execution_ids
+        .is_empty());
+    assert_eq!(owner.snapshot().revision, sealed_revision);
+    assert!(handle
+        .snapshot()
+        .consumed_report_execution_ids
+        .is_empty());
+
+    let queued_history = ToolPresentation::history(&session, &[queued]);
+    assert_eq!(queued_history.len(), 1);
+    assert_eq!(queued_history[0].consumed_report_execution_ids, ids);
+    assert_eq!(queued_history[0].content.as_deref(), Some("wait deferred body"));
+
+    assert!(owner
+        .commit_consumed_report_execution_ids(vec!["bgtask-report:job-d1@".to_string()])
+        .is_err());
+    assert_eq!(owner.snapshot().revision, sealed_revision);
+    assert!(owner
+        .snapshot()
+        .consumed_report_execution_ids
+        .is_empty());
+
+    let committed = owner
+        .commit_consumed_report_execution_ids(ids.clone())
+        .expect("commit after durable append");
+    assert_eq!(committed.consumed_report_execution_ids, ids);
+    assert_eq!(committed.revision, sealed_revision + 1);
+    assert_eq!(committed.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(committed.content.as_deref(), Some("wait deferred body"));
+    assert_eq!(owner.snapshot(), committed);
+    assert_eq!(handle.snapshot(), committed);
+    let repeated = owner
+        .commit_consumed_report_execution_ids(ids.clone())
+        .expect("idempotent commit");
+    assert_eq!(repeated, committed);
+
+    let mut committed_message = DialogMessage::tool_result(&result, 75);
+    owner.write_metadata(&mut committed_message);
+    assert_eq!(
+        committed_message.extra[TOOL_PRESENTATION_KEY]["consumed_report_execution_ids"],
+        json!(&ids)
+    );
+    let encoded = serde_json::to_value(&committed).expect("serialize committed");
+    assert_eq!(encoded["consumed_report_execution_ids"], json!(&ids));
+    let decoded: ToolPresentation =
+        serde_json::from_value(encoded).expect("decode committed");
+    assert_eq!(decoded, committed);
+}
+
+#[test]
+fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_report_truth() {
+    let session = session_id();
+    let agent = AgentId::new("session-presentation.agent-0");
+    let call = tool_call("call-wait", "bgtask_wait");
+    let result = result_for("call-wait", "bgtask_wait", "wait output", false, false);
+    let report = BgTaskReport {
+        version: BGTASK_RECORD_VERSION,
+        task_id: BgTaskId::new("wait-1"),
+        description: "wait for jobs".to_string(),
+        policy: BgTaskPolicy::Always,
+        status: BgTaskStatus::Succeeded,
+        origin: BgTaskOrigin {
+            session_id: session.clone(),
+            agent_id: agent.clone(),
+            turn_id: TurnId::new("turn-report"),
+            execution_id: "exec-wait-bg".to_string(),
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            is_root: true,
+            parent_execution_id: None,
+        },
+        request: call.clone(),
+        result: Some(result.clone()),
+        provider_extra: None,
+        display_eligible: false,
+        display_id: None,
+        hook_rewritten: false,
+        duration_ms: Some(7),
+    };
+    report.validate().expect("valid report");
+    let mut message = DialogMessage::system("Background task report body", 60);
+    report.write_to_message(&mut message).expect("report extra");
+
+    let linked_ids = vec![
+        "bgtask-report:job-a@exec-a".to_string(),
+        "bgtask-report:job-b@exec-b".to_string(),
+    ];
+    let mut presentation =
+        ToolPresentation::from_bg_task_report(&report, &session, &agent, None)
+            .expect("report presentation");
+    assert!(presentation.consumed_report_execution_ids.is_empty());
+    assert!(presentation
+        .set_consumed_report_execution_ids(vec!["bad".to_string()])
+        .is_err());
+    presentation
+        .set_consumed_report_execution_ids(linked_ids.clone())
+        .expect("valid links");
+    assert!(presentation.write_report_replay_metadata(&mut message));
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("stored compact metadata");
+    assert_eq!(
+        metadata["consumed_report_execution_ids"],
+        json!(&linked_ids)
+    );
+    assert!(metadata.get("content").is_none());
+    assert!(message.extra.contains_key(BGTASK_REPORT_KEY));
+    assert_eq!(message.content, "Background task report body");
+
+    let history = ToolPresentation::history(&session, std::slice::from_ref(&message));
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].consumed_report_execution_ids, linked_ids);
+    assert_eq!(history[0].execution_id, report.presentation_execution_id());
+    assert_eq!(history[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(history[0].title, "wait for jobs");
+    assert_eq!(history[0].content.as_deref(), Some("wait output"));
+
+    let summaries = ToolPresentation::history_summaries(&session, std::slice::from_ref(&message));
+    assert_eq!(summaries[0].consumed_report_execution_ids, linked_ids);
+    assert_eq!(summaries[0].content, None);
+
+    let detail = ToolPresentation::history_detail(
+        &session,
+        std::slice::from_ref(&message),
+        &report.presentation_execution_id(),
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("detail")
+    .expect("report row");
+    assert_eq!(
+        detail.presentation.consumed_report_execution_ids,
+        linked_ids
+    );
+    assert_eq!(detail.presentation.content.as_deref(), Some("wait output"));
+
+    let child = SubagentMessage::from_dialog_for(&session, &agent, &message);
+    assert_eq!(
+        child
+            .presentation
+            .as_ref()
+            .expect("report presentation")
+            .consumed_report_execution_ids,
+        linked_ids
+    );
+    let unbound_child = SubagentMessage::from_dialog(&message);
+    assert_eq!(
+        unbound_child
+            .presentation
+            .as_ref()
+            .expect("unbound report presentation")
+            .consumed_report_execution_ids,
+        linked_ids
+    );
+
+    let plain = ToolPresentation::from_bg_task_report(&report, &session, &agent, None)
+        .expect("plain report presentation");
+    let mut replay = message.clone();
+    assert!(plain.write_report_replay_metadata(&mut replay));
+    assert_eq!(
+        replay.extra[TOOL_PRESENTATION_KEY]["consumed_report_execution_ids"],
+        json!(&linked_ids)
+    );
+
+    let mut metadata_only = replay.clone();
+    metadata_only.extra.remove(BGTASK_REPORT_KEY);
+    let metadata_history = ToolPresentation::history(&session, &[metadata_only]);
+    assert_eq!(metadata_history.len(), 1);
+    assert_eq!(metadata_history[0].consumed_report_execution_ids, linked_ids);
+    assert_eq!(metadata_history[0].content, None);
+
+    let mut tampered = message.clone();
+    tampered
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert("title".to_string(), json!("metadata title"));
+    let projected = ToolPresentation::history(&session, &[tampered]);
+    assert_eq!(projected[0].title, "wait for jobs");
+    assert_eq!(projected[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(projected[0].consumed_report_execution_ids, linked_ids);
+
+    for tamper in [
+        ("status", json!("failed")),
+        ("execution_id", json!("bgtask-report:other@exec-other")),
+        ("session_id", json!("other-session")),
+        ("consumed_report_execution_ids", json!(["bgtask-report:job-x"])),
+        (
+            "consumed_report_execution_ids",
+            json!([linked_ids[0].clone(), linked_ids[0].clone()]),
+        ),
+        ("version", json!(2)),
+    ] {
+        let mut tampered = message.clone();
+        tampered
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .insert(tamper.0.to_string(), tamper.1);
+        let projected = ToolPresentation::history(&session, &[tampered]);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].execution_id, report.presentation_execution_id());
+        assert_eq!(projected[0].status, ToolPresentationStatus::Succeeded);
+        assert_eq!(projected[0].title, "wait for jobs");
+        assert_eq!(projected[0].content.as_deref(), Some("wait output"));
+        assert!(projected[0].consumed_report_execution_ids.is_empty());
+    }
 }
 
 #[test]
