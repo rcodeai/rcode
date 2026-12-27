@@ -224,6 +224,18 @@ fn tool_presentation_defaults_are_generic_and_presented_execution_delegates() {
     );
 }
 
+#[test]
+fn tool_definition_scoped_defaults_to_unscoped_definition() {
+    let scope = new_scope();
+    let tool: Arc<dyn Tool> = Arc::new(CountingTool);
+
+    assert_eq!(
+        tool.definition_scoped(&scope),
+        tool.definition(),
+        "default scoped definition delegates to the unscoped definition"
+    );
+}
+
 // --- PROTO-API-04: ToolExecutor ---
 
 struct ScopeCheckingExecutor {

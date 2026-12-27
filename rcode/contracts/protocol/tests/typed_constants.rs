@@ -4,8 +4,8 @@
 //!
 //! CTR-INV-07: pure constant inspection, no shared mutable state.
 
-use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey};
-use rcode_protocol::{hooks, keys, topics};
+use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, StateKey};
+use rcode_protocol::{hooks, keys, session_metadata_keys, topics, ModelSpec};
 use std::collections::BTreeSet;
 
 fn assert_topic<T: Send + Sync + 'static>(
@@ -36,10 +36,11 @@ fn assert_hook<P: Send + 'static>(
 
 #[test]
 fn state_keys_match_ctr_api_03() {
-    let names: [(&str, &str); 7] = [
+    let names: [(&str, &str); 8] = [
         ("session.meta", keys::SESSION_META.name()),
         ("agent.context", keys::AGENT_CONTEXT.name()),
         ("turn.state", keys::TURN_STATE.name()),
+        ("tool.primary_model", keys::TOOL_PRIMARY_MODEL.name()),
         ("child.display_sink", keys::CHILD_DISPLAY_SINK.name()),
         ("workspace.policy", keys::WORKSPACE_POLICY.name()),
         ("shared.artifacts", keys::SHARED_ARTIFACTS.name()),
@@ -52,6 +53,19 @@ fn state_keys_match_ctr_api_03() {
 
     let unique: BTreeSet<&str> = names.iter().map(|(expected, _)| *expected).collect();
     assert_eq!(unique.len(), names.len(), "state key names must be unique");
+
+    let model_key: &StateKey<ModelSpec> = &keys::TOOL_PRIMARY_MODEL;
+    assert_eq!(model_key.name(), "tool.primary_model");
+}
+
+#[test]
+fn session_reserved_keys_match_protocol_contract() {
+    assert_eq!(session_metadata_keys::MODEL, "model");
+    assert_eq!(session_metadata_keys::MODEL_FALLBACKS, "model_fallbacks");
+    assert_eq!(
+        session_metadata_keys::SESSION_SETTINGS,
+        "session_settings_v1"
+    );
 }
 
 #[test]

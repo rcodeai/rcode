@@ -3,8 +3,8 @@
 //! Spec: PROTO-API-02
 
 use crate::{
-    AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, SessionMeta,
-    TurnState, WorkspacePolicy,
+    AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, ModelSpec,
+    SessionMeta, TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -17,6 +17,12 @@ pub const AGENT_CONTEXT: StateKey<AgentContextState> = StateKey::new("agent.cont
 
 /// Turn identity, iteration counter, active provider/model, and start timestamp (turn scope).
 pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");
+
+/// First ordered model candidate after role, session and explicit selection or recovery but
+/// before request hooks, dispatch, retries and fallback (turn scope).
+///
+/// Spec: PROTO-API-02, PROTO-API-04
+pub const TOOL_PRIMARY_MODEL: StateKey<ModelSpec> = StateKey::new("tool.primary_model");
 /// Synchronous display-only capture for a child execution (child turn scope).
 pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> =
     StateKey::new("child.display_sink");

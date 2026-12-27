@@ -318,6 +318,13 @@ fn valid_executable_definition(definition: &ToolDefinition) -> bool {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
+    /// Returns this tool's definition for the caller's scope. Defaults to [`Tool::definition`].
+    /// Implementations must not retain the caller scope.
+    ///
+    /// Spec: PROTO-API-04
+    fn definition_scoped(&self, _scope: &Scope) -> ToolDefinition {
+        self.definition()
+    }
     /// Whether every model invocation of this tool must carry a validated top-level
     /// `description` intent phrase. Defaults to optional.
     ///
@@ -391,12 +398,23 @@ pub trait Tool: Send + Sync {
     }
 }
 
-fn current_valid_definition(name: &str, tool: &dyn Tool) -> Option<ToolDefinition> {
-    let definition = tool.definition();
+fn valid_definition_for_name(name: &str, definition: ToolDefinition) -> Option<ToolDefinition> {
     if definition.name != name || !valid_executable_definition(&definition) {
         return None;
     }
     Some(definition)
+}
+
+fn current_valid_definition(name: &str, tool: &dyn Tool) -> Option<ToolDefinition> {
+    valid_definition_for_name(name, tool.definition())
+}
+
+fn current_valid_scoped_definition(
+    name: &str,
+    tool: &dyn Tool,
+    scope: &Scope,
+) -> Option<ToolDefinition> {
+    valid_definition_for_name(name, tool.definition_scoped(scope))
 }
 
 /// Visibility of a callable tool registration for future registry lookups.
@@ -635,6 +653,26 @@ impl ToolRegistry {
         (registered.visibility == ToolVisibility::Visible).then(|| Arc::clone(&registered.tool))
     }
 
+    /// Clones the visible tools selected by `allowlist` under one read snapshot, sorted by
+    /// registered name; dynamic callbacks run after the lock is released.
+    fn visible_tools(&self, allowlist: Option<&[String]>) -> Vec<(String, Arc<dyn Tool>)> {
+        let mut tools: Vec<(String, Arc<dyn Tool>)> = {
+            let state = self.read();
+            state
+                .tools
+                .iter()
+                .filter(|(_, registered)| registered.visibility == ToolVisibility::Visible)
+                .filter(|(name, _)| match allowlist {
+                    Some(allowed) => allowed.iter().any(|entry| entry == *name),
+                    None => true,
+                })
+                .map(|(name, registered)| (name.clone(), Arc::clone(&registered.tool)))
+                .collect()
+        };
+        tools.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        tools
+    }
+
     /// Looks up a visible callable tool by name; hidden, reservation-only, and currently invalid
     /// or name-mismatched dynamic definitions yield `None`.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -658,17 +696,7 @@ impl ToolRegistry {
     /// Lists only visible callable registrations whose current definitions are valid and match
     /// their registered names, in deterministic ascending order.
     pub fn list(&self) -> Vec<String> {
-        let mut tools: Vec<(String, Arc<dyn Tool>)> = {
-            let state = self.read();
-            state
-                .tools
-                .iter()
-                .filter(|(_, registered)| registered.visibility == ToolVisibility::Visible)
-                .map(|(name, registered)| (name.clone(), Arc::clone(&registered.tool)))
-                .collect()
-        };
-        tools.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        tools
+        self.visible_tools(None)
             .into_iter()
             .filter_map(|(name, tool)| {
                 current_valid_definition(&name, tool.as_ref()).map(|_| name)
@@ -683,24 +711,46 @@ impl ToolRegistry {
     /// schema with `description` in the root `required` list so later dialect serialization
     /// preserves requiredness. Executable definition lookups (`get_with_definition`) stay raw.
     pub fn definitions(&self, allowlist: Option<&[String]>) -> Vec<ToolDefinition> {
-        let mut tools: Vec<(String, Arc<dyn Tool>)> = {
-            let state = self.read();
-            state
-                .tools
-                .iter()
-                .filter(|(_, registered)| registered.visibility == ToolVisibility::Visible)
-                .filter(|(name, _)| match allowlist {
-                    Some(allowed) => allowed.iter().any(|entry| entry == *name),
-                    None => true,
-                })
-                .map(|(name, registered)| (name.clone(), Arc::clone(&registered.tool)))
-                .collect()
-        };
-        tools.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        tools
+        self.visible_tools(allowlist)
             .into_iter()
             .filter_map(|(name, tool)| {
                 let definition = current_valid_definition(&name, tool.as_ref())?;
+                Some(provider_definition(definition, tool.requires_description()))
+            })
+            .collect()
+    }
+
+    /// Samples and validates the visible tool's current scoped definition once outside registry
+    /// locks, returning that exact descriptor snapshot with its tool handle; invalid or
+    /// name-mismatched definitions yield `None`.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn get_with_definition_scoped(
+        &self,
+        scope: &Scope,
+        name: &str,
+    ) -> Option<(Arc<dyn Tool>, ToolDefinition)> {
+        let tool = self.visible_tool(name)?;
+        let definition = current_valid_scoped_definition(name, tool.as_ref(), scope)?;
+        Some((tool, definition))
+    }
+
+    /// Returns exact current valid scoped definitions for visible registrations, filtered by an
+    /// optional allowlist and ordered by tool name.
+    ///
+    /// Samples each candidate's `definition_scoped(scope)` once outside registry locks and
+    /// applies the same provider projection as [`ToolRegistry::definitions`].
+    ///
+    /// Spec: PROTO-API-04
+    pub fn definitions_scoped(
+        &self,
+        scope: &Scope,
+        allowlist: Option<&[String]>,
+    ) -> Vec<ToolDefinition> {
+        self.visible_tools(allowlist)
+            .into_iter()
+            .filter_map(|(name, tool)| {
+                let definition = current_valid_scoped_definition(&name, tool.as_ref(), scope)?;
                 Some(provider_definition(definition, tool.requires_description()))
             })
             .collect()

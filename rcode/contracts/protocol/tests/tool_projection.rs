@@ -363,6 +363,54 @@ fn registry_definitions_emit_required_description_status_without_rewriting_execu
 }
 
 #[test]
+fn scoped_registry_definitions_apply_required_description_projection() {
+    let generated = ToolDefinition {
+        name: "probe".to_string(),
+        description: "projection probe".to_string(),
+        parameters: vec![ParameterSpec {
+            name: "path".to_string(),
+            description: "File path".to_string(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+        }],
+        raw_json_schema: None,
+    };
+    let registry = ToolRegistry::new();
+    registry
+        .register(SchemaTool::with_description_requirement(
+            generated.clone(),
+            true,
+        ))
+        .expect("tool requiring description registers");
+    let scope = Scope::new_root(Map::new());
+
+    let emitted = registry
+        .definitions_scoped(&scope, None)
+        .into_iter()
+        .next()
+        .expect("scoped provider definition");
+    let emitted_schema = emitted
+        .raw_json_schema
+        .as_ref()
+        .expect("required description is emitted into projected schema");
+    assert!(emitted_schema["properties"]["description"].is_object());
+    assert!(emitted_schema["properties"]["bgtask"].is_object());
+    assert_eq!(
+        emitted_schema["required"],
+        json!(["path", "description"])
+    );
+    assert_eq!(
+        registry
+            .get_with_definition_scoped(&scope, "probe")
+            .expect("scoped executable snapshot")
+            .1,
+        generated,
+        "scoped executable lookup keeps the original raw definition"
+    );
+}
+
+#[test]
 fn dynamic_definitions_with_unsafe_projection_are_omitted() {
     let registry = ToolRegistry::new();
     let tool = SchemaTool::new(definition(base_raw_schema()));

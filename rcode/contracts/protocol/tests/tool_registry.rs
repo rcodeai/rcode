@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, ToolReservation, ToolVisibility,
-    WorkspacePolicy,
+    keys, ModelSpec, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, ToolReservation,
+    ToolVisibility, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -756,6 +756,76 @@ impl Tool for SequencedTool {
     }
 }
 
+struct ScopedTool {
+    name: &'static str,
+    description: &'static str,
+    scoped_reads: AtomicUsize,
+    scoped_override: RwLock<Option<ToolDefinition>>,
+}
+
+impl ScopedTool {
+    fn new(name: &'static str, description: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            description,
+            scoped_reads: AtomicUsize::new(0),
+            scoped_override: RwLock::new(None),
+        })
+    }
+
+    fn reset_scoped_reads(&self) {
+        self.scoped_reads.store(0, Ordering::Relaxed);
+    }
+
+    fn set_scoped_override(&self, definition: Option<ToolDefinition>) {
+        *self.scoped_override.write().expect("scoped override lock") = definition;
+    }
+
+    fn scoped_description(&self, scope: &Scope) -> String {
+        match scope.get_inherited(&keys::TOOL_PRIMARY_MODEL) {
+            Ok(Some(model)) => format!("{}|{model}", self.description),
+            _ => self.description.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ScopedTool {
+    fn definition(&self) -> ToolDefinition {
+        registry_definition(self.name, self.description, None)
+    }
+
+    fn definition_scoped(&self, scope: &Scope) -> ToolDefinition {
+        self.scoped_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(definition) = self
+            .scoped_override
+            .read()
+            .expect("scoped override lock")
+            .clone()
+        {
+            return definition;
+        }
+        let description = self.scoped_description(scope);
+        registry_definition(self.name, &description, None)
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        args: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Ok(format!("scoped:{}", args.len()))
+    }
+}
+
+fn model_scope(raw: &str) -> Scope {
+    let scope = Scope::new_root(Map::new());
+    let model = ModelSpec::parse(raw).expect("valid model spec");
+    scope.set_local(&keys::TOOL_PRIMARY_MODEL, model);
+    scope
+}
+
 fn assert_external_value_free<T: std::fmt::Debug>(
     result: CoreResult<T>,
     sensitive_values: &[&str],
@@ -978,6 +1048,235 @@ fn get_with_definition_reads_and_returns_one_validated_snapshot() {
     );
     assert_eq!(definition.description, "snapshot-0");
     assert_eq!(definition.raw_json_schema, Some(registry_schema(1)));
+}
+
+#[test]
+fn scoped_registry_methods_delegate_default_definition_once() {
+    let registry = ToolRegistry::new();
+    let changing = Arc::new(SequencedTool::new());
+    registry
+        .register(changing.clone())
+        .expect("register valid first snapshot");
+    let scope = model_scope("openai/o3:high");
+
+    changing.reset_reads();
+    let (_, definition) = registry
+        .get_with_definition_scoped(&scope, "single_snapshot")
+        .expect("default scoped lookup delegates to definition");
+    assert_eq!(
+        changing.definition_reads.load(Ordering::Relaxed),
+        1,
+        "scoped lookup must not read the unscoped definition twice"
+    );
+    assert_eq!(definition.description, "snapshot-0");
+    assert_eq!(definition.raw_json_schema, Some(registry_schema(1)));
+
+    changing.reset_reads();
+    assert_eq!(
+        registry.definitions_scoped(&scope, None),
+        vec![definition],
+        "default scoped definitions delegate to each tool's unscoped definition"
+    );
+    assert_eq!(
+        changing.definition_reads.load(Ordering::Relaxed),
+        1,
+        "scoped definitions sample each tool's definition once"
+    );
+}
+
+#[test]
+fn scoped_definitions_follow_scope_and_preserve_unscoped_lookup() {
+    let registry = ToolRegistry::new();
+    let scoped = ScopedTool::new("scoped_tool", "base");
+    registry.register(scoped.clone()).expect("register scoped tool");
+    registry
+        .register(tool("alpha_tool", "alpha"))
+        .expect("register alpha tool");
+
+    let first = model_scope("openai/o3:high");
+    let second = model_scope("anthropic/claude-sonnet-4:low");
+
+    scoped.reset_scoped_reads();
+    let first_definitions = registry.definitions_scoped(&first, None);
+    assert_eq!(
+        scoped.scoped_reads.load(Ordering::Relaxed),
+        1,
+        "scoped listing samples each tool once"
+    );
+    let names: Vec<&str> = first_definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["alpha_tool", "scoped_tool"]);
+    assert_eq!(
+        first_definitions
+            .iter()
+            .find(|definition| definition.name == "scoped_tool")
+            .expect("scoped tool definition")
+            .description,
+        "base|openai/o3:high"
+    );
+
+    assert_eq!(
+        registry
+            .definitions(None)
+            .into_iter()
+            .find(|definition| definition.name == "scoped_tool")
+            .expect("unscoped definition")
+            .description,
+        "base",
+        "unscoped lookup remains available and independent of scope"
+    );
+
+    let second_definitions = registry.definitions_scoped(&second, None);
+    assert_eq!(
+        scoped.scoped_reads.load(Ordering::Relaxed),
+        2,
+        "each scoped call samples the definition independently"
+    );
+    assert_eq!(
+        second_definitions
+            .iter()
+            .find(|definition| definition.name == "scoped_tool")
+            .expect("second scoped definition")
+            .description,
+        "base|anthropic/claude-sonnet-4:low"
+    );
+
+    scoped.reset_scoped_reads();
+    let (_, resolved) = registry
+        .get_with_definition_scoped(&first, "scoped_tool")
+        .expect("visible scoped tool resolves");
+    assert_eq!(resolved.description, "base|openai/o3:high");
+    assert_eq!(scoped.scoped_reads.load(Ordering::Relaxed), 1);
+
+    let allowlist = vec!["scoped_tool".to_string()];
+    let filtered = registry.definitions_scoped(&first, Some(&allowlist));
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].name, "scoped_tool");
+    let empty: Vec<String> = Vec::new();
+    assert!(registry.definitions_scoped(&first, Some(&empty)).is_empty());
+}
+
+#[test]
+fn scoped_lookup_respects_visibility_and_dynamic_validity() {
+    let scope = model_scope("openai/o3:high");
+    let registry = ToolRegistry::new();
+
+    let hidden = registry.reserve("hidden_tool").expect("reserve hidden");
+    registry
+        .register_reserved(
+            &hidden,
+            ScopedTool::new("hidden_tool", "hidden"),
+            ToolVisibility::Hidden,
+        )
+        .expect("bind hidden tool");
+    registry.reserve("reserved_only").expect("reserve only");
+    let visible = registry.reserve("visible_tool").expect("reserve visible");
+    let visible_tool = ScopedTool::new("visible_tool", "visible");
+    registry
+        .register_reserved(
+            &visible,
+            visible_tool.clone(),
+            ToolVisibility::Visible,
+        )
+        .expect("bind visible tool");
+
+    assert!(registry.is_reserved("reserved_only"));
+    assert!(registry
+        .get_with_definition_scoped(&scope, "reserved_only")
+        .is_none());
+    assert!(registry
+        .get_with_definition_scoped(&scope, "hidden_tool")
+        .is_none());
+    let visible_definitions = registry.definitions_scoped(&scope, None);
+    assert_eq!(
+        visible_definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["visible_tool"]
+    );
+    assert_eq!(visible_definitions[0].description, "visible|openai/o3:high");
+
+    visible_tool.set_scoped_override(Some(registry_definition(
+        "visible_tool",
+        "invalid scoped schema",
+        Some(json!({"type": "array"})),
+    )));
+    assert!(registry
+        .get_with_definition_scoped(&scope, "visible_tool")
+        .is_none());
+    assert!(registry.definitions_scoped(&scope, None).is_empty());
+    assert!(registry.is_registered("visible_tool"));
+    assert!(
+        registry.get("visible_tool").is_some(),
+        "unscoped lookup stays available when the scoped definition is invalid"
+    );
+    assert_eq!(
+        registry.definitions(None).len(),
+        1,
+        "unscoped definitions stay available when the scoped definition is invalid"
+    );
+
+    visible_tool.set_scoped_override(Some(registry_definition(
+        "renamed_tool",
+        "scope name mismatch",
+        None,
+    )));
+    assert!(registry
+        .get_with_definition_scoped(&scope, "visible_tool")
+        .is_none());
+    assert!(registry.definitions_scoped(&scope, None).is_empty());
+    assert!(registry.get("visible_tool").is_some());
+
+    visible_tool.set_scoped_override(None);
+    registry
+        .set_visibility(&visible, ToolVisibility::Hidden)
+        .expect("hide visible tool");
+    assert!(registry
+        .get_with_definition_scoped(&scope, "visible_tool")
+        .is_none());
+    assert!(registry.definitions_scoped(&scope, None).is_empty());
+
+    registry
+        .set_visibility(&visible, ToolVisibility::Visible)
+        .expect("reveal visible tool");
+    assert!(registry
+        .get_with_definition_scoped(&scope, "visible_tool")
+        .is_some());
+    assert_eq!(registry.definitions_scoped(&scope, None).len(), 1);
+}
+
+#[test]
+fn concurrent_scoped_lookups_are_isolated_by_scope() {
+    let registry = Arc::new(ToolRegistry::new());
+    let scoped = ScopedTool::new("scoped_tool", "base");
+    registry.register(scoped.clone()).expect("register scoped tool");
+
+    let start = Arc::new(Barrier::new(2));
+    let spawn = |model: &'static str| {
+        let registry = Arc::clone(&registry);
+        let start = Arc::clone(&start);
+        let scope = model_scope(model);
+        let expected = format!("base|{model}");
+        thread::spawn(move || {
+            start.wait();
+            for _ in 0..256 {
+                let definitions = registry.definitions_scoped(&scope, None);
+                assert_eq!(definitions.len(), 1);
+                assert_eq!(definitions[0].description, expected);
+                let (_, definition) = registry
+                    .get_with_definition_scoped(&scope, "scoped_tool")
+                    .expect("scoped tool resolves in its own scope");
+                assert_eq!(definition.description, expected);
+            }
+        })
+    };
+    let first = spawn("openai/o3:high");
+    let second = spawn("anthropic/claude-sonnet-4:low");
+    first.join().expect("first scope reader thread");
+    second.join().expect("second scope reader thread");
 }
 
 fn bgtask_conflict_definition(
