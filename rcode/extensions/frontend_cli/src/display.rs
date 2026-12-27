@@ -4,7 +4,7 @@
 
 use crate::surface::OutputKind;
 use rcode_protocol::{
-    SessionId, ToolPresentation, ToolPresentationDetail, ToolPresentationMode,
+    InjectionRole, SessionId, ToolPresentation, ToolPresentationDetail, ToolPresentationMode,
     ToolPresentationStatus, ToolReference,
 };
 use std::collections::HashMap;
@@ -14,6 +14,17 @@ pub(crate) const TURN_FAILED_PREFIX: &str = "turn failed: ";
 /// Separate notice shown once when a before/after hook changed an invocation
 /// (`PROTO-API-13`, `CLI-API-10`). Distinct from any failure reason.
 pub(crate) const TOOL_REWRITE_NOTICE: &str = "rewritten by hook";
+
+/// Role-preserving live and replay text for one committed ordinary injection (`CLI-API-03`).
+///
+/// User content keeps its ordinary user-message rendering; system content shares the system
+/// notice row shape used by stored-history replay.
+pub(crate) fn committed_injection_text(role: InjectionRole, content: &str) -> String {
+    match role {
+        InjectionRole::User => content.to_string(),
+        InjectionRole::System => format!("[system] {content}"),
+    }
+}
 
 pub(crate) fn llm_error_notice(message: &str, retryable: bool) -> String {
     if retryable {
@@ -116,12 +127,20 @@ pub(crate) fn tool_display_title(presentation: &ToolPresentation) -> String {
         .unwrap_or_else(|| "tool".to_string())
 }
 
+fn display_labels_equivalent(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left.to_lowercase() == right.to_lowercase()
+    }
+}
+
 #[cfg(feature = "tui")]
 pub(crate) fn tool_header_names(presentation: &ToolPresentation) -> (String, Option<String>) {
     let title = single_line_display_text(&presentation.title);
     let name = single_line_display_text(&presentation.name);
     match (title, name) {
-        (Some(title), Some(name)) if title == name => (title, None),
+        (Some(title), Some(name)) if display_labels_equivalent(&title, &name) => (name, None),
         (Some(title), Some(name)) => (title, Some(name)),
         (Some(title), None) => (title, None),
         (None, Some(name)) => (name, None),
@@ -132,7 +151,19 @@ pub(crate) fn tool_header_names(presentation: &ToolPresentation) -> (String, Opt
 pub(crate) fn tool_display_summary(presentation: &ToolPresentation) -> Option<String> {
     let summary = single_line_display_text(&presentation.summary)?;
     let status = tool_status_label(presentation.status);
-    (summary != status && summary != "outcome_unknown").then_some(summary)
+    if summary == "outcome_unknown" || display_labels_equivalent(&summary, status) {
+        return None;
+    }
+    let title = single_line_display_text(&presentation.title);
+    let name = single_line_display_text(&presentation.name);
+    let duplicates_identity = title
+        .iter()
+        .chain(name.iter())
+        .any(|label| display_labels_equivalent(&summary, label));
+    let duplicates_fallback = title.is_none()
+        && name.is_none()
+        && display_labels_equivalent(&summary, "tool");
+    (!duplicates_identity && !duplicates_fallback).then_some(summary)
 }
 
 /// Terminal-safe single-line provider header suffix (`PROTO-API-13`).
@@ -661,7 +692,7 @@ pub(crate) fn plain_subagent_view(
 mod tests {
     use super::{
         plain_subagent_summary, plain_subagent_view, plain_tool_detail, plain_tool_list,
-        plain_tool_presentation, TOOL_REWRITE_NOTICE,
+        plain_tool_presentation, tool_display_summary, TOOL_REWRITE_NOTICE,
     };
     use crate::surface::OutputKind;
     use rcode_protocol::{
@@ -703,6 +734,7 @@ mod tests {
             result_max_lines: None,
             result_header_suffix: None,
             hook_rewritten: false,
+            consumed_report_execution_ids: Vec::new(),
         }
     }
 
@@ -1216,5 +1248,134 @@ mod tests {
         assert!(!output.contains("system:"), "{output}");
         assert!(!output.contains("REPORT SYSTEM BODY"), "{output}");
         assert!(!output.contains("REPORT PRIVATE BODY"), "{output}");
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tool_header_names_show_tool_name_once_for_absent_or_case_equivalent_title() {
+        use super::tool_header_names;
+
+        let mut presentation = test_presentation(
+            "exec-header-names",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "body",
+            true,
+        );
+        assert_eq!(
+            tool_header_names(&presentation),
+            ("shell".to_string(), None),
+            "case-equivalent title shows only the tool name"
+        );
+
+        presentation.title = "Read file".to_string();
+        presentation.name = "read_file".to_string();
+        assert_eq!(
+            tool_header_names(&presentation),
+            ("Read file".to_string(), Some("read_file".to_string())),
+            "distinct title and tool name are both retained"
+        );
+
+        presentation.title = "READ_FILE".to_string();
+        assert_eq!(
+            tool_header_names(&presentation),
+            ("read_file".to_string(), None),
+            "case-equivalent underscore title shows the tool name only"
+        );
+
+        presentation.title = " \t ".to_string();
+        assert_eq!(
+            tool_header_names(&presentation),
+            ("read_file".to_string(), None),
+            "blank title falls back to the tool name"
+        );
+
+        presentation.name = " \n ".to_string();
+        assert_eq!(
+            tool_header_names(&presentation),
+            ("tool".to_string(), None),
+            "blank title and name use the safe fallback"
+        );
+    }
+
+    #[test]
+    fn tool_display_summary_omits_status_and_identity_duplicates() {
+        let mut presentation = test_presentation(
+            "exec-summary",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "body",
+            true,
+        );
+        presentation.summary = "succeeded".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.summary = "Succeeded".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.summary = "shell".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.summary = "Shell".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.title = "Read file".to_string();
+        presentation.name = "read_file".to_string();
+        presentation.summary = "read a file".to_string();
+        assert_eq!(
+            tool_display_summary(&presentation),
+            Some("read a file".to_string())
+        );
+        presentation.summary = "Read file".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.summary = "read_file".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.status = ToolPresentationStatus::OutcomeUnknown;
+        presentation.summary = "outcome_unknown".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+        presentation.title = " \t ".to_string();
+        presentation.name = " \n ".to_string();
+        presentation.summary = "tool".to_string();
+        assert_eq!(tool_display_summary(&presentation), None);
+    }
+
+    #[test]
+    fn plain_child_tool_failure_keeps_header_reason_once_without_body() {
+        let reason = "permission denied";
+        let mut failed = test_presentation(
+            "exec-child-failed",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Failed,
+            1,
+            reason,
+            false,
+        );
+        failed.name = "resume_subagent".to_string();
+        failed.title = "Resume subagent".to_string();
+        failed.summary = reason.to_string();
+        failed.result_markdown = Some(format!("```\n{reason}\n```"));
+        let message = SubagentMessage {
+            role: Role::Tool,
+            content: "PRIVATE CHILD ERROR BODY".to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(failed),
+        };
+        let view = SubagentView {
+            summary: test_summary(),
+            messages: vec![message],
+            live: Vec::new(),
+            metrics: Vec::new(),
+            truncated: false,
+        };
+        let output = plain_subagent_view(&view, false, true);
+        assert_eq!(
+            output
+                .matches("[tool] Resume subagent error · permission denied")
+                .count(),
+            1,
+            "{output}"
+        );
+        assert_eq!(output.matches(reason).count(), 1, "{output}");
+        assert!(!output.contains("PRIVATE CHILD ERROR BODY"), "{output}");
     }
 }

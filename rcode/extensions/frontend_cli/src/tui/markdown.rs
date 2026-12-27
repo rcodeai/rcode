@@ -18,7 +18,7 @@ use comrak::nodes::{
 };
 use comrak::{parse_document, Arena, Node, Options};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use syntect::parsing::{
     ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet,
 };
@@ -2819,7 +2819,7 @@ static SCOPE_STYLES: LazyLock<Vec<ScopeStyle>> = LazyLock::new(|| {
         .collect()
 });
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LanguageTarget {
     NameScope { name: &'static str, scope: &'static str },
     Name(&'static str),
@@ -2870,6 +2870,16 @@ const SHELL_TARGET: LanguageTarget = LanguageTarget::TokenFallback {
     second: "sh",
     name: "Shell Script",
 };
+const BATCH_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "Batch File",
+    scope: "source.dosbatch",
+};
+const POWERSHELL_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "PowerShell",
+    scope: "source.powershell",
+};
+const ZSH_TARGET: LanguageTarget = LanguageTarget::Token("zsh");
+const FISH_TARGET: LanguageTarget = LanguageTarget::Token("fish");
 
 static LANGUAGE_ALIASES: &[LanguageAlias] = &[
     LanguageAlias { label: "ts", set: SyntaxSetKind::Extended, target: TYPESCRIPT_TARGET },
@@ -2898,6 +2908,15 @@ static LANGUAGE_ALIASES: &[LanguageAlias] = &[
     LanguageAlias { label: "bash", set: SyntaxSetKind::Default, target: SHELL_TARGET },
     LanguageAlias { label: "shell", set: SyntaxSetKind::Default, target: SHELL_TARGET },
     LanguageAlias { label: "shellscript", set: SyntaxSetKind::Default, target: SHELL_TARGET },
+    LanguageAlias { label: "zsh", set: SyntaxSetKind::Default, target: ZSH_TARGET },
+    LanguageAlias { label: "fish", set: SyntaxSetKind::Default, target: FISH_TARGET },
+    LanguageAlias { label: "bat", set: SyntaxSetKind::Default, target: BATCH_TARGET },
+    LanguageAlias { label: "batch", set: SyntaxSetKind::Default, target: BATCH_TARGET },
+    LanguageAlias { label: "cmd", set: SyntaxSetKind::Default, target: BATCH_TARGET },
+    LanguageAlias { label: "dosbatch", set: SyntaxSetKind::Default, target: BATCH_TARGET },
+    LanguageAlias { label: "powershell", set: SyntaxSetKind::Default, target: POWERSHELL_TARGET },
+    LanguageAlias { label: "pwsh", set: SyntaxSetKind::Default, target: POWERSHELL_TARGET },
+    LanguageAlias { label: "ps1", set: SyntaxSetKind::Default, target: POWERSHELL_TARGET },
     LanguageAlias { label: "py", set: SyntaxSetKind::Default, target: LanguageTarget::Token("python") },
     LanguageAlias { label: "python3", set: SyntaxSetKind::Default, target: LanguageTarget::Token("python") },
     LanguageAlias { label: "golang", set: SyntaxSetKind::Default, target: LanguageTarget::Token("go") },
@@ -2982,15 +3001,15 @@ fn scope_style(stack: &ScopeStack) -> Option<Style> {
     None
 }
 
-fn highlight_code(
+fn highlight_with_syntax(
     literal: &str,
-    info: &str,
+    selected: Option<SelectedSyntax>,
     resume: Option<LexerCarry>,
 ) -> Option<Vec<Vec<(String, Option<Style>)>>> {
     let (syntax_set_kind, mut parse_state, mut stack) = match resume {
         Some(carry) => (carry.syntax_set, carry.state, carry.scopes),
         None => {
-            let selected = syntax_for_info(info)?;
+            let selected = selected?;
             (
                 selected.set,
                 ParseState::new(selected.syntax),
@@ -3021,6 +3040,97 @@ fn highlight_code(
         result.push(segments);
     }
     Some(result)
+}
+
+fn highlight_code(
+    literal: &str,
+    info: &str,
+    resume: Option<LexerCarry>,
+) -> Option<Vec<Vec<(String, Option<Style>)>>> {
+    let selected = if resume.is_none() {
+        Some(syntax_for_info(info)?)
+    } else {
+        None
+    };
+    highlight_with_syntax(literal, selected, resume)
+}
+
+fn is_shell_dialect_target(target: LanguageTarget) -> bool {
+    matches!(target, LanguageTarget::TokenFallback { .. })
+        || target == BATCH_TARGET
+        || target == POWERSHELL_TARGET
+        || target == ZSH_TARGET
+        || target == FISH_TARGET
+}
+
+fn shell_syntax(shell_type: &str) -> Option<SelectedSyntax> {
+    if let Some(alias) = language_alias(shell_type.trim())
+        .filter(|alias| is_shell_dialect_target(alias.target))
+    {
+        if let Some(selected) = syntax_for_alias(alias) {
+            return Some(selected);
+        }
+    }
+    let set = SyntaxSetKind::Default;
+    Some(SelectedSyntax {
+        set,
+        syntax: syntax_for_target(set, SHELL_TARGET)?,
+    })
+}
+
+/// Highlights an untrusted shell command for an approval display without interpreting controls.
+///
+/// Spec: CLI-API-03
+pub(crate) fn highlight_shell(command: &str, shell_type: &str) -> Vec<Line<'static>> {
+    let code_style = Style::default().fg(CODE_COLOR);
+    let tokens = shell_syntax(shell_type)
+        .and_then(|selected| highlight_with_syntax(command, Some(selected), None));
+    let mut rows = match tokens {
+        Some(lines) => {
+            let mut rows = Vec::new();
+            for segments in lines {
+                let mut row = Row::new(true);
+                for (text, syntax) in segments {
+                    let highlighted = token_style(code_style, syntax);
+                    row.push_span(&text, code_style, Some(highlighted));
+                }
+                rows.push(row);
+            }
+            rows
+        }
+        None => split_lines(command)
+            .into_iter()
+            .map(|line| {
+                let mut row = Row::new(true);
+                row.push_span(line, code_style, None);
+                row
+            })
+            .collect(),
+    };
+    if rows.is_empty() {
+        rows.push(Row::new(true));
+    }
+    rows.into_iter()
+        .map(|mut row| {
+            row.sanitize();
+            line_from_row(&row)
+        })
+        .collect()
+}
+
+fn line_from_row(row: &Row) -> Line<'static> {
+    if row.spans.is_empty() {
+        return Line::raw(String::new());
+    }
+    Line::from(
+        row.spans
+            .iter()
+            .map(|span| {
+                let style = span.highlighted.unwrap_or(span.base);
+                Span::styled(row.text[span.start..span.end].to_string(), style)
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[cfg(test)]
@@ -3090,6 +3200,95 @@ mod tests {
         let span = row.spans.first().expect("unknown token");
         assert_eq!(span.base.fg, Some(CODE_COLOR));
         assert!(span.highlighted.is_none());
+    }
+
+    #[test]
+    fn shell_highlight_uses_shell_grammar_and_falls_back_for_unknown_types() {
+        let command = "if [ \"$value\" ]; then echo 'ok'; fi";
+        let bash = highlight_shell(command, "bash");
+        assert_eq!(bash.len(), 1);
+        let text = bash[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(text, command);
+        let keyword = bash[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("if"))
+            .expect("bash keyword");
+        assert_eq!(keyword.style.fg, Some(Color::Magenta));
+        assert!(keyword.style.bg.is_none());
+        assert!(!keyword.style.add_modifier.contains(Modifier::REVERSED));
+
+        for shell_type in [
+            "sh",
+            "shell",
+            "zsh",
+            "fish",
+            "unknown",
+            "python",
+            "rust",
+            "powershell",
+            "pwsh",
+            "ps1",
+        ] {
+            let fallback = highlight_shell(command, shell_type);
+            assert_eq!(fallback.len(), bash.len(), "{shell_type}");
+            for (left, right) in fallback.iter().zip(&bash) {
+                assert_eq!(left.spans.len(), right.spans.len(), "{shell_type}");
+                for (left, right) in left.spans.iter().zip(&right.spans) {
+                    assert_eq!(left.content, right.content, "{shell_type}");
+                    assert_eq!(left.style, right.style, "{shell_type}");
+                }
+            }
+        }
+        for shell_type in ["bat", "batch", "cmd", "dosbatch"] {
+            let selected = shell_syntax(shell_type).expect("batch grammar is available");
+            assert_eq!(selected.syntax.name, "Batch File", "{shell_type}");
+        }
+        for shell_type in [
+            "bash",
+            "sh",
+            "zsh",
+            "fish",
+            "powershell",
+            "pwsh",
+            "ps1",
+            "unknown",
+            "python",
+            "rust",
+        ] {
+            let selected = shell_syntax(shell_type).expect("shell grammar is available");
+            assert_eq!(
+                selected.syntax.name, "Bourne Again Shell (bash)",
+                "{shell_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_highlight_preserves_layout_and_inerts_controls() {
+        let command = "echo\talpha\x1b[31mred\na\n";
+        let lines = highlight_shell(command, "bash");
+        assert_eq!(lines.len(), 2);
+        let rendered = |line: &Line<'_>| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(rendered(&lines[0]), "echo    alpha\u{241b}[31mred");
+        assert_eq!(rendered(&lines[1]), "a");
+        for line in &lines {
+            for span in &line.spans {
+                assert!(!span.content.chars().any(is_terminal_control));
+                assert!(span.style.bg.is_none());
+                assert!(!span.style.add_modifier.contains(Modifier::REVERSED));
+            }
+        }
+        assert_eq!(highlight_shell("", "bash").len(), 1);
     }
 
     fn highlighted_token_style(language: &str, code: &str, needle: &str) -> Style {

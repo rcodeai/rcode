@@ -2183,6 +2183,7 @@ fn tool_presentation_fixture(
         result_max_lines: None,
         result_header_suffix: None,
         hook_rewritten: false,
+        consumed_report_execution_ids: Vec::new(),
         duration_ms: None,
         turn_interval: None,
     }

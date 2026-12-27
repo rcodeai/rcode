@@ -193,6 +193,7 @@ fn tool_presentation(
         result_max_lines: None,
         result_header_suffix: None,
         hook_rewritten: false,
+        consumed_report_execution_ids: Vec::new(),
     }
 }
 

@@ -41,6 +41,120 @@ pub(super) struct ToolVisualRow {
 /// provider supplies no line hint (`CLI-API-10`).
 const DEFAULT_BRIEF_RESULT_LINES: usize = 4;
 
+/// Explicit omission row appended when brief mode clips later result rows.
+const BRIEF_OMISSION_MARKER: &str = "... (enter `/toolresult full` to show more)";
+
+fn body_row_cap(result_mode: ToolResultMode, result_max_lines: Option<u16>) -> Option<usize> {
+    match result_mode {
+        ToolResultMode::Brief => Some(usize::from(
+            result_max_lines
+                .unwrap_or(DEFAULT_BRIEF_RESULT_LINES as u16)
+                .max(1),
+        )),
+        ToolResultMode::Full | ToolResultMode::Hidden => None,
+    }
+}
+
+/// Whether the rendered visible result body contains `reason` after applying the
+/// active result mode and brief-mode clipping (`PROTO-API-13`, `CLI-API-10`).
+pub(super) fn result_body_shows_reason(
+    result: &RenderedBlock,
+    result_mode: ToolResultMode,
+    result_max_lines: Option<u16>,
+    layout: TranscriptLayout,
+    highlight: bool,
+    reason: &str,
+) -> bool {
+    if result_mode == ToolResultMode::Hidden {
+        return false;
+    }
+    let normalized_reason = normalize_visible_text(reason);
+    if normalized_reason.is_empty() {
+        return false;
+    }
+    let width = layout.frame_width;
+    if width < 2 {
+        return false;
+    }
+    let inner_padding = usize::from(width >= 5);
+    let interior = width
+        .saturating_sub(2)
+        .saturating_sub(inner_padding.saturating_mul(2));
+    if interior == 0 {
+        return false;
+    }
+    let rows = shorten_result_rows(
+        result_visual_rows(result, interior, highlight),
+        body_row_cap(result_mode, result_max_lines),
+    );
+    let mut row_texts = Vec::with_capacity(rows.len());
+    for (spans, _) in rows {
+        let raw_text = spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        if raw_text == BRIEF_OMISSION_MARKER {
+            continue;
+        }
+        let fitted = if spans_width(&spans) > interior {
+            truncate_spans_end(&spans, interior)
+        } else {
+            spans
+        };
+        let text = fitted
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        let normalized = normalize_visible_text(&text);
+        if normalized.contains(&normalized_reason) {
+            return true;
+        }
+        row_texts.push(normalized);
+    }
+    if row_texts.is_empty() {
+        return false;
+    }
+    let direct = row_texts.concat();
+    if direct.contains(&normalized_reason) {
+        return true;
+    }
+    if row_texts.len() > 1 && row_texts.join(" ").contains(&normalized_reason) {
+        return true;
+    }
+    let compact_reason = normalized_reason
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    let compact_visible = direct
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    compact_visible.contains(&compact_reason)
+}
+
+fn normalize_visible_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn result_body_rows(
+    result: &RenderedBlock,
+    interior: usize,
+    highlight: bool,
+    row_cap: Option<usize>,
+) -> Vec<(Vec<Span<'static>>, usize)> {
+    shorten_result_rows(result_visual_rows(result, interior, highlight), row_cap)
+        .into_iter()
+        .map(|(spans, group)| {
+            let fitted = if spans_width(&spans) > interior {
+                truncate_spans_end(&spans, interior)
+            } else {
+                spans
+            };
+            (fitted, group)
+        })
+        .collect()
+}
+
 /// Client-side result projection for one tool invocation (`PROTO-API-13`, `CLI-API-10`).
 pub(super) struct ToolRenderProjection<'a> {
     pub(super) result: Option<&'a RenderedBlock>,
@@ -74,14 +188,7 @@ pub(super) fn render_tool_layout(
     let header_spans = sanitize_spans(owned_header_spans(header));
     let has_result = result.is_some() || settled;
     let mut rows = if let Some(result) = result.filter(|_| result_mode != ToolResultMode::Hidden) {
-        let cap = match result_mode {
-            ToolResultMode::Brief => Some(usize::from(
-                result_max_lines
-                    .unwrap_or(DEFAULT_BRIEF_RESULT_LINES as u16)
-                    .max(1),
-            )),
-            ToolResultMode::Full | ToolResultMode::Hidden => None,
-        };
+        let cap = body_row_cap(result_mode, result_max_lines);
         render_framed(&header_spans, result, frame_width, highlight, cap)
     } else {
         let mut rows = Vec::new();
@@ -646,11 +753,7 @@ fn render_framed(
         .saturating_sub(2)
         .saturating_sub(inner_padding.saturating_mul(2));
     let body = if interior > 0 {
-        let visual = shorten_result_rows(
-            result_visual_rows(result, interior, highlight),
-            row_cap,
-        );
-        visual
+        result_body_rows(result, interior, highlight, row_cap)
             .into_iter()
             .map(|(spans, group)| (frame_body_line(spans, interior, inner_padding), group))
             .collect::<Vec<_>>()
@@ -693,7 +796,7 @@ fn shorten_result_rows(
         .map_or(0, |group| group.saturating_add(1));
     shortened.push((
         vec![Span::styled(
-            "... (enter `/toolresult full` to show more)".to_string(),
+            BRIEF_OMISSION_MARKER.to_string(),
             Style::default().fg(Color::DarkGray),
         )],
         next_group,
@@ -1741,5 +1844,101 @@ mod tests {
         assert!(notice_text.ends_with('…'), "{notice_text:?}");
         assert!(!notice_text.contains("hook"), "{notice_text:?}");
         assert_anchors(&narrow);
+    }
+
+    #[test]
+    fn visible_body_reason_detection_respects_brief_clipping_wrapping_and_hidden_mode() {
+        let reason = "permission denied";
+        let layout = TranscriptLayout::uniform(40);
+
+        let visible = markdown_result("```\npermission denied\nsecond line\n```");
+        assert!(result_body_shows_reason(
+            &visible,
+            ToolResultMode::Full,
+            None,
+            layout,
+            false,
+            reason,
+        ));
+        assert!(result_body_shows_reason(
+            &visible,
+            ToolResultMode::Brief,
+            None,
+            layout,
+            false,
+            reason,
+        ));
+        assert!(!result_body_shows_reason(
+            &visible,
+            ToolResultMode::Hidden,
+            None,
+            layout,
+            false,
+            reason,
+        ));
+
+        let clipped = markdown_result("```\nline 00\nline 01\nline 02\nline 03\npermission denied\n```");
+        assert!(!result_body_shows_reason(
+            &clipped,
+            ToolResultMode::Brief,
+            None,
+            layout,
+            false,
+            reason,
+        ));
+        assert!(result_body_shows_reason(
+            &clipped,
+            ToolResultMode::Brief,
+            Some(8),
+            layout,
+            false,
+            reason,
+        ));
+        assert!(result_body_shows_reason(
+            &clipped,
+            ToolResultMode::Full,
+            None,
+            layout,
+            false,
+            reason,
+        ));
+
+        let other = markdown_result("```\nother failure\n```");
+        assert!(!result_body_shows_reason(
+            &other,
+            ToolResultMode::Full,
+            None,
+            layout,
+            false,
+            reason,
+        ));
+
+        let narrow = TranscriptLayout::uniform(12);
+        let wrapped = markdown_result("permission denied");
+        assert!(result_body_shows_reason(
+            &wrapped,
+            ToolResultMode::Full,
+            None,
+            narrow,
+            false,
+            reason,
+        ));
+        assert!(result_body_shows_reason(
+            &wrapped,
+            ToolResultMode::Brief,
+            None,
+            narrow,
+            false,
+            reason,
+        ));
+
+        assert!(!result_body_shows_reason(
+            &visible,
+            ToolResultMode::Full,
+            None,
+            TranscriptLayout::uniform(1),
+            false,
+            reason,
+        ));
     }
 }

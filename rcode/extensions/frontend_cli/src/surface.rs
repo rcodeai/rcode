@@ -3,7 +3,7 @@
 use crate::config::ResolvedFrontendConfig;
 use async_trait::async_trait;
 use rcode_core::{CoreResult, ScopeId};
-use rcode_protocol::{CommandSpec, InjectionTarget, PendingInjection, SessionId, SessionMeta, TurnId};
+use rcode_protocol::{CommandSpec, InjectionRole, InjectionTarget, PendingInjection, SessionId, SessionMeta, TurnId};
 #[cfg(feature = "tui")]
 use rcode_protocol::{CommandInputs, SubagentSummary, SubagentView};
 use rcode_protocol::{ActivityStatus, AgentId, ToolPresentation, ToolPresentationDetail};
@@ -12,6 +12,7 @@ use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tui")]
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,6 +25,23 @@ pub(crate) struct AnswerOrigin {
     pub(crate) turn_id: TurnId,
     pub(crate) turn_scope: ScopeId,
     pub(crate) llm_call_id: Option<u64>,
+}
+
+/// Full target plus committed injection identity used to reconcile live injection blocks with
+/// durable replay rows (without relying on rendered text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommittedInjectionIdentity {
+    pub(crate) target: InjectionTarget,
+    pub(crate) injection_id: String,
+}
+
+impl Hash for CommittedInjectionIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.target.session_id.hash(state);
+        self.target.agent_id.hash(state);
+        self.target.execution_id.hash(state);
+        self.injection_id.hash(state);
+    }
 }
 
 /// Opaque identity of an answer block owned by one session transcript.
@@ -207,12 +225,16 @@ pub(crate) trait Surface: Send {
     fn interactive_approvals(&self) -> bool {
         false
     }
-    /// Replaces the private shell approval view without altering the normal editor.
-    async fn set_shell_approval(
+    /// Replaces the private shell approval view with pending requests in arrival order.
+    async fn set_shell_approvals(
         &mut self,
-        _request: Option<&rcode_protocol::ShellApprovalRequest>,
+        _requests: &[rcode_protocol::ShellApprovalRequest],
     ) -> CoreResult<()> {
         Ok(())
+    }
+    /// Request identity currently presented as actionable by this surface.
+    fn active_shell_approval_id(&self) -> Option<&str> {
+        None
     }
     /// Whether output and stream state are isolated into per-session transcripts.
     fn isolates_session_transcripts(&self) -> bool {
@@ -444,6 +466,18 @@ pub(crate) trait Surface: Send {
         Ok(())
     }
 
+    /// Hydrates one exact trusted selected active interval for a bound indexed live answer.
+    #[cfg(feature = "tui")]
+    async fn hydrate_turn_footer_status(
+        &mut self,
+        session_id: &SessionId,
+        _anchor: &TurnDisplayAnchor,
+        status: TurnMetricsView,
+    ) -> CoreResult<()> {
+        self.hydrate_turn_footer_metrics(session_id, vec![status])
+            .await
+    }
+
     /// Hydrates exact live-only tool intervals only for already retained tool blocks.
     #[cfg(feature = "tui")]
     async fn hydrate_tool_interval_presentations(
@@ -495,8 +529,25 @@ pub(crate) trait Surface: Send {
     /// Restores a withdrawn or rejected user input into the editor draft.
     fn restore_injection_draft(&mut self, _content: String) {}
 
-    /// Shows one committed root user injection exactly once in its session transcript.
-    fn committed_injection(&mut self, _session_id: &SessionId, _content: &str) {}
+    /// Shows one committed root ordinary user or system injection exactly once in its session
+    /// transcript, preserving its original role (`CLI-API-03`).
+    fn committed_injection(
+        &mut self,
+        _session_id: &SessionId,
+        _identity: &CommittedInjectionIdentity,
+        _role: InjectionRole,
+        _content: &str,
+    ) {
+    }
+
+    /// Removes live committed injection blocks now represented by their durable replay rows so
+    /// replay keeps the persisted commit position (`CLI-API-03`).
+    fn forget_committed_injections(
+        &mut self,
+        _session_id: &SessionId,
+        _identities: &[CommittedInjectionIdentity],
+    ) {
+    }
     /// Echoes a submission the runtime has already allowed through input policy.
     #[cfg(feature = "tui")]
     fn echo_submitted(&mut self, _input: &str) -> std::io::Result<()> {

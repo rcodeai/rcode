@@ -20,8 +20,8 @@ use crate::state::{lock, new_turn_id, CliState, RetryHandoff};
 #[cfg(feature = "tui")]
 use crate::status::project_tui_status;
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, PrivateNoticeKind,
-    SessionNoticeOrigin, Surface, UiView,
+    AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OutputKind,
+    PrivateNoticeKind, SessionNoticeOrigin, Surface, UiView,
 };
 use crate::FRONTEND_SOURCE;
 use rcode_core::{
@@ -52,7 +52,7 @@ use rcode_protocol::{
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::{CommandFeedback, OperationSource};
-use rcode_protocol::{ShellApprovalOwner, ShellApprovalRequest};
+use rcode_protocol::ShellApprovalOwner;
 use rcode_protocol::operation_message_kinds;
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
@@ -156,16 +156,32 @@ impl RejectedPromptRecovery {
     }
 }
 
-fn durable_user_injection_id(message: &rcode_protocol::DialogMessage) -> Option<&str> {
-    if message.role != rcode_protocol::Role::User {
+/// Returns the durable committed ID of an ordinary user or system injection message.
+///
+/// Mandatory background report rows also carry a `turn_injection` marker but retain their own
+/// tool projection, so they are excluded from ordinary-injection reconciliation.
+fn durable_ordinary_injection_id(message: &rcode_protocol::DialogMessage) -> Option<&str> {
+    let ordinary = match message.role {
+        rcode_protocol::Role::User => true,
+        rcode_protocol::Role::System => {
+            !message
+                .extra
+                .contains_key(rcode_protocol::BGTASK_REPORT_KEY)
+                && !message
+                    .extra
+                    .contains_key(rcode_protocol::TOOL_PRESENTATION_KEY)
+        }
+        rcode_protocol::Role::Assistant | rcode_protocol::Role::Tool => false,
+    };
+    if !ordinary {
         return None;
     }
     let id = message
         .extra
-        .get("turn_injection")?
-        .as_object()?
-        .get("id")?
-        .as_str()?;
+        .get("turn_injection")
+        .and_then(|value| value.as_object())
+        .and_then(|marker| marker.get("id"))
+        .and_then(|id| id.as_str())?;
     (!id.is_empty()).then_some(id)
 }
 
@@ -184,14 +200,51 @@ const SESSION_REPLAY_CHILD_REPLY_LIMIT: usize = 2_000;
 type FooterRecordKey = (SessionId, ScopeId, String);
 
 #[cfg(feature = "tui")]
+struct PendingTurnFooterAnchor {
+    anchor: TurnDisplayAnchor,
+    turn_scope: ScopeId,
+    turn_parent_scope: Option<ScopeId>,
+}
+
+#[cfg(feature = "tui")]
 struct PendingTurnFooterRecord {
     session_scope: ScopeId,
-    turn_scope: Option<ScopeId>,
-    turn_parent_scope: Option<ScopeId>,
+    anchors: Vec<PendingTurnFooterAnchor>,
     metric_scope: Option<ScopeId>,
-    anchor: Option<TurnDisplayAnchor>,
     metrics: Option<TurnMetricsView>,
     metric_parent_agent_id: Option<AgentId>,
+}
+
+#[cfg(feature = "tui")]
+fn trusted_selected_status_matches(
+    anchor: &TurnDisplayAnchor,
+    interval_index: u32,
+    status: &TurnMetricsView,
+) -> bool {
+    let shape_matches = match (
+        anchor.parent_record_id.as_ref(),
+        anchor.parent_agent_id.as_ref(),
+    ) {
+        (None, None) => {
+            anchor.record_id == anchor.root_record_id && anchor.root_reply_ordinal.is_none()
+        }
+        (Some(_), Some(_)) => {
+            anchor.record_id != anchor.root_record_id
+                && anchor.root_reply_ordinal.is_some_and(|ordinal| ordinal > 0)
+        }
+        _ => false,
+    };
+    shape_matches
+        && anchor.kind == TurnDisplayAnchorKind::FinalReply
+        && anchor.interval_index == Some(interval_index)
+        && status.record.record_id == anchor.record_id
+        && status.record.parent_record_id == anchor.parent_record_id
+        && status.record.agent_id == anchor.agent_id
+        && status.record.turn_id == anchor.turn_id
+        && status.record.status == TurnCompletionStatus::Completed
+        && status.record.response_ledger
+        && status.record.intervals.is_empty()
+        && status.record.totals.completed_responses == 1
 }
 
 const MAX_CHILD_TERMINAL_CURSORS: usize = 256;
@@ -1031,7 +1084,6 @@ pub(crate) struct Ui {
     surface: Box<dyn Surface>,
     approval_owner: Option<Arc<ShellApprovalOwner>>,
     approval_revision: u64,
-    shown_approval: Option<ShellApprovalRequest>,
     events: EventStreams,
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
     config_watch_open: bool,
@@ -1335,7 +1387,6 @@ impl Ui {
             scope,
             approval_owner: None,
             approval_revision: 0,
-            shown_approval: None,
             state,
             startup_directory,
             operation_issuer,
@@ -1490,8 +1541,8 @@ impl Ui {
     pub(crate) fn set_approval_owner(&mut self, owner: Option<Arc<ShellApprovalOwner>>) {
         if self.surface.interactive_approvals() {
             self.approval_owner = owner;
-        } else if let Some(owner) = owner {
-            owner.close();
+        } else {
+            drop(owner);
         }
     }
 
@@ -1503,15 +1554,24 @@ impl Ui {
     }
 
     async fn refresh_shell_approval(&mut self) -> CoreResult<()> {
-        let next = self.approval_owner.as_ref().and_then(|owner| {
-            self.approval_revision = owner.revision();
-            owner.snapshot().into_iter().next()
-        });
-        if self.shown_approval.as_ref().map(|request| &request.request_id)
-            != next.as_ref().map(|request| &request.request_id)
-        {
-            self.surface.set_shell_approval(next.as_ref()).await?;
-            self.shown_approval = next;
+        let current = self
+            .approval_owner
+            .as_ref()
+            .map(|owner| (owner.revision(), owner.snapshot()));
+        let requests = match current {
+            Some((revision, requests)) => {
+                self.approval_revision = revision;
+                requests
+            }
+            None => Vec::new(),
+        };
+        if let Err(error) = self.surface.set_shell_approvals(&requests).await {
+            if let Some(owner) = self.approval_owner.as_ref() {
+                for request in &requests {
+                    let _ = owner.delivery_failed(&request.request_id);
+                }
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -1523,10 +1583,8 @@ impl Ui {
         self.refresh_shell_approval().await
     }
 
-    async fn close_shell_approvals(&mut self) -> CoreResult<()> {
-        if let Some(owner) = self.approval_owner.take() {
-            owner.close();
-        }
+    async fn disconnect_shell_approvals(&mut self) -> CoreResult<()> {
+        self.approval_owner = None;
         self.refresh_shell_approval().await
     }
 
@@ -1536,20 +1594,13 @@ impl Ui {
         allow: bool,
         advice: Option<String>,
     ) -> CoreResult<()> {
-        if self.shown_approval.as_ref().is_some_and(|request| request.request_id == request_id) {
+        let active = self.surface.active_shell_approval_id() == Some(request_id.as_str());
+        if active {
             if let Some(owner) = self.approval_owner.as_ref() {
                 let _ = owner.respond(&request_id, allow, advice);
             }
         }
         self.refresh_shell_approval().await
-    }
-
-    fn deny_session_approvals(&self, session_id: &SessionId) {
-        if let Some(owner) = &self.approval_owner {
-            for request in owner.snapshot().into_iter().filter(|request| &request.session_id == session_id) {
-                let _ = owner.respond(&request.request_id, false, None);
-            }
-        }
     }
 
     async fn handle_approval_wait_input(&mut self, input: CoreResult<Option<InputEvent>>) -> CoreResult<()> {
@@ -1559,17 +1610,15 @@ impl Ui {
             }
             Some(InputEvent::Interrupt) => {
                 if let Some(request_id) = self
-                    .shown_approval
-                    .as_ref()
-                    .map(|request| request.request_id.clone())
+                    .surface
+                    .active_shell_approval_id()
+                    .map(str::to_owned)
                 {
                     self.respond_shell_approval(request_id, false, None).await?;
                 }
             }
             Some(InputEvent::Quit) | None => {
-                if let Some(owner) = &self.approval_owner {
-                    owner.close();
-                }
+                self.disconnect_shell_approvals().await?;
                 self.scope.request_shutdown();
             }
             _ => {}
@@ -1610,9 +1659,7 @@ impl Ui {
         }
 
         let result = self.run_loop().await;
-        if let Some(owner) = &self.approval_owner {
-            owner.close();
-        }
+        self.approval_owner = None;
         #[cfg(feature = "tui")]
         {
             self.summary_hydration_request
@@ -1775,9 +1822,7 @@ impl Ui {
                     // Checkpoint preparation sealed external input; the loop keeps rendering
                     // admitted events until the root cancellation arrives (`CLI-API-05`).
                     ingress_open = false;
-                    if let Some(owner) = &self.approval_owner {
-                        owner.close();
-                    }
+                    self.disconnect_shell_approvals().await?;
                 }
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
@@ -2048,6 +2093,7 @@ impl Ui {
                 };
                 if let Some(mut replay) = replay {
                     self.reconcile_session_replay(session_id, &mut replay);
+                    self.forget_replayed_live_injections(session_id, &replay.root_messages);
                     let record_ids = self.surface.seed_session_replay(session_id, replay).await?;
                     if !record_ids.is_empty() {
                         if let Some(controller) = controller.as_ref() {
@@ -2090,6 +2136,7 @@ impl Ui {
                         None => Vec::new(),
                     };
                     self.reconcile_replay_messages(session_id, &mut messages);
+                    self.forget_replayed_live_injections(session_id, &messages);
                     self.surface.seed_session_history(session_id, &messages).await?;
                 }
                 self.hydrate_active_replayed_tool_intervals(session_id)
@@ -2102,6 +2149,7 @@ impl Ui {
                 None => Vec::new(),
             };
             self.reconcile_replay_messages(session_id, &mut messages);
+            self.forget_replayed_live_injections(session_id, &messages);
             self.surface.seed_session_history(session_id, &messages).await?;
             self.seeded_history.insert(session_id.clone());
         }
@@ -2621,6 +2669,12 @@ impl Ui {
             BusEvent::LlmCompleted(payload) => Some((&payload.session_id, &payload.agent_id)),
             BusEvent::LlmError(payload) => Some((&payload.session_id, &payload.agent_id)),
             BusEvent::ToolPresentation(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::UserInjectionCommitted(payload) => {
+                Some((&payload.target.session_id, &payload.target.agent_id))
+            }
+            BusEvent::SystemInjectionCommitted(payload) => {
+                Some((&payload.target.session_id, &payload.target.agent_id))
+            }
             _ => None,
         };
         if activity.is_some_and(|(session_id, agent_id)| {
@@ -3403,6 +3457,49 @@ impl Ui {
         true
     }
 
+    async fn handle_committed_injection(
+        &mut self,
+        event_id: u64,
+        scope_id: ScopeId,
+        scope_lineage: &[ScopeId],
+        target: &InjectionTarget,
+        role: InjectionRole,
+        injection_id: &str,
+        content: &str,
+    ) -> CoreResult<()> {
+        if !self.accept_root_injection_target(event_id, scope_id, scope_lineage, target) {
+            return Ok(());
+        }
+        let session_id = target.session_id.clone();
+        let focused = self.is_focused(&session_id);
+        let visible = focused || self.surface.isolates_session_transcripts();
+        if visible {
+            let key = CommittedInjectionKey {
+                session_id: session_id.clone(),
+                agent_id: target.agent_id.clone(),
+                execution_id: target.execution_id.clone(),
+                injection_id: injection_id.to_string(),
+            };
+            if !self.remember_committed_injection(key) {
+                return Ok(());
+            }
+            if !self.reconciled_injection_seen(&session_id, injection_id) {
+                self.remember_reconciled_injection_id(&session_id, injection_id.to_string());
+                let identity = CommittedInjectionIdentity {
+                    target: target.clone(),
+                    injection_id: injection_id.to_string(),
+                };
+                self.display_committed_injection(role, &session_id, &identity, content)
+                    .await?;
+            }
+        }
+        if focused {
+            self.injection_view_dirty = true;
+            self.refresh_injection_view_if_needed().await?;
+        }
+        Ok(())
+    }
+
     fn remember_committed_injection(&mut self, key: CommittedInjectionKey) -> bool {
         if !self.recent_committed_injections.insert(key.clone()) {
             return false;
@@ -3437,10 +3534,9 @@ impl Ui {
         let mut kept = Vec::with_capacity(messages.len());
         let mut old_to_new = HashMap::with_capacity(messages.len());
         for (old_index, message) in std::mem::take(messages).into_iter().enumerate() {
-            if let Some(injection_id) = durable_user_injection_id(&message).map(str::to_string) {
-                if self.reconciled_injection_seen(session_id, &injection_id) {
-                    continue;
-                }
+            if let Some(injection_id) =
+                durable_ordinary_injection_id(&message).map(str::to_string)
+            {
                 self.remember_reconciled_injection_id(session_id, injection_id);
             }
             old_to_new.insert(old_index, kept.len());
@@ -3448,6 +3544,56 @@ impl Ui {
         }
         *messages = kept;
         old_to_new
+    }
+
+    /// Returns the full live targets of durable ordinary replay injections so the surface can
+    /// replace their live blocks with the persisted replay rows in commit order.
+    fn replayed_live_injection_identities(
+        &self,
+        session_id: &SessionId,
+        messages: &[rcode_protocol::DialogMessage],
+    ) -> Vec<CommittedInjectionIdentity> {
+        let mut seen = HashSet::new();
+        let mut identities = Vec::new();
+        for message in messages {
+            let Some(injection_id) = durable_ordinary_injection_id(message) else {
+                continue;
+            };
+            if !seen.insert(injection_id) {
+                continue;
+            }
+            let Some(key) = self
+                .recent_committed_injection_order
+                .iter()
+                .rev()
+                .find(|key| {
+                    &key.session_id == session_id && key.injection_id.as_str() == injection_id
+                })
+            else {
+                continue;
+            };
+            identities.push(CommittedInjectionIdentity {
+                target: InjectionTarget {
+                    session_id: key.session_id.clone(),
+                    agent_id: key.agent_id.clone(),
+                    execution_id: key.execution_id.clone(),
+                },
+                injection_id: key.injection_id.clone(),
+            });
+        }
+        identities
+    }
+
+    fn forget_replayed_live_injections(
+        &mut self,
+        session_id: &SessionId,
+        messages: &[rcode_protocol::DialogMessage],
+    ) {
+        let identities = self.replayed_live_injection_identities(session_id, messages);
+        if !identities.is_empty() {
+            self.surface
+                .forget_committed_injections(session_id, &identities);
+        }
     }
 
     #[cfg(feature = "tui")]
@@ -3472,7 +3618,9 @@ impl Ui {
 
     async fn display_committed_injection(
         &mut self,
+        role: InjectionRole,
         session_id: &SessionId,
+        identity: &CommittedInjectionIdentity,
         content: &str,
     ) -> CoreResult<()> {
         if self.surface.isolates_session_transcripts() {
@@ -3493,20 +3641,41 @@ impl Ui {
                 return Ok(());
             }
             let destination = payload.session_id.unwrap_or_else(|| session_id.clone());
-            self.surface.committed_injection(&destination, &payload.content);
+            self.surface
+                .committed_injection(&destination, identity, role, &payload.content);
             return Ok(());
         }
         if !self.is_focused(session_id) {
             return Ok(());
         }
-        self.render_content(
-            OutputKind::Content,
-            Some(session_id.clone()),
-            content.to_string(),
-            false,
-            false,
-        )
-        .await?;
+        if content.is_empty() {
+            return Ok(());
+        }
+        self.finish_stream_for(Some(session_id)).await?;
+        let mut payload = FrontendOutputHookPayload {
+            session_id: Some(session_id.clone()),
+            content: content.to_string(),
+            is_stream_chunk: false,
+        };
+        if let Err(error) = self
+            .scope
+            .hooks()
+            .trigger(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, &self.scope, &mut payload)
+            .await
+        {
+            tracing::warn!(error = %error.diagnostic(), "frontend.on_output_display hook failed");
+        }
+        if payload.content.is_empty() {
+            return Ok(());
+        }
+        let text = crate::display::committed_injection_text(role, &payload.content);
+        let kind = match role {
+            InjectionRole::User => OutputKind::Content,
+            InjectionRole::System => OutputKind::Notice,
+        };
+        self.surface
+            .write_session(payload.session_id.as_ref(), kind, &text, false)
+            .await?;
         Ok(())
     }
 
@@ -4344,15 +4513,18 @@ impl Ui {
         #[cfg(feature = "tui")]
         {
             self.pending_turn_footer_records.retain(|key, pending| {
-                &key.0 != session_id
-                    || session_scope.is_some_and(|scope| {
-                        pending.session_scope != scope
-                            || (pending.metric_scope != Some(child_scope)
-                                && pending.turn_parent_scope != Some(child_scope))
-                    })
-                    || (session_scope.is_none()
-                        && pending.metric_scope != Some(child_scope)
-                        && pending.turn_parent_scope != Some(child_scope))
+                if &key.0 != session_id {
+                    return true;
+                }
+                let belongs_to_child = pending.metric_scope == Some(child_scope)
+                    || pending
+                        .anchors
+                        .iter()
+                        .any(|recorded| recorded.turn_parent_scope == Some(child_scope));
+                match session_scope {
+                    Some(scope) => pending.session_scope != scope || !belongs_to_child,
+                    None => !belongs_to_child,
+                }
             });
             self.pending_turn_footer_record_order
                 .retain(|key| self.pending_turn_footer_records.contains_key(key));
@@ -4415,10 +4587,8 @@ impl Ui {
             key.clone(),
             PendingTurnFooterRecord {
                 session_scope: key.1,
-                turn_scope: None,
-                turn_parent_scope: None,
+                anchors: Vec::new(),
                 metric_scope: None,
-                anchor: None,
                 metrics: None,
                 metric_parent_agent_id: None,
             },
@@ -4462,14 +4632,16 @@ impl Ui {
             return Ok(());
         }
         self.ensure_pending_turn_footer_record(&key);
-        let pending = self
-            .pending_turn_footer_records
-            .get_mut(&key)
-            .expect("pending footer record was inserted");
-        if pending.metrics.is_none() {
-            pending.metrics = Some(metrics);
-            pending.metric_parent_agent_id = parent_agent_id;
-            pending.metric_scope = Some(metric_scope);
+        {
+            let pending = self
+                .pending_turn_footer_records
+                .get_mut(&key)
+                .expect("pending footer record was inserted");
+            if pending.metrics.is_none() {
+                pending.metrics = Some(metrics);
+                pending.metric_parent_agent_id = parent_agent_id;
+                pending.metric_scope = Some(metric_scope);
+            }
         }
         self.hydrate_matching_turn_footer_record(&key).await
     }
@@ -4501,11 +4673,15 @@ impl Ui {
             context.session_scope,
             &anchor.record_id,
         );
-        if self.settled_turn_footer_records.contains(&key)
-            || self
-                .pending_turn_footer_records
-                .get(&key)
-                .is_some_and(|pending| pending.anchor.is_some())
+        if self
+            .pending_turn_footer_records
+            .get(&key)
+            .is_some_and(|pending| {
+                pending
+                    .anchors
+                    .iter()
+                    .any(|recorded| recorded.anchor == anchor)
+            })
         {
             return Ok(());
         }
@@ -4514,21 +4690,67 @@ impl Ui {
             .mark_final_reply(handle, anchor.clone(), accepted_content)
             .await?
         {
-            self.pending_turn_footer_records.remove(&key);
-            self.pending_turn_footer_record_order
-                .retain(|pending_key| pending_key != &key);
+            let remove_empty = self
+                .pending_turn_footer_records
+                .get(&key)
+                .is_some_and(|pending| pending.anchors.is_empty() && pending.metrics.is_none());
+            if remove_empty {
+                self.pending_turn_footer_records.remove(&key);
+                self.pending_turn_footer_record_order
+                    .retain(|pending_key| pending_key != &key);
+            }
             return Ok(());
         }
         self.ensure_pending_turn_footer_record(&key);
-        let pending = self
-            .pending_turn_footer_records
-            .get_mut(&key)
-            .expect("pending footer record was inserted");
-        if pending.anchor.is_none() {
-            pending.session_scope = context.session_scope;
-            pending.turn_scope = Some(origin.turn_scope);
-            pending.turn_parent_scope = context.parent_scope;
-            pending.anchor = Some(anchor);
+        let read_active_status = anchor.interval_index.is_some()
+            && self
+                .pending_turn_footer_records
+                .get(&key)
+                .is_some_and(|pending| pending.metrics.is_none())
+            && !self.settled_turn_footer_records.contains(&key);
+        if read_active_status {
+            if let Some(interval_index) = anchor.interval_index {
+                if let Some(controller) = self.scope.service::<dyn SessionController>() {
+                    if let Ok(Some(status)) = controller
+                        .load_turn_status(
+                            &origin.session_id,
+                            &anchor.record_id,
+                            Some(interval_index),
+                        )
+                        .await
+                    {
+                        if trusted_selected_status_matches(&anchor, interval_index, &status) {
+                            if let Err(error) = self
+                                .surface
+                                .hydrate_turn_footer_status(&origin.session_id, &anchor, status)
+                                .await
+                            {
+                                tracing::debug!(
+                                    error = %error.diagnostic(),
+                                    "unable to hydrate live indexed footer status"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let pending = self
+                .pending_turn_footer_records
+                .get_mut(&key)
+                .expect("pending footer record was inserted");
+            if !pending
+                .anchors
+                .iter()
+                .any(|recorded| recorded.anchor == anchor)
+            {
+                pending.anchors.push(PendingTurnFooterAnchor {
+                    anchor,
+                    turn_scope: origin.turn_scope,
+                    turn_parent_scope: context.parent_scope,
+                });
+            }
         }
         self.hydrate_matching_turn_footer_record(&key).await
     }
@@ -4538,45 +4760,56 @@ impl Ui {
         &mut self,
         key: &FooterRecordKey,
     ) -> CoreResult<()> {
-        let Some(pending) = self.pending_turn_footer_records.get(key) else {
-            return Ok(());
+        let live_scope_matches = self
+            .live_session_scopes
+            .get(&key.0)
+            .is_some_and(|live| live.scope_id == key.1);
+        let metrics = {
+            let Some(pending) = self.pending_turn_footer_records.get_mut(key) else {
+                return Ok(());
+            };
+            let Some(metrics) = pending.metrics.clone() else {
+                return Ok(());
+            };
+            if pending.anchors.is_empty() {
+                return Ok(());
+            }
+            let pending_session_scope = pending.session_scope;
+            let metric_scope = pending.metric_scope;
+            let metric_parent_agent_id = pending.metric_parent_agent_id.clone();
+            pending.anchors.retain(|recorded| {
+                let anchor = &recorded.anchor;
+                let root_scope_matches = metrics.record.parent_record_id.is_none()
+                    && metric_scope == Some(recorded.turn_scope);
+                let child_scope_matches = metrics.record.parent_record_id.is_some()
+                    && metric_scope == recorded.turn_parent_scope;
+                let parent_matches = match (
+                    anchor.parent_record_id.as_ref(),
+                    anchor.parent_agent_id.as_ref(),
+                    metric_parent_agent_id.as_ref(),
+                ) {
+                    (None, None, None) => true,
+                    (Some(_), Some(anchor_agent), Some(metric_agent)) => {
+                        anchor_agent == metric_agent
+                    }
+                    _ => false,
+                };
+                live_scope_matches
+                    && (root_scope_matches || child_scope_matches)
+                    && anchor.kind == TurnDisplayAnchorKind::FinalReply
+                    && anchor.session_id == key.0
+                    && pending_session_scope == key.1
+                    && anchor.record_id == key.2
+                    && anchor.agent_id == metrics.record.agent_id
+                    && anchor.turn_id == metrics.record.turn_id
+                    && anchor.parent_record_id == metrics.record.parent_record_id
+                    && parent_matches
+            });
+            if pending.anchors.is_empty() {
+                return Ok(());
+            }
+            metrics
         };
-        let (Some(anchor), Some(metrics)) = (pending.anchor.clone(), pending.metrics.clone()) else {
-            return Ok(());
-        };
-        let root_scope_matches = metrics.record.parent_record_id.is_none()
-            && pending.metric_scope == pending.turn_scope;
-        let child_scope_matches = metrics.record.parent_record_id.is_some()
-            && pending.metric_scope == pending.turn_parent_scope;
-        let parent_matches = match (
-            anchor.parent_record_id.as_ref(),
-            anchor.parent_agent_id.as_ref(),
-            pending.metric_parent_agent_id.as_ref(),
-        ) {
-            (None, None, None) => true,
-            (Some(_), Some(anchor_agent), Some(metric_agent)) => anchor_agent == metric_agent,
-            _ => false,
-        };
-        let matches = root_scope_matches || child_scope_matches;
-        let matches = matches
-            && anchor.kind == TurnDisplayAnchorKind::FinalReply
-            && anchor.session_id == key.0
-            && pending.session_scope == key.1
-            && anchor.record_id == key.2
-            && anchor.agent_id == metrics.record.agent_id
-            && anchor.turn_id == metrics.record.turn_id
-            && anchor.parent_record_id == metrics.record.parent_record_id
-            && parent_matches
-            && self
-                .live_session_scopes
-                .get(&key.0)
-                .is_some_and(|live| live.scope_id == key.1);
-        if !matches {
-            self.pending_turn_footer_records.remove(key);
-            self.pending_turn_footer_record_order
-                .retain(|pending_key| pending_key != key);
-            return Ok(());
-        }
         if let Err(error) = self
             .surface
             .hydrate_turn_footer_metrics(&key.0, vec![metrics])
@@ -4584,9 +4817,6 @@ impl Ui {
         {
             tracing::debug!(error = %error.diagnostic(), "unable to hydrate live turn footer metrics");
         }
-        self.pending_turn_footer_records.remove(key);
-        self.pending_turn_footer_record_order
-            .retain(|pending_key| pending_key != key);
         self.remember_settled_turn_footer_record(key.clone());
         Ok(())
     }
@@ -5432,7 +5662,7 @@ impl Ui {
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
-                self.deny_session_approvals(&session_id);
+                self.refresh_shell_approval().await?;
                 self.record_live_close_watermark(&session_id, event_id);
                 #[cfg(feature = "tui")]
                 if let Some(scope_id) = self
@@ -5496,7 +5726,7 @@ impl Ui {
             }
             BusEvent::SessionDeleted(payload) => {
                 let session_id = payload.session_id.clone();
-                self.deny_session_approvals(&session_id);
+                self.refresh_shell_approval().await?;
                 let known = self.live_session_scopes.contains_key(&session_id)
                     || self.stored_only_sessions.contains(&session_id)
                     || {
@@ -5761,39 +5991,29 @@ impl Ui {
                 Ok(false)
             }
             BusEvent::UserInjectionCommitted(payload) => {
-                if !self.accept_root_injection_target(
+                self.handle_committed_injection(
                     event_id,
                     scope_id,
                     &scope_lineage,
                     &payload.target,
-                ) {
-                    return Ok(false);
-                }
-                let session_id = payload.target.session_id.clone();
-                let focused = self.is_focused(&session_id);
-                let visible =
-                    focused || self.surface.isolates_session_transcripts();
-                if visible {
-                    let key = CommittedInjectionKey {
-                        session_id: session_id.clone(),
-                        agent_id: payload.target.agent_id.clone(),
-                        execution_id: payload.target.execution_id.clone(),
-                        injection_id: payload.id.clone(),
-                    };
-                    if !self.remember_committed_injection(key) {
-                        return Ok(false);
-                    }
-                    if !self.reconciled_injection_seen(&session_id, &payload.id) {
-                        self.remember_reconciled_injection_id(&session_id, payload.id.clone());
-                        let content = payload.content.clone();
-                        self.display_committed_injection(&session_id, &content)
-                            .await?;
-                    }
-                }
-                if focused {
-                    self.injection_view_dirty = true;
-                    self.refresh_injection_view_if_needed().await?;
-                }
+                    InjectionRole::User,
+                    &payload.id,
+                    &payload.content,
+                )
+                .await?;
+                Ok(false)
+            }
+            BusEvent::SystemInjectionCommitted(payload) => {
+                self.handle_committed_injection(
+                    event_id,
+                    scope_id,
+                    &scope_lineage,
+                    &payload.target,
+                    InjectionRole::System,
+                    &payload.id,
+                    &payload.content,
+                )
+                .await?;
                 Ok(false)
             }
             BusEvent::SessionMetadataUpdated(meta) => {
@@ -7320,7 +7540,7 @@ impl Ui {
                 let terminal_enabled = terminal_rx.is_some() && terminal.is_none();
                 let approval_owner = self.approval_owner.clone();
                 let approval_revision = self.approval_revision;
-                let approval_active = self.shown_approval.is_some();
+                let approval_active = self.surface.active_shell_approval_id().is_some();
                 let approval_open = approval_owner.is_some();
                 let step = tokio::select! {
                     execution_result = &mut execution, if output.is_none() => {
@@ -7347,7 +7567,7 @@ impl Ui {
                 };
                 match step {
                     WaitStep::ApprovalShutdown => {
-                        if let Err(error) = self.close_shell_approvals().await {
+                        if let Err(error) = self.disconnect_shell_approvals().await {
                             service_error.get_or_insert(error);
                         }
                     }
@@ -8733,16 +8953,16 @@ impl Ui {
             let tool_animation_tick = std::future::pending::<()>();
             let approval_owner = self.approval_owner.clone();
             let approval_revision = self.approval_revision;
-            let approval_active = self.shown_approval.is_some();
+            let approval_active = self.surface.active_shell_approval_id().is_some();
             let approval_open = approval_owner.is_some();
             tokio::select! {
                 biased;
                 result = &mut future => break result,
                 _ = self.scope.cancellation().cancelled(), if approval_open => {
-                    self.close_shell_approvals().await?;
+                    self.disconnect_shell_approvals().await?;
                 }
                 _ = self.control.wait_latched(), if approval_open => {
-                    self.close_shell_approvals().await?;
+                    self.disconnect_shell_approvals().await?;
                 }
                 changed = Self::wait_approval_change(approval_owner, approval_revision) => {
                     self.approval_changed(changed).await?;
@@ -8795,15 +9015,15 @@ impl Ui {
             let tool_animation_tick = std::future::pending::<()>();
             let approval_owner = self.approval_owner.clone();
             let approval_revision = self.approval_revision;
-            let approval_active = self.shown_approval.is_some();
+            let approval_active = self.surface.active_shell_approval_id().is_some();
             let approval_open = approval_owner.is_some();
             tokio::select! {
                 biased;
                 _ = self.scope.cancellation().cancelled(), if approval_open => {
-                    self.close_shell_approvals().await?;
+                    self.disconnect_shell_approvals().await?;
                 }
                 _ = self.control.wait_latched(), if approval_open => {
-                    self.close_shell_approvals().await?;
+                    self.disconnect_shell_approvals().await?;
                 }
                 changed = Self::wait_approval_change(approval_owner, approval_revision) => {
                     self.approval_changed(changed).await?;
@@ -10380,6 +10600,7 @@ mod transcript_isolation_tests {
             result_max_lines: None,
             result_header_suffix: None,
             hook_rewritten: false,
+            consumed_report_execution_ids: Vec::new(),
             duration_ms: Some(1),
             turn_interval: None,
         }
@@ -13578,6 +13799,7 @@ mod thinking_tests {
             parent_agent_id,
             kind: TurnDisplayAnchorKind::FinalReply,
             root_reply_ordinal,
+            interval_index: None,
         }
     }
 
@@ -13635,8 +13857,131 @@ mod thinking_tests {
                 duration_ms: 12,
                 totals: TurnMetricsTotals::default(),
                 intervals: Vec::new(),
+                response_ledger: false,
             },
             total_tokens: Some(5),
+        }
+    }
+
+    struct ActiveStatusController {
+        active: TurnMetricsView,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionController for ActiveStatusController {
+        async fn create_session(
+            &self,
+            _operation: OperationContext,
+            _title: Option<String>,
+            _tags: Vec<String>,
+            _metadata: BTreeMap<String, String>,
+            _directory: Option<PathBuf>,
+        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "create_session is not used by this test".to_string(),
+            })
+        }
+
+        async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+            Ok(Vec::new())
+        }
+
+        async fn attach_session(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "attach_session is not used by this test".to_string(),
+            })
+        }
+
+        async fn close_session(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _reason: String,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionCloseOutcome>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "close_session is not used by this test".to_string(),
+            })
+        }
+
+        async fn delete_session_confirmed(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::SessionDeleteOutcome>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "delete_session_confirmed is not used by this test".to_string(),
+            })
+        }
+
+        async fn update_session_metadata(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _metadata: BTreeMap<String, Option<String>>,
+        ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "update_session_metadata is not used by this test".to_string(),
+            })
+        }
+
+        async fn patch_session_model(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _patch: SessionModelPatch,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::StoreModelPatchOutcome>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "patch_session_model is not used by this test".to_string(),
+            })
+        }
+
+        async fn cancel_turn(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _turn_id: Option<&TurnId>,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnCancelOutcome>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "cancel_turn is not used by this test".to_string(),
+            })
+        }
+
+        async fn submit_turn_and_wait(
+            &self,
+            _operation: OperationContext,
+            _session_id: &SessionId,
+            _turn_id: TurnId,
+            _input: String,
+            _source_frontend: String,
+        ) -> CoreResult<rcode_protocol::OperationResult<TurnCompletedEvent>> {
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "submit_turn_and_wait is not used by this test".to_string(),
+            })
+        }
+
+        async fn load_turn_metrics_by_record_ids(
+            &self,
+            _session_id: &SessionId,
+            record_ids: &[String],
+        ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(record_ids
+                .iter()
+                .any(|record_id| record_id == &self.active.record.record_id)
+                .then(|| vec![self.active.clone()]))
         }
     }
 
@@ -15629,6 +15974,106 @@ mod thinking_tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn indexed_live_footer_reads_exact_active_interval_before_terminal_event() {
+        let active_interval_totals = || TurnMetricsTotals {
+            completed_responses: 1,
+            ..Default::default()
+        };
+        let session = SessionId::new("active-footer-session");
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let active = TurnMetricsView {
+            record: TurnMetricsRecord {
+                record_id: "active-root-record".to_string(),
+                parent_record_id: None,
+                agent_id: agent.clone(),
+                turn_id: turn.clone(),
+                status: TurnCompletionStatus::Completed,
+                completed_at_ms: 200,
+                duration_ms: 100,
+                totals: active_interval_totals(),
+                response_ledger: true,
+                intervals: vec![
+                    rcode_protocol::TurnInterval {
+                        record_id: "active-root-record".to_string(),
+                        index: 0,
+                        tool_execution_id: Some("active-tool".to_string()),
+                        duration_ms: 50,
+                        completed_at_ms: 150,
+                        totals: active_interval_totals(),
+                    },
+                    rcode_protocol::TurnInterval {
+                        record_id: "active-root-record".to_string(),
+                        index: 1,
+                        tool_execution_id: None,
+                        duration_ms: 50,
+                        completed_at_ms: 200,
+                        totals: active_interval_totals(),
+                    },
+                ],
+            },
+            total_tokens: Some(1),
+        };
+        let scope = scope_with(false);
+        let controller = Arc::new(ActiveStatusController {
+            active,
+            reads: AtomicUsize::new(0),
+        });
+        scope
+            .register_service::<dyn SessionController>(controller.clone())
+            .expect("active controller service registers");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, state, log.clone(), true);
+        ui.apply_config().expect("initial config applies");
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let mut anchor = final_reply_anchor(
+            &session,
+            &agent,
+            &turn,
+            "active-root-record",
+            "active-root-record",
+            None,
+            None,
+            None,
+        );
+        anchor.interval_index = Some(1);
+        ui.handle_event_in_scope(
+            1,
+            anchored_response(
+                &session,
+                &agent,
+                &turn,
+                anchored_message("active answer", anchor.clone()),
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("accepted indexed response handles");
+        assert_eq!(controller.reads.load(Ordering::SeqCst), 1);
+        let log = lock(&log);
+        assert_eq!(log.marked_replies.len(), 1);
+        assert_eq!(log.marked_replies[0].1, anchor);
+        assert_eq!(log.hydrated_metrics.len(), 1);
+        assert_eq!(log.hydrated_metrics[0].0, session);
+        assert_eq!(log.hydrated_metrics[0].1.len(), 1);
+        let selected = &log.hydrated_metrics[0].1[0];
+        assert_eq!(selected.record.record_id, "active-root-record");
+        assert!(selected.record.response_ledger);
+        assert!(selected.record.intervals.is_empty());
+        assert_eq!(selected.record.totals.completed_responses, 1);
+        assert_eq!(selected.record.status, TurnCompletionStatus::Completed);
+    }
 }
 
 #[cfg(all(test, feature = "tui"))]
@@ -15643,20 +16088,35 @@ mod tool_preview_tests;
 mod approval_tests {
     use super::*;
     use rcode_core::ConfigDocument;
-    use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+    use rcode_protocol::{
+        ShellApprovalBroker, ShellApprovalDecision, ShellApprovalRequest,
+        ShellApprovalUnavailable, ShellOperation, ShellOperationKind,
+    };
     use tokio::sync::mpsc;
 
     struct ApprovalSurface {
-        shown: mpsc::UnboundedSender<Option<ShellApprovalRequest>>,
+        shown: mpsc::UnboundedSender<Vec<ShellApprovalRequest>>,
         input: mpsc::UnboundedReceiver<InputEvent>,
+        fail_approval: bool,
+        active: Option<String>,
     }
 
     #[async_trait::async_trait]
     impl Surface for ApprovalSurface {
         fn accepts_input_while_busy(&self) -> bool { true }
         fn interactive_approvals(&self) -> bool { true }
-        async fn set_shell_approval(&mut self, request: Option<&ShellApprovalRequest>) -> CoreResult<()> {
-            let _ = self.shown.send(request.cloned());
+        fn active_shell_approval_id(&self) -> Option<&str> {
+            self.active.as_deref()
+        }
+        async fn set_shell_approvals(&mut self, requests: &[ShellApprovalRequest]) -> CoreResult<()> {
+            if self.fail_approval && !requests.is_empty() {
+                return Err(CoreError::External {
+                    extension: "frontend_cli".into(),
+                    message: "approval presentation failed".into(),
+                });
+            }
+            self.active = requests.first().map(|request| request.request_id.clone());
+            let _ = self.shown.send(requests.to_vec());
             Ok(())
         }
         async fn write(&mut self, _: OutputKind, _: &str, _: bool) -> CoreResult<()> { Ok(()) }
@@ -15670,20 +16130,27 @@ mod approval_tests {
         ShellOperation { kind: ShellOperationKind::External, target: "echo".into(), args: vec!["hello".into()], cwd: "/tmp".into() }
     }
 
-    fn ui(
+    fn ui_with(
         owner: Arc<ShellApprovalOwner>,
-    ) -> (Ui, mpsc::UnboundedReceiver<Option<ShellApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
+        fail_approval: bool,
+    ) -> (Ui, mpsc::UnboundedReceiver<Vec<ShellApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
         let scope = Scope::new_root(ConfigDocument::new());
         let events = EventStreams::subscribe(&scope).unwrap();
         let (shown_tx, shown_rx) = mpsc::unbounded_channel();
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let mut ui = Ui::new(
             scope, Arc::new(Mutex::new(CliState::default())), Arc::new(DrainControl::new()),
-            Box::new(ApprovalSurface { shown: shown_tx, input: input_rx }), events,
+            Box::new(ApprovalSurface { shown: shown_tx, input: input_rx, fail_approval, active: None }), events,
             Arc::new(ConfigResolutionContext::new(None)),
         );
         ui.set_approval_owner(Some(owner));
         (ui, shown_rx, input_tx)
+    }
+
+    fn ui(
+        owner: Arc<ShellApprovalOwner>,
+    ) -> (Ui, mpsc::UnboundedReceiver<Vec<ShellApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
+        ui_with(owner, false)
     }
 
     #[tokio::test]
@@ -15693,11 +16160,14 @@ mod approval_tests {
         let (mut ui, mut shown, input) = ui(owner);
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation(),
+            "call".into(), &operation(), "echo hello", "bash", "echo greeting",
         );
         let responder = tokio::spawn(async move {
-            let request = shown.recv().await.unwrap().unwrap();
+            let requests = shown.recv().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = requests.into_iter().next().unwrap();
             assert_eq!(request.agent_id, AgentId::new("child"));
+            assert_eq!(request.description, "echo greeting");
             input.send(InputEvent::ShellApproval {
                 request_id: request.request_id, allow: false, advice: Some("try read_file".into()),
             }).unwrap();
@@ -15708,22 +16178,66 @@ mod approval_tests {
     }
 
     #[tokio::test]
-    async fn explicit_allow_is_single_use_and_close_denies_remaining_requests() {
+    async fn explicit_allow_is_single_use_and_dropped_ui_disconnects_remaining_requests() {
         let broker = ShellApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
-        let (mut ui, _shown, _input) = ui(Arc::clone(&owner));
-        let first = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation());
-        let second = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation());
+        let (mut ui, _shown, _input) = ui(owner);
+        let first = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation(), "echo hello", "bash", "run first command");
+        let second = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation(), "echo hello", "bash", "run second command");
         ui.refresh_shell_approval().await.unwrap();
-        let first_id = ui.shown_approval.as_ref().unwrap().request_id.clone();
+        let first_id = ui.surface.active_shell_approval_id().unwrap().to_owned();
         ui.respond_shell_approval(first_id.clone(), true, None).await.unwrap();
         assert_eq!(first.await, ShellApprovalDecision::Allow);
+        let second_id = ui.approval_owner.as_ref().unwrap().snapshot()[0].request_id.clone();
+        assert_eq!(ui.surface.active_shell_approval_id(), Some(second_id.as_str()));
         ui.respond_shell_approval(first_id, true, None).await.unwrap();
-        assert_eq!(owner.snapshot().len(), 1);
-        owner.close();
-        assert_eq!(second.await, ShellApprovalDecision::Deny(None));
-        ui.approval_changed(None).await.unwrap();
-        assert!(ui.shown_approval.is_none());
+        assert_eq!(ui.approval_owner.as_ref().unwrap().snapshot().len(), 1);
+        ui.disconnect_shell_approvals().await.unwrap();
+        assert_eq!(
+            second.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+        );
+        assert!(ui.surface.active_shell_approval_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_ctrl_c_denies_while_quit_disconnects() {
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut ctrl_c_ui, mut shown, input) = ui(owner);
+        let denied = broker.request(
+            SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"),
+            "ctrl-c".into(), &operation(), "echo hello", "bash", "echo greeting",
+        );
+        let responder = tokio::spawn(async move {
+            let _requests = shown.recv().await.unwrap();
+            input.send(InputEvent::Interrupt).unwrap();
+        });
+        let result = ctrl_c_ui
+            .await_with_events(async move { Ok(denied.await) })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, ShellApprovalDecision::Deny(None));
+        responder.await.unwrap();
+
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut quit_ui, mut shown, input) = ui(owner);
+        let disconnected = broker.request(
+            SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"),
+            "quit".into(), &operation(), "echo hello", "bash", "echo greeting",
+        );
+        let responder = tokio::spawn(async move {
+            let _requests = shown.recv().await.unwrap();
+            input.send(InputEvent::Quit).unwrap();
+        });
+        let result = quit_ui.await_with_events(async move { Ok(disconnected.await) }).await.unwrap().unwrap();
+        assert_eq!(
+            result,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+        );
+        responder.await.unwrap();
     }
 
     #[tokio::test]
@@ -15731,19 +16245,84 @@ mod approval_tests {
         let broker = ShellApprovalBroker::new();
         let owner = Arc::new(broker.subscribe_general().unwrap());
         let (mut ui, _shown, _input) = ui(Arc::clone(&owner));
-        let first = broker.request(SessionId::new("one"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation());
+        let first = broker.request(SessionId::new("one"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation(), "echo hello", "bash", "run first command");
         ui.refresh_shell_approval().await.unwrap();
         let stale = owner.snapshot()[0].request_id.clone();
-        let second = broker.request(SessionId::new("two"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation());
+        let second = broker.request(SessionId::new("two"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation(), "echo hello", "bash", "run second command");
         drop(first);
         ui.refresh_shell_approval().await.unwrap();
         ui.respond_shell_approval(stale, true, None).await.unwrap();
         assert_eq!(owner.snapshot().len(), 1);
-        ui.deny_session_approvals(&SessionId::new("one"));
+        broker.close_session(&SessionId::new("one"));
         assert_eq!(owner.snapshot().len(), 1);
-        ui.deny_session_approvals(&SessionId::new("two"));
-        assert_eq!(second.await, ShellApprovalDecision::Deny(None));
+        broker.close_session(&SessionId::new("two"));
+        assert_eq!(
+            second.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::SessionClosed)
+        );
         ui.refresh_shell_approval().await.unwrap();
-        assert!(ui.shown_approval.is_none());
+        assert!(ui.surface.active_shell_approval_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn presentation_delivery_failure_is_reported_delivery_failed() {
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut ui, _shown, _input) = ui_with(owner, true);
+        let decision = broker.request(
+            SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"),
+            "delivery".into(), &operation(), "echo hello", "bash", "echo greeting",
+        );
+        assert!(ui.refresh_shell_approval().await.is_err());
+        assert_eq!(
+            decision.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::DeliveryFailed)
+        );
+        assert!(ui.surface.active_shell_approval_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_approvals_present_in_arrival_order_and_only_active_is_actionable() {
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut ui, mut shown, _input) = ui(owner);
+        let first = broker.request(
+            SessionId::new("one"), AgentId::new("child"), TurnId::new("turn-1"),
+            "first".into(), &operation(), "echo one", "bash", "echo one",
+        );
+        ui.refresh_shell_approval().await.unwrap();
+        let first_snapshot = shown.recv().await.unwrap();
+        assert_eq!(first_snapshot.len(), 1);
+        assert_eq!(first_snapshot[0].description, "echo one");
+        let first_id = first_snapshot[0].request_id.clone();
+
+        let second = broker.request(
+            SessionId::new("two"), AgentId::new("child"), TurnId::new("turn-2"),
+            "second".into(), &operation(), "echo two", "bash", "echo two",
+        );
+        ui.refresh_shell_approval().await.unwrap();
+        let queued = shown.recv().await.unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].request_id, first_id);
+        let second_id = queued[1].request_id.clone();
+        assert_eq!(ui.surface.active_shell_approval_id(), Some(first_id.as_str()));
+
+        ui.respond_shell_approval(second_id.clone(), true, None)
+            .await
+            .unwrap();
+        let pending = ui.approval_owner.as_ref().unwrap().snapshot();
+        assert_eq!(pending.len(), 2, "inactive request response must be ignored");
+
+        ui.handle_approval_wait_input(Ok(Some(InputEvent::Interrupt)))
+            .await
+            .unwrap();
+        assert_eq!(first.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(ui.surface.active_shell_approval_id(), Some(second_id.as_str()));
+
+        ui.respond_shell_approval(second_id, true, None)
+            .await
+            .unwrap();
+        assert_eq!(second.await, ShellApprovalDecision::Allow);
+        assert!(ui.surface.active_shell_approval_id().is_none());
     }
 }

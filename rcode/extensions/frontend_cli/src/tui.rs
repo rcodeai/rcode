@@ -10,7 +10,7 @@ use crate::config::{
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind,
+    AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OutputKind,
     SessionNoticeOrigin, SessionNoticeSource, Surface, UiView,
 };
 use async_trait::async_trait;
@@ -49,11 +49,14 @@ use std::ops::Range;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod approval_panel;
 mod markdown;
 mod status_format;
 mod tool_render;
 mod transcript_reading;
 mod subagent_inspection;
+
+use self::approval_panel::{ApprovalAction, ApprovalMode, TuiApproval};
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
@@ -123,13 +126,14 @@ fn pending_injection_preview(content: &str, max_width: usize) -> String {
     preview
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct StyledText {
     text: String,
     spans: Vec<StyledSpan>,
     width: usize,
 }
 
+#[derive(PartialEq)]
 struct StyledSpan {
     start: usize,
     end: usize,
@@ -206,8 +210,41 @@ fn apply_status_template_style(style_tag: rcode_protocol::StatusTemplateStyle, s
     }
 }
 
-const COMPLETION_SELECTION_BACKGROUND: Color = Color::Rgb(0x33, 0x33, 0x4A);
+pub(super) const COMPLETION_SELECTION_BACKGROUND: Color = Color::Rgb(0x33, 0x33, 0x4A);
+pub(super) const COMPLETION_SELECTED_MARKER: &str = "> ";
+pub(super) const COMPLETION_UNSELECTED_MARKER: &str = "  ";
 const USER_MESSAGE_BG: Color = Color::Rgb(0x2A, 0x2A, 0x2A);
+
+pub(super) fn selected_item_style() -> Style {
+    Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD)
+        .bg(COMPLETION_SELECTION_BACKGROUND)
+}
+
+pub(super) fn completion_row_style(selected: bool) -> Style {
+    if selected {
+        selected_item_style()
+    } else {
+        Style::default().fg(Color::White)
+    }
+}
+
+pub(super) fn style_selected_item_row<'a>(mut line: Line<'a>, max_width: usize) -> Line<'a> {
+    let mut used_width = 0usize;
+    for span in &mut line.spans {
+        span.style = span.style.bg(COMPLETION_SELECTION_BACKGROUND);
+        used_width = used_width.saturating_add(str_display_width(span.content.as_ref()));
+    }
+    let padding = max_width.saturating_sub(used_width);
+    if padding > 0 {
+        line.spans.push(Span::styled(
+            " ".repeat(padding),
+            Style::default().bg(COMPLETION_SELECTION_BACKGROUND),
+        ));
+    }
+    line
+}
 
 fn user_message_padding_row() -> Line<'static> {
     let mut line = Line::raw("");
@@ -625,22 +662,101 @@ fn format_turn_footer(
     Some(sanitized)
 }
 
+/// Selects the exact response interval for one anchored final reply.
+///
+/// Modern response-ledger records require the anchor's stamped interval index and never fall
+/// back to whole-execution or latest-interval totals. Legacy records keep their legacy final
+/// projection only for legacy (index-less) anchors; a legacy anchor with an absent index may
+/// still project the whole legacy execution or its last tool-free interval.
+fn answer_footer_metrics(
+    anchor: &TurnDisplayAnchor,
+    metrics: &TurnMetricsView,
+) -> Option<TurnMetricsView> {
+    if !valid_final_anchor_shape(anchor)
+        || metrics.record.record_id != anchor.record_id
+        || metrics.record.parent_record_id != anchor.parent_record_id
+        || metrics.record.agent_id != anchor.agent_id
+        || metrics.record.turn_id != anchor.turn_id
+    {
+        return None;
+    }
+    match anchor.interval_index {
+        Some(index) => {
+            if metrics.record.validate_intervals().is_err() {
+                return None;
+            }
+            let interval = metrics
+                .record
+                .intervals
+                .get(usize::try_from(index).ok()?)
+                .filter(|interval| {
+                    interval.index == index && interval.tool_execution_id.is_none()
+                })?;
+            metrics.select_interval(Some(interval.index))
+        }
+        None => {
+            if metrics.record.response_ledger {
+                return None;
+            }
+            if metrics.record.intervals.is_empty() {
+                return metrics.select_interval(None);
+            }
+            if metrics.record.validate_intervals().is_err() {
+                return None;
+            }
+            let last = metrics.record.intervals.last()?;
+            if last.tool_execution_id.is_some() {
+                return None;
+            }
+            metrics.select_interval(Some(last.index))
+        }
+    }
+}
+
 fn format_answer_footer(
+    anchor: &TurnDisplayAnchor,
     metrics: &TurnMetricsView,
     templates: &[String],
 ) -> Option<StyledText> {
-    if metrics.record.intervals.is_empty() {
-        return format_turn_footer(metrics, templates);
-    }
-    if metrics.record.validate_intervals().is_err() {
-        return None;
-    }
-    let last = metrics.record.intervals.last()?;
-    if last.tool_execution_id.is_some() {
-        return None;
-    }
-    let interval = metrics.select_interval(Some(last.index))?;
+    let interval = answer_footer_metrics(anchor, metrics)?;
     format_turn_footer(&interval, templates)
+}
+
+/// Validates one already-selected active interval view returned for an exact indexed reply.
+///
+/// Active status reads project the exact frozen interval as a standalone response-ledger view
+/// with no nested intervals. The explicit interval index and trusted anchor identity are supplied
+/// by the exact controller read, so this never acts as a whole-execution fallback for an empty
+/// response-ledger record supplied through normal full-record hydration.
+fn trusted_selected_status_matches(
+    anchor: &TurnDisplayAnchor,
+    interval_index: u32,
+    status: &TurnMetricsView,
+) -> bool {
+    valid_final_anchor_shape(anchor)
+        && anchor.interval_index == Some(interval_index)
+        && status.record.record_id == anchor.record_id
+        && status.record.parent_record_id == anchor.parent_record_id
+        && status.record.agent_id == anchor.agent_id
+        && status.record.turn_id == anchor.turn_id
+        && status.record.status == rcode_protocol::TurnCompletionStatus::Completed
+        && status.record.response_ledger
+        && status.record.intervals.is_empty()
+        && status.record.totals.completed_responses == 1
+}
+
+fn refresh_answer_footer(answer: &mut AnswerBlock, templates: &[String]) {
+    answer.footer = match (answer.anchor.as_ref(), answer.metrics.as_ref()) {
+        (Some(anchor), Some(metrics)) => format_answer_footer(anchor, metrics, templates),
+        _ => match (answer.anchor.as_ref(), answer.trusted_status.as_ref()) {
+            (Some(anchor), Some((interval_index, status)))
+                if trusted_selected_status_matches(anchor, *interval_index, status) =>
+            {
+                format_turn_footer(status, templates)
+            }
+            _ => None,
+        },
+    };
 }
 
 fn live_tool_interval_metrics(presentation: &ToolPresentation) -> Option<TurnMetricsView> {
@@ -747,10 +863,7 @@ fn interval_metrics_for_tool(
 
 fn reproject_turn_footers(streams: &mut TranscriptStreams, templates: &[String]) {
     for answer in streams.answer_blocks.values_mut() {
-        answer.footer = answer
-            .metrics
-            .as_ref()
-            .and_then(|metrics| format_answer_footer(metrics, templates));
+        refresh_answer_footer(answer, templates);
     }
     for state in streams.tool_executions.values_mut() {
         state.footer = state
@@ -803,6 +916,32 @@ fn append_turn_footer(
         width,
         last_is_layout,
     );
+}
+
+fn emit_tool_footers(
+    visual_lines: &mut VisualBuffer,
+    tool_footers: &HashMap<u64, &StyledText>,
+    footer_owners_by_tail: &HashMap<u64, Vec<(usize, u64)>>,
+    tail_block: u64,
+    source_line: usize,
+    width: usize,
+    last_is_layout: &mut bool,
+) {
+    let Some(owners) = footer_owners_by_tail.get(&tail_block) else {
+        return;
+    };
+    for &(_, owner_block) in owners {
+        if let Some(footer) = tool_footers.get(&owner_block) {
+            emit_footer(
+                visual_lines,
+                footer,
+                tail_block,
+                source_line,
+                width,
+                last_is_layout,
+            );
+        }
+    }
 }
 
 fn valid_final_anchor_shape(anchor: &TurnDisplayAnchor) -> bool {
@@ -879,6 +1018,11 @@ fn mark_final_reply_in(
     {
         return false;
     }
+    if streams.answer_blocks.iter().any(|(other_block, answer)| {
+        *other_block != block && answer.anchor.as_ref() == Some(&anchor)
+    }) {
+        return false;
+    }
     let Some(answer) = streams.answer_blocks.get_mut(&block) else {
         return false;
     };
@@ -910,11 +1054,8 @@ fn mark_final_reply_in(
     if let Some(existing) = answer.anchor.as_ref() {
         return existing == &anchor;
     }
-    answer.anchor = Some(anchor);
-    answer.footer = answer
-        .metrics
-        .as_ref()
-        .and_then(|metrics| format_answer_footer(metrics, templates));
+    answer.anchor = Some(anchor.clone());
+    refresh_answer_footer(answer, templates);
     true
 }
 
@@ -948,30 +1089,53 @@ fn hydrate_metrics_in(
             if answer.source_complete
                 || answer.anchor.is_some()
                 || answer.metrics.is_some()
+                || answer.trusted_status.is_some()
                 || answer.footer.is_some()
             {
                 answer.source_complete = false;
                 answer.anchor = None;
                 answer.metrics = None;
+                answer.trusted_status = None;
                 answer.footer = None;
                 changed = true;
             }
             continue;
         }
-        if let Some(anchor) = answer.anchor.as_ref() {
-            if let Some(metric) = metrics
-                .iter()
-                .find(|metric| metric_matches_anchor(session_id, anchor, metric))
-            {
-                if answer.metrics.as_ref() != Some(metric) {
-                    answer.metrics = Some(metric.clone());
-                    answer.footer = answer
-                        .metrics
-                        .as_ref()
-                        .and_then(|metric| format_answer_footer(metric, templates));
-                    changed = true;
+        let Some(anchor) = answer.anchor.as_ref() else {
+            continue;
+        };
+        let mut matched: Option<&TurnMetricsView> = None;
+        let mut ambiguous = false;
+        for metric in metrics {
+            if metric_matches_anchor(session_id, anchor, metric) {
+                if matched.is_some() {
+                    ambiguous = true;
+                    break;
                 }
+                matched = Some(metric);
             }
+        }
+        let (new_metrics, new_footer) = if ambiguous {
+            (None, None)
+        } else if let Some(metric) = matched {
+            match answer_footer_metrics(anchor, metric) {
+                Some(view) => (
+                    Some(metric.clone()),
+                    format_turn_footer(&view, templates),
+                ),
+                None => (None, None),
+            }
+        } else {
+            continue;
+        };
+        if answer.metrics != new_metrics
+            || answer.footer != new_footer
+            || answer.trusted_status.is_some()
+        {
+            answer.metrics = new_metrics;
+            answer.trusted_status = None;
+            answer.footer = new_footer;
+            changed = true;
         }
     }
     for state in streams.tool_executions.values_mut() {
@@ -1000,6 +1164,49 @@ fn hydrate_metrics_in(
         }
     }
     changed
+}
+
+fn hydrate_turn_footer_status_in(
+    lines: &[TuiLine],
+    streams: &mut TranscriptStreams,
+    session_id: &SessionId,
+    anchor: &TurnDisplayAnchor,
+    interval_index: u32,
+    status: TurnMetricsView,
+    templates: &[String],
+) -> bool {
+    if anchor.session_id != *session_id
+        || !trusted_selected_status_matches(anchor, interval_index, &status)
+    {
+        return false;
+    }
+    let retained_blocks = lines
+        .iter()
+        .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
+    for (block, answer) in &mut streams.answer_blocks {
+        if !retained_blocks.contains(block)
+            || !answer.source_complete
+            || answer.metrics.is_some()
+            || answer.anchor.as_ref() != Some(anchor)
+        {
+            continue;
+        }
+        let same_status = answer
+            .trusted_status
+            .as_ref()
+            .is_some_and(|(existing_index, existing)| {
+                *existing_index == interval_index && *existing == status
+            });
+        let footer = format_turn_footer(&status, templates);
+        if same_status && answer.footer == footer {
+            return false;
+        }
+        answer.trusted_status = Some((interval_index, status));
+        answer.footer = footer;
+        return true;
+    }
+    false
 }
 
 fn hydrate_tool_intervals_in(
@@ -1082,15 +1289,17 @@ fn retained_replay_record_ids(
         .values()
         .map(|state| (state.block, state))
         .collect::<HashMap<_, _>>();
-    let ordered = streams.display_order.get_or_init(|| {
-        if lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
-            Vec::new()
-        } else {
-            let mut indices = (0..lines.len()).collect::<Vec<_>>();
-            indices.sort_unstable_by_key(|&index| (lines[index].display_order, index));
-            indices
-        }
+    let order = streams.display_order.get_or_init(|| {
+        #[cfg(test)]
+        streams.display_order_builds.set(
+            streams
+                .display_order_builds
+                .get()
+                .saturating_add(1),
+        );
+        build_transcript_display_order(lines, &streams.tool_executions)
     });
+    let ordered = &order.indices;
     let mut seen_blocks = HashSet::new();
     let mut seen_records: HashSet<String> = HashSet::new();
     let mut record_ids = Vec::new();
@@ -2405,7 +2614,19 @@ fn private_feedback_line<'a>(output: &'a StyledText, range: &Range<usize>) -> Li
     styled_text_range_line(output, range)
 }
 
-fn private_feedback_row_line<'a>(output: &'a StyledText, row: &PrivateFeedbackRow) -> Line<'a> {
+fn styled_range_is_selected_item(output: &StyledText, range: &Range<usize>) -> bool {
+    output.spans.iter().any(|span| {
+        span.start < range.end
+            && range.start < span.end
+            && span.style.bg == Some(COMPLETION_SELECTION_BACKGROUND)
+    })
+}
+
+fn private_feedback_row_line<'a>(
+    output: &'a StyledText,
+    row: &PrivateFeedbackRow,
+    width: usize,
+) -> Line<'a> {
     let mut line = private_feedback_line(output, &row.range);
     if row.quote_prefix_width > 0 {
         let mut prefix = "│ ".repeat(row.quote_prefix_width / 2);
@@ -2416,6 +2637,9 @@ fn private_feedback_row_line<'a>(output: &'a StyledText, row: &PrivateFeedbackRo
             0,
             Span::styled(prefix, Style::default().add_modifier(Modifier::DIM)),
         );
+    }
+    if styled_range_is_selected_item(output, &row.range) {
+        line = style_selected_item_row(line, width);
     }
     line
 }
@@ -2545,6 +2769,7 @@ struct AnswerBlock {
     origin: Option<AnswerIdentity>,
     anchor: Option<TurnDisplayAnchor>,
     metrics: Option<TurnMetricsView>,
+    trusted_status: Option<(u32, TurnMetricsView)>,
     footer: Option<StyledText>,
     source_complete: bool,
     source_ends_with_newline: bool,
@@ -2695,6 +2920,338 @@ struct ToolExecutionState {
     layout: RefCell<Option<ToolLayoutCache>>,
 }
 
+/// Report presentations grouped under their earliest matching durable consuming wait in
+/// protocol order, with nested report-owned groups and each owner's final descendant block.
+///
+/// Spec: PROTO-API-13, PROTO-API-06, CLI-API-03, CLI-API-10
+#[derive(Default)]
+struct ReportDisplayGroups {
+    children: HashMap<u64, Vec<u64>>,
+    parent: HashMap<u64, u64>,
+    tails: HashMap<u64, u64>,
+}
+
+impl ReportDisplayGroups {
+    fn tail_block(&self, block: u64) -> u64 {
+        self.tails.get(&block).copied().unwrap_or(block)
+    }
+
+    fn depth(&self, mut block: u64) -> usize {
+        let mut depth: usize = 0;
+        while let Some(parent) = self.parent.get(&block).copied() {
+            if parent == block {
+                break;
+            }
+            depth = depth.saturating_add(1usize);
+            block = parent;
+        }
+        depth
+    }
+}
+
+#[derive(Default)]
+struct DisplayOrderCache {
+    indices: Vec<usize>,
+    groups: ReportDisplayGroups,
+}
+
+fn emit_grouped_tool_block(
+    block: u64,
+    segments: &HashMap<u64, Vec<usize>>,
+    groups: &ReportDisplayGroups,
+    indices: &mut Vec<usize>,
+    visited: &mut HashSet<u64>,
+) {
+    if !visited.insert(block) {
+        return;
+    }
+    if let Some(segment) = segments.get(&block) {
+        indices.extend(segment.iter().copied());
+    }
+    if let Some(children) = groups.children.get(&block) {
+        for &child in children {
+            emit_grouped_tool_block(child, segments, groups, indices, visited);
+        }
+    }
+}
+
+type InvocationBatchKey<'a> = (
+    &'a SessionId,
+    &'a AgentId,
+    &'a TurnId,
+    bool,
+    Option<&'a str>,
+    &'a str,
+    u32,
+);
+
+/// Computes the cached transcript display order. Matching report presentations move
+/// immediately after the consuming wait in `consumed_report_execution_ids` order; unmatched
+/// reports stay in their arrival position and footers follow the final descendant block.
+/// Retained tool blocks sharing an owner-supplied invocation batch identity are ordered by
+/// that identity's call position rather than by first arrival.
+/// The cache is only rebuilt when transcript structure changes, never on ordinary scroll.
+///
+/// Spec: PROTO-API-13, PROTO-API-06, CLI-API-03, CLI-API-10
+fn build_transcript_display_order(
+    lines: &[TuiLine],
+    tool_executions: &HashMap<String, ToolExecutionState>,
+) -> DisplayOrderCache {
+    let sorted = lines
+        .windows(2)
+        .all(|pair| pair[0].display_order <= pair[1].display_order);
+    let has_wait_links = tool_executions.values().any(|state| {
+        !state.presentation.consumed_report_execution_ids.is_empty()
+            && state.presentation.status != ToolPresentationStatus::Running
+    });
+    let mut invocation_batches: HashMap<InvocationBatchKey<'_>, Vec<(usize, u64)>> =
+        HashMap::new();
+    if tool_executions.len() >= 2 {
+        for state in tool_executions.values() {
+            let Some((record_id, iteration, position)) =
+                rcode_protocol::parse_tool_invocation_execution_id(&state.presentation.execution_id)
+            else {
+                continue;
+            };
+            let key = (
+                &state.presentation.session_id,
+                &state.presentation.agent_id,
+                &state.presentation.turn_id,
+                state.presentation.is_root,
+                state.presentation.parent_execution_id.as_deref(),
+                record_id,
+                iteration,
+            );
+            invocation_batches
+                .entry(key)
+                .or_default()
+                .push((position, state.block));
+        }
+    }
+    let mut needs_batch_reorder = false;
+    for entries in invocation_batches.values_mut() {
+        if entries.len() < 2 {
+            continue;
+        }
+        entries.sort_unstable_by_key(|&(_, block)| block);
+        if entries.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+            needs_batch_reorder = true;
+            break;
+        }
+    }
+    if !has_wait_links && !needs_batch_reorder {
+        if sorted {
+            return DisplayOrderCache::default();
+        }
+        let mut base = (0..lines.len()).collect::<Vec<_>>();
+        base.sort_unstable_by_key(|&index| (lines[index].display_order, index));
+        return DisplayOrderCache {
+            indices: base,
+            groups: ReportDisplayGroups::default(),
+        };
+    }
+    let mut base = (0..lines.len()).collect::<Vec<_>>();
+    if !sorted {
+        base.sort_unstable_by_key(|&index| (lines[index].display_order, index));
+    }
+    let blocks_with_lines = lines
+        .iter()
+        .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
+    let retained_by_block = tool_executions
+        .iter()
+        .filter_map(|(execution_id, state)| {
+            (blocks_with_lines.contains(&state.block)
+                && !state.presentation.execution_id.is_empty()
+                && state.presentation.execution_id.as_str() == execution_id.as_str())
+                .then_some((state.block, state))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut block_position = HashMap::new();
+    for (position, &index) in base.iter().enumerate() {
+        if let Some(block) = lines[index].block {
+            if retained_by_block.contains_key(&block) {
+                block_position.entry(block).or_insert(position);
+            }
+        }
+    }
+    let mut slot_block: HashMap<usize, u64> = HashMap::new();
+    let mut effective_position: HashMap<u64, usize> = HashMap::new();
+    let mut any_batch_reorder = false;
+    for entries in invocation_batches.values() {
+        let mut blocks = entries
+            .iter()
+            .filter_map(|&(position, block)| {
+                let arrival = *block_position.get(&block)?;
+                Some((position, arrival, block))
+            })
+            .collect::<Vec<_>>();
+        if blocks.len() < 2 {
+            continue;
+        }
+        blocks.sort_unstable_by_key(|&(position, arrival, block)| (position, arrival, block));
+        let mut slots = blocks
+            .iter()
+            .map(|&(_, arrival, _)| arrival)
+            .collect::<Vec<_>>();
+        slots.sort_unstable();
+        if !slots
+            .iter()
+            .zip(blocks.iter())
+            .any(|(&slot, &(_, arrival, _))| slot != arrival)
+        {
+            continue;
+        }
+        any_batch_reorder = true;
+        for (&slot, &(_, _, block)) in slots.iter().zip(blocks.iter()) {
+            slot_block.insert(slot, block);
+            effective_position.insert(block, slot);
+        }
+    }
+    if !any_batch_reorder && !has_wait_links {
+        return if sorted {
+            DisplayOrderCache::default()
+        } else {
+            DisplayOrderCache {
+                indices: base,
+                groups: ReportDisplayGroups::default(),
+            }
+        };
+    }
+    let mut waits = block_position
+        .iter()
+        .filter_map(|(&block, &position)| {
+            let state = retained_by_block.get(&block)?;
+            let position = effective_position.get(&block).copied().unwrap_or(position);
+            (!state.presentation.consumed_report_execution_ids.is_empty()
+                && state.presentation.status != ToolPresentationStatus::Running)
+                .then_some((position, block))
+        })
+        .collect::<Vec<_>>();
+    waits.sort_unstable();
+
+    let mut groups = ReportDisplayGroups::default();
+    for (_, owner_block) in waits {
+        let Some(owner) = retained_by_block.get(&owner_block) else {
+            continue;
+        };
+        let owner_session = &owner.presentation.session_id;
+        let owner_agent = &owner.presentation.agent_id;
+        for report_id in &owner.presentation.consumed_report_execution_ids {
+            let Some(target) = tool_executions.get(report_id) else {
+                continue;
+            };
+            let target_block = target.block;
+            if target_block == owner_block
+                || !blocks_with_lines.contains(&target_block)
+                || !target
+                    .presentation
+                    .execution_id
+                    .starts_with(rcode_protocol::BGTASK_REPORT_EXECUTION_PREFIX)
+                || target.presentation.execution_id.as_str() != report_id.as_str()
+                || target.presentation.session_id != *owner_session
+                || target.presentation.agent_id != *owner_agent
+                || target.presentation.status == ToolPresentationStatus::Running
+                || groups.parent.contains_key(&target_block)
+            {
+                continue;
+            }
+            let mut cursor = owner_block;
+            let creates_cycle = loop {
+                if cursor == target_block {
+                    break true;
+                }
+                match groups.parent.get(&cursor).copied() {
+                    Some(parent) if parent != cursor => cursor = parent,
+                    _ => break false,
+                }
+            };
+            if creates_cycle {
+                continue;
+            }
+            groups
+                .children
+                .entry(owner_block)
+                .or_default()
+                .push(target_block);
+            groups.parent.insert(target_block, owner_block);
+        }
+    }
+    let owners = groups.children.keys().copied().collect::<Vec<_>>();
+    for owner in owners {
+        let mut tail = owner;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(tail) {
+                break;
+            }
+            match groups
+                .children
+                .get(&tail)
+                .and_then(|children| children.last().copied())
+            {
+                Some(child) if child != tail => tail = child,
+                _ => break,
+            }
+        }
+        groups.tails.insert(owner, tail);
+    }
+    if groups.children.is_empty() && !any_batch_reorder {
+        return if sorted {
+            DisplayOrderCache::default()
+        } else {
+            DisplayOrderCache {
+                indices: base,
+                groups,
+            }
+        };
+    }
+
+    let mut tool_line_block = HashMap::new();
+    for &index in &base {
+        let line = &lines[index];
+        if let Some(block) = line.block {
+            if retained_by_block.contains_key(&block) {
+                tool_line_block.insert(index, block);
+            }
+        } else if line.display_order.1 == 2
+            && retained_by_block.contains_key(&line.display_order.0)
+        {
+            tool_line_block.insert(index, line.display_order.0);
+        }
+    }
+    let mut segments: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut first_position: HashMap<u64, usize> = HashMap::new();
+    for (position, &index) in base.iter().enumerate() {
+        if let Some(&block) = tool_line_block.get(&index) {
+            first_position.entry(block).or_insert(position);
+            segments.entry(block).or_default().push(index);
+        }
+    }
+    let mut indices = Vec::with_capacity(lines.len());
+    let mut visited = HashSet::new();
+    for (position, &index) in base.iter().enumerate() {
+        if let Some(&block) = tool_line_block.get(&index) {
+            if first_position.get(&block) == Some(&position) {
+                let emit_block = slot_block.get(&position).copied().unwrap_or(block);
+                if !groups.parent.contains_key(&emit_block) {
+                    emit_grouped_tool_block(
+                        emit_block,
+                        &segments,
+                        &groups,
+                        &mut indices,
+                        &mut visited,
+                    );
+                }
+            }
+            continue;
+        }
+        indices.push(index);
+    }
+    debug_assert_eq!(indices.len(), lines.len());
+    DisplayOrderCache { indices, groups }
+}
+
 fn invalidate_tool_layout(state: &mut ToolExecutionState) {
     state.layout_epoch = state.layout_epoch.wrapping_add(1);
     state.layout.borrow_mut().take();
@@ -2775,8 +3332,9 @@ fn invalidate_streams_tool_layouts(streams: &mut TranscriptStreams) {
 #[derive(Default)]
 struct TranscriptStreams {
     next_block: u64,
-    display_order: OnceCell<Vec<usize>>,
+    display_order: OnceCell<DisplayOrderCache>,
     generic: Option<StreamCursor>,
+    committed_injections: HashMap<CommittedInjectionIdentity, u64>,
     answers: HashMap<AnswerStreamKey, StreamCursor>,
     answer_blocks: HashMap<u64, AnswerBlock>,
     thinking: HashMap<TurnId, StreamCursor>,
@@ -2785,6 +3343,8 @@ struct TranscriptStreams {
     last_finished_order: Option<u64>,
     #[cfg(test)]
     tool_layout_render_count: Cell<usize>,
+    #[cfg(test)]
+    display_order_builds: Cell<usize>,
 }
 
 impl TranscriptStreams {
@@ -2909,6 +3469,7 @@ fn mark_answer_source_incomplete(streams: &mut TranscriptStreams, block: u64) {
         answer.source_complete = false;
         answer.anchor = None;
         answer.metrics = None;
+        answer.trusted_status = None;
         answer.footer = None;
     }
     if let Some(cursor) = streams.cursor_mut(block) {
@@ -2999,6 +3560,7 @@ fn trim_transcript_lines(
             release_trimmed_tool_payloads(state);
         }
     }
+    streams.display_order.take();
     trimmed
 }
 
@@ -3007,6 +3569,9 @@ fn retire_evicted_stream_block(
     block: u64,
     carry: markdown::Carry,
 ) {
+    streams
+        .committed_injections
+        .retain(|_, stored| *stored != block);
     let scoped_answer = streams
         .answer_blocks
         .remove(&block)
@@ -3408,6 +3973,7 @@ fn push_answer_transcript(
             origin: None,
             anchor: None,
             metrics: None,
+            trusted_status: None,
             footer: None,
             source_complete,
             source_ends_with_newline,
@@ -3415,6 +3981,7 @@ fn push_answer_transcript(
         answer_block.origin = origin;
         answer_block.anchor = anchor;
         answer_block.metrics = None;
+        answer_block.trusted_status = None;
         answer_block.footer = None;
         answer_block.source_complete = source_complete;
         answer_block.source_ends_with_newline = source_ends_with_newline;
@@ -3511,6 +4078,14 @@ fn tool_duration_seconds(duration_ms: u64) -> String {
 }
 
 fn tool_header_styled(presentation: &ToolPresentation, frame: usize) -> StyledText {
+    tool_header_styled_with_summary(presentation, frame, true)
+}
+
+fn tool_header_styled_with_summary(
+    presentation: &ToolPresentation,
+    frame: usize,
+    include_summary: bool,
+) -> StyledText {
     let state_style = tool_state_style(presentation.status);
     let separator_style = Style::default().fg(Color::DarkGray);
     let subdued_style = Style::default()
@@ -3534,9 +4109,11 @@ fn tool_header_styled(presentation: &ToolPresentation, frame: usize) -> StyledTe
         crate::display::tool_status_label(presentation.status),
         identity_style,
     );
-    if let Some(summary) = crate::display::tool_display_summary(presentation) {
-        rendered.push(" · ", separator_style);
-        rendered.push(&summary, Style::default());
+    if include_summary {
+        if let Some(summary) = crate::display::tool_display_summary(presentation) {
+            rendered.push(" · ", separator_style);
+            rendered.push(&summary, Style::default());
+        }
     }
     if let Some(duration_ms) = presentation.duration_ms {
         rendered.push(" · ", separator_style);
@@ -3731,7 +4308,7 @@ fn push_transcript(
     content: &str,
     stream_chunk: bool,
     highlight: bool,
-) {
+) -> u64 {
     push_transcript_with_answer(
         lines,
         stream_open,
@@ -3742,7 +4319,7 @@ fn push_transcript(
         highlight,
         false,
         None,
-    );
+    )
 }
 
 fn push_transcript_with_answer(
@@ -3755,9 +4332,9 @@ fn push_transcript_with_answer(
     highlight: bool,
     answer: bool,
     operation: Option<OperationMeta>,
-) {
+) -> u64 {
     if content.is_empty() {
-        return;
+        return 0;
     }
     let kind = match kind {
         OutputKind::Content => LineKind::Text,
@@ -3773,6 +4350,7 @@ fn push_transcript_with_answer(
             streams.new_cursor(kind, None)
         }
     };
+    let block = cursor.block;
     if append_stream_block(lines, streams, &mut cursor, content, answer, highlight, operation) {
         streams.display_order.take();
     }
@@ -3780,6 +4358,7 @@ fn push_transcript_with_answer(
     if stream_chunk {
         streams.generic = Some(cursor);
     }
+    block
 }
 
 fn push_syntax_notice_lines(
@@ -3869,7 +4448,7 @@ fn push_user_transcript(
     prompt: Option<&Arc<StyledText>>,
     content: &str,
     highlight: bool,
-) {
+) -> u64 {
     let cursor = streams.new_cursor(LineKind::Text, None);
     let user_message = prompt.is_none();
     let continuation_prefix = " ".repeat(prompt.map_or(0, |prompt| prompt.display_width()));
@@ -3916,6 +4495,7 @@ fn push_user_transcript(
     }
     refresh_markdown_block(lines, cursor.block, highlight);
     streams.display_order.take();
+    cursor.block
 }
 
 fn valid_root_input_anchor(anchor: &TurnDisplayAnchor, session_id: &SessionId) -> bool {
@@ -3943,6 +4523,35 @@ fn valid_child_final_anchor(anchor: &TurnDisplayAnchor, session_id: &SessionId) 
         && anchor.parent_record_id.is_some()
         && anchor.parent_agent_id.is_some()
         && anchor.root_reply_ordinal.is_some_and(|ordinal| ordinal > 0)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct FinalReplyAnchorKey {
+    session_id: SessionId,
+    agent_id: AgentId,
+    turn_id: TurnId,
+    record_id: String,
+    root_record_id: String,
+    parent_record_id: Option<String>,
+    parent_agent_id: Option<AgentId>,
+    root_reply_ordinal: Option<u64>,
+    interval_index: Option<u32>,
+}
+
+impl FinalReplyAnchorKey {
+    fn new(anchor: &TurnDisplayAnchor) -> Self {
+        Self {
+            session_id: anchor.session_id.clone(),
+            agent_id: anchor.agent_id.clone(),
+            turn_id: anchor.turn_id.clone(),
+            record_id: anchor.record_id.clone(),
+            root_record_id: anchor.root_record_id.clone(),
+            parent_record_id: anchor.parent_record_id.clone(),
+            parent_agent_id: anchor.parent_agent_id.clone(),
+            root_reply_ordinal: anchor.root_reply_ordinal,
+            interval_index: anchor.interval_index,
+        }
+    }
 }
 
 fn root_input_anchors(
@@ -4053,7 +4662,7 @@ fn unique_root_final_anchors(
     let retry_targets = validated_root_retries(session_id, roots, root_retries);
 
     let mut candidates = Vec::new();
-    let mut counts = HashMap::<String, usize>::new();
+    let mut counts = HashMap::<FinalReplyAnchorKey, usize>::new();
     for (index, message) in messages.iter().enumerate() {
         if message.role != rcode_protocol::Role::Assistant
             || !message.tool_calls.is_empty()
@@ -4081,7 +4690,7 @@ fn unique_root_final_anchors(
         if !valid_root_final_anchor(&anchor, session_id) {
             continue;
         }
-        *counts.entry(anchor.record_id.clone()).or_default() += 1;
+        *counts.entry(FinalReplyAnchorKey::new(&anchor)).or_default() += 1;
         if input_index < index
             && anchor.agent_id == root.agent_id
             && anchor.turn_id == *expected_turn
@@ -4091,7 +4700,36 @@ fn unique_root_final_anchors(
     }
     candidates
         .into_iter()
-        .filter(|(_, anchor)| counts.get(&anchor.record_id) == Some(&1))
+        .filter(|(_, anchor)| counts.get(&FinalReplyAnchorKey::new(anchor)) == Some(&1))
+        .collect()
+}
+
+fn unique_child_final_anchors(
+    session_id: &SessionId,
+    messages: &[rcode_protocol::DialogMessage],
+    child_agent_id: &AgentId,
+) -> HashMap<usize, TurnDisplayAnchor> {
+    let mut candidates = Vec::new();
+    let mut counts = HashMap::<FinalReplyAnchorKey, usize>::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != rcode_protocol::Role::Assistant
+            || !message.tool_calls.is_empty()
+            || message.content.is_empty()
+        {
+            continue;
+        }
+        let Some(anchor) = message.turn_display_anchor() else {
+            continue;
+        };
+        if anchor.agent_id != *child_agent_id || !valid_child_final_anchor(&anchor, session_id) {
+            continue;
+        }
+        *counts.entry(FinalReplyAnchorKey::new(&anchor)).or_default() += 1;
+        candidates.push((index, anchor));
+    }
+    candidates
+        .into_iter()
+        .filter(|(_, anchor)| counts.get(&FinalReplyAnchorKey::new(anchor)) == Some(&1))
         .collect()
 }
 
@@ -4200,7 +4838,10 @@ fn append_dialog_message(
                 && !message.extra.contains_key(rcode_protocol::TOOL_PRESENTATION_KEY)
                 && !message.content.is_empty()
             {
-                let notice = format!("[system] {}", message.content);
+                let notice = crate::display::committed_injection_text(
+                    InjectionRole::System,
+                    &message.content,
+                );
                 push_transcript(
                     lines,
                     stream_open,
@@ -4214,6 +4855,22 @@ fn append_dialog_message(
             }
         }
     }
+}
+
+fn forget_committed_injections_in(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    identities: &[CommittedInjectionIdentity],
+) -> bool {
+    let mut changed = false;
+    for identity in identities {
+        let Some(block) = streams.committed_injections.remove(identity) else {
+            continue;
+        };
+        remove_tail_block(lines, streams, block, Some((block, 2)));
+        changed = true;
+    }
+    changed
 }
 
 fn remove_tail_block(
@@ -4248,6 +4905,9 @@ fn remove_tail_block(
     streams
         .tool_executions
         .retain(|_, state| state.block != block);
+    streams
+        .committed_injections
+        .retain(|_, stored| *stored != block);
 }
 
 fn merge_transcript_prefix(
@@ -4404,6 +5064,25 @@ fn merge_transcript_prefix(
             })
             .collect::<Vec<_>>();
         for block in duplicates {
+            if let Some(tail_answer) = streams.answer_blocks.get_mut(&block) {
+                let tail_anchor = tail_answer.anchor.clone();
+                if let Some(tail_anchor) = tail_anchor.as_ref() {
+                    if let Some(prefix_answer) = prefix_streams
+                        .answer_blocks
+                        .values_mut()
+                        .find(|answer| answer.anchor.as_ref() == Some(tail_anchor))
+                    {
+                        if prefix_answer.metrics.is_none()
+                            && prefix_answer.trusted_status.is_none()
+                            && prefix_answer.footer.is_none()
+                        {
+                            prefix_answer.metrics = tail_answer.metrics.take();
+                            prefix_answer.trusted_status = tail_answer.trusted_status.take();
+                            prefix_answer.footer = tail_answer.footer.take();
+                        }
+                    }
+                }
+            }
             remove_tail_block(lines, streams, block, None);
         }
     }
@@ -4488,21 +5167,15 @@ fn seed_transcript_history_with_child_agent(
     if lines.is_empty() {
         let roots = root_input_anchors(session_id, messages);
         let root_finals = unique_root_final_anchors(session_id, messages, &roots, root_retries);
+        let child_finals = child_agent_id.map(|child_agent_id| {
+            unique_child_final_anchors(session_id, messages, child_agent_id)
+        });
         let mut tool_presentations = ToolPresentation::history_indexed(session_id, messages);
         for (message_index, message) in messages.iter().enumerate() {
-            let final_anchor = root_finals.get(&message_index).cloned().or_else(|| {
-                child_agent_id.and_then(|child_agent_id| {
-                    (message.role == rcode_protocol::Role::Assistant
-                        && message.tool_calls.is_empty()
-                        && !message.content.is_empty())
-                    .then(|| message.turn_display_anchor())
-                    .flatten()
-                    .filter(|anchor| {
-                        anchor.agent_id == *child_agent_id
-                            && valid_child_final_anchor(anchor, session_id)
-                    })
-                })
-            });
+            let final_anchor = root_finals
+                .get(&message_index)
+                .cloned()
+                .or_else(|| child_finals.as_ref().and_then(|finals| finals.get(&message_index).cloned()));
             let tool_presentation = tool_presentations.remove(&message_index).map(
                 |mut presentation| {
                     if let Some(display) = tool_results.get(&message_index) {
@@ -4561,6 +5234,362 @@ struct VisualInputRow<'a> {
     char_end: usize,
     indent_width: usize,
     display_width: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorEdit {
+    Ignored,
+    CursorMoved,
+    TextChanged,
+}
+
+fn editor_byte_index(text: &str, cursor: usize) -> usize {
+    text.char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+fn editor_line_bounds(text: &str, cursor: usize) -> (usize, usize, usize) {
+    let mut line_index = 0;
+    let mut line_start = 0;
+    let mut char_count = 0;
+    for (index, character) in text.chars().enumerate() {
+        char_count = index + 1;
+        if character == '\n' {
+            if index < cursor {
+                line_index += 1;
+                line_start = index + 1;
+            } else {
+                return (line_index, line_start, index);
+            }
+        }
+    }
+    (line_index, line_start, char_count)
+}
+
+fn editor_insert_char(text: &mut String, cursor: &mut usize, character: char) {
+    let byte = editor_byte_index(text, *cursor);
+    text.insert(byte, character);
+    *cursor += 1;
+}
+
+fn editor_insert_text(text: &mut String, cursor: &mut usize, insert: &str) -> bool {
+    if insert.is_empty() {
+        return false;
+    }
+    let byte = editor_byte_index(text, *cursor);
+    text.insert_str(byte, insert);
+    *cursor += insert.chars().count();
+    true
+}
+
+fn editor_edit_key(text: &mut String, cursor: &mut usize, key: &KeyEvent) -> EditorEdit {
+    match key.code {
+        KeyCode::Char(character)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            editor_insert_char(text, cursor, character);
+            EditorEdit::TextChanged
+        }
+        KeyCode::Backspace if *cursor > 0 => {
+            let byte = editor_byte_index(text, *cursor - 1);
+            text.remove(byte);
+            *cursor -= 1;
+            EditorEdit::TextChanged
+        }
+        KeyCode::Delete if *cursor < text.chars().count() => {
+            let byte = editor_byte_index(text, *cursor);
+            text.remove(byte);
+            EditorEdit::TextChanged
+        }
+        KeyCode::Left if *cursor > 0 => {
+            *cursor -= 1;
+            EditorEdit::CursorMoved
+        }
+        KeyCode::Right if *cursor < text.chars().count() => {
+            *cursor += 1;
+            EditorEdit::CursorMoved
+        }
+        KeyCode::Home => {
+            let (_, line_start, _) = editor_line_bounds(text, *cursor);
+            *cursor = line_start;
+            EditorEdit::CursorMoved
+        }
+        KeyCode::End => {
+            let (_, _, line_end) = editor_line_bounds(text, *cursor);
+            *cursor = line_end;
+            EditorEdit::CursorMoved
+        }
+        _ => EditorEdit::Ignored,
+    }
+}
+
+fn input_visual_rows(
+    text: &str,
+    cursor: usize,
+    width: usize,
+    prefix_width: usize,
+) -> Vec<VisualInputRow<'_>> {
+    if width == 0 {
+        return Vec::new();
+    }
+
+    let row0_avail = width.saturating_sub(prefix_width).max(1);
+    let cont_indent = if prefix_width.saturating_add(2) <= width {
+        prefix_width
+    } else {
+        0
+    };
+    let cont_avail = width.saturating_sub(cont_indent).max(1);
+    let mut rows = Vec::new();
+    let mut char_offset = 0;
+    let mut logical_lines = text.split('\n').peekable();
+
+    while let Some(logical_line) = logical_lines.next() {
+        let mut row_start_byte = 0;
+        let mut row_start_char = char_offset;
+        let mut char_index = char_offset;
+        let mut display_width: usize = 0;
+        let mut row_has_chars = false;
+        let mut avail = if rows.is_empty() {
+            row0_avail
+        } else {
+            cont_avail
+        };
+
+        for (byte_index, ch) in logical_line.char_indices() {
+            let ch_width = char_display_width(ch);
+            if row_has_chars
+                && ch_width > 0
+                && display_width.saturating_add(ch_width) > avail
+            {
+                rows.push(VisualInputRow {
+                    text: &logical_line[row_start_byte..byte_index],
+                    char_start: row_start_char,
+                    char_end: char_index,
+                    indent_width: if rows.is_empty() { 0 } else { cont_indent },
+                    display_width,
+                });
+                row_start_byte = byte_index;
+                row_start_char = char_index;
+                display_width = 0;
+
+                avail = cont_avail;
+            }
+            display_width = display_width.saturating_add(ch_width);
+            char_index += 1;
+            row_has_chars = true;
+        }
+
+        rows.push(VisualInputRow {
+            text: &logical_line[row_start_byte..],
+            char_start: row_start_char,
+            char_end: char_index,
+            indent_width: if rows.is_empty() { 0 } else { cont_indent },
+            display_width,
+        });
+        if cursor == char_index && display_width >= avail {
+            rows.push(VisualInputRow {
+                text: "",
+                char_start: char_index,
+                char_end: char_index,
+                indent_width: cont_indent,
+                display_width: 0,
+            });
+        }
+
+        if logical_lines.peek().is_some() {
+            char_index += 1;
+        }
+        char_offset = char_index;
+    }
+
+    rows
+}
+
+fn editor_vertical_cursor(
+    rows: &[VisualInputRow<'_>],
+    prefix_width: usize,
+    cursor: usize,
+    down: bool,
+) -> Option<usize> {
+    let current_row_index = rows
+        .iter()
+        .rposition(|row| cursor >= row.char_start && cursor <= row.char_end)?;
+    let target_row_index = if down {
+        current_row_index
+            .checked_add(1)
+            .filter(|&index| index < rows.len())
+    } else {
+        current_row_index.checked_sub(1)
+    }?;
+
+    let current_row = &rows[current_row_index];
+    let target_row = &rows[target_row_index];
+    let current_indent = if current_row_index == 0 {
+        prefix_width
+    } else {
+        current_row.indent_width
+    };
+    let target_indent = if target_row_index == 0 {
+        prefix_width
+    } else {
+        target_row.indent_width
+    };
+    let current_char_column = cursor
+        .saturating_sub(current_row.char_start)
+        .min(current_row.text.chars().count());
+    let current_display_column = current_row
+        .text
+        .chars()
+        .take(current_char_column)
+        .map(char_display_width)
+        .sum::<usize>();
+    let target_display_column = current_indent
+        .saturating_add(current_display_column)
+        .saturating_sub(target_indent)
+        .min(target_row.display_width);
+
+    let mut target_char_column = 0;
+    let mut target_width: usize = 0;
+    for ch in target_row.text.chars() {
+        let next_width = target_width.saturating_add(char_display_width(ch));
+        if next_width > target_display_column {
+            break;
+        }
+        target_width = next_width;
+        target_char_column += 1;
+    }
+    Some(target_row.char_start + target_char_column)
+}
+
+fn move_editor_cursor_vertically(
+    text: &str,
+    cursor: &mut usize,
+    width: usize,
+    prompt_width: usize,
+    down: bool,
+) -> bool {
+    let rows = input_visual_rows(text, *cursor, width, prompt_width);
+    let Some(target) = editor_vertical_cursor(&rows, prompt_width, *cursor, down) else {
+        return false;
+    };
+    *cursor = target;
+    true
+}
+
+fn render_editor_rows(
+    frame: &mut Frame,
+    area: ratatui::layout::Rect,
+    rows: &[VisualInputRow<'_>],
+    cursor: usize,
+    prompt_spans: &[Span<'_>],
+) {
+    render_editor_rows_with_cursor(frame, area, rows, cursor, prompt_spans, true);
+}
+
+fn render_editor_rows_inactive(
+    frame: &mut Frame,
+    area: ratatui::layout::Rect,
+    rows: &[VisualInputRow<'_>],
+    cursor: usize,
+    prompt_spans: &[Span<'_>],
+) {
+    render_editor_rows_with_cursor(frame, area, rows, cursor, prompt_spans, false);
+}
+
+fn render_editor_rows_with_cursor(
+    frame: &mut Frame,
+    area: ratatui::layout::Rect,
+    rows: &[VisualInputRow<'_>],
+    cursor: usize,
+    prompt_spans: &[Span<'_>],
+    show_cursor: bool,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(last_row) = rows.len().checked_sub(1) else {
+        return;
+    };
+    let cursor_row = rows
+        .iter()
+        .rposition(|row| cursor >= row.char_start && cursor <= row.char_end)
+        .unwrap_or(last_row);
+    let visible_lines = usize::from(area.height).min(rows.len());
+    let first_visible_line = cursor_row
+        .saturating_add(1)
+        .saturating_sub(visible_lines)
+        .min(rows.len().saturating_sub(visible_lines));
+    let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+    let mut lines = Vec::with_capacity(visible_lines);
+
+    for (row_index, row) in rows
+        .iter()
+        .enumerate()
+        .skip(first_visible_line)
+        .take(visible_lines)
+    {
+        let mut spans = Vec::with_capacity(5 + prompt_spans.len());
+        if row_index == 0 {
+            spans.extend(prompt_spans.iter().cloned());
+        } else {
+            let continuation_prefix = " ".repeat(row.indent_width);
+            spans.push(Span::raw(continuation_prefix));
+        }
+
+        if show_cursor && row_index == cursor_row {
+            let cursor_column = cursor
+                .saturating_sub(row.char_start)
+                .min(row.text.chars().count());
+            let cursor_byte = row
+                .text
+                .char_indices()
+                .nth(cursor_column)
+                .map_or(row.text.len(), |(byte, _)| byte)
+                .min(row.text.len());
+            spans.push(Span::raw(&row.text[..cursor_byte]));
+            if cursor_byte == row.text.len() {
+                spans.push(Span::styled(" ", cursor_style));
+            } else {
+                let cursor_end = cursor_byte
+                    + row.text[cursor_byte..]
+                        .chars()
+                        .next()
+                        .expect("cursor byte is inside the input line")
+                        .len_utf8();
+                spans.push(Span::styled(
+                    &row.text[cursor_byte..cursor_end],
+                    cursor_style,
+                ));
+                spans.push(Span::raw(&row.text[cursor_end..]));
+            }
+        } else {
+            spans.push(Span::raw(row.text));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(
+        Paragraph::new(lines),
+        transcript_reading::horizontal_content_area(area),
+    );
+}
+
+fn render_divider_bar(
+    frame: &mut Frame,
+    area: ratatui::layout::Rect,
+    color: Color,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(color)),
+        area,
+    );
 }
 
 type CompletionCandidate = rcode_protocol::CompletionCandidate;
@@ -4701,9 +5730,7 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
                 .map(|(index, row)| {
                     let marker = if index == *selected { "> " } else { "  " };
                     let style = if index == *selected {
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD)
+                        selected_item_style()
                     } else {
                         Style::default()
                     };
@@ -4730,9 +5757,7 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
             let label_style = Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD);
-            let selected_style = Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+            let selected_style = selected_item_style();
             let mut lines = vec![(
                 format!(
                     "execution: {}",
@@ -4837,36 +5862,12 @@ enum TerminalInput {
     Resize { _width: u16, _height: u16 },
 }
 
-struct TuiApproval {
-    request: rcode_protocol::ShellApprovalRequest,
-    advice: Option<String>,
-    scroll: u16,
-    detail_viewport: u16,
-    max_scroll: u16,
-    reviewed: bool,
-    layout: Option<(u16, u16)>,
+enum ApprovalRefresh {
+    Unchanged,
+    QueueChanged,
+    ActiveChanged,
+    Emptied,
 }
-
-fn wrapped_approval_lines(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        for wrapped in wrap_str_verbatim(line, width) {
-            lines.push(wrapped.to_string());
-        }
-    }
-    lines
-}
-
-fn approval_footer(approval: &TuiApproval) -> String {
-    match &approval.advice {
-        Some(advice) => format!(
-            "What to do instead? {}\nEnter: deny with feedback  Esc: deny",
-            crate::approval::quoted(advice)
-        ),
-        None => "[a] Allow once  [d] Deny  [f] Deny with feedback  [Esc] Deny\nUp/Down scroll · Allow requires reviewing all details".to_string(),
-    }
-}
-
 
 struct TuiModel {
     lines: Vec<TuiLine>,
@@ -4922,9 +5923,13 @@ struct TuiModel {
     popup_dismissed: bool,
     private_feedback: Option<PrivateFeedback>,
     approval: Option<TuiApproval>,
+    inactive_approvals: Vec<TuiApproval>,
+    active_approval_rank: usize,
     approval_receipt: Arc<Mutex<Option<u64>>>,
     next_approval_generation: u64,
     approval_deferred: VecDeque<TerminalInput>,
+    approval_unknown_sessions: Vec<String>,
+    approval_unknown_agents: Vec<String>,
     tool_overlay: Option<ToolOverlay>,
     subagent_inspection: Option<subagent_inspection::SubagentInspection>,
     subagent_summaries: Vec<SubagentSummary>,
@@ -5003,9 +6008,13 @@ impl TuiModel {
             popup_dismissed: false,
             private_feedback: None,
             approval: None,
+            inactive_approvals: Vec::new(),
+            active_approval_rank: 0,
             approval_receipt: Arc::new(Mutex::new(None)),
             next_approval_generation: 1,
             approval_deferred: VecDeque::new(),
+            approval_unknown_sessions: Vec::new(),
+            approval_unknown_agents: Vec::new(),
             tool_overlay: None,
             subagent_inspection: None,
             subagent_summaries: Vec::new(),
@@ -6509,6 +7518,44 @@ impl TuiModel {
         }
     }
 
+    fn hydrate_turn_footer_status(
+        &mut self,
+        session_id: &SessionId,
+        anchor: &TurnDisplayAnchor,
+        status: TurnMetricsView,
+    ) -> bool {
+        let Some(interval_index) = anchor.interval_index else {
+            return false;
+        };
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            let changed = hydrate_turn_footer_status_in(
+                &self.lines,
+                &mut self.streams,
+                session_id,
+                anchor,
+                interval_index,
+                status,
+                &self.turn_footer,
+            );
+            if changed {
+                self.projection.invalidate();
+            }
+            changed
+        } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
+            hydrate_turn_footer_status_in(
+                &transcript.lines,
+                &mut transcript.streams,
+                session_id,
+                anchor,
+                interval_index,
+                status,
+                &self.turn_footer,
+            )
+        } else {
+            false
+        }
+    }
+
     fn hydrate_tool_interval_presentations(
         &mut self,
         session_id: &SessionId,
@@ -7248,59 +8295,15 @@ impl TuiModel {
         } else {
             usize::MAX
         };
-        let rows = self.layout_input(width);
-        let Some(current_row_index) = rows.iter().rposition(|row| {
-            self.cursor >= row.char_start && self.cursor <= row.char_end
-        }) else {
+        let prefix_width = self.input_prefix_width();
+        let target = {
+            let rows = self.layout_input(width);
+            editor_vertical_cursor(&rows, prefix_width, self.cursor, down)
+        };
+        let Some(target) = target else {
             return false;
         };
-        let target_row_index = if down {
-            current_row_index.checked_add(1).filter(|&index| index < rows.len())
-        } else {
-            current_row_index.checked_sub(1)
-        };
-        let Some(target_row_index) = target_row_index else {
-            return false;
-        };
-
-        let current_row = &rows[current_row_index];
-        let target_row = &rows[target_row_index];
-        let current_indent = if current_row_index == 0 {
-            self.input_prefix_width()
-        } else {
-            current_row.indent_width
-        };
-        let target_indent = if target_row_index == 0 {
-            self.input_prefix_width()
-        } else {
-            target_row.indent_width
-        };
-        let current_char_column = self
-            .cursor
-            .saturating_sub(current_row.char_start)
-            .min(current_row.text.chars().count());
-        let current_display_column = current_row
-            .text
-            .chars()
-            .take(current_char_column)
-            .map(char_display_width)
-            .sum::<usize>();
-        let target_display_column = current_indent
-            .saturating_add(current_display_column)
-            .saturating_sub(target_indent)
-            .min(target_row.display_width);
-
-        let mut target_char_column = 0;
-        let mut target_width: usize = 0;
-        for ch in target_row.text.chars() {
-            let next_width = target_width.saturating_add(char_display_width(ch));
-            if next_width > target_display_column {
-                break;
-            }
-            target_width = next_width;
-            target_char_column += 1;
-        }
-        self.cursor = target_row.char_start + target_char_column;
+        self.cursor = target;
         true
     }
 
@@ -7381,40 +8384,128 @@ impl TuiModel {
         input_changed || cursor_was != self.cursor || history_navigation
     }
 
-    fn committed_injection(&mut self, session_id: &SessionId, content: &str) -> bool {
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
-            push_user_transcript(
-                &mut self.lines,
-                &mut self.streams,
-                None,
-                trimmed,
-                self.highlight,
-            );
-            finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
-            self.projection.invalidate();
-        } else {
-            let transcript = self
-                .session_transcripts
-                .entry(session_id.0.clone())
-                .or_default();
-            push_user_transcript(
-                &mut transcript.lines,
-                &mut transcript.streams,
-                None,
-                trimmed,
-                self.highlight,
-            );
-            finish_transcript_block(
-                &mut transcript.lines,
-                &mut transcript.streams,
-                self.highlight,
-            );
+    fn committed_injection(
+        &mut self,
+        session_id: &SessionId,
+        identity: &CommittedInjectionIdentity,
+        role: InjectionRole,
+        content: &str,
+    ) -> bool {
+        match role {
+            InjectionRole::User => {
+                let trimmed = content.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+                    let block = push_user_transcript(
+                        &mut self.lines,
+                        &mut self.streams,
+                        None,
+                        trimmed,
+                        self.highlight,
+                    );
+                    self.streams
+                        .committed_injections
+                        .insert(identity.clone(), block);
+                    finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
+                    self.projection.invalidate();
+                } else {
+                    let transcript = self
+                        .session_transcripts
+                        .entry(session_id.0.clone())
+                        .or_default();
+                    let block = push_user_transcript(
+                        &mut transcript.lines,
+                        &mut transcript.streams,
+                        None,
+                        trimmed,
+                        self.highlight,
+                    );
+                    transcript
+                        .streams
+                        .committed_injections
+                        .insert(identity.clone(), block);
+                    finish_transcript_block(
+                        &mut transcript.lines,
+                        &mut transcript.streams,
+                        self.highlight,
+                    );
+                }
+            }
+            InjectionRole::System => {
+                if content.is_empty() {
+                    return false;
+                }
+                let notice = crate::display::committed_injection_text(role, content);
+                if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+                    let block = push_transcript(
+                        &mut self.lines,
+                        &mut self.stream_open,
+                        &mut self.streams,
+                        OutputKind::Notice,
+                        &notice,
+                        false,
+                        self.highlight,
+                    );
+                    self.streams
+                        .committed_injections
+                        .insert(identity.clone(), block);
+                    finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
+                    self.projection.invalidate();
+                } else {
+                    let transcript = self
+                        .session_transcripts
+                        .entry(session_id.0.clone())
+                        .or_default();
+                    let block = push_transcript(
+                        &mut transcript.lines,
+                        &mut transcript.stream_open,
+                        &mut transcript.streams,
+                        OutputKind::Notice,
+                        &notice,
+                        false,
+                        self.highlight,
+                    );
+                    transcript
+                        .streams
+                        .committed_injections
+                        .insert(identity.clone(), block);
+                    finish_transcript_block(
+                        &mut transcript.lines,
+                        &mut transcript.streams,
+                        self.highlight,
+                    );
+                }
+            }
         }
         true
+    }
+
+    fn forget_committed_injections(
+        &mut self,
+        session_id: &SessionId,
+        identities: &[CommittedInjectionIdentity],
+    ) -> bool {
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            let changed = forget_committed_injections_in(
+                &mut self.lines,
+                &mut self.streams,
+                identities,
+            );
+            if changed {
+                self.projection.invalidate();
+            }
+            changed
+        } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
+            forget_committed_injections_in(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                identities,
+            )
+        } else {
+            false
+        }
     }
 
 
@@ -7631,90 +8722,284 @@ impl TuiModel {
     }
 
     fn insert_char(&mut self, character: char) {
-        let byte = self.byte_index(self.cursor);
-        self.input.insert(byte, character);
-        self.cursor += 1;
+        editor_insert_char(&mut self.input, &mut self.cursor, character);
         self.input_edited();
     }
 
     fn insert_paste(&mut self, text: &str) -> bool {
-        if text.is_empty() {
+        if !editor_insert_text(&mut self.input, &mut self.cursor, text) {
             return false;
         }
-        let byte = self.byte_index(self.cursor);
-        self.input.insert_str(byte, text);
-        self.cursor += text.chars().count();
         self.input_edited();
         true
     }
 
     fn edit(&mut self, key: &KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.insert_char(character);
-                true
-            }
-            KeyCode::Backspace if self.cursor > 0 => {
-                let byte = self.byte_index(self.cursor - 1);
-                self.input.remove(byte);
-                self.cursor -= 1;
+        match editor_edit_key(&mut self.input, &mut self.cursor, key) {
+            EditorEdit::Ignored => false,
+            EditorEdit::CursorMoved => true,
+            EditorEdit::TextChanged => {
                 self.input_edited();
                 true
             }
-            KeyCode::Delete if self.cursor < self.input.chars().count() => {
-                let byte = self.byte_index(self.cursor);
-                self.input.remove(byte);
-                self.input_edited();
-                true
-            }
-            KeyCode::Left if self.cursor > 0 => {
-                self.cursor -= 1;
-                true
-            }
-            KeyCode::Right if self.cursor < self.input.chars().count() => {
-                self.cursor += 1;
-                true
-            }
-            KeyCode::Home => {
-                let (_, line_start, _) = self.cursor_line_bounds();
-                self.cursor = line_start;
-                true
-            }
-            KeyCode::End => {
-                let (_, _, line_end) = self.cursor_line_bounds();
-                self.cursor = line_end;
-                true
-            }
-            _ => false,
         }
     }
 
     fn byte_index(&self, char_index: usize) -> usize {
-        self.input
-            .char_indices()
-            .nth(char_index)
-            .map_or(self.input.len(), |(byte, _)| byte)
+        editor_byte_index(&self.input, char_index)
     }
 
-    fn cursor_line_bounds(&self) -> (usize, usize, usize) {
-        let mut line_index = 0;
-        let mut line_start = 0;
-        let mut char_count = 0;
-        for (index, character) in self.input.chars().enumerate() {
-            char_count = index + 1;
-            if character == '\n' {
-                if index < self.cursor {
-                    line_index += 1;
-                    line_start = index + 1;
-                } else {
-                    return (line_index, line_start, index);
+    fn approval_session_label(&mut self, session_id: &str) -> String {
+        let sessions = &self.completion_context.sessions;
+        let known_index = sessions
+            .iter()
+            .position(|session| session.id.0 == session_id);
+        let display_title = |title: Option<&str>| {
+            title
+                .and_then(crate::display::single_line_display_text)
+                .filter(|title| {
+                    !title.contains(session_id)
+                        && !sessions
+                            .iter()
+                            .any(|session| title.contains(&session.id.0))
+                })
+        };
+        let title = known_index.and_then(|index| display_title(sessions[index].title.as_deref()));
+        let duplicate = title.as_ref().is_some_and(|title| {
+            sessions
+                .iter()
+                .filter(|session| {
+                    display_title(session.title.as_deref()).as_deref() == Some(title.as_str())
+                })
+                .count()
+                > 1
+        });
+        let known_count = sessions.len();
+        let ordinal = match known_index {
+            Some(index) => index + 1,
+            None => {
+                let position = match self
+                    .approval_unknown_sessions
+                    .iter()
+                    .position(|id| id == session_id)
+                {
+                    Some(position) => position,
+                    None => {
+                        self.approval_unknown_sessions.push(session_id.to_string());
+                        self.approval_unknown_sessions.len() - 1
+                    }
+                };
+                known_count + position + 1
+            }
+        };
+        match (title, duplicate) {
+            (Some(title), false) => title,
+            (Some(title), true) => format!("{title} (session {ordinal})"),
+            (None, _) => format!("session {ordinal}"),
+        }
+    }
+
+    fn approval_agent_label(&mut self, session_id: &str, agent_id: &str) -> String {
+        if agent_id == format!("{session_id}.agent-0") {
+            return "root agent".to_string();
+        }
+        let summaries = &self.subagent_summaries;
+        let known_index = summaries
+            .iter()
+            .position(|summary| summary.child_agent_id.0 == agent_id);
+        let display_title = |summary: &SubagentSummary| {
+            summary
+                .title
+                .as_deref()
+                .and_then(crate::display::single_line_display_text)
+                .or_else(|| {
+                    summary
+                        .task_summary
+                        .as_deref()
+                        .and_then(crate::display::single_line_display_text)
+                })
+                .filter(|title| {
+                    !title.contains(agent_id)
+                        && !summaries
+                            .iter()
+                            .any(|summary| title.contains(&summary.child_agent_id.0))
+                })
+        };
+        let title = known_index.and_then(|index| display_title(&summaries[index]));
+        let duplicate = title.as_ref().is_some_and(|title| {
+            summaries
+                .iter()
+                .filter(|summary| display_title(summary).as_deref() == Some(title.as_str()))
+                .count()
+                > 1
+        });
+        let known_count = summaries.len();
+        let ordinal = match known_index {
+            Some(index) => index + 1,
+            None => {
+                let position = match self
+                    .approval_unknown_agents
+                    .iter()
+                    .position(|id| id == agent_id)
+                {
+                    Some(position) => position,
+                    None => {
+                        self.approval_unknown_agents.push(agent_id.to_string());
+                        self.approval_unknown_agents.len() - 1
+                    }
+                };
+                known_count + position + 1
+            }
+        };
+        match (title, duplicate) {
+            (Some(title), false) => title,
+            (Some(title), true) => format!("{title} (agent {ordinal})"),
+            (None, _) => format!("agent {ordinal}"),
+        }
+    }
+
+    fn approval_count(&self) -> usize {
+        usize::from(self.approval.is_some()) + self.inactive_approvals.len()
+    }
+
+    fn approval_position(&self) -> (usize, usize) {
+        if self.approval.is_some() {
+            (self.active_approval_rank + 1, self.approval_count())
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn approval_requests_match(&self, requests: &[rcode_protocol::ShellApprovalRequest]) -> bool {
+        if self.approval_count() != requests.len() {
+            return false;
+        }
+        let Some(active) = self.approval.as_ref() else {
+            return requests.is_empty();
+        };
+        if self.active_approval_rank >= requests.len() {
+            return false;
+        }
+        let mut inactive = self.inactive_approvals.iter();
+        for (rank, request) in requests.iter().enumerate() {
+            if rank == self.active_approval_rank {
+                if active.request.request_id != request.request_id {
+                    return false;
+                }
+            } else {
+                let Some(approval) = inactive.next() else {
+                    return false;
+                };
+                if approval.request.request_id != request.request_id {
+                    return false;
                 }
             }
         }
-        (line_index, line_start, char_count)
+        true
+    }
+
+    fn refresh_approvals(
+        &mut self,
+        requests: &[rcode_protocol::ShellApprovalRequest],
+    ) -> ApprovalRefresh {
+        if self.approval_requests_match(requests) {
+            return ApprovalRefresh::Unchanged;
+        }
+        let old_active_id = self
+            .approval
+            .as_ref()
+            .map(|approval| approval.request.request_id.clone());
+        let old_active_rank = self.active_approval_rank;
+        let old_count = self.approval_count();
+        let mut states: HashMap<String, (TuiApproval, usize)> = HashMap::with_capacity(old_count);
+        if let Some(active) = self.approval.take() {
+            states.insert(
+                active.request.request_id.clone(),
+                (active, old_active_rank),
+            );
+        }
+        let inactive = std::mem::take(&mut self.inactive_approvals);
+        for (index, approval) in inactive.into_iter().enumerate() {
+            let rank = if index < old_active_rank {
+                index
+            } else {
+                index + 1
+            };
+            states.insert(approval.request.request_id.clone(), (approval, rank));
+        }
+        let mut reconciled = Vec::with_capacity(requests.len());
+        for request in requests {
+            match states.remove(request.request_id.as_str()) {
+                Some((approval, _)) => reconciled.push(approval),
+                None => reconciled.push(TuiApproval::new(request.clone())),
+            }
+        }
+        let active_survived = old_active_id.as_deref().is_some_and(|old_id| {
+            requests
+                .iter()
+                .any(|request| request.request_id.as_str() == old_id)
+        });
+        let active_changed = match old_active_id.as_deref() {
+            Some(_) => !active_survived,
+            None => !reconciled.is_empty(),
+        };
+        if reconciled.is_empty() {
+            self.approval = None;
+            self.inactive_approvals.clear();
+            self.active_approval_rank = 0;
+            return ApprovalRefresh::Emptied;
+        }
+        let new_active_rank = if active_survived {
+            requests
+                .iter()
+                .position(|request| {
+                    Some(request.request_id.as_str()) == old_active_id.as_deref()
+                })
+                .expect("surviving active approval is present in the snapshot")
+        } else if old_active_id.is_some() {
+            old_active_rank % reconciled.len()
+        } else {
+            0
+        };
+        let active = reconciled.remove(new_active_rank);
+        self.approval = Some(active);
+        self.inactive_approvals = reconciled;
+        self.active_approval_rank = new_active_rank;
+        if active_changed {
+            ApprovalRefresh::ActiveChanged
+        } else {
+            ApprovalRefresh::QueueChanged
+        }
+    }
+
+    fn cycle_approval(&mut self, forward: bool) -> bool {
+        let count = self.approval_count();
+        if count <= 1 || self.approval.is_none() {
+            return false;
+        }
+        let rank = self.active_approval_rank.min(count - 1);
+        let target_rank = if forward {
+            (rank + 1) % count
+        } else {
+            (rank + count - 1) % count
+        };
+        let inactive_index = if target_rank < rank {
+            target_rank
+        } else {
+            target_rank - 1
+        };
+        if inactive_index >= self.inactive_approvals.len() {
+            return false;
+        }
+        let new_active = self.inactive_approvals.remove(inactive_index);
+        let old_active = self
+            .approval
+            .replace(new_active)
+            .expect("active approval exists while cycling");
+        let insert_index = if target_rank < rank { rank - 1 } else { rank };
+        self.inactive_approvals.insert(insert_index, old_active);
+        self.active_approval_rank = target_rank;
+        true
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -7726,64 +9011,46 @@ impl TuiModel {
         self.tool_spinner_visible = false;
         let content_width = usize::from(transcript_reading::horizontal_content_area(area).width);
         self.viewport_width = content_width;
+        let divider_color = self.divider_color;
         if area.width == 0 || area.height == 0 {
             if let Some(approval) = self.approval.as_mut() {
-                approval.reviewed = false;
+                approval.on_empty_area();
             }
             self.tool_spinner_frame = 0;
             return;
         }
-        if let Some(approval) = self.approval.as_mut() {
-            let width = usize::from(area.width);
-            let footer_text = approval_footer(approval);
-            let footer_lines = wrapped_approval_lines(&footer_text, width);
-            let max_footer = usize::from(area.height.saturating_sub(1).max(1));
-            let footer_height = footer_lines.len().min(max_footer);
-            let detail_height = area.height.saturating_sub(footer_height as u16);
-            let detail_lines = wrapped_approval_lines(
-                &crate::approval::describe(&approval.request),
-                width,
+        let approval_source = if let Some(approval) = self.approval.as_ref() {
+            let session_id = approval.request.session_id.0.clone();
+            let agent_id = approval.request.agent_id.0.clone();
+            let session = self.approval_session_label(&session_id);
+            let agent = self.approval_agent_label(&session_id, &agent_id);
+            Some(approval_panel::ApprovalSource { session, agent })
+        } else {
+            None
+        };
+        let approval_position = self.approval_position();
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|approval| approval.expanded)
+        {
+            approval_panel::render(
+                frame,
+                area,
+                self.approval.as_mut().expect("expanded approval is present"),
+                approval_source
+                    .as_ref()
+                    .expect("expanded approval has display source"),
+                divider_color,
+                0,
+                approval_position,
             );
-            let detail_rows = detail_lines.len();
-            let viewport = usize::from(detail_height);
-            let max_scroll = detail_rows
-                .saturating_sub(viewport)
-                .min(u16::MAX as usize) as u16;
-            let layout = (area.width, area.height);
-            if approval.layout != Some(layout) {
-                approval.layout = Some(layout);
-                approval.reviewed = false;
-                approval.scroll = 0;
-            }
-            approval.scroll = approval.scroll.min(max_scroll);
-            approval.detail_viewport = detail_height;
-            approval.max_scroll = max_scroll;
-            if viewport > 0 && (detail_rows <= viewport || approval.scroll >= max_scroll) {
-                approval.reviewed = true;
-            }
-            let parts = Layout::vertical([
-                Constraint::Min(0),
-                Constraint::Length(footer_height as u16),
-            ])
-            .split(area);
-            let detail_lines = detail_lines
-                .iter()
-                .map(|line| Line::raw(line.as_str()))
-                .collect::<Vec<_>>();
-            frame.render_widget(
-                Paragraph::new(detail_lines).scroll((approval.scroll, 0)),
-                parts[0],
-            );
-            let footer_lines = footer_lines
-                .iter()
-                .map(|line| Line::raw(line.as_str()))
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(footer_lines), parts[1]);
             return;
         }
 
-        let input_rows = self.layout_input(content_width);
-        let desired_input_height = input_rows.len().clamp(1, MAX_INPUT_LINES) as u16;
+        let desired_input_height = self
+            .active_input_row_count(content_width)
+            .clamp(1, MAX_INPUT_LINES) as u16;
         let input_height = if area.height >= 5 {
             desired_input_height
                 .min(area.height.saturating_sub(4))
@@ -7856,8 +9123,36 @@ impl TuiModel {
         );
         self.render_status_items(frame, header_area, &self.rendered_top_status);
         self.render_divider(frame, divider_area);
-        self.render_input(frame, input_area, &input_rows);
-        drop(input_rows);
+        self.render_input(frame, input_area, content_width);
+        let panel_top = body_area.y;
+        let panel_bottom = bottom_divider_area.y;
+        let panel_area = ratatui::layout::Rect::new(
+            area.x,
+            panel_top,
+            area.width,
+            panel_bottom.saturating_sub(panel_top),
+        );
+        let panel_available_height = usize::from(panel_area.height);
+        let approval_max_panel_height = panel_available_height.saturating_sub(1);
+        let approval_panel_height = match self.approval.as_mut() {
+            Some(approval) => approval_panel::collapsed_panel_height(
+                approval,
+                usize::from(panel_area.width),
+                panel_available_height,
+                approval_max_panel_height,
+            ),
+            None => 0,
+        };
+        let approval_top = panel_bottom.saturating_sub(approval_panel_height as u16);
+        let visible_transcript_height = transcript_area
+            .height
+            .min(approval_top.saturating_sub(transcript_area.y));
+        let transcript_area = ratatui::layout::Rect::new(
+            transcript_area.x,
+            transcript_area.y,
+            transcript_area.width,
+            visible_transcript_height,
+        );
         if self.private_feedback.is_some() {
             self.render_private_feedback(frame, transcript_area);
         } else {
@@ -7869,6 +9164,19 @@ impl TuiModel {
         }
         self.render_divider(frame, bottom_divider_area);
         self.render_status_items(frame, status_area, &self.rendered_status);
+        if let Some(approval) = self.approval.as_mut() {
+            approval_panel::render(
+                frame,
+                panel_area,
+                approval,
+                approval_source
+                    .as_ref()
+                    .expect("approval is present when rendering the panel"),
+                divider_color,
+                approval_max_panel_height,
+                approval_position,
+            );
+        }
         if !self.tool_spinner_visible {
             self.tool_spinner_frame = 0;
         }
@@ -7928,32 +9236,47 @@ impl TuiModel {
             .values()
             .map(|state| (state.block, state))
             .collect::<HashMap<u64, &ToolExecutionState>>();
-        let ordered = self.streams.display_order.get_or_init(|| {
-            if self.lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
-                Vec::new()
-            } else {
-                let mut indices = (0..self.lines.len()).collect::<Vec<_>>();
-                indices.sort_unstable_by_key(|&index| (self.lines[index].display_order, index));
-                indices
-            }
+        let order = self.streams.display_order.get_or_init(|| {
+            #[cfg(test)]
+            self.streams.display_order_builds.set(
+                self.streams
+                    .display_order_builds
+                    .get()
+                    .saturating_add(1),
+            );
+            build_transcript_display_order(&self.lines, &self.streams.tool_executions)
         });
+        let mut footer_owners_by_tail: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
+        for state in self.streams.tool_executions.values() {
+            if state.footer.is_none() {
+                continue;
+            }
+            let tail = order.groups.tail_block(state.block);
+            footer_owners_by_tail
+                .entry(tail)
+                .or_default()
+                .push((order.groups.depth(state.block), state.block));
+        }
+        for owners in footer_owners_by_tail.values_mut() {
+            owners.sort_unstable_by_key(|&(depth, block)| (std::cmp::Reverse(depth), block));
+        }
+        let ordered = &order.indices;
         for index in 0..self.lines.len() {
             let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
             if active_user.is_some_and(|(active_block, _)| line.block != Some(active_block)) {
                 close_user_visual_block(&mut visual_lines, &mut active_user, &mut last_is_layout);
             }
-            if let Some((tool_block, source_line)) = pending_tool_footer {
-                if line.block != Some(tool_block) {
-                    if let Some(footer) = tool_footers.get(&tool_block) {
-                        emit_footer(
-                            &mut visual_lines,
-                            footer,
-                            tool_block,
-                            source_line,
-                            content_width,
-                            &mut last_is_layout,
-                        );
-                    }
+            if let Some((footer_block, source_line)) = pending_tool_footer {
+                if line.block != Some(footer_block) {
+                    emit_tool_footers(
+                        &mut visual_lines,
+                        &tool_footers,
+                        &footer_owners_by_tail,
+                        footer_block,
+                        source_line,
+                        content_width,
+                        &mut last_is_layout,
+                    );
                     pending_tool_footer = None;
                 }
             }
@@ -8057,13 +9380,37 @@ impl TuiModel {
                         } else {
                             None
                         };
+                        let failure_reason = (state.presentation.status
+                            == ToolPresentationStatus::Failed)
+                            .then(|| crate::display::tool_display_summary(&state.presentation))
+                            .flatten();
+                        let suppress_failure_summary = failure_reason.as_deref().is_some_and(
+                            |reason| {
+                                result.is_some_and(|rendered| {
+                                    tool_render::result_body_shows_reason(
+                                        rendered,
+                                        self.tool_result_mode,
+                                        state
+                                            .presentation
+                                            .result_max_lines
+                                            .map(|value| value.get()),
+                                        layout,
+                                        self.highlight,
+                                        reason,
+                                    )
+                                })
+                            },
+                        );
+                        let summaryless_header = suppress_failure_summary.then(|| {
+                            tool_header_styled_with_summary(&state.presentation, 0, false)
+                        });
                         let fallback_header = line
                             .formatted
                             .is_none()
                             .then(|| tool_header_styled(&state.presentation, 0));
-                        let header = line
-                            .formatted
-                            .as_deref()
+                        let header = summaryless_header
+                            .as_ref()
+                            .or_else(|| line.formatted.as_deref())
                             .or(fallback_header.as_ref())
                             .expect("tool block has a header");
                         #[cfg(test)]
@@ -8123,7 +9470,7 @@ impl TuiModel {
                     visual_lines.push(Some(anchor), full_width, || line);
                 }
                 last_is_layout = false;
-                if tool_footers.contains_key(&block) {
+                if footer_owners_by_tail.contains_key(&block) {
                     pending_tool_footer = Some((block, last_source_line));
                 }
                 continue;
@@ -8287,22 +9634,21 @@ impl TuiModel {
             if (line.kind == LineKind::Thinking || line.answer) && visible_text {
                 visual_lines.emit_layout_blank(&mut last_is_layout);
             }
-            if tool_footers.contains_key(&block) {
+            if footer_owners_by_tail.contains_key(&block) {
                 pending_tool_footer = Some((block, line.source_line));
             }
         }
         close_user_visual_block(&mut visual_lines, &mut active_user, &mut last_is_layout);
-        if let Some((tool_block, source_line)) = pending_tool_footer {
-            if let Some(footer) = tool_footers.get(&tool_block) {
-                emit_footer(
-                    &mut visual_lines,
-                    footer,
-                    tool_block,
-                    source_line,
-                    content_width,
-                    &mut last_is_layout,
-                );
-            }
+        if let Some((footer_block, source_line)) = pending_tool_footer {
+            emit_tool_footers(
+                &mut visual_lines,
+                &tool_footers,
+                &footer_owners_by_tail,
+                footer_block,
+                source_line,
+                content_width,
+                &mut last_is_layout,
+            );
         }
         if active_notification_group.is_some() {
             visual_lines.emit_layout_blank(&mut last_is_layout);
@@ -8457,7 +9803,7 @@ impl TuiModel {
                                 &feedback.notices[index].output
                             }
                         };
-                        private_feedback_row_line(output, row)
+                        private_feedback_row_line(output, row, width)
                     })
                     .collect::<Vec<_>>();
                 frame.render_widget(Paragraph::new(visible), body_area);
@@ -8631,15 +9977,7 @@ impl TuiModel {
 
 
     fn render_divider(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        frame.render_widget(
-            Block::new()
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(self.divider_color)),
-            area,
-        );
+        render_divider_bar(frame, area, self.divider_color);
     }
 
     fn render_pending_injections(
@@ -8694,158 +10032,55 @@ impl TuiModel {
     }
 
     fn layout_input(&self, width: usize) -> Vec<VisualInputRow<'_>> {
-        if width == 0 {
-            return Vec::new();
-        }
-
-        let prefix_width = self.input_prefix_width();
-        let row0_avail = width.saturating_sub(prefix_width).max(1);
-        let cont_indent = if prefix_width.saturating_add(2) <= width {
-            prefix_width
-        } else {
-            0
-        };
-        let cont_avail = width.saturating_sub(cont_indent).max(1);
-        let mut rows = Vec::new();
-        let mut char_offset = 0;
-        let mut logical_lines = self.input.split('\n').peekable();
-
-        while let Some(logical_line) = logical_lines.next() {
-            let mut row_start_byte = 0;
-            let mut row_start_char = char_offset;
-            let mut char_index = char_offset;
-            let mut display_width: usize = 0;
-            let mut row_has_chars = false;
-            let mut avail = if rows.is_empty() {
-                row0_avail
-            } else {
-                cont_avail
-            };
-
-            for (byte_index, ch) in logical_line.char_indices() {
-                let ch_width = char_display_width(ch);
-                if row_has_chars
-                    && ch_width > 0
-                    && display_width.saturating_add(ch_width) > avail
-                {
-                    rows.push(VisualInputRow {
-                        text: &logical_line[row_start_byte..byte_index],
-                        char_start: row_start_char,
-                        char_end: char_index,
-                        indent_width: if rows.is_empty() { 0 } else { cont_indent },
-                        display_width,
-                    });
-                    row_start_byte = byte_index;
-                    row_start_char = char_index;
-                    display_width = 0;
-
-                    avail = cont_avail;
-                }
-                display_width = display_width.saturating_add(ch_width);
-                char_index += 1;
-                row_has_chars = true;
-            }
-
-            rows.push(VisualInputRow {
-                text: &logical_line[row_start_byte..],
-                char_start: row_start_char,
-                char_end: char_index,
-                indent_width: if rows.is_empty() { 0 } else { cont_indent },
-                display_width,
-            });
-            if self.cursor == char_index && display_width >= avail {
-                rows.push(VisualInputRow {
-                    text: "",
-                    char_start: char_index,
-                    char_end: char_index,
-                    indent_width: cont_indent,
-                    display_width: 0,
-                });
-            }
-
-            if logical_lines.peek().is_some() {
-                char_index += 1;
-            }
-            char_offset = char_index;
-        }
-
-        rows
+        input_visual_rows(&self.input, self.cursor, width, self.input_prefix_width())
     }
 
-    fn render_input(
-        &self,
-        frame: &mut Frame,
-        area: ratatui::layout::Rect,
-        rows: &[VisualInputRow<'_>],
-    ) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let Some(last_row) = rows.len().checked_sub(1) else {
-            return;
-        };
-        let cursor_row = rows
-            .iter()
-            .rposition(|row| self.cursor >= row.char_start && self.cursor <= row.char_end)
-            .unwrap_or(last_row);
-        let visible_lines = usize::from(area.height).min(rows.len());
-        let first_visible_line = cursor_row
-            .saturating_add(1)
-            .saturating_sub(visible_lines)
-            .min(rows.len().saturating_sub(visible_lines));
-        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
-        let mut lines = Vec::with_capacity(visible_lines);
-
-        for (row_index, row) in rows
-            .iter()
-            .enumerate()
-            .skip(first_visible_line)
-            .take(visible_lines)
+    fn active_input_row_count(&self, width: usize) -> usize {
+        if let Some(approval) = self
+            .approval
+            .as_ref()
+            .filter(|approval| approval.mode == ApprovalMode::Advice)
         {
-            let mut spans = Vec::with_capacity(5 + self.prompt_text.spans.len());
-            if row_index == 0 {
-                spans.extend(self.prompt_text.spans());
-            } else {
-                let continuation_prefix = " ".repeat(row.indent_width);
-                spans.push(Span::raw(continuation_prefix));
-            }
-
-            if row_index == cursor_row {
-                let cursor_column = self
-                    .cursor
-                    .saturating_sub(row.char_start)
-                    .min(row.text.chars().count());
-                let cursor_byte = row
-                    .text
-                    .char_indices()
-                    .nth(cursor_column)
-                    .map_or(row.text.len(), |(byte, _)| byte)
-                    .min(row.text.len());
-                spans.push(Span::raw(&row.text[..cursor_byte]));
-                if cursor_byte == row.text.len() {
-                    spans.push(Span::styled(" ", cursor_style));
-                } else {
-                    let cursor_end = cursor_byte
-                        + row.text[cursor_byte..]
-                            .chars()
-                            .next()
-                            .expect("cursor byte is inside the input line")
-                            .len_utf8();
-                    spans.push(Span::styled(
-                        &row.text[cursor_byte..cursor_end],
-                        cursor_style,
-                    ));
-                    spans.push(Span::raw(&row.text[cursor_end..]));
-                }
-            } else {
-                spans.push(Span::raw(row.text));
-            }
-            lines.push(Line::from(spans));
+            input_visual_rows(
+                &approval.advice,
+                approval.advice_cursor,
+                width,
+                self.input_prefix_width(),
+            )
+            .len()
+        } else {
+            self.layout_input(width).len()
         }
-        frame.render_widget(
-            Paragraph::new(lines),
-            transcript_reading::horizontal_content_area(area),
-        );
+    }
+
+    fn render_input(&self, frame: &mut Frame, area: ratatui::layout::Rect, width: usize) {
+        let prompt_spans: Vec<Span<'_>> = self.prompt_text.spans().collect();
+        if let Some(approval) = self
+            .approval
+            .as_ref()
+            .filter(|approval| approval.mode == ApprovalMode::Advice)
+        {
+            let rows = input_visual_rows(
+                &approval.advice,
+                approval.advice_cursor,
+                width,
+                self.input_prefix_width(),
+            );
+            render_editor_rows(
+                frame,
+                area,
+                &rows,
+                approval.advice_cursor,
+                &prompt_spans,
+            );
+            return;
+        }
+        let rows = self.layout_input(width);
+        if self.approval.is_some() {
+            render_editor_rows_inactive(frame, area, &rows, self.cursor, &prompt_spans);
+        } else {
+            render_editor_rows(frame, area, &rows, self.cursor, &prompt_spans);
+        }
     }
 
     fn render_popup(
@@ -8915,16 +10150,16 @@ impl TuiModel {
                 .take(candidate_limit)
             {
                 let is_selected = offset == selected;
-                let base_style = if is_selected {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                        .bg(COMPLETION_SELECTION_BACKGROUND)
-                } else {
-                    Style::default().fg(Color::White)
-                };
+                let base_style = completion_row_style(is_selected);
                 let mut row = StyledText::default();
-                row.push(if is_selected { "> " } else { "  " }, base_style);
+                row.push(
+                    if is_selected {
+                        COMPLETION_SELECTED_MARKER
+                    } else {
+                        COMPLETION_UNSELECTED_MARKER
+                    },
+                    base_style,
+                );
                 match popup
                     .candidate_syntax
                     .get(offset)
@@ -8989,14 +10224,7 @@ impl TuiModel {
                 for range in wrapped.iter().take(candidate_capacity) {
                     let mut line = styled_text_range_line(row, range);
                     if *is_selected {
-                        let used_width = str_display_width(&row.text[range.clone()]);
-                        let padding = wrap_width.saturating_sub(used_width);
-                        if padding > 0 {
-                            line.spans.push(Span::styled(
-                                " ".repeat(padding),
-                                Style::default().bg(COMPLETION_SELECTION_BACKGROUND),
-                            ));
-                        }
+                        line = style_selected_item_row(line, wrap_width);
                     }
                     lines.push(line);
                 }
@@ -9083,68 +10311,273 @@ impl<B: Backend + Send> TuiSurface<B> {
         *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = Some(generation);
     }
 
+    fn fence_approval_input(&mut self) -> CoreResult<()> {
+        self.arm_approval_input();
+        self.draw()?;
+        Ok(())
+    }
+
     fn handle_approval_key(&mut self, key: KeyEvent) -> CoreResult<Option<InputEvent>> {
-        if key.kind != KeyEventKind::Press {
+        if key.kind == KeyEventKind::Release || is_standalone_modifier(&key) {
+            return Ok(None);
+        }
+        if key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            if self.model.cycle_approval(key.code == KeyCode::Right) {
+                self.fence_approval_input()?;
+            }
             return Ok(None);
         }
         let actions = self.model.bindings.matching_actions(&key);
         if actions.contains(&KeyAction::Quit) {
             return Ok(Some(InputEvent::Quit));
         }
-        let approval = self.model.approval.as_mut().expect("approval is visible");
+        let request_id = self
+            .model
+            .approval
+            .as_ref()
+            .expect("approval is visible")
+            .request
+            .request_id
+            .clone();
+        let explicit_panel_key = matches!(
+            key.code,
+            KeyCode::Esc
+                | KeyCode::F(2)
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Enter
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+        );
         let interrupts = (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
-            || actions.contains(&KeyAction::CancelTurn);
+            || (actions.contains(&KeyAction::CancelTurn) && !explicit_panel_key);
         if interrupts {
             return Ok(Some(InputEvent::ShellApproval {
-                request_id: approval.request.request_id.clone(),
+                request_id,
                 allow: false,
                 advice: None,
             }));
         }
-        if key.modifiers == KeyModifiers::NONE {
-            match key.code {
-                KeyCode::Esc => return Ok(Some(InputEvent::ShellApproval {
-                    request_id: approval.request.request_id.clone(), allow: false, advice: None,
-                })),
-                KeyCode::Up => approval.scroll = approval.scroll.saturating_sub(1),
-                KeyCode::Down => approval.scroll = approval.scroll.saturating_add(1).min(approval.max_scroll),
-                KeyCode::PageUp => approval.scroll = approval.scroll.saturating_sub(approval.detail_viewport),
-                KeyCode::PageDown => approval.scroll = approval.scroll.saturating_add(approval.detail_viewport).min(approval.max_scroll),
-                KeyCode::Home => approval.scroll = 0,
-                KeyCode::End => approval.scroll = approval.max_scroll,
-                KeyCode::Enter if approval.advice.as_ref().is_some_and(|advice| !advice.trim().is_empty()) => {
-                    return Ok(Some(InputEvent::ShellApproval {
-                        request_id: approval.request.request_id.clone(), allow: false,
-                        advice: approval.advice.clone(),
-                    }));
+        let viewport_width = self.model.viewport_width;
+        let prompt_width = self.model.input_prefix_width();
+        let mut event = None;
+        let mut changed = false;
+        let mut fence = false;
+        {
+            let approval = self.model.approval.as_mut().expect("approval is visible");
+            if approval.expanded {
+                if key.modifiers == KeyModifiers::NONE {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::F(2) => {
+                            approval.expanded = false;
+                            changed = true;
+                        }
+                        KeyCode::Up => {
+                            approval.popup_scroll = approval.popup_scroll.saturating_sub(1);
+                            changed = true;
+                        }
+                        KeyCode::Down => {
+                            approval.popup_scroll = approval
+                                .popup_scroll
+                                .saturating_add(1)
+                                .min(approval.popup_max_scroll);
+                            changed = true;
+                        }
+                        KeyCode::PageUp => {
+                            let page = approval.popup_viewport.max(1);
+                            approval.popup_scroll = approval.popup_scroll.saturating_sub(page);
+                            changed = true;
+                        }
+                        KeyCode::PageDown => {
+                            let page = approval.popup_viewport.max(1);
+                            approval.popup_scroll = approval
+                                .popup_scroll
+                                .saturating_add(page)
+                                .min(approval.popup_max_scroll);
+                            changed = true;
+                        }
+                        KeyCode::Home => {
+                            approval.popup_scroll = 0;
+                            changed = true;
+                        }
+                        KeyCode::End => {
+                            approval.popup_scroll = approval.popup_max_scroll;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
                 }
-                KeyCode::Backspace => {
-                    if let Some(advice) = approval.advice.as_mut() { advice.pop(); }
+            } else {
+                match approval.mode {
+                    ApprovalMode::Actions => {
+                        if key.modifiers == KeyModifiers::NONE {
+                            match key.code {
+                                KeyCode::F(2) => {
+                                    approval.expanded = true;
+                                    approval.popup_scroll = 0;
+                                    changed = true;
+                                }
+                                KeyCode::Esc => {
+                                    event = Some(InputEvent::ShellApproval {
+                                        request_id: request_id.clone(),
+                                        allow: false,
+                                        advice: None,
+                                    });
+                                }
+                                KeyCode::Up
+                                | KeyCode::Left
+                                | KeyCode::Down
+                                | KeyCode::Right
+                                | KeyCode::Tab => {
+                                    approval.selected = ApprovalAction::Reject;
+                                    approval.mode = ApprovalMode::Advice;
+                                    fence = true;
+                                }
+                                KeyCode::PageUp => {
+                                    let page = approval.detail_viewport.max(1);
+                                    approval.scroll = approval.scroll.saturating_sub(page);
+                                    changed = true;
+                                }
+                                KeyCode::PageDown => {
+                                    let page = approval.detail_viewport.max(1);
+                                    approval.scroll = approval
+                                        .scroll
+                                        .saturating_add(page)
+                                        .min(approval.max_scroll);
+                                    changed = true;
+                                }
+                                KeyCode::Home => {
+                                    approval.scroll = 0;
+                                    changed = true;
+                                }
+                                KeyCode::End => {
+                                    approval.scroll = approval.max_scroll;
+                                    changed = true;
+                                }
+                                KeyCode::Enter => {
+                                    if approval.visible {
+                                        event = Some(InputEvent::ShellApproval {
+                                            request_id: request_id.clone(),
+                                            allow: true,
+                                            advice: None,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if (key.code == KeyCode::BackTab
+                            && (key.modifiers == KeyModifiers::NONE
+                                || key.modifiers == KeyModifiers::SHIFT))
+                            || (key.code == KeyCode::Tab
+                                && key.modifiers == KeyModifiers::SHIFT)
+                        {
+                            approval.selected = ApprovalAction::Reject;
+                            approval.mode = ApprovalMode::Advice;
+                            fence = true;
+                        }
+                    }
+                    ApprovalMode::Advice => {
+                        let submit = actions.contains(&KeyAction::Submit)
+                            || (key.code == KeyCode::Enter
+                                && key.modifiers == KeyModifiers::NONE);
+                        let newline = actions.contains(&KeyAction::Newline)
+                            || (key.code == KeyCode::Enter
+                                && key.modifiers == KeyModifiers::SHIFT);
+                        if submit {
+                            let advice = if approval.advice.trim().is_empty() {
+                                None
+                            } else {
+                                Some(approval.advice.clone())
+                            };
+                            event = Some(InputEvent::ShellApproval {
+                                request_id: request_id.clone(),
+                                allow: false,
+                                advice,
+                            });
+                        } else if newline {
+                            changed = approval.insert_advice_text("\n");
+                        } else if key.modifiers == KeyModifiers::NONE
+                            || key.modifiers == KeyModifiers::SHIFT
+                        {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => {
+                                    approval.mode = ApprovalMode::Actions;
+                                    approval.selected = ApprovalAction::Approve;
+                                    fence = true;
+                                }
+                                KeyCode::F(2) => {
+                                    approval.expanded = true;
+                                    approval.popup_scroll = 0;
+                                    changed = true;
+                                }
+                                KeyCode::PageUp => {
+                                    let page = approval.detail_viewport.max(1);
+                                    approval.scroll = approval.scroll.saturating_sub(page);
+                                    changed = true;
+                                }
+                                KeyCode::PageDown => {
+                                    let page = approval.detail_viewport.max(1);
+                                    approval.scroll = approval
+                                        .scroll
+                                        .saturating_add(page)
+                                        .min(approval.max_scroll);
+                                    changed = true;
+                                }
+                                KeyCode::Up => {
+                                    let width = if viewport_width > 0 {
+                                        viewport_width
+                                    } else {
+                                        usize::MAX
+                                    };
+                                    if move_editor_cursor_vertically(
+                                        &approval.advice,
+                                        &mut approval.advice_cursor,
+                                        width,
+                                        prompt_width,
+                                        false,
+                                    ) {
+                                        changed = true;
+                                    } else {
+                                        approval.mode = ApprovalMode::Actions;
+                                        approval.selected = ApprovalAction::Approve;
+                                        fence = true;
+                                    }
+                                }
+                                KeyCode::Down => {
+                                    let width = if viewport_width > 0 {
+                                        viewport_width
+                                    } else {
+                                        usize::MAX
+                                    };
+                                    changed = move_editor_cursor_vertically(
+                                        &approval.advice,
+                                        &mut approval.advice_cursor,
+                                        width,
+                                        prompt_width,
+                                        true,
+                                    );
+                                }
+                                _ => {
+                                    changed = approval.edit_advice_key(&key);
+                                }
+                            }
+                        }
+                    }
                 }
-                KeyCode::Char('a') if approval.reviewed && approval.advice.is_none() => return Ok(Some(InputEvent::ShellApproval {
-                    request_id: approval.request.request_id.clone(), allow: true, advice: None,
-                })),
-                KeyCode::Char('d') if approval.advice.is_none() => return Ok(Some(InputEvent::ShellApproval {
-                    request_id: approval.request.request_id.clone(), allow: false, advice: None,
-                })),
-                KeyCode::Char('f') if approval.advice.is_none() => {
-                    approval.advice = Some(String::new());
-                    *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = None;
-                    self.draw()?;
-                    self.arm_approval_input();
-                    return Ok(None);
-                }
-                KeyCode::Char(ch) => {
-                    if let Some(advice) = approval.advice.as_mut() { advice.push(ch); }
-                }
-                _ => {}
-            }
-        } else if key.modifiers == KeyModifiers::SHIFT {
-            if let (KeyCode::Char(ch), Some(advice)) = (key.code, approval.advice.as_mut()) {
-                advice.push(ch);
             }
         }
-        self.draw()?;
+        if let Some(event) = event {
+            return Ok(Some(event));
+        }
+        if fence {
+            self.fence_approval_input()?;
+        } else if changed {
+            self.draw()?;
+        }
         Ok(None)
     }
 
@@ -9222,25 +10655,26 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         true
     }
 
-    async fn set_shell_approval(
+    async fn set_shell_approvals(
         &mut self,
-        request: Option<&rcode_protocol::ShellApprovalRequest>,
+        requests: &[rcode_protocol::ShellApprovalRequest],
     ) -> CoreResult<()> {
-        *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = None;
-        self.model.approval = request.cloned().map(|request| TuiApproval {
-            request,
-            advice: None,
-            scroll: 0,
-            detail_viewport: 0,
-            max_scroll: 0,
-            reviewed: false,
-            layout: None,
-        });
-        self.draw()?;
-        if self.model.approval.is_some() {
-            self.arm_approval_input();
+        match self.model.refresh_approvals(requests) {
+            ApprovalRefresh::Unchanged => Ok(()),
+            ApprovalRefresh::QueueChanged => self.draw(),
+            ApprovalRefresh::ActiveChanged => self.fence_approval_input(),
+            ApprovalRefresh::Emptied => {
+                *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = None;
+                self.draw()
+            }
         }
-        Ok(())
+    }
+
+    fn active_shell_approval_id(&self) -> Option<&str> {
+        self.model
+            .approval
+            .as_ref()
+            .map(|approval| approval.request.request_id.as_str())
     }
     fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
         self.model.echo_submitted(input);
@@ -9265,8 +10699,28 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
             let _ = self.draw_io();
         }
     }
-    fn committed_injection(&mut self, session_id: &SessionId, content: &str) {
-        if self.model.committed_injection(session_id, content)
+    fn committed_injection(
+        &mut self,
+        session_id: &SessionId,
+        identity: &CommittedInjectionIdentity,
+        role: InjectionRole,
+        content: &str,
+    ) {
+        if self.model.committed_injection(session_id, identity, role, content)
+            && self.model.transcript_overlay_clear()
+            && self.model.route_is_focused(Some(session_id))
+        {
+            let _ = self.draw_io();
+        }
+    }
+    fn forget_committed_injections(
+        &mut self,
+        session_id: &SessionId,
+        identities: &[CommittedInjectionIdentity],
+    ) {
+        if self
+            .model
+            .forget_committed_injections(session_id, identities)
             && self.model.transcript_overlay_clear()
             && self.model.route_is_focused(Some(session_id))
         {
@@ -9635,6 +11089,24 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         Ok(())
     }
 
+    async fn hydrate_turn_footer_status(
+        &mut self,
+        session_id: &SessionId,
+        anchor: &TurnDisplayAnchor,
+        status: TurnMetricsView,
+    ) -> CoreResult<()> {
+        let changed = self
+            .model
+            .hydrate_turn_footer_status(session_id, anchor, status);
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
+        {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
     async fn hydrate_tool_interval_presentations(
         &mut self,
         session_id: &SessionId,
@@ -9762,8 +11234,12 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                     TerminalInput::ApprovalPaste { text, generation } => {
                         let armed = *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned");
                         if armed == Some(generation) {
-                            if let Some(advice) = self.model.approval.as_mut().and_then(|approval| approval.advice.as_mut()) {
-                                advice.push_str(&text);
+                            let changed = self
+                                .model
+                                .approval
+                                .as_mut()
+                                .is_some_and(|approval| approval.insert_advice_paste(&text));
+                            if changed {
                                 self.draw()?;
                             }
                         }
@@ -10037,6 +11513,9 @@ impl Drop for TerminalGuard {
 mod private_view_tests;
 
 #[cfg(test)]
+mod wait_report_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::transcript_reading::TranscriptReading;
@@ -10121,6 +11600,7 @@ mod tests {
             parent_agent_id: None,
             kind,
             root_reply_ordinal: None,
+            interval_index: None,
         }
     }
 
@@ -10143,6 +11623,18 @@ mod tests {
             parent_agent_id: Some(parent_agent_id.clone()),
             kind: TurnDisplayAnchorKind::FinalReply,
             root_reply_ordinal: Some(ordinal),
+            interval_index: None,
+        }
+    }
+
+    fn committed_identity(session_id: &SessionId, injection_id: &str) -> CommittedInjectionIdentity {
+        CommittedInjectionIdentity {
+            target: InjectionTarget {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new(format!("{}.agent-0", session_id.0)),
+                execution_id: "exec-root".to_string(),
+            },
+            injection_id: injection_id.to_string(),
         }
     }
 
@@ -10189,6 +11681,7 @@ mod tests {
                 duration_ms: 1_000,
                 totals,
                 intervals: Vec::new(),
+                response_ledger: false,
             },
             total_tokens: None,
         }
@@ -10258,6 +11751,7 @@ mod tests {
                 duration_ms: 1_000,
                 totals: interval_totals(whole_output_tokens),
                 intervals,
+                response_ledger: false,
             },
             total_tokens: None,
         }
@@ -10294,6 +11788,7 @@ mod tests {
             result_max_lines: None,
             result_header_suffix: None,
             hook_rewritten: false,
+            consumed_report_execution_ids: Vec::new(),
             duration_ms: None,
             turn_interval: None,
         }
@@ -15527,6 +17022,283 @@ mod tests {
         assert_eq!(duplicate_text.matches("read_file").count(), 1);
     }
 
+    #[test]
+    fn tool_header_shows_tool_name_once_for_case_equivalent_title_and_omits_redundant_summary() {
+        let config = CliConfig::default();
+        let session = SessionId::new("tool-header-equivalent");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "execution-shell-equivalent",
+            "call-shell-equivalent",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        presentation.name = "shell".to_string();
+        presentation.title = "Shell".to_string();
+        presentation.summary = "Shell".to_string();
+        presentation.duration_ms = Some(75);
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let visible = transcript_text(&model, 100).join("\n");
+        let header = visible
+            .lines()
+            .find(|line| line.contains("succeeded"))
+            .expect("succeeded shell header");
+        assert_eq!(header, "✓ shell · succeeded · 0.075 s");
+        assert!(!visible.contains("Shell · shell"), "{visible}");
+        assert_eq!(visible.matches("shell").count(), 1, "{visible}");
+    }
+
+    #[test]
+    fn failed_tool_reason_is_shown_once_when_visible_body_contains_it() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-failure-dedupe");
+        let reason = "permission denied";
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "execution-failed-dedupe",
+            "call-failed-dedupe",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            Some("raw failed body"),
+        );
+        presentation.name = "shell".to_string();
+        presentation.title = "shell".to_string();
+        presentation.summary = reason.to_string();
+        presentation.duration_ms = Some(333);
+        presentation.result_markdown = Some(format!("```\n{reason}\n```"));
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+
+        let visible = transcript_text(&model, 80).join("\n");
+        let header = visible
+            .lines()
+            .find(|line| line.contains("failed"))
+            .expect("failed shell header");
+        assert!(
+            header.starts_with("┌─ shell · failed · 0.333 s"),
+            "{visible}"
+        );
+        assert!(!header.contains(reason), "{visible}");
+        assert_eq!(visible.matches(reason).count(), 1, "{visible}");
+        assert!(!visible.contains("raw failed body"), "{visible}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
+        let hidden = transcript_text(&model, 80).join("\n");
+        let header = hidden
+            .lines()
+            .find(|line| line.contains("failed"))
+            .expect("hidden failed shell header");
+        assert_eq!(header, format!("✗ shell · failed · {reason} · 0.333 s"));
+        assert_eq!(hidden.matches(reason).count(), 1, "{hidden}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Full));
+        config.show_tool_output = false;
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
+        let hidden_output = transcript_text(&model, 80).join("\n");
+        let header = hidden_output
+            .lines()
+            .find(|line| line.contains("failed"))
+            .expect("hidden output failed shell header");
+        assert!(header.contains(reason), "{hidden_output}");
+        assert_eq!(hidden_output.matches(reason).count(), 1, "{hidden_output}");
+    }
+
+    #[test]
+    fn clipped_failure_reason_stays_in_header_until_visible_body_shows_it() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-failure-clipped");
+        let reason = "permission denied";
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "execution-clipped-reason",
+            "call-clipped-reason",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            None,
+        );
+        presentation.summary = reason.to_string();
+        presentation.result_markdown = Some(format!(
+            "```\nline 00\nline 01\nline 02\nline 03\n{reason}\n```"
+        ));
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+
+        let brief = transcript_text(&model, 80).join("\n");
+        let header = brief
+            .lines()
+            .find(|line| line.contains('┌'))
+            .expect("brief failed frame header");
+        assert!(header.contains(reason), "{brief}");
+        assert_eq!(brief.matches(reason).count(), 1, "{brief}");
+        assert!(!brief.contains("line 03"), "{brief}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Full));
+        let full = transcript_text(&model, 80).join("\n");
+        let header = full
+            .lines()
+            .find(|line| line.contains('┌'))
+            .expect("full failed frame header");
+        assert!(!header.contains(reason), "{full}");
+        assert_eq!(full.matches(reason).count(), 1, "{full}");
+        assert!(full.contains("line 03"), "{full}");
+    }
+
+    #[test]
+    fn replayed_failed_tool_omits_duplicate_header_reason_only_for_visible_body() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-replay-failure-dedupe");
+        let reason = "permission denied";
+        let mut replayed = tool_presentation_snapshot(
+            &session,
+            "execution-replay-failure",
+            "call-replay-failure",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            Some(reason),
+        );
+        replayed.summary = reason.to_string();
+        let mut tool_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: reason.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-replay-failure".to_string()),
+            timestamp_ms: 2,
+            extra: serde_json::Map::new(),
+        };
+        replayed.write_metadata(&mut tool_message);
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(
+            2,
+            rcode_protocol::ToolResultDisplay::markdown(format!("```\n{reason}\n```")),
+        );
+        let root_input = root_anchor(
+            &session,
+            &AgentId::new("tool-agent"),
+            &TurnId::new("tool-turn"),
+            "tool-replay-failure-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "prompt", Some(root_input)),
+                replay_message(rcode_protocol::Role::Assistant, "answer", None),
+                tool_message,
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results,
+        };
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.seed_session_replay(&session, replay);
+
+        let visible = transcript_text(&model, 80).join("\n");
+        let header = visible
+            .lines()
+            .find(|line| line.contains('┌'))
+            .expect("replayed failed frame header");
+        assert!(!header.contains(reason), "{visible}");
+        assert_eq!(visible.matches(reason).count(), 1, "{visible}");
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
+        let hidden = transcript_text(&model, 80).join("\n");
+        let header = hidden
+            .lines()
+            .find(|line| line.contains("failed"))
+            .expect("replayed hidden failed header");
+        assert!(header.contains(reason), "{hidden}");
+        assert_eq!(hidden.matches(reason).count(), 1, "{hidden}");
+    }
+
+    #[test]
+    fn child_and_reference_tool_failures_share_header_reason_rules() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-child-failure-dedupe");
+        let reason = "permission denied";
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let highlight = model.highlight;
+        let turn_footer = model.turn_footer.clone();
+
+        let mut inline_child = tool_presentation_snapshot(
+            &session,
+            "execution-child-inline",
+            "call-child-inline",
+            1,
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Failed,
+            Some("raw child body"),
+        );
+        inline_child.is_root = false;
+        inline_child.agent_id = AgentId::new("child-agent");
+        inline_child.name = "resume_subagent".to_string();
+        inline_child.title = "Resume subagent".to_string();
+        inline_child.summary = reason.to_string();
+        inline_child.result_markdown = Some(format!("```\n{reason}\n```"));
+        assert!(merge_tool_presentation_in(
+            &mut model.lines,
+            &mut model.streams,
+            &inline_child,
+            false,
+            false,
+            highlight,
+            &turn_footer,
+        ));
+        let visible = transcript_text(&model, 80).join("\n");
+        let header = visible
+            .lines()
+            .find(|line| line.contains('┌'))
+            .expect("inline child failed frame header");
+        assert!(!header.contains(reason), "{visible}");
+        assert_eq!(visible.matches(reason).count(), 1, "{visible}");
+
+        let mut reference_child = tool_presentation_snapshot(
+            &session,
+            "execution-child-reference",
+            "call-child-reference",
+            1,
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Failed,
+            Some(reason),
+        );
+        reference_child.is_root = false;
+        reference_child.agent_id = AgentId::new("child-agent");
+        reference_child.name = "spawn_subagent".to_string();
+        reference_child.title = "Launch child".to_string();
+        reference_child.summary = reason.to_string();
+        reference_child.result_markdown = Some(format!("```\n{reason}\n```"));
+        assert!(merge_tool_presentation_in(
+            &mut model.lines,
+            &mut model.streams,
+            &reference_child,
+            false,
+            false,
+            highlight,
+            &turn_footer,
+        ));
+        let with_reference = transcript_text(&model, 80).join("\n");
+        let reference_header = with_reference
+            .lines()
+            .find(|line| line.contains("Launch child"))
+            .expect("failed reference header");
+        assert!(reference_header.contains(reason), "{with_reference}");
+        assert_eq!(with_reference.matches(reason).count(), 2, "{with_reference}");
+        assert!(!with_reference.contains("child-agent"), "{with_reference}");
+    }
+
     #[tokio::test]
     async fn live_tool_spinner_advances_single_cell_frames_without_reparse() {
         let config = CliConfig::default();
@@ -19507,7 +21279,12 @@ mod tests {
             .iter()
             .all(|line| !line.text.contains("queued pending message")));
 
-        surface.committed_injection(&session, "committed busy message");
+        surface.committed_injection(
+            &session,
+            &committed_identity(&session, "busy-message"),
+            InjectionRole::User,
+            "committed busy message",
+        );
         assert_eq!(
             surface
                 .model
@@ -19549,7 +21326,12 @@ mod tests {
             .any(|row| row.contains("rcode> withdrawn pending")));
 
         let background = SessionId::new("session-background");
-        surface.committed_injection(&background, "background committed");
+        surface.committed_injection(
+            &background,
+            &committed_identity(&background, "background-message"),
+            InjectionRole::User,
+            "background committed",
+        );
         let rows = surface_rows(&surface);
         assert!(!rows
             .iter()
@@ -19577,7 +21359,12 @@ mod tests {
         render_buffer_at(&mut model, 40, 16);
         assert!(model.scroll_transcript(ScrollMotion::PageUp));
         let anchor = manual_transcript_anchor(&model);
-        assert!(model.committed_injection(&session, "committed while scrolled"));
+        assert!(model.committed_injection(
+            &session,
+            &committed_identity(&session, "scroll-message"),
+            InjectionRole::User,
+            "committed while scrolled"
+        ));
         let buffer = render_buffer_at(&mut model, 40, 16);
         let rows = (0..usize::from(buffer.area.height))
             .map(|row| content_row_text(&buffer, row as u16))
@@ -19597,6 +21384,212 @@ mod tests {
             .expect("committed line is appended");
         assert!(committed.user);
         assert!(committed.prompt.is_none());
+    }
+
+    #[test]
+    fn committed_system_and_user_injections_match_role_aware_replay_rows() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("session-role-replay");
+        let signature = |lines: &[TuiLine]| {
+            lines
+                .iter()
+                .filter(|line| !line.text.is_empty())
+                .map(|line| {
+                    (line.text.clone(), line.kind, line.user, line.prompt.is_some())
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut system_live = TuiModel::new_with_templates(&config, &shared);
+        system_live.focus_session(Some(&session));
+        assert!(system_live.committed_injection(
+            &session,
+            &committed_identity(&session, "system-1"),
+            InjectionRole::System,
+            "system notice"
+        ));
+        let mut system_replay = TuiModel::new_with_templates(&config, &shared);
+        system_replay.focus_session(Some(&session));
+        let mut system_message = rcode_protocol::DialogMessage::system("system notice", 1);
+        system_message.extra.insert(
+            "turn_injection".to_string(),
+            serde_json::json!({"id": "system-1", "source_id": "daemon"}),
+        );
+        system_replay.seed_session_history(&session, &[system_message]);
+        assert_eq!(signature(&system_live.lines), signature(&system_replay.lines));
+        assert!(system_live.lines.iter().any(|line| {
+            line.text == "[system] system notice"
+                && line.kind == LineKind::Notice
+                && !line.user
+                && line.prompt.is_none()
+        }));
+
+        let mut user_live = TuiModel::new_with_templates(&config, &shared);
+        user_live.focus_session(Some(&session));
+        assert!(user_live.committed_injection(
+            &session,
+            &committed_identity(&session, "user-1"),
+            InjectionRole::User,
+            "user notice"
+        ));
+        let mut user_replay = TuiModel::new_with_templates(&config, &shared);
+        user_replay.focus_session(Some(&session));
+        let mut user_message = rcode_protocol::DialogMessage::user("user notice", 2);
+        user_message.extra.insert(
+            "turn_injection".to_string(),
+            serde_json::json!({"id": "user-1", "source_id": "daemon"}),
+        );
+        user_replay.seed_session_history(&session, &[user_message]);
+        assert_eq!(signature(&user_live.lines), signature(&user_replay.lines));
+        assert!(user_live.lines.iter().any(|line| {
+            line.text == "user notice"
+                && line.kind == LineKind::Text
+                && line.user
+                && line.prompt.is_none()
+        }));
+    }
+
+    #[test]
+    fn warm_replay_keeps_persisted_injection_position_and_removes_matching_live_block() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("session-warm-injection");
+        let agent = AgentId::new("session-warm-injection.agent-0");
+        let turn_a = TurnId::new("turn-a");
+        let turn_b = TurnId::new("turn-b");
+        let root_a = root_anchor(
+            &session,
+            &agent,
+            &turn_a,
+            "record-a",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let reply_a = root_anchor(
+            &session,
+            &agent,
+            &turn_a,
+            "record-a",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let root_b = root_anchor(
+            &session,
+            &agent,
+            &turn_b,
+            "record-b",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let reply_b = root_anchor(
+            &session,
+            &agent,
+            &turn_b,
+            "record-b",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session));
+
+        let origin_a = answer_origin(&session, &agent, &turn_a, scope_id());
+        let (generation_a, block_a) = model
+            .write_answer(&origin_a, Some(&session), "Answer A", false)
+            .expect("live A block");
+        assert!(model.mark_final_reply(
+            &session,
+            generation_a,
+            block_a,
+            reply_a.clone(),
+            "Answer A"
+        ));
+        model.finish_answer_stream(&origin_a, Some(&session));
+
+        let identity = committed_identity(&session, "inj-warm");
+        assert!(model.committed_injection(
+            &session,
+            &identity,
+            InjectionRole::System,
+            "system notice"
+        ));
+
+        let origin_b = answer_origin(&session, &agent, &turn_b, scope_id());
+        let (generation_b, block_b) = model
+            .write_answer(&origin_b, Some(&session), "Answer B", false)
+            .expect("live B block");
+        assert!(model.mark_final_reply(
+            &session,
+            generation_b,
+            block_b,
+            reply_b.clone(),
+            "Answer B"
+        ));
+        model.finish_answer_stream(&origin_b, Some(&session));
+
+        let mut wrong_identity = identity.clone();
+        wrong_identity.injection_id = "inj-other".to_string();
+        assert!(!model.forget_committed_injections(&session, &[wrong_identity]));
+        assert_eq!(
+            transcript_text(&model, 120)
+                .iter()
+                .filter(|row| row.as_str() == "[system] system notice")
+                .count(),
+            1
+        );
+
+        let mut replay_injection =
+            replay_message(rcode_protocol::Role::System, "system notice", None);
+        replay_injection.extra.insert(
+            "turn_injection".to_string(),
+            serde_json::json!({"id": "inj-warm", "source_id": "daemon"}),
+        );
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "Prompt A", Some(root_a)),
+                replay_message(rcode_protocol::Role::Assistant, "Answer A", Some(reply_a)),
+                replay_injection,
+                replay_message(rcode_protocol::Role::User, "Prompt B", Some(root_b)),
+                replay_message(rcode_protocol::Role::Assistant, "Answer B", Some(reply_b)),
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
+        };
+        assert!(model.forget_committed_injections(&session, &[identity]));
+
+        model.seed_session_replay(&session, replay);
+        let rows = transcript_text(&model, 120);
+        let notice_positions = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                (row.as_str() == "[system] system notice").then_some(index)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notice_positions.len(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.as_str() == "Answer A")
+                .count(),
+            1,
+            "live A block is merged into replay"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.as_str() == "Answer B")
+                .count(),
+            1,
+            "live B block is merged into replay"
+        );
+        let answer_a = rows
+            .iter()
+            .position(|row| row.as_str() == "Answer A")
+            .expect("Answer A present");
+        let answer_b = rows
+            .iter()
+            .position(|row| row.as_str() == "Answer B")
+            .expect("Answer B present");
+        assert!(
+            answer_a < notice_positions[0] && notice_positions[0] < answer_b,
+            "durable injection position stays between A and B"
+        );
     }
 
     #[test]
@@ -21393,10 +23386,11 @@ mod tests {
     #[cfg(unix)]
     const PTY_SENTINEL: &str = "RCODE_PTY_OK";
     #[cfg(unix)]
-    const PTY_CASE_MARKERS: [&str; 3] = [
+    const PTY_CASE_MARKERS: [&str; 4] = [
         "RCODE_PTY_CASE:normal_drop",
         "RCODE_PTY_CASE:async_cancel",
         "RCODE_PTY_CASE:panic",
+        "RCODE_PTY_CASE:approval",
     ];
 
     #[cfg(unix)]
@@ -21523,12 +23517,12 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             enters.len(),
-            3,
+            4,
             "expected one alternate-screen enter per PTY case\n{transcript}"
         );
         assert_eq!(
             leaves.len(),
-            3,
+            4,
             "expected one alternate-screen leave per PTY case\n{transcript}"
         );
 
@@ -21538,7 +23532,7 @@ mod tests {
         order.sort_unstable();
         assert_eq!(
             order.iter().map(|(_, enter)| *enter).collect::<Vec<_>>(),
-            vec![true, false, true, false, true, false],
+            vec![true, false, true, false, true, false, true, false],
             "alternate-screen enter/leave must be balanced and ordered\n{transcript}"
         );
 
@@ -21637,6 +23631,9 @@ mod tests {
         pty_panic_unwind(&resolved);
         println!("RCODE_PTY_CASE:panic");
 
+        pty_approval_fixture(&resolved);
+        println!("RCODE_PTY_CASE:approval");
+
         println!("{}", PTY_SENTINEL);
     }
 
@@ -21708,9 +23705,567 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn pty_approval_fixture(config: &ResolvedFrontendConfig) {
+        use rcode_protocol::{AgentId, SessionId, ShellApprovalRequest, ShellOperationKind, TurnId};
+        let request = ShellApprovalRequest {
+            request_id: "pty-approval".into(),
+            session_id: SessionId::new("pty-session"),
+            agent_id: AgentId::new("pty-agent"),
+            turn_id: TurnId::new("pty-turn"),
+            call_id: "pty-call".into(),
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec!["pty".into()],
+            cwd: std::path::PathBuf::from("/tmp"),
+            command: "echo pty".into(),
+            shell_type: "bash".into(),
+            description: "pty echo".into(),
+        };
+        let mut surface = TuiSurface::start(config).expect("approval PTY surface starts");
+        assert!(pty_raw_mode_enabled(), "approval PTY surface enables raw mode");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("approval PTY test runtime");
+        runtime
+            .block_on(surface.set_shell_approvals(std::slice::from_ref(&request)))
+            .expect("approval PTY fixture installs the request");
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some("pty-approval"),
+            "approval PTY fixture exposes the active request identity"
+        );
+        assert!(pty_raw_mode_enabled(), "approval PTY fixture keeps raw mode");
+        assert!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+                .expect("approval selection draw")
+                .is_none(),
+            "selecting Reject enters advice without a decision"
+        );
+        {
+            let approval = surface.model.approval.as_ref().expect("approval PTY fixture");
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(
+                approval.mode,
+                ApprovalMode::Advice,
+                "selecting Reject immediately focuses the advice draft"
+            );
+        }
+        {
+            let approval = surface.model.approval.as_mut().expect("approval PTY fixture");
+            assert!(approval.insert_advice_paste("use 读取"));
+        }
+        surface.draw().expect("approval advice fixture renders");
+        assert!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .expect("approval return draw")
+                .is_none(),
+            "leaving advice consumes no decision"
+        );
+        {
+            let approval = surface.model.approval.as_ref().expect("approval PTY fixture");
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+        }
+        assert!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+                .expect("approval advice refocus draw")
+                .is_none(),
+            "refocusing Reject consumes no decision"
+        );
+        {
+            let approval = surface.model.approval.as_mut().expect("approval PTY fixture");
+            approval.advice.clear();
+            approval.advice_cursor = 0;
+            assert!(approval.insert_advice_paste("use 读取"));
+        }
+        surface.draw().expect("approval advice fixture renders");
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("approval enter key")
+            .expect("Enter denies with the focused advice draft");
+        assert_eq!(
+            event,
+            InputEvent::ShellApproval {
+                request_id: "pty-approval".into(),
+                allow: false,
+                advice: Some("use 读取".into()),
+            },
+            "unexpected approval PTY event"
+        );
+        drop(surface);
+        assert!(
+            !pty_raw_mode_enabled(),
+            "approval PTY drop restores raw mode"
+        );
+    }
+
+    #[cfg(unix)]
     fn pty_raw_mode_enabled() -> bool {
         crossterm::terminal::is_raw_mode_enabled().expect("query PTY raw mode")
     }
+    fn approval_test_surface(
+        width: u16,
+        height: u16,
+    ) -> (TuiSurface<TestBackend>, mpsc::UnboundedSender<TerminalInput>) {
+        let terminal = Terminal::new(TestBackend::new(width, height))
+            .expect("approval test terminal");
+        let (sender, keys) = mpsc::unbounded_channel();
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.input = "draft".into();
+        model.cursor = 5;
+        model.focused_session_id = Some("focused".into());
+        let surface = TuiSurface {
+            terminal,
+            model,
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        (surface, sender)
+    }
+
+    /// Extracts one full terminal row per line, including both outer surface columns,
+    /// skipping cells covered by a wide grapheme so stale continuation cells never appear
+    /// as text and real spaces survive.
+    fn approval_rows(surface: &TuiSurface<TestBackend>) -> Vec<String> {
+        let buffer = surface.terminal.backend().buffer();
+        let width = buffer.area.width;
+        (0..buffer.area.height)
+            .map(|y| {
+                let mut text = String::new();
+                let mut x = 0;
+                while x < width {
+                    let Some(cell) = buffer.cell((x, y)) else {
+                        break;
+                    };
+                    let symbol = cell.symbol();
+                    text.push_str(symbol);
+                    x = x.saturating_add(str_display_width(symbol).max(1) as u16);
+                }
+                text
+            })
+            .collect()
+    }
+
+    fn approval_frame(surface: &TuiSurface<TestBackend>) -> String {
+        approval_rows(surface).join("\n")
+    }
+
+    fn approval_top_border_row(surface: &TuiSurface<TestBackend>) -> String {
+        approval_rows(surface)
+            .into_iter()
+            .find(|row| row.starts_with('┌'))
+            .unwrap_or_else(|| panic!("missing approval top border:\n{}", approval_frame(surface)))
+    }
+
+    fn assert_approval_short_title(surface: &TuiSurface<TestBackend>, description: &str) {
+        let top = approval_top_border_row(surface);
+        let prefix = format!("┌─ {description} ");
+        let frame = approval_frame(surface);
+        assert!(
+            top.starts_with(&prefix),
+            "short description {description:?} starts inside the top border after `┌─ `:\n{frame}"
+        );
+        assert!(
+            top.ends_with('┐'),
+            "titled top border keeps its square right corner:\n{frame}"
+        );
+        assert_eq!(
+            str_display_width(&top),
+            usize::from(surface.terminal.backend().buffer().area.width),
+            "titled top border spans the full panel width:\n{frame}"
+        );
+        let rows = approval_rows(surface);
+        let top_y = rows
+            .iter()
+            .position(|row| row.starts_with('┌'))
+            .expect("approval top border row") as u16;
+        let buffer = surface.terminal.backend().buffer();
+        let divider_fg = buffer.cell((1, buffer.area.height.saturating_sub(3))).unwrap().fg;
+        let border_dash = buffer.cell((1, top_y)).unwrap();
+        assert_eq!(border_dash.symbol(), "─", "{frame}");
+        assert_eq!(
+            border_dash.fg, divider_fg,
+            "top border keeps divider styling beside the title:\n{frame}"
+        );
+        let left_space = buffer.cell((2, top_y)).unwrap();
+        assert_eq!(left_space.symbol(), " ", "{frame}");
+        assert_eq!(
+            left_space.fg,
+            Color::Reset,
+            "title padding uses default styling:\n{frame}"
+        );
+        let first = description.chars().next().expect("description is nonempty");
+        let first_symbol = first.to_string();
+        let title_cell = buffer.cell((3, top_y)).unwrap();
+        assert_eq!(title_cell.symbol(), first_symbol.as_str(), "{frame}");
+        assert_eq!(
+            title_cell.fg,
+            Color::Reset,
+            "raw short description uses default text styling:\n{frame}"
+        );
+        assert!(
+            !title_cell.modifier.contains(Modifier::BOLD),
+            "short description is not styled like the F2 title:\n{frame}"
+        );
+        let fill_column = str_display_width(&prefix) as u16;
+        let fill = buffer.cell((fill_column, top_y)).unwrap();
+        assert_eq!(fill.symbol(), "─", "{frame}");
+        assert_eq!(
+            fill.fg, divider_fg,
+            "right title padding and border fill keep divider styling:\n{frame}"
+        );
+    }
+
+    fn approval_prompt_row(surface: &TuiSurface<TestBackend>, prompt: &str) -> (u16, String) {
+        let needle = prompt.trim_end();
+        let rows = approval_rows(surface);
+        let row = rows
+            .iter()
+            .position(|row| {
+                row.strip_prefix(' ')
+                    .unwrap_or(row.as_str())
+                    .starts_with(needle)
+            })
+            .unwrap_or_else(|| panic!("missing prompt {prompt:?}:\n{}", rows.join("\n")));
+        (row as u16, rows[row].clone())
+    }
+
+    fn approval_prompt_cursor(surface: &TuiSurface<TestBackend>, prompt: &str) -> (u16, u16) {
+        let (row, _) = approval_prompt_row(surface, prompt);
+        let buffer = surface.terminal.backend().buffer();
+        let column = (0..buffer.area.width)
+            .find(|&x| {
+                buffer
+                    .cell((x, row))
+                    .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing active prompt cursor for {prompt:?}:\n{}",
+                    approval_frame(surface)
+                )
+            });
+        (row, column)
+    }
+
+    fn approval_row_has_reversed(surface: &TuiSurface<TestBackend>, row: u16) -> bool {
+        let buffer = surface.terminal.backend().buffer();
+        (0..buffer.area.width).any(|x| {
+            buffer
+                .cell((x, row))
+                .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED))
+        })
+    }
+
+    fn approval_input_row(surface: &TuiSurface<TestBackend>) -> String {
+        approval_rows(surface).pop().expect("surface has rows")
+    }
+
+    fn approval_input_shows_prompt(
+        surface: &TuiSurface<TestBackend>,
+        prompt_prefix: &str,
+    ) -> bool {
+        approval_input_row(surface)
+            .strip_prefix(' ')
+            .is_some_and(|row| row.starts_with(prompt_prefix))
+    }
+
+    fn approval_chrome_rows(surface: &TuiSurface<TestBackend>) -> Vec<String> {
+        let rows = approval_rows(surface);
+        rows[rows.len().saturating_sub(3)..].to_vec()
+    }
+
+    fn assert_approval_chrome_preserved(
+        surface: &TuiSurface<TestBackend>,
+        chrome_before: &[String],
+        prompt_prefix: &str,
+    ) {
+        let rows = approval_rows(surface);
+        let frame = rows.join("\n");
+        let len = rows.len();
+        assert!(
+            len >= 3,
+            "surface must keep divider, status bar and input rows:\n{frame}"
+        );
+        let divider_index = len - 3;
+        if let Some(frame_bottom) = rows.iter().rposition(|row| row.starts_with('└')) {
+            assert!(
+                frame_bottom < divider_index,
+                "approval frame must end above the bottom divider, status bar and prompt:\n{frame}"
+            );
+        }
+        assert_eq!(
+            rows[len - 3],
+            chrome_before[0],
+            "bottom divider stays in its original position below the panel:\n{frame}"
+        );
+        assert_eq!(
+            rows[len - 2],
+            chrome_before[1],
+            "upper status bar stays in its original position below the panel:\n{frame}"
+        );
+        assert!(
+            rows[len - 1]
+                .strip_prefix(' ')
+                .unwrap_or(rows[len - 1].as_str())
+                .starts_with(prompt_prefix),
+            "original prompt stays visible in the bottom input row:\n{frame}"
+        );
+        let buffer = surface.terminal.backend().buffer();
+        let first = prompt_prefix
+            .chars()
+            .next()
+            .expect("prompt prefix is nonempty");
+        assert_eq!(
+            buffer
+                .cell((1, len as u16 - 1))
+                .map(|cell| cell.symbol().to_string()),
+            Some(first.to_string()),
+            "prompt keeps its original column:\n{frame}"
+        );
+    }
+
+    fn approval_rule_row_indices(rows: &[String]) -> Vec<usize> {
+        let Some(top) = rows.iter().position(|row| row.starts_with('┌')) else {
+            return Vec::new();
+        };
+        let Some(bottom) = rows.iter().rposition(|row| row.starts_with('└')) else {
+            return Vec::new();
+        };
+        if top >= bottom {
+            return Vec::new();
+        }
+        (top + 1..bottom)
+            .filter(|&index| {
+                let row = &rows[index];
+                row.starts_with('├') && row.ends_with('┤') && row.matches('─').count() >= 8
+            })
+            .collect()
+    }
+
+    fn approval_inner_rules(surface: &TuiSurface<TestBackend>) -> usize {
+        approval_rule_row_indices(&approval_rows(surface)).len()
+    }
+
+    /// Full-width tool result frames occupy surface columns `0..width` (`CLI-API-07`,
+    /// `CLI-API-10`). The compact approval frame must share those exact outer columns,
+    /// use square corners, and keep one cell of padding inside each side border.
+    fn assert_approval_tool_frame_geometry(surface: &TuiSurface<TestBackend>, label: &str) {
+        let buffer = surface.terminal.backend().buffer();
+        let width = buffer.area.width;
+        assert!(width >= 4, "{label}: surface width {width} cannot hold a framed panel");
+        let rows = approval_rows(surface);
+        let frame = rows.join("\n");
+        let top = rows
+            .iter()
+            .position(|row| row.starts_with('┌'))
+            .unwrap_or_else(|| panic!("{label}: missing square top edge:\n{frame}"));
+        let bottom = rows
+            .iter()
+            .rposition(|row| row.starts_with('└'))
+            .unwrap_or_else(|| panic!("{label}: missing square bottom edge:\n{frame}"));
+        assert!(top < bottom, "{label}: inverted frame rows:\n{frame}");
+        assert_eq!(
+            rows[top].chars().count(),
+            usize::from(width),
+            "{label}: top edge spans the full surface width like tool output:\n{frame}"
+        );
+        assert_eq!(
+            rows[bottom].chars().count(),
+            usize::from(width),
+            "{label}: bottom edge spans the full surface width like tool output:\n{frame}"
+        );
+        assert!(
+            rows[top].ends_with('┐') && rows[bottom].ends_with('┘'),
+            "{label}: square outer corners span both edges:\n{frame}"
+        );
+        for corner in ['╭', '╮', '╰', '╯'] {
+            assert!(
+                !frame.contains(corner),
+                "{label}: compact approval uses square corners, not {corner:?}:\n{frame}"
+            );
+        }
+        let top_y = top as u16;
+        let bottom_y = bottom as u16;
+        let divider_y = buffer.area.height.saturating_sub(3);
+        let divider_fg = buffer.cell((1, divider_y)).unwrap().fg;
+        assert_eq!(
+            buffer.cell((0, top_y)).unwrap().symbol(),
+            "┌",
+            "{label}: top-left corner sits at surface column 0:\n{frame}"
+        );
+        assert_eq!(
+            buffer.cell((width - 1, top_y)).unwrap().symbol(),
+            "┐",
+            "{label}: top-right corner sits at the last surface column:\n{frame}"
+        );
+        assert_eq!(
+            buffer.cell((0, bottom_y)).unwrap().symbol(),
+            "└",
+            "{label}: bottom-left corner sits at surface column 0:\n{frame}"
+        );
+        assert_eq!(
+            buffer.cell((width - 1, bottom_y)).unwrap().symbol(),
+            "┘",
+            "{label}: bottom-right corner sits at the last surface column:\n{frame}"
+        );
+        for &(x, y) in &[
+            (0, top_y),
+            (width - 1, top_y),
+            (0, bottom_y),
+            (width - 1, bottom_y),
+        ] {
+            assert_eq!(
+                buffer.cell((x, y)).unwrap().fg,
+                divider_fg,
+                "{label}: corners use divider color at ({x}, {y}):\n{frame}"
+            );
+        }
+        for x in 1..(width - 1) {
+            let top_symbol = buffer.cell((x, top_y)).unwrap().symbol();
+            assert!(
+                top_symbol != "┌" && top_symbol != "┐" && top_symbol != "│",
+                "{label}: top border spans between both outer corners around the title:\n{frame}"
+            );
+            assert_eq!(
+                buffer.cell((x, bottom_y)).unwrap().symbol(),
+                "─",
+                "{label}: bottom border spans between both outer corners:\n{frame}"
+            );
+        }
+        let rule_rows = approval_rule_row_indices(&rows);
+        for y in top + 1..bottom {
+            let y_u16 = y as u16;
+            if rule_rows.contains(&y) {
+                let left = buffer.cell((0, y_u16)).unwrap();
+                assert_eq!(
+                    left.symbol(),
+                    "├",
+                    "{label}: inner rule joins the left border at (0, {y}):\n{frame}"
+                );
+                assert_eq!(
+                    left.fg,
+                    divider_fg,
+                    "{label}: inner rule uses divider color:\n{frame}"
+                );
+                let right_col = width - 1;
+                assert_eq!(
+                    buffer.cell((right_col, y_u16)).unwrap().symbol(),
+                    "┤",
+                    "{label}: inner rule joins the right border at ({right_col}, {y}):\n{frame}"
+                );
+                assert_eq!(
+                    buffer.cell((1, y_u16)).unwrap().symbol(),
+                    "─",
+                    "{label}: inner rule starts after the left junction:\n{frame}"
+                );
+                assert_eq!(
+                    buffer.cell((width - 2, y_u16)).unwrap().symbol(),
+                    "─",
+                    "{label}: inner rule reaches the right junction:\n{frame}"
+                );
+            } else {
+                let left = buffer.cell((0, y_u16)).unwrap();
+                assert_eq!(
+                    left.symbol(),
+                    "│",
+                    "{label}: side border at column 0 row {y}:\n{frame}"
+                );
+                assert_eq!(
+                    left.fg,
+                    divider_fg,
+                    "{label}: side border uses divider color:\n{frame}"
+                );
+                assert_eq!(
+                    buffer.cell((1, y_u16)).unwrap().symbol(),
+                    " ",
+                    "{label}: one-cell padding follows the left border:\n{frame}"
+                );
+                assert_eq!(
+                    buffer.cell((width - 2, y_u16)).unwrap().symbol(),
+                    " ",
+                    "{label}: one-cell padding precedes the right border:\n{frame}"
+                );
+                assert_eq!(
+                    buffer.cell((width - 1, y_u16)).unwrap().symbol(),
+                    "│",
+                    "{label}: side border at the last column row {y}:\n{frame}"
+                );
+            }
+        }
+    }
+
+    fn assert_no_approval_instruction_prompt(frame: &str) {
+        assert!(
+            !frame.contains("What to do instead?"),
+            "input keeps the original prompt instead of an advice prompt:\n{frame}"
+        );
+    }
+
+    fn assert_no_approval_ids(frame: &str) {
+        for absent in [
+            "background",
+            "child",
+            "\"turn\"",
+            "\"call\"",
+            "pty-session",
+            "pty-agent",
+            "Session:",
+            "Agent:",
+            "Turn:",
+            "Call:",
+        ] {
+            assert!(
+                !frame.contains(absent),
+                "approval panel must not show raw identifier or label {absent:?}:\n{frame}"
+            );
+        }
+    }
+
+    fn approval_send_key(
+        sender: &mpsc::UnboundedSender<TerminalInput>,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        generation: u64,
+    ) {
+        sender
+            .send(TerminalInput::ApprovalKey {
+                key: KeyEvent::new(code, modifiers),
+                generation,
+            })
+            .unwrap();
+    }
+
+    fn approval_queue_request(
+        request_id: &str,
+        marker: &str,
+        payload: &str,
+    ) -> rcode_protocol::ShellApprovalRequest {
+        use rcode_protocol::{
+            AgentId, SessionId, ShellApprovalRequest, ShellOperationKind, TurnId,
+        };
+        ShellApprovalRequest {
+            request_id: request_id.into(),
+            session_id: SessionId::new(format!("{request_id}-session")),
+            agent_id: AgentId::new(format!("{request_id}-agent")),
+            turn_id: TurnId::new(format!("{request_id}-turn")),
+            call_id: format!("{request_id}-call"),
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec![marker.into(), format!("--payload={payload}")],
+            cwd: std::path::PathBuf::from("/tmp"),
+            command: format!("echo {marker} --payload={payload}"),
+            shell_type: "bash".into(),
+            description: format!("queue {}", marker.to_ascii_lowercase()),
+        }
+    }
+
     #[tokio::test]
     async fn approval_backend_keeps_draft_and_rejects_buffered_gestures() {
         use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
@@ -21719,44 +24274,222 @@ mod tests {
         let operation = ShellOperation {
             kind: ShellOperationKind::External,
             target: "echo\u{1b}[2J".into(),
-            args: vec!["{bold}".into()],
+            args: vec!["读取".into(), "ARG-WALL-MARKER".into()],
             cwd: "/tmp".into(),
         };
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation,
+            "call".into(), &operation, "echo \\u{1b}[2J {bold}", "bash",
+            "echo hostile text",
         );
         let request = owner.snapshot().remove(0);
-        let terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        let (sender, keys) = mpsc::unbounded_channel();
-        let mut model = TuiModel::new(&CliConfig::default());
-        model.input = "draft".into();
-        model.cursor = 5;
-        model.focused_session_id = Some("focused".into());
-        let mut surface = TuiSurface {
-            terminal, model, keys,
-            stop: Arc::new(AtomicBool::new(false)),
-            input_preview_generation: Arc::new(Mutex::new(None)),
-            mouse_capture_enabled: false,
-            _guard: None,
-        };
+        let (mut surface, sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        assert!(input_before.contains("rcode> draft"));
         sender.send(TerminalInput::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))).unwrap();
-        surface.set_shell_approval(Some(&request)).await.unwrap();
-        let rendered = surface_rows(&surface).join("\n");
-        assert!(rendered.contains("background"));
-        assert!(rendered.contains("child"));
-        assert!(rendered.contains("\\u{1b}"));
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        let rendered = approval_frame(&surface);
+        let compact = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "wide 80x20");
+        assert_approval_short_title(&surface, "echo hostile text");
+        assert!(
+            rendered.contains("bash · /tmp"),
+            "header row carries dialect and working directory:\n{rendered}"
+        );
+        assert_eq!(
+            approval_inner_rules(&surface),
+            3,
+            "header, command, blocked operation and choices are separated by rules:\n{rendered}"
+        );
+        let rows = approval_rows(&surface);
+        let rule_rows = approval_rule_row_indices(&rows);
+        let header_row = rows
+            .iter()
+            .position(|row| row.contains("bash · /tmp"))
+            .unwrap_or_else(|| panic!("missing header:\n{rendered}"));
+        let command_row = rows
+            .iter()
+            .position(|row| row.contains("{bold}"))
+            .unwrap_or_else(|| panic!("missing source command:\n{rendered}"));
+        let blocked_row = rows
+            .iter()
+            .position(|row| row.contains("Blocked: external"))
+            .unwrap_or_else(|| panic!("missing blocked operation:\n{rendered}"));
+        let approve_row = rows
+            .iter()
+            .position(|row| row.contains("> Approve"))
+            .unwrap_or_else(|| panic!("missing choices:\n{rendered}"));
+        assert!(
+            rule_rows.len() >= 3
+                && header_row < rule_rows[0]
+                && rule_rows[0] < command_row
+                && command_row < rule_rows[1]
+                && rule_rows[1] < blocked_row
+                && blocked_row < rule_rows[2]
+                && rule_rows[2] < approve_row,
+            "panel order must be header, rule, command, rule, blocked operation, rule, choices:\n{rendered}"
+        );
+        let frame_width = rows[header_row].chars().count();
+        let buffer = surface.terminal.backend().buffer();
+        let width = buffer.area.width;
+        assert_eq!(frame_width, usize::from(width));
+        let header_y = header_row as u16;
+        assert_eq!(buffer.cell((0, header_y)).unwrap().symbol(), "│");
+        assert_eq!(buffer.cell((1, header_y)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((2, header_y)).unwrap().symbol(), "b");
+        assert_eq!(buffer.cell((width - 3, header_y)).unwrap().symbol(), "s");
+        assert_eq!(buffer.cell((width - 2, header_y)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((width - 1, header_y)).unwrap().symbol(), "│");
+        for (row_index, first) in [(command_row, "e"), (blocked_row, "B"), (approve_row, ">")] {
+            let y = row_index as u16;
+            assert_eq!(buffer.cell((0, y)).unwrap().symbol(), "│");
+            assert_eq!(buffer.cell((1, y)).unwrap().symbol(), " ");
+            assert_eq!(buffer.cell((2, y)).unwrap().symbol(), first);
+            assert_eq!(buffer.cell((width - 2, y)).unwrap().symbol(), " ");
+            assert_eq!(buffer.cell((width - 1, y)).unwrap().symbol(), "│");
+        }
+        assert!(
+            rows[header_row].starts_with("│ ")
+                && rows[header_row].ends_with(" │")
+                && rows[command_row].starts_with("│ ")
+                && rows[command_row].ends_with(" │")
+                && rows[blocked_row].starts_with("│ ")
+                && rows[blocked_row].ends_with(" │")
+                && rows[approve_row].starts_with("│ ")
+                && rows[approve_row].ends_with(" │"),
+            "framed content keeps one cell of padding inside each side border:\n{rendered}"
+        );
+        assert_eq!(
+            rule_rows.len(),
+            3,
+            "normal framed panel renders three inner dividers:\n{rendered}"
+        );
+        for &index in &rule_rows {
+            let rule = &rows[index];
+            assert!(
+                rule.starts_with('├')
+                    && rule.ends_with('┤')
+                    && rule.chars().count() == frame_width
+                    && rule.matches('─').count() == frame_width.saturating_sub(2),
+                "inner dividers join both side borders with junctions:\n{rendered}"
+            );
+        }
+        assert!(
+            compact.contains("Blocked: external · echo") && compact.contains("读取")
+                && compact.contains("ARG-WALL-MARKER"),
+            "blocked operation shows kind, target and readable arguments:\n{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("Blocked:").count(),
+            1,
+            "arguments stay inline instead of an argument wall:\n{rendered}"
+        );
+        assert!(
+            compact.contains("> Approve"),
+            "selected Approve row carries the completion marker:\n{rendered}"
+        );
+        assert!(
+            !compact.contains("Esc to Approve"),
+            "Esc to Approve only appears while Reject is selected:\n{rendered}"
+        );
+        assert!(compact.contains("Reject & Send what to do instead"), "{rendered}");
+        assert!(compact.contains("F2 details") || compact.contains("F2"), "{rendered}");
+        assert!(rendered.contains("\\u{1b}"), "control chars render escaped:\n{rendered}");
+        assert!(rendered.contains("{bold}"), "markup stays inert literal text:\n{rendered}");
+        assert!(!rendered.contains('\u{1b}'), "raw terminal controls stay inert");
+        assert!(compact.contains("echo") && !compact.contains("Command:"), "{rendered}");
+        assert!(!rendered.contains("Arguments:"), "compact view has no argument list:\n{rendered}");
+        assert_no_approval_ids(&rendered);
+        assert_no_approval_instruction_prompt(&rendered);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(
+            approval_prompt_row(&surface, "rcode> ").0,
+            prompt_before.0,
+            "original prompt keeps its row"
+        );
+        assert_eq!(
+            approval_input_row(&surface),
+            input_before,
+            "original draft stays unchanged while Approve is selected:\n{rendered}"
+        );
+        assert!(
+            !approval_row_has_reversed(&surface, prompt_before.0),
+            "inactive Approve input shows no cursor:\n{rendered}"
+        );
+
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+        }
+        let reject = approval_frame(&surface);
+        let reject_compact = approval_frame(&surface);
+        assert!(
+            reject_compact.contains("Esc to Approve"),
+            "Approve row changes to Esc to Approve while Reject is selected:\n{reject}"
+        );
+        assert!(
+            reject_compact.contains("> Reject & Send what to do instead"),
+            "selected Reject row carries the completion marker:\n{reject}"
+        );
+        assert!(
+            !reject_compact.contains("> Approve"),
+            "Approve is no longer the selected action:\n{reject}"
+        );
+        assert_eq!(
+            approval_prompt_row(&surface, "rcode> ").0,
+            prompt_before.0,
+            "advice editing keeps the original prompt row:\n{reject}"
+        );
+        assert!(
+            approval_input_shows_prompt(&surface, "rcode>"),
+            "advice uses the original configured prompt:\n{reject}"
+        );
+        assert_no_approval_instruction_prompt(&reject);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> "),
+            (prompt_before.0, 1 + str_display_width("rcode> ") as u16),
+            "Reject focuses the real input with an active cursor:\n{reject}"
+        );
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap(),
+            None,
+            "Esc from Reject only returns selection without denying"
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+        }
+        let back = approval_frame(&surface);
+        assert!(approval_frame(&surface).contains("> Approve"), "{back}");
+        assert!(!approval_frame(&surface).contains("Esc to Approve"), "{back}");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+
         let generation = surface.model.approval_receipt.lock().unwrap().unwrap();
-        sender.send(TerminalInput::ApprovalKey {
-            key: KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), generation,
+        approval_send_key(&sender, KeyCode::Right, KeyModifiers::NONE, generation);
+        // Old-generation keys are fenced: they must neither deny nor enter the new advice draft.
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation);
+        approval_send_key(&sender, KeyCode::Char('z'), KeyModifiers::NONE, generation);
+        // Immediately typed advice with the re-armed generation lands in the draft.
+        approval_send_key(&sender, KeyCode::Char('u'), KeyModifiers::NONE, generation + 1);
+        sender.send(TerminalInput::ApprovalPaste {
+            text: "se read_file".into(),
+            generation: generation + 1,
         }).unwrap();
-        sender.send(TerminalInput::ApprovalKey {
-            key: KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), generation,
-        }).unwrap();
-        sender.send(TerminalInput::ApprovalPaste { text: "use read_file".into(), generation: generation + 1 }).unwrap();
-        sender.send(TerminalInput::ApprovalKey {
-            key: KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), generation: generation + 1,
-        }).unwrap();
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation + 1);
         let event = surface.next_input().await.unwrap().unwrap();
         assert_eq!(event, InputEvent::ShellApproval {
             request_id: request.request_id.clone(), allow: false, advice: Some("use read_file".into()),
@@ -21765,8 +24498,20 @@ mod tests {
         owner.respond(&request_id, allow, advice).unwrap();
         assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("use read_file".into())));
         assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        surface.set_shell_approval(None).await.unwrap();
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(
+            approval_input_row(&surface),
+            input_before,
+            "saved draft and prompt return after the request ends"
+        );
+        assert_eq!(
+            approval_chrome_rows(&surface),
+            chrome_before,
+            "divider, status bar and prompt return in their original positions"
+        );
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
         sender.send(TerminalInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))).unwrap();
         assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
             line: "draftx".into(), preview_generation: None,
@@ -21774,53 +24519,160 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_requires_reviewing_narrow_long_details_before_allow() {
+    async fn approval_narrow_panel_keeps_transcript_and_allows_unread_approve() {
         use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
         let broker = ShellApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
+        let long = "x".repeat(120);
         let operation = ShellOperation {
             kind: ShellOperationKind::External,
             target: "echo".into(),
-            args: vec![format!("--payload={} ARG-END-MARKER", "x".repeat(120))],
+            args: vec!["读取 😀".into(), format!("--payload={long}")],
             cwd: "/tmp".into(),
         };
+        let command = format!("echo --payload={long}");
         let decision = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
-            "call".into(), &operation,
+            "call".into(), &operation, &command, "bash",
+            "inspect long payload",
         );
         let request = owner.snapshot().remove(0);
-        let terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
-        let (_sender, keys) = mpsc::unbounded_channel();
-        let mut model = TuiModel::new(&CliConfig::default());
-        model.input = "draft".into();
-        model.cursor = 5;
-        model.focused_session_id = Some("focused".into());
-        let mut surface = TuiSurface {
-            terminal, model, keys,
-            stop: Arc::new(AtomicBool::new(false)),
-            input_preview_generation: Arc::new(Mutex::new(None)),
-            mouse_capture_enabled: false,
-            _guard: None,
-        };
-        surface.set_shell_approval(Some(&request)).await.unwrap();
-        let approval = surface.model.approval.as_ref().unwrap();
-        assert!(approval.max_scroll > 0);
-        assert!(!approval.reviewed, "narrow wrapped details are not initially reviewed");
-        assert!(!surface_rows(&surface).join("\n").contains("ARG-END-MARKER"));
+        let (mut surface, _sender) = approval_test_surface(30, 16);
+        surface
+            .write(OutputKind::Content, "conversation marker", false)
+            .await
+            .unwrap();
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.max_scroll > 0);
+            assert!(approval.overflow, "narrow wrapped details overflow the collapsed panel");
+            assert!(
+                usize::from(approval.detail_viewport) <= 8,
+                "collapsed details stay within half the screen"
+            );
+        }
+        let joined = approval_frame(&surface);
+        let compact = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "narrow 30x16");
+        assert_approval_short_title(&surface, "inspect long payload");
+        assert!(joined.contains("conversation marker"), "panel leaves transcript visible:\n{joined}");
+        assert!(approval_inner_rules(&surface) >= 1, "narrow panel keeps a rule:\n{joined}");
+        let narrow_buffer = surface.terminal.backend().buffer();
+        let narrow_width = narrow_buffer.area.width;
+        let header_row = approval_rows(&surface)
+            .into_iter()
+            .position(|row| row.contains("bash · /tmp"))
+            .expect("narrow header row");
+        let header_y = header_row as u16;
+        assert_eq!(narrow_buffer.cell((0, header_y)).unwrap().symbol(), "│");
+        assert_eq!(narrow_buffer.cell((1, header_y)).unwrap().symbol(), " ");
+        assert_eq!(narrow_buffer.cell((2, header_y)).unwrap().symbol(), "b");
         assert_eq!(
-            surface.handle_approval_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap(),
-            None,
-            "Allow must stay unavailable before the full operation is reviewed"
+            narrow_buffer.cell((narrow_width - 3, header_y)).unwrap().symbol(),
+            "s"
         );
-        assert_eq!(owner.snapshot().len(), 1);
         assert_eq!(
-            surface.handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)).unwrap(),
-            None
+            narrow_buffer.cell((narrow_width - 2, header_y)).unwrap().symbol(),
+            " "
         );
-        assert!(surface.model.approval.as_ref().unwrap().reviewed);
-        assert!(surface_rows(&surface).join("\n").contains("ARG-END-MARKER"));
+        assert_eq!(
+            narrow_buffer.cell((narrow_width - 1, header_y)).unwrap().symbol(),
+            "│"
+        );
+        assert!(
+            compact.contains("│ bash · /tmp") && compact.contains("F2 details │"),
+            "header keeps one-space padding inside the border with dialect, cwd and F2 hint:\n{joined}"
+        );
+        assert!(compact.contains("> Approve"), "{joined}");
+        assert!(
+            compact.contains("Reject & Send what to do") && compact.contains("instead"),
+            "narrow choices wrap the Reject label without dropping it:\n{joined}"
+        );
+        assert!(
+            !compact.contains("Esc to Approve"),
+            "Approve selection does not advertise Esc to Approve:\n{joined}"
+        );
+        assert!(compact.contains("echo --payload="), "{joined}");
+        assert_no_approval_ids(&joined);
+        assert_no_approval_instruction_prompt(&joined);
+        for absent in ["Command:", "Arguments:", "Session:", "Agent:", "Directory:"] {
+            assert!(
+                !joined.contains(absent),
+                "compact panel must not show {absent:?}:\n{joined}"
+            );
+        }
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(
+            approval_input_row(&surface),
+            input_before,
+            "input row stays unchanged while Approve is selected:\n{joined}"
+        );
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert!(
+            !approval_row_has_reversed(&surface, prompt_before.0),
+            "inactive Approve input shows no cursor:\n{joined}"
+        );
+        assert!(
+            !compact.contains("Blocked: external"),
+            "initial narrow viewport starts on the source command:\n{joined}"
+        );
+        let mut saw_blocked = false;
+        let mut saw_args = false;
+        for _ in 0..6 {
+            let compact_now = approval_frame(&surface);
+            if !saw_blocked && compact_now.contains("Blocked: external") {
+                saw_blocked = true;
+                let frame = approval_frame(&surface);
+                assert!(
+                    !frame.contains("Arguments:"),
+                    "no argument wall in compact view:\n{frame}"
+                );
+                assert_no_approval_ids(&frame);
+                assert_no_approval_instruction_prompt(&frame);
+                assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+            }
+            if !saw_args && compact_now.contains("读取 😀") {
+                saw_args = true;
+                let frame = approval_frame(&surface);
+                assert!(
+                    !frame.contains("Arguments:"),
+                    "no argument wall in compact view:\n{frame}"
+                );
+                assert_no_approval_ids(&frame);
+                assert_no_approval_instruction_prompt(&frame);
+                assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+            }
+            if saw_blocked && saw_args {
+                break;
+            }
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+        }
+        let scrolled = approval_frame(&surface);
+        assert!(saw_blocked, "PageDown scrolls to the blocked operation:\n{scrolled}");
+        assert!(saw_args, "blocked operation keeps readable Unicode arguments:\n{scrolled}");
+        assert!(surface.model.approval.as_ref().unwrap().scroll > 0);
+        assert_eq!(
+            approval_input_row(&surface),
+            input_before,
+            "scrolling leaves the normal input unchanged:\n{scrolled}"
+        );
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert!(
+            !approval_row_has_reversed(&surface, prompt_before.0),
+            "scrolling keeps the inactive Approve input cursor hidden:\n{scrolled}"
+        );
         let event = surface
-            .handle_approval_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap()
             .unwrap();
         assert_eq!(event, InputEvent::ShellApproval {
@@ -21832,11 +24684,760 @@ mod tests {
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_f2_popup_scrolls_complete_details_and_esc_keeps_decision() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let long = "x".repeat(160);
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec![
+                format!("--payload={long} ARG-END-MARKER"),
+                "读取 😀 UNIQUE-ARG".into(),
+            ],
+            cwd: "/tmp/approval/deeply/nested/working/directory".into(),
+        };
+        let command = format!("echo --payload={long}");
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation, &command, "bash",
+            "inspect nested payload and show full description in details",
+        );
+        let request = owner.snapshot().remove(0);
+        let (mut surface, _sender) = approval_test_surface(40, 16);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        let title_row = approval_top_border_row(&surface);
+        assert!(
+            title_row.starts_with("┌─ inspect nested"),
+            "overlong description stays as a clipped title inside the top border:\n{title_row}"
+        );
+        assert!(title_row.ends_with('┐'), "{title_row}");
+        assert_eq!(str_display_width(&title_row), 40, "{title_row}");
+        assert!(
+            !title_row.contains("inspect nested payload and show full description in details"),
+            "description too long for the 40-column border is clipped there:\n{title_row}"
+        );
+        assert_approval_tool_frame_geometry(&surface, "clipped title 40x16");
+        assert!(surface.model.approval.as_ref().unwrap().overflow);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+        }
+        let advice = approval_frame(&surface);
+        assert!(approval_frame(&surface).contains("Esc to Approve"), "{advice}");
+        assert!(
+            approval_frame(&surface).contains("> Reject & Send what to do instead"),
+            "{advice}"
+        );
+        assert_no_approval_instruction_prompt(&advice);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        let advice_cursor = approval_prompt_cursor(&surface, "rcode> ");
+        assert_eq!(advice_cursor.0, prompt_before.0, "advice uses the same bottom input row");
+        assert_eq!(advice_cursor.1, 1 + str_display_width("rcode> ") as u16);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.expanded);
+            assert!(approval.popup_max_scroll > 0);
+        }
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Shell approval · full details"), "{opened}");
+        let opened_words = approval_rows(&surface)
+            .iter()
+            .map(|row| row.trim())
+            .filter(|row| !row.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            opened_words.contains(
+                "Description: inspect nested payload and show full description in details"
+            ),
+            "F2 details include the full description even after top-border clipping:\n{opened}"
+        );
+        assert!(opened.contains("Command:"), "{opened}");
+        assert!(opened.contains("Operation: external · echo"), "{opened}");
+        assert!(opened.contains("Arguments:"), "{opened}");
+        assert!(
+            !opened.contains("\\u{"),
+            "printable Unicode details stay verbatim, not escaped:\n{opened}"
+        );
+        assert_no_approval_ids(&opened);
+        assert_no_approval_instruction_prompt(&opened);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().popup_scroll, 1);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().popup_scroll > 0);
+        let end = approval_frame(&surface);
+        assert!(end.contains("UNIQUE-ARG"), "End reaches the final argument:\n{end}");
+        assert!(end.contains("读取 😀 UNIQUE-ARG"), "printable Unicode argument is verbatim:\n{end}");
+        assert!(end.contains("Shell: bash"), "{end}");
+        assert!(end.contains("Directory:"), "{end}");
+        let end_rows = approval_rows(&surface);
+        let wrapped_path: String = end_rows.iter().map(|row| row.trim()).collect();
+        assert!(
+            wrapped_path.contains("/tmp/approval/deeply/nested/working/directory"),
+            "full working directory appears across wrapped F2 rows:\n{end}"
+        );
+        assert!(
+            end.contains("Source: session 1 · agent 1"),
+            "source context uses stable display labels instead of raw IDs:\n{end}"
+        );
+        assert!(!end.contains("\\u{"), "printable Unicode details stay verbatim:\n{end}");
+        assert_no_approval_ids(&end);
+        assert_no_approval_instruction_prompt(&end);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().popup_scroll, 0);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().popup_scroll > 0);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.expanded);
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+        }
+        let collapsed = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "narrow 40x16");
+        assert!(collapsed.contains("F2"), "{collapsed}");
+        assert!(
+            approval_frame(&surface).contains("Esc to Approve"),
+            "Esc from details restores the Reject selection:\n{collapsed}"
+        );
+        assert!(
+            approval_frame(&surface).contains("> Reject & Send what to do instead"),
+            "{collapsed}"
+        );
+        assert!(
+            approval_input_shows_prompt(&surface, "rcode>"),
+            "advice keeps the original prompt after closing details:\n{collapsed}"
+        );
+        assert_no_approval_instruction_prompt(&collapsed);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), advice_cursor);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap(),
+            None,
+            "Esc from Reject only returns selection without denying"
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+        }
+        let restored = approval_frame(&surface);
+        assert!(approval_frame(&surface).contains("> Approve"), "{restored}");
+        assert!(!approval_frame(&surface).contains("Esc to Approve"), "{restored}");
+        assert!(approval_frame(&surface).contains("Reject & Send what to do instead"), "{restored}");
+        assert!(restored.contains("rcode> draft"), "Esc from Reject restores the saved draft:\n{restored}");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: false, advice: None,
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_advice_blank_enter_denies_and_esc_returns_to_actions() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec!["hello".into()],
+            cwd: "/tmp".into(),
+        };
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation, "echo hello", "bash",
+            "echo greeting",
+        );
+        let request = owner.snapshot().remove(0);
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        let joined = approval_frame(&surface);
+        let compact = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "advice 80x20");
+        assert_approval_short_title(&surface, "echo greeting");
+        assert!(joined.contains("bash · /tmp"), "{joined}");
+        assert_eq!(
+            approval_inner_rules(&surface),
+            3,
+            "rules separate panel sections:\n{joined}"
+        );
+        assert!(compact.contains("Blocked: external · echo hello"), "{joined}");
+        assert!(compact.contains("> Approve"), "{joined}");
+        assert!(compact.contains("Reject & Send what to do instead"), "{joined}");
+        assert!(compact.contains("F2"), "{joined}");
+        assert_no_approval_ids(&joined);
+        assert_no_approval_instruction_prompt(&joined);
+        for absent in ["Command:", "Arguments:", "Session:", "Agent:", "Directory:"] {
+            assert!(!joined.contains(absent), "compact panel must not show {absent:?}:\n{joined}");
+        }
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+        }
+        let generation_before_tab = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(
+                approval.mode,
+                ApprovalMode::Advice,
+                "Tab to Reject immediately focuses the advice draft"
+            );
+        }
+        assert!(
+            surface.model.approval_receipt.lock().unwrap().unwrap() > generation_before_tab,
+            "switching to advice re-arms input at a newer generation"
+        );
+        assert_eq!(
+            surface.model.input, "draft",
+            "entering advice never mutates the saved draft"
+        );
+        assert_eq!(surface.model.cursor, 5);
+        let focused = approval_frame(&surface);
+        let focused_compact = approval_frame(&surface);
+        assert!(
+            focused_compact.contains("Esc to Approve"),
+            "Approve row becomes Esc to Approve:\n{focused}"
+        );
+        assert!(
+            focused_compact.contains("> Reject & Send what to do instead"),
+            "{focused}"
+        );
+        assert!(!focused_compact.contains("> Approve"), "{focused}");
+        assert_no_approval_instruction_prompt(&focused);
+        assert!(
+            approval_input_shows_prompt(&surface, "rcode>"),
+            "advice editing keeps the original configured prompt:\n{focused}"
+        );
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        let advice_cursor = approval_prompt_cursor(&surface, "rcode> ");
+        assert_eq!(advice_cursor.0, prompt_before.0);
+        assert_eq!(
+            advice_cursor.1,
+            1 + str_display_width("rcode> ") as u16,
+            "advice editor cursor starts after the original prompt:\n{focused}"
+        );
+        let generation_before_backtab = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
+                .unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+        }
+        assert!(
+            surface.model.approval_receipt.lock().unwrap().unwrap() > generation_before_backtab,
+            "returning from advice re-arms input at a newer generation"
+        );
+        let restored = approval_frame(&surface);
+        assert!(approval_frame(&surface).contains("> Approve"), "{restored}");
+        assert!(!approval_frame(&surface).contains("Esc to Approve"), "{restored}");
+        assert!(restored.contains("rcode> draft"), "draft restores when leaving Reject:\n{restored}");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+        }
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap(),
+            None,
+            "Esc from Reject only returns selection without denying"
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(
+                approval.selected,
+                ApprovalAction::Approve,
+                "Esc from Reject returns to Approve"
+            );
+        }
+        let escaped = approval_frame(&surface);
+        assert!(approval_frame(&surface).contains("> Approve"), "{escaped}");
+        assert!(!approval_frame(&surface).contains("Esc to Approve"), "{escaped}");
+        assert!(escaped.contains("rcode> draft"), "Esc from Reject restores the saved draft:\n{escaped}");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+        }
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: false, advice: None,
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        let restored = approval_frame(&surface);
+        assert!(restored.contains("rcode> draft"), "{restored}");
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation, "echo hello", "bash",
+            "echo greeting",
+        );
+        let request = owner.snapshot().remove(0);
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().mode == ApprovalMode::Advice);
+        assert!(
+            surface
+                .model
+                .approval
+                .as_mut()
+                .unwrap()
+                .insert_advice_text("   ")
+        );
+        surface.draw().unwrap();
+        let whitespace_frame = approval_frame(&surface);
+        assert!(
+            approval_input_shows_prompt(&surface, "rcode>"),
+            "whitespace advice keeps the original prompt:\n{whitespace_frame}"
+        );
+        assert_no_approval_instruction_prompt(&whitespace_frame);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> "),
+            (
+                prompt_before.0,
+                1 + str_display_width("rcode> ") as u16 + 3
+            ),
+            "advice cursor follows whitespace after the original prompt:\n{whitespace_frame}"
+        );
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: false, advice: None,
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_advice_paste_navigation_and_utf8_feedback() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec!["读取 😀".into()],
+            cwd: "/tmp".into(),
+        };
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation, "echo 读取 😀", "bash",
+            "run unicode echo",
+        );
+        let request = owner.snapshot().remove(0);
+        let (mut surface, sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        let unicode = approval_frame(&surface);
+        let unicode_compact = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "unicode 80x20");
+        assert_approval_short_title(&surface, "run unicode echo");
+        assert!(
+            unicode.contains("echo 读取 😀"),
+            "source command keeps printable Unicode verbatim:\n{unicode}"
+        );
+        assert!(
+            unicode_compact.contains("Blocked: external") && unicode_compact.contains("\"读取 😀\""),
+            "blocked operation keeps readable quoted Unicode arguments:\n{unicode}"
+        );
+        assert!(!unicode.contains("\\u{"), "printable Unicode is not escaped:\n{unicode}");
+        assert_no_approval_ids(&unicode);
+        assert_no_approval_instruction_prompt(&unicode);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
+        let generation = surface.model.approval_receipt.lock().unwrap().unwrap();
+        let send_key = |sender: &mpsc::UnboundedSender<TerminalInput>, code: KeyCode, modifiers: KeyModifiers, generation: u64| {
+            sender
+                .send(TerminalInput::ApprovalKey {
+                    key: KeyEvent::new(code, modifiers),
+                    generation,
+                })
+                .unwrap();
+        };
+        // Tab to Reject immediately focuses the advice draft without an extra Enter.
+        send_key(&sender, KeyCode::Tab, KeyModifiers::NONE, generation);
+        let advice_generation = generation + 1;
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "use 读取 😀".into(),
+                generation: advice_generation,
+            })
+            .unwrap();
+        send_key(&sender, KeyCode::Left, KeyModifiers::NONE, advice_generation);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "安全".into(),
+                generation: advice_generation,
+            })
+            .unwrap();
+        send_key(&sender, KeyCode::Home, KeyModifiers::NONE, advice_generation);
+        send_key(&sender, KeyCode::End, KeyModifiers::NONE, advice_generation);
+        send_key(&sender, KeyCode::Left, KeyModifiers::NONE, advice_generation);
+        send_key(&sender, KeyCode::Backspace, KeyModifiers::NONE, advice_generation);
+        send_key(&sender, KeyCode::Delete, KeyModifiers::NONE, advice_generation);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "好".into(),
+                generation: advice_generation,
+            })
+            .unwrap();
+        send_key(&sender, KeyCode::Enter, KeyModifiers::SHIFT, advice_generation);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "其次".into(),
+                generation: advice_generation,
+            })
+            .unwrap();
+        send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, advice_generation);
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(),
+            allow: false,
+            advice: Some("use 读取 安好\n其次".into()),
+        });
+        let multiline = approval_frame(&surface);
+        assert!(
+            multiline.contains("rcode> use 读取 安好"),
+            "multiline advice renders after the original prompt:\n{multiline}"
+        );
+        assert!(multiline.contains("其次"), "{multiline}");
+        assert_no_approval_instruction_prompt(&multiline);
+        let buffer = surface.terminal.backend().buffer();
+        let height = buffer.area.height;
+        assert!(
+            (height.saturating_sub(2)..height)
+                .any(|row| approval_row_has_reversed(&surface, row)),
+            "active advice cursor stays in the input area:\n{multiline}"
+        );
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(
+            decision.await,
+            ShellApprovalDecision::Deny(Some("use 读取 安好\n其次".into()))
+        );
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        let restored = approval_frame(&surface);
+        assert!(restored.contains("rcode> draft"), "{restored}");
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_panel_resize_updates_bounds_and_overflow() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec!["hello".into()],
+            cwd: "/tmp".into(),
+        };
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation, "echo hello", "bash",
+            "echo resize",
+        );
+        let request = owner.snapshot().remove(0);
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface
+            .write(OutputKind::Content, "resize marker", false)
+            .await
+            .unwrap();
+        surface.draw().unwrap();
+        let prompt_80 = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_80 = approval_chrome_rows(&surface);
+        let input_80 = approval_input_row(&surface);
+        // Capture 24x8 normal chrome before approval to verify it stays below the frame.
+        surface.terminal.backend_mut().resize(24, 8);
+        surface.draw().unwrap();
+        let prompt_24 = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_24 = approval_chrome_rows(&surface);
+        let input_24 = approval_input_row(&surface);
+        surface.terminal.backend_mut().resize(80, 20);
+        surface.draw().unwrap();
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_80);
+        assert_eq!(approval_chrome_rows(&surface), chrome_80);
+        assert_eq!(approval_input_row(&surface), input_80);
+
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.overflow, "short details fit at 80 columns");
+            assert_eq!(approval.max_scroll, 0);
+        }
+        let wide = approval_frame(&surface);
+        let wide_compact = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "resized 80x20");
+        assert_approval_short_title(&surface, "echo resize");
+        assert_eq!(
+            approval_inner_rules(&surface),
+            3,
+            "wide compact panel shows three rules:\n{wide}"
+        );
+        assert!(wide.contains("bash · /tmp"), "{wide}");
+        assert!(wide_compact.contains("Blocked: external · echo hello"), "{wide}");
+        assert!(wide_compact.contains("> Approve"), "{wide}");
+        assert!(wide_compact.contains("Reject & Send what to do instead"), "{wide}");
+        assert!(
+            wide_compact.contains("F2"),
+            "F2 details stays available even when not overflowing:\n{wide}"
+        );
+        assert_no_approval_ids(&wide);
+        assert_no_approval_instruction_prompt(&wide);
+        assert_approval_chrome_preserved(&surface, &chrome_80, "rcode>");
+        assert_eq!(approval_input_row(&surface), input_80);
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_80.0);
+        assert!(!approval_row_has_reversed(&surface, prompt_80.0));
+
+        // F2 opens full details even when the compact content fits.
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().expanded);
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Shell approval · full details"), "{opened}");
+        assert!(
+            opened.contains("Description: echo resize"),
+            "F2 details include the short invocation description even when fully visible:\n{opened}"
+        );
+        assert!(opened.contains("Operation: external"), "{opened}");
+        assert!(opened.contains("Arguments:"), "{opened}");
+        assert!(opened.contains("Directory: /tmp"), "{opened}");
+        assert_no_approval_ids(&opened);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.expanded);
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+        }
+        assert!(approval_frame(&surface).contains("> Approve"));
+        assert_eq!(approval_input_row(&surface), input_80);
+        assert!(!approval_row_has_reversed(&surface, prompt_80.0));
+        assert_approval_chrome_preserved(&surface, &chrome_80, "rcode>");
+
+        // Tiny fallback at 24x8 is unbordered and keeps prompt/status/divider below it.
+        surface.terminal.backend_mut().resize(24, 8);
+        surface.draw().unwrap();
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.overflow);
+            assert!(approval.max_scroll > 0);
+            assert!(usize::from(approval.detail_viewport) <= 4);
+        }
+        let tiny = approval_frame(&surface);
+        assert!(tiny.contains("resize marker"), "tiny panel leaves transcript visible:\n{tiny}");
+        for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+            assert!(!tiny.contains(corner), "tiny fallback is unbordered:\n{tiny}");
+        }
+        let tiny_rows = approval_rows(&surface);
+        let tiny_body_row = tiny_rows
+            .iter()
+            .position(|row| row.starts_with("echo hello"))
+            .expect("tiny command body stays visible");
+        assert_eq!(
+            surface
+                .terminal
+                .backend()
+                .buffer()
+                .cell((0, tiny_body_row as u16))
+                .unwrap()
+                .symbol(),
+            "e",
+            "tiny unbordered body uses full width without side inset:\n{tiny}"
+        );
+        assert_eq!(
+            approval_inner_rules(&surface),
+            0,
+            "tiny fallback renders no inner rules:\n{tiny}"
+        );
+        assert!(!tiny.contains("F2"), "tiny fallback hides the F2 hint text:\n{tiny}");
+        assert!(
+            !tiny.contains("echo resize"),
+            "tiny unbordered fallback omits the top-border title:\n{tiny}"
+        );
+        assert_no_approval_ids(&tiny);
+        assert_no_approval_instruction_prompt(&tiny);
+        assert_approval_chrome_preserved(&surface, &chrome_24, "rcode>");
+        assert_eq!(approval_input_row(&surface), input_24);
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_24.0);
+        assert!(!approval_row_has_reversed(&surface, prompt_24.0));
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().scroll > 0);
+        assert_approval_chrome_preserved(&surface, &chrome_24, "rcode>");
+
+        // Restore wide layout: overflow clears and bottom chrome returns.
+        surface.terminal.backend_mut().resize(80, 20);
+        surface.draw().unwrap();
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.overflow);
+            assert_eq!(approval.max_scroll, 0);
+            assert_eq!(approval.scroll, 0);
+        }
+        assert_approval_tool_frame_geometry(&surface, "restored 80x20");
+        assert_approval_short_title(&surface, "echo resize");
+        assert_approval_chrome_preserved(&surface, &chrome_80, "rcode>");
+        assert_eq!(approval_input_row(&surface), input_80);
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_80.0);
+        assert!(!approval_row_has_reversed(&surface, prompt_80.0));
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: true, advice: None,
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Allow);
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_80);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_80);
     }
 
     #[tokio::test]
     async fn approval_ctrl_c_denies_only_displayed_request_and_preserves_draft() {
-        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        use rcode_protocol::{
+            ShellApprovalBroker, ShellApprovalDecision, ShellApprovalUnavailable, ShellOperation,
+            ShellOperationKind,
+        };
         let broker = ShellApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
         let operation = ShellOperation {
@@ -21847,29 +25448,46 @@ mod tests {
         };
         let first = broker.request(
             SessionId::new("background"), AgentId::new("child"), TurnId::new("turn-1"),
-            "call-1".into(), &operation,
+            "call-1".into(), &operation, "echo hello", "bash",
+            "echo ctrl c",
         );
         let second = broker.request(
             SessionId::new("other"), AgentId::new("child"), TurnId::new("turn-2"),
-            "call-2".into(), &operation,
+            "call-2".into(), &operation, "echo hello", "bash",
+            "echo other request",
         );
-        let mut pending = owner.snapshot();
-        let request = pending.remove(0);
-        let unrelated = pending.remove(0);
-        let terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        let (_sender, keys) = mpsc::unbounded_channel();
-        let mut model = TuiModel::new(&CliConfig::default());
-        model.input = "draft".into();
-        model.cursor = 5;
-        model.focused_session_id = Some("focused".into());
-        let mut surface = TuiSurface {
-            terminal, model, keys,
-            stop: Arc::new(AtomicBool::new(false)),
-            input_preview_generation: Arc::new(Mutex::new(None)),
-            mouse_capture_enabled: false,
-            _guard: None,
-        };
-        surface.set_shell_approval(Some(&request)).await.unwrap();
+        let pending = owner.snapshot();
+        let request = pending[0].clone();
+        let unrelated = pending[1].clone();
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        let frame = approval_frame(&surface);
+        let compact = approval_frame(&surface);
+        assert_approval_tool_frame_geometry(&surface, "ctrl-c 80x20");
+        assert_approval_short_title(&surface, "echo ctrl c");
+        assert!(
+            !frame.contains("echo other request"),
+            "only the displayed request's description is shown:\n{frame}"
+        );
+        assert!(frame.contains("bash · /tmp"), "{frame}");
+        assert_eq!(
+            approval_inner_rules(&surface),
+            3,
+            "rules and junctions separate panel sections:\n{frame}"
+        );
+        assert!(compact.contains("Blocked: external · echo hello"), "{frame}");
+        assert!(compact.contains("> Approve"), "{frame}");
+        assert!(compact.contains("F2"), "{frame}");
+        assert_no_approval_ids(&frame);
+        assert_no_approval_instruction_prompt(&frame);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_row(&surface, "rcode> ").0, prompt_before.0);
+        assert!(!approval_row_has_reversed(&surface, prompt_before.0));
         let event = surface
             .handle_approval_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
             .unwrap()
@@ -21884,8 +25502,697 @@ mod tests {
         assert_eq!(surface.model.input, "draft");
         assert_eq!(surface.model.cursor, 5);
         assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
-        owner.close();
-        assert_eq!(second.await, ShellApprovalDecision::Deny(None));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+        drop(owner);
+        assert_eq!(
+            second.await,
+            ShellApprovalDecision::Unavailable(ShellApprovalUnavailable::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_queue_cycles_retains_per_request_state_and_count() {
+        let requests = vec![
+            approval_queue_request("queue-alpha", "ALPHA", &"a".repeat(500)),
+            approval_queue_request("queue-beta", "BETA", &"b".repeat(800)),
+            approval_queue_request("queue-gamma", "GAMMA", &"c".repeat(40)),
+        ];
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        surface.set_shell_approvals(&requests).await.unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[0].request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_count(), 3);
+        assert_eq!(surface.model.approval_position(), (1, 3));
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert_eq!(surface.model.inactive_approvals.len(), 2);
+        assert_approval_tool_frame_geometry(&surface, "queue 80x20");
+        assert_approval_short_title(&surface, "queue alpha");
+        let frame = approval_frame(&surface);
+        assert!(frame.contains("1/3 · Ctrl+←/→ · F2 details"), "{frame}");
+        assert!(
+            frame.contains("ALPHA") && !frame.contains("BETA") && !frame.contains("GAMMA"),
+            "only the active request is shown:\n{frame}"
+        );
+        let queue_rows = approval_rows(&surface);
+        let queue_header = queue_rows
+            .iter()
+            .position(|row| row.contains("1/3 · Ctrl+←/→ · F2 details"))
+            .expect("queue counter header");
+        let buffer = surface.terminal.backend().buffer();
+        assert_eq!(buffer.cell((77, queue_header as u16)).unwrap().symbol(), "s");
+        assert_eq!(buffer.cell((78, queue_header as u16)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((79, queue_header as u16)).unwrap().symbol(), "│");
+
+        // Narrow screens keep a compact right-aligned counter cluster with both borders.
+        surface.terminal.backend_mut().resize(30, 16);
+        surface.draw().unwrap();
+        assert_approval_tool_frame_geometry(&surface, "queue 30x16");
+        assert_approval_short_title(&surface, "queue alpha");
+        let narrow = approval_frame(&surface);
+        assert!(narrow.contains("1/3 · Ctrl+←/→ · F2"), "{narrow}");
+        assert!(!narrow.contains("F2 details"), "{narrow}");
+        surface.terminal.backend_mut().resize(80, 20);
+        surface.draw().unwrap();
+        assert!(approval_frame(&surface).contains("1/3 · Ctrl+←/→ · F2 details"));
+
+        // Request A keeps its own scroll, advice, cursor and selection.
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        let (scroll_a, max_scroll_a) = {
+            let approval = surface.model.approval.as_ref().unwrap();
+            (approval.scroll, approval.max_scroll)
+        };
+        assert!(scroll_a > 0, "long request A overflows the collapsed body");
+        assert!(
+            scroll_a < max_scroll_a,
+            "request A reaches a distinct unclamped scroll target"
+        );
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_mut().unwrap().insert_advice_paste("advice A"));
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        let (cursor_a, mode_a, selected_a) = {
+            let approval = surface.model.approval.as_ref().unwrap();
+            (approval.advice_cursor, approval.mode, approval.selected)
+        };
+        assert_eq!(mode_a, ApprovalMode::Advice);
+        assert_eq!(selected_a, ApprovalAction::Reject);
+        assert_eq!(cursor_a, "advice A".len() - 1);
+        let frame_a = approval_frame(&surface);
+        assert!(frame_a.contains("rcode> advice A"), "{frame_a}");
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> ").1,
+            1 + str_display_width("rcode> ") as u16 + cursor_a as u16
+        );
+
+        // Cycling forward in feedback immediately switches requests and re-fences input.
+        let generation_before_cycle = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[1].request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 3));
+        assert_eq!(surface.model.approval_count(), 3);
+        assert_eq!(surface.model.active_approval_rank, 1);
+        assert!(
+            surface.model.approval_receipt.lock().unwrap().unwrap() > generation_before_cycle,
+            "switching requests re-arms approval input"
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.advice, "");
+            assert_eq!(approval.advice_cursor, 0);
+        }
+        let frame_b = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue beta");
+        assert!(frame_b.contains("2/3 · Ctrl+←/→ · F2 details"), "{frame_b}");
+        assert!(frame_b.contains("BETA") && !frame_b.contains("ALPHA"), "{frame_b}");
+        assert!(frame_b.contains("rcode> draft"), "{frame_b}");
+        assert!(!frame_b.contains("advice A"), "{frame_b}");
+        assert!(!approval_row_has_reversed(&surface, approval_prompt_row(&surface, "rcode> ").0));
+
+        // Request B records distinct scroll and advice cursor state.
+        for _ in 0..2 {
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+        }
+        let (scroll_b, max_scroll_b) = {
+            let approval = surface.model.approval.as_ref().unwrap();
+            (approval.scroll, approval.max_scroll)
+        };
+        assert!(scroll_b > 0, "long request B overflows the collapsed body");
+        assert_ne!(scroll_a, scroll_b, "each request keeps its own scroll offset");
+        assert!(
+            scroll_b > scroll_a && scroll_b < max_scroll_b,
+            "request B reaches a distinct unclamped scroll target"
+        );
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_mut().unwrap().insert_advice_paste("B-advice"));
+        for _ in 0..2 {
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+        }
+        let (cursor_b, mode_b, selected_b) = {
+            let approval = surface.model.approval.as_ref().unwrap();
+            (approval.advice_cursor, approval.mode, approval.selected)
+        };
+        assert_eq!(mode_b, ApprovalMode::Advice);
+        assert_eq!(selected_b, ApprovalAction::Reject);
+        assert_eq!(cursor_b, "B-advice".len() - 2);
+        let frame_b_advice = approval_frame(&surface);
+        assert!(frame_b_advice.contains("rcode> B-advice"), "{frame_b_advice}");
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> ").1,
+            1 + str_display_width("rcode> ") as u16 + cursor_b as u16
+        );
+
+        // Request C starts with its own default state.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[2].request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (3, 3));
+        assert_eq!(surface.model.active_approval_rank, 2);
+        let frame_c = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue gamma");
+        assert!(frame_c.contains("3/3 · Ctrl+←/→ · F2 details"), "{frame_c}");
+        assert!(frame_c.contains("GAMMA") && !frame_c.contains("BETA"), "{frame_c}");
+        assert!(frame_c.contains("rcode> draft") && !frame_c.contains("B-advice"), "{frame_c}");
+        assert!(!approval_row_has_reversed(&surface, approval_prompt_row(&surface, "rcode> ").0));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.advice, "");
+            assert_eq!(approval.scroll, 0);
+        }
+
+        // Cycling wraps forward back to A and backward through C to B.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[0].request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 3));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "advice A");
+            assert_eq!(approval.advice_cursor, cursor_a);
+            assert_eq!(approval.scroll, scroll_a);
+        }
+        let wrapped_a = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue alpha");
+        assert!(wrapped_a.contains("1/3 · Ctrl+←/→ · F2 details"), "{wrapped_a}");
+        assert!(wrapped_a.contains("rcode> advice A") && !wrapped_a.contains("B-advice"));
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> ").1,
+            1 + str_display_width("rcode> ") as u16 + cursor_a as u16
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[2].request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (3, 3));
+        assert_eq!(surface.model.approval.as_ref().unwrap().advice, "");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[1].request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 3));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "B-advice");
+            assert_eq!(approval.advice_cursor, cursor_b);
+            assert_eq!(approval.scroll, scroll_b);
+        }
+        let wrapped_b = approval_frame(&surface);
+        assert!(wrapped_b.contains("2/3 · Ctrl+←/→ · F2 details"), "{wrapped_b}");
+        assert!(wrapped_b.contains("rcode> B-advice") && !wrapped_b.contains("advice A"));
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> ").1,
+            1 + str_display_width("rcode> ") as u16 + cursor_b as u16
+        );
+
+        // F2 details cycles too; each request keeps its expanded flag and popup scroll.
+        let generation_before_f2 = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.model.approval_receipt.lock().unwrap().unwrap(),
+            generation_before_f2,
+            "opening details does not re-arm input"
+        );
+        assert!(surface.model.approval.as_ref().unwrap().expanded);
+        let opened_top = approval_frame(&surface);
+        assert!(
+            opened_top.contains("Description: queue beta"),
+            "expanded queue details include the active request's description:\n{opened_top}"
+        );
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        let popup_scroll_b = surface.model.approval.as_ref().unwrap().popup_scroll;
+        assert!(popup_scroll_b > 0, "expanded details scroll to the end");
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Shell approval · full details"), "{opened}");
+        assert!(opened.contains("2/3 · Ctrl+←/→ · F2"), "{opened}");
+        let opened_rows = approval_rows(&surface);
+        let opened_header = opened_rows
+            .iter()
+            .position(|row| row.contains("Shell approval · full details"))
+            .expect("expanded header");
+        assert!(
+            opened_rows[opened_header]
+                .trim_end()
+                .ends_with("2/3 · Ctrl+←/→ · F2"),
+            "expanded counter stays right-aligned:\n{opened}"
+        );
+        assert_eq!(
+            surface
+                .terminal
+                .backend()
+                .buffer()
+                .cell((78, opened_header as u16))
+                .unwrap()
+                .symbol(),
+            "2"
+        );
+
+        // Ctrl+Left in details shows A's collapsed retained state.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[0].request_id.as_str())
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.expanded);
+            assert_eq!(approval.advice, "advice A");
+            assert_eq!(approval.advice_cursor, cursor_a);
+            assert_eq!(approval.scroll, scroll_a);
+        }
+        let collapsed_a = approval_frame(&surface);
+        assert!(collapsed_a.contains("rcode> advice A"), "{collapsed_a}");
+        assert!(collapsed_a.contains("1/3 · Ctrl+←/→ · F2 details"), "{collapsed_a}");
+        assert!(!collapsed_a.contains("Shell approval · full details"), "{collapsed_a}");
+
+        // Cycling back restores B's expanded view and popup scroll.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[1].request_id.as_str())
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.expanded);
+            assert_eq!(approval.popup_scroll, popup_scroll_b);
+            assert_eq!(approval.advice, "B-advice");
+            assert_eq!(approval.advice_cursor, cursor_b);
+            assert_eq!(approval.scroll, scroll_b);
+        }
+        let reopened = approval_frame(&surface);
+        assert!(reopened.contains("Shell approval · full details"), "{reopened}");
+        assert!(reopened.contains("2/3 · Ctrl+←/→ · F2"), "{reopened}");
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.expanded);
+            assert_eq!(approval.advice, "B-advice");
+            assert_eq!(approval.advice_cursor, cursor_b);
+            assert_eq!(approval.scroll, scroll_b);
+        }
+        let after_details = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue beta");
+        assert!(after_details.contains("rcode> B-advice"), "{after_details}");
+        assert!(after_details.contains("2/3 · Ctrl+←/→ · F2 details"), "{after_details}");
+        assert_eq!(
+            approval_prompt_cursor(&surface, "rcode> ").1,
+            1 + str_display_width("rcode> ") as u16 + cursor_b as u16
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_queue_reconciles_arrivals_retirement_stale_input_and_single_count() {
+        let alpha = approval_queue_request("queue-alpha", "ALPHA", &"a".repeat(120));
+        let beta = approval_queue_request("queue-beta", "BETA", &"b".repeat(80));
+        let gamma = approval_queue_request("queue-gamma", "GAMMA", &"c".repeat(40));
+        let delta = approval_queue_request("queue-delta", "DELTA", &"d".repeat(20));
+        let (mut surface, sender) = approval_test_surface(80, 20);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_shell_approvals(&[alpha.clone(), beta.clone(), gamma.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_count(), 3);
+        assert_eq!(surface.model.approval_position(), (1, 3));
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert_eq!(surface.model.inactive_approvals.len(), 2);
+
+        // Active A owns an advice draft that must survive arrivals and retirement of others.
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_mut().unwrap().insert_advice_paste("A advice"));
+        surface.draw().unwrap();
+        let generation_a = surface.model.approval_receipt.lock().unwrap().unwrap();
+        let advice_a = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue alpha");
+        assert!(advice_a.contains("1/3 · Ctrl+←/→ · F2 details"), "{advice_a}");
+        assert!(advice_a.contains("rcode> A advice"), "{advice_a}");
+
+        // Retiring a non-active request keeps active A and its receipt untouched.
+        surface
+            .set_shell_approvals(&[alpha.clone(), beta.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 2));
+        assert_eq!(surface.model.approval_count(), 2);
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert_eq!(surface.model.inactive_approvals.len(), 1);
+        assert_eq!(
+            surface.model.approval_receipt.lock().unwrap().unwrap(),
+            generation_a,
+            "retiring another request does not re-arm active input"
+        );
+        let retired_gamma = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue alpha");
+        assert!(retired_gamma.contains("1/2 · Ctrl+←/→ · F2 details"), "{retired_gamma}");
+        assert!(retired_gamma.contains("rcode> A advice") && !retired_gamma.contains("GAMMA"));
+        assert!(!retired_gamma.contains("queue gamma"), "{retired_gamma}");
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "A advice");
+        }
+
+        // Arriving D appends in arrival order without stealing active A or its state.
+        surface
+            .set_shell_approvals(&[alpha.clone(), beta.clone(), delta.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 3));
+        assert_eq!(surface.model.approval_count(), 3);
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert_eq!(surface.model.inactive_approvals.len(), 2);
+        assert_eq!(
+            surface.model.approval_receipt.lock().unwrap().unwrap(),
+            generation_a,
+            "arrivals do not re-arm the unchanged active request"
+        );
+        let arrived = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue alpha");
+        assert!(arrived.contains("1/3 · Ctrl+←/→ · F2 details"), "{arrived}");
+        assert!(arrived.contains("rcode> A advice"), "{arrived}");
+        assert!(!arrived.contains("DELTA") && !arrived.contains("queue delta"), "{arrived}");
+
+        // Cycle to B; stale A-generation and pre-advice B-generation input is rejected.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(beta.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 3));
+        assert_eq!(surface.model.active_approval_rank, 1);
+        let generation_b = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert!(generation_b > generation_a, "cycling re-arms input");
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        let generation_b_advice = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert!(generation_b_advice > generation_b);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "STALE-A".into(),
+                generation: generation_a,
+            })
+            .unwrap();
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation_a);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "STALE-B".into(),
+                generation: generation_b,
+            })
+            .unwrap();
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation_b);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "B advice".into(),
+                generation: generation_b_advice,
+            })
+            .unwrap();
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation_b_advice);
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::ShellApproval {
+                request_id: beta.request_id.clone(),
+                allow: false,
+                advice: Some("B advice".into()),
+            },
+            "stale generations never reach the active request"
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().advice, "B advice");
+
+        // Retire active B: its original rank selects the next remaining request D.
+        let generation_b_ready = surface.model.approval_receipt.lock().unwrap().unwrap();
+        surface
+            .set_shell_approvals(&[alpha.clone(), delta.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(delta.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 2));
+        assert_eq!(surface.model.approval_count(), 2);
+        assert_eq!(surface.model.active_approval_rank, 1);
+        assert_eq!(surface.model.inactive_approvals.len(), 1);
+        assert_eq!(
+            surface.model.inactive_approvals[0].request.request_id,
+            alpha.request_id
+        );
+        let generation_d = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert!(generation_d > generation_b_ready, "active retirement re-arms input");
+        let retired_b = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue delta");
+        assert!(!retired_b.contains("queue beta"), "{retired_b}");
+        assert!(retired_b.contains("2/2 · Ctrl+←/→ · F2 details"), "{retired_b}");
+        assert!(retired_b.contains("DELTA") && !retired_b.contains("BETA"), "{retired_b}");
+        assert!(retired_b.contains("rcode> draft"), "{retired_b}");
+        assert!(!retired_b.contains("B advice"), "{retired_b}");
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.advice, "");
+        }
+
+        // A stale B-generation response must not apply to successor D.
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        let generation_d_advice = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert!(generation_d_advice > generation_d);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "RETIRED-B".into(),
+                generation: generation_b_ready,
+            })
+            .unwrap();
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation_b_ready);
+        sender
+            .send(TerminalInput::ApprovalPaste {
+                text: "D advice".into(),
+                generation: generation_d_advice,
+            })
+            .unwrap();
+        approval_send_key(&sender, KeyCode::Enter, KeyModifiers::NONE, generation_d_advice);
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::ShellApproval {
+                request_id: delta.request_id.clone(),
+                allow: false,
+                advice: Some("D advice".into()),
+            },
+            "retired request input never applies to its successor"
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().advice, "D advice");
+
+        // Cycling only visits the remaining [A, D] queue and retains each state.
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 2));
+        assert_eq!(surface.model.approval_count(), 2);
+        assert_eq!(surface.model.active_approval_rank, 0);
+        let cycled_a = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue alpha");
+        assert!(cycled_a.contains("1/2 · Ctrl+←/→ · F2 details"), "{cycled_a}");
+        assert!(cycled_a.contains("rcode> A advice") && !cycled_a.contains("DELTA"));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "A advice");
+        }
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(delta.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (2, 2));
+        assert_eq!(surface.model.active_approval_rank, 1);
+        let cycled_d = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue delta");
+        assert!(cycled_d.contains("2/2 · Ctrl+←/→ · F2 details"), "{cycled_d}");
+        assert!(cycled_d.contains("rcode> D advice") && !cycled_d.contains("ALPHA"));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "D advice");
+        }
+
+        // Retiring active D wraps to sole remaining A; multi-request counter disappears.
+        surface
+            .set_shell_approvals(std::slice::from_ref(&alpha))
+            .await
+            .unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(alpha.request_id.as_str())
+        );
+        assert_eq!(surface.model.approval_position(), (1, 1));
+        assert_eq!(surface.model.approval_count(), 1);
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert!(surface.model.inactive_approvals.is_empty());
+        let generation_single = surface.model.approval_receipt.lock().unwrap().unwrap();
+        assert!(generation_single > generation_d_advice);
+        let single = approval_frame(&surface);
+        assert_approval_short_title(&surface, "queue alpha");
+        assert!(single.contains("ALPHA") && !single.contains("DELTA"), "{single}");
+        assert!(single.contains("rcode> A advice"), "{single}");
+        assert!(!single.contains("Ctrl+←/→"), "{single}");
+        assert!(!single.contains("1/1"), "{single}");
+        assert!(single.contains("F2 details"), "{single}");
+        assert_approval_tool_frame_geometry(&surface, "queue single 80x20");
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, "A advice");
+        }
+
+        // Retiring every pending request clears the queue, receipt and panel cleanly.
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(surface.active_shell_approval_id(), None);
+        assert_eq!(surface.model.approval_count(), 0);
+        assert_eq!(surface.model.approval_position(), (0, 0));
+        assert_eq!(surface.model.active_approval_rank, 0);
+        assert!(surface.model.approval.is_none());
+        assert!(surface.model.inactive_approvals.is_empty());
+        assert!(surface.model.approval_receipt.lock().unwrap().is_none());
+        let cleared = approval_frame(&surface);
+        assert!(!cleared.contains("ALPHA") && !cleared.contains("F2 details"), "{cleared}");
+        assert!(
+            !cleared.contains("queue alpha") && !cleared.contains("┌─"),
+            "clearing the queue removes the titled approval frame:\n{cleared}"
+        );
+        assert!(cleared.contains("rcode> draft"), "{cleared}");
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
     }
 
 }

@@ -1,6 +1,6 @@
 use super::*;
 use rcode_protocol::{ActivityStatus, CommandOutput, Presentation};
-use crate::surface::{InputEvent, OutputKind, PrivateNoticeKind, Surface};
+use crate::surface::{AnswerOrigin, InputEvent, OutputKind, PrivateNoticeKind, Surface};
 use crate::config::NotificationGrouping;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -205,6 +205,33 @@ fn buffer_rows(buffer: &Buffer) -> Vec<String> {
 fn draw_rows(surface: &mut TuiSurface<TestBackend>) -> Vec<String> {
     surface.draw().expect("draws to TestBackend");
     buffer_rows(surface.terminal.backend().buffer())
+}
+
+fn assert_selected_item_row(surface: &TuiSurface<TestBackend>, token: &str) {
+    let buffer = surface.terminal.backend().buffer();
+    let rows = raw_buffer_rows(buffer);
+    let y = rows
+        .iter()
+        .position(|row| row.contains(token))
+        .unwrap_or_else(|| panic!("selected row {token:?} is visible: {rows:?}")) as u16;
+    let content = crate::tui::transcript_reading::horizontal_content_area(buffer.area);
+    for x in content.x..content.x.saturating_add(content.width) {
+        let cell = buffer
+            .cell((x, y))
+            .expect("selected item row cell is in the buffer");
+        assert_eq!(cell.bg, COMPLETION_SELECTION_BACKGROUND, "x={x}");
+        assert!(!cell.modifier.contains(Modifier::REVERSED), "x={x}");
+    }
+    let column = rows[usize::from(y)]
+        .find(token)
+        .expect("selected token column")
+        .try_into()
+        .expect("token column fits u16");
+    let cell = buffer
+        .cell((column, y))
+        .expect("selected token cell is in the buffer");
+    assert_eq!(cell.fg, Color::Yellow);
+    assert!(cell.modifier.contains(Modifier::BOLD));
 }
 
 fn notification_transcript_rows(surface: &TuiSurface<TestBackend>, width: usize) -> Vec<String> {
@@ -2609,6 +2636,7 @@ fn tool_presentation(
         result_max_lines: None,
         result_header_suffix: None,
         hook_rewritten: false,
+        consumed_report_execution_ids: Vec::new(),
     }
 }
 
@@ -3019,6 +3047,7 @@ async fn cli_api_10_tool_list_overlay_navigates_and_selects_detail() {
     rows[1].duration_ms = Some(1_234);
     surface.model.show_tool_list(&rows);
     let first = rendered(&draw_rows(&mut surface));
+    assert_selected_item_row(&surface, "> execution-first");
     assert!(first.contains("> execution-first"));
     assert!(first.contains("execution-second"));
     assert!(first.contains("1.234 s"));
@@ -3029,6 +3058,7 @@ async fn cli_api_10_tool_list_overlay_navigates_and_selects_detail() {
         None
     );
     let second = rendered(&draw_rows(&mut surface));
+    assert_selected_item_row(&surface, "> execution-second");
     assert!(second.contains("> execution-second"));
     assert!(!second.contains("> execution-first"));
     assert_eq!(
@@ -3085,6 +3115,7 @@ async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
         .await
         .expect("opens reference detail");
     let expanded = rendered(&draw_rows(&mut surface));
+    assert_selected_item_row(&surface, "> child child-one");
     assert!(expanded.contains("1.234 s"));
     assert!(!expanded.contains("1234 ms"));
     assert!(expanded.contains("child child-one"));
@@ -3109,6 +3140,7 @@ async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
         None
     );
     let second_child = rendered(&draw_rows(&mut surface));
+    assert_selected_item_row(&surface, "> child child-two");
     assert!(second_child.contains("> child child-two"));
     assert!(!second_child.contains("PRIVATE-REFERENCE-BRIDGE"));
     assert_eq!(
@@ -3624,6 +3656,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
         parent_agent_id: Some(parent_id),
         kind: rcode_protocol::TurnDisplayAnchorKind::FinalReply,
         root_reply_ordinal: Some(1),
+        interval_index: None,
     };
     let mut prior_reply = subagent_message(
         rcode_protocol::Role::Assistant,
@@ -3652,6 +3685,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
         duration_ms: 42,
         totals: rcode_protocol::TurnMetricsTotals::default(),
         intervals: Vec::new(),
+        response_ledger: false,
     });
     let view = rcode_protocol::SubagentView {
         summary,
@@ -3826,6 +3860,7 @@ async fn subagent_inspector_replay_hydrates_child_tool_intervals_by_execution_id
         parent_agent_id: Some(parent_id),
         kind: rcode_protocol::TurnDisplayAnchorKind::FinalReply,
         root_reply_ordinal: Some(1),
+        interval_index: None,
     };
     let mut first = tool_presentation(
         "child-exec-1",
@@ -3898,6 +3933,7 @@ async fn subagent_inspector_replay_hydrates_child_tool_intervals_by_execution_id
                 duration_ms: 1_000,
                 totals: totals(99),
                 intervals,
+                response_ledger: false,
             },
         )],
         truncated: false,
@@ -6250,4 +6286,1022 @@ async fn narrow_surfaces_reduce_padding_and_keep_content_usable() {
             );
         }
     }
+}
+
+fn indexed_scope_id() -> rcode_core::ScopeId {
+    rcode_core::Scope::new_root(rcode_core::ConfigDocument::new()).id()
+}
+
+fn indexed_output_totals(output_tokens: u64) -> rcode_protocol::TurnMetricsTotals {
+    let mut totals = rcode_protocol::TurnMetricsTotals {
+        completed_responses: 1,
+        ..Default::default()
+    };
+    totals.output_tokens = rcode_protocol::TurnMetricCount {
+        known_sum: output_tokens,
+        reported_responses: 1,
+        overflowed: false,
+    };
+    totals
+}
+
+fn indexed_interval(
+    record_id: &str,
+    index: u32,
+    tool_execution_id: Option<&str>,
+    output_tokens: u64,
+) -> rcode_protocol::TurnInterval {
+    rcode_protocol::TurnInterval {
+        record_id: record_id.to_string(),
+        index,
+        tool_execution_id: tool_execution_id.map(str::to_string),
+        duration_ms: 500 + u64::from(index),
+        completed_at_ms: 1_700_000_000_000 + u64::from(index),
+        totals: indexed_output_totals(output_tokens),
+    }
+}
+
+fn indexed_metrics(
+    record_id: &str,
+    parent_record_id: Option<&str>,
+    agent_id: &rcode_protocol::AgentId,
+    turn_id: &rcode_protocol::TurnId,
+    intervals: Vec<rcode_protocol::TurnInterval>,
+    whole_output_tokens: u64,
+    status: rcode_protocol::TurnCompletionStatus,
+) -> rcode_protocol::TurnMetricsView {
+    rcode_protocol::TurnMetricsView::from(rcode_protocol::TurnMetricsRecord {
+        record_id: record_id.to_string(),
+        parent_record_id: parent_record_id.map(str::to_string),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        status,
+        completed_at_ms: 1_700_000_000_999,
+        duration_ms: 2_000,
+        totals: indexed_output_totals(whole_output_tokens),
+        response_ledger: true,
+        intervals,
+    })
+}
+
+fn indexed_selected_status(
+    record_id: &str,
+    parent_record_id: Option<&str>,
+    agent_id: &rcode_protocol::AgentId,
+    turn_id: &rcode_protocol::TurnId,
+    output_tokens: u64,
+) -> rcode_protocol::TurnMetricsView {
+    rcode_protocol::TurnMetricsView::from(rcode_protocol::TurnMetricsRecord {
+        record_id: record_id.to_string(),
+        parent_record_id: parent_record_id.map(str::to_string),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        status: rcode_protocol::TurnCompletionStatus::Completed,
+        completed_at_ms: 1_700_000_000_555,
+        duration_ms: 777,
+        totals: indexed_output_totals(output_tokens),
+        response_ledger: true,
+        intervals: Vec::new(),
+    })
+}
+
+fn indexed_final_anchor(
+    session_id: &rcode_protocol::SessionId,
+    agent_id: &rcode_protocol::AgentId,
+    turn_id: &rcode_protocol::TurnId,
+    record_id: &str,
+    root_record_id: &str,
+    parent_record_id: Option<&str>,
+    parent_agent_id: Option<&rcode_protocol::AgentId>,
+    root_reply_ordinal: Option<u64>,
+    interval_index: Option<u32>,
+) -> rcode_protocol::TurnDisplayAnchor {
+    rcode_protocol::TurnDisplayAnchor {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        record_id: record_id.to_string(),
+        root_record_id: root_record_id.to_string(),
+        parent_record_id: parent_record_id.map(str::to_string),
+        parent_agent_id: parent_agent_id.cloned(),
+        kind: rcode_protocol::TurnDisplayAnchorKind::FinalReply,
+        root_reply_ordinal,
+        interval_index,
+    }
+}
+
+fn indexed_root_input_anchor(
+    session_id: &rcode_protocol::SessionId,
+    agent_id: &rcode_protocol::AgentId,
+    turn_id: &rcode_protocol::TurnId,
+    record_id: &str,
+) -> rcode_protocol::TurnDisplayAnchor {
+    rcode_protocol::TurnDisplayAnchor {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        record_id: record_id.to_string(),
+        root_record_id: record_id.to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+        kind: rcode_protocol::TurnDisplayAnchorKind::ExecutionInput,
+        root_reply_ordinal: None,
+        interval_index: None,
+    }
+}
+
+fn indexed_model(turn_footer: &[&str]) -> TuiModel {
+    let config = CliConfig::default();
+    let mut shared = SharedFrontendTemplates::default();
+    shared.top_status_bar.clear();
+    shared.status_bar.clear();
+    shared.turn_footer = turn_footer.iter().map(|item| item.to_string()).collect();
+    TuiModel::new_with_templates(&config, &shared)
+}
+
+fn indexed_origin(
+    session_id: &rcode_protocol::SessionId,
+    agent_id: &rcode_protocol::AgentId,
+    turn_id: &rcode_protocol::TurnId,
+    turn_scope: rcode_core::ScopeId,
+    llm_call_id: Option<u64>,
+) -> AnswerOrigin {
+    AnswerOrigin {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        turn_scope,
+        llm_call_id,
+    }
+}
+
+fn indexed_transcript_lines(model: &TuiModel, width: usize) -> Vec<String> {
+    model
+        .transcript_visual_lines(width)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn indexed_inspector_lines(surface: &TuiSurface<TestBackend>) -> Vec<String> {
+    let transcript = &surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is mounted")
+        .transcript;
+    indexed_transcript_lines(transcript, 80)
+}
+
+fn indexed_replay_message(
+    role: rcode_protocol::Role,
+    content: &str,
+    anchor: Option<rcode_protocol::TurnDisplayAnchor>,
+) -> rcode_protocol::DialogMessage {
+    let mut extra = serde_json::Map::new();
+    if let Some(anchor) = anchor {
+        extra.insert(
+            rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(anchor).expect("serializes display anchor"),
+        );
+    }
+    rcode_protocol::DialogMessage {
+        role,
+        content: content.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        timestamp_ms: 1,
+        extra,
+    }
+}
+
+fn indexed_live_answer(
+    model: &mut TuiModel,
+    session_id: &rcode_protocol::SessionId,
+    origin: &AnswerOrigin,
+    content: &str,
+    anchor: rcode_protocol::TurnDisplayAnchor,
+) {
+    let (generation, block) = model
+        .write_answer(origin, Some(session_id), content, false)
+        .expect("writes the indexed answer block");
+    assert!(
+        model.mark_final_reply(session_id, generation, block, anchor, content),
+        "binds the indexed answer anchor"
+    );
+}
+
+fn indexed_live_model_with_reply(
+    session_label: &str,
+    record_id: &str,
+    interval_index: Option<u32>,
+    content: &str,
+    footer: &[&str],
+) -> (
+    TuiModel,
+    rcode_protocol::SessionId,
+    rcode_protocol::AgentId,
+    rcode_protocol::TurnId,
+) {
+    let session_id = rcode_protocol::SessionId::new(session_label);
+    let agent_id = rcode_protocol::AgentId::new(format!("{session_label}-agent"));
+    let turn_id = rcode_protocol::TurnId::new(format!("{session_label}-turn"));
+    let mut model = indexed_model(footer);
+    model.focus_session(Some(&session_id));
+    let origin = indexed_origin(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        indexed_scope_id(),
+        Some(1),
+    );
+    let anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        record_id,
+        record_id,
+        None,
+        None,
+        None,
+        interval_index,
+    );
+    indexed_live_answer(&mut model, &session_id, &origin, content, anchor);
+    (model, session_id, agent_id, turn_id)
+}
+
+#[test]
+fn root_live_indexed_response_footers_bind_exact_intervals_without_latest_fallback() {
+    let session_id = rcode_protocol::SessionId::new("indexed-live-session");
+    let agent_id = rcode_protocol::AgentId::new("indexed-live-agent");
+    let turn_id = rcode_protocol::TurnId::new("indexed-live-turn");
+    let turn_scope = indexed_scope_id();
+    let mut model = indexed_model(&["out {turn_output_tokens}"]);
+    model.focus_session(Some(&session_id));
+    let first_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "execution-many",
+        "execution-many",
+        None,
+        None,
+        None,
+        Some(0),
+    );
+    let second_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "execution-many",
+        "execution-many",
+        None,
+        None,
+        None,
+        Some(2),
+    );
+    indexed_live_answer(
+        &mut model,
+        &session_id,
+        &indexed_origin(&session_id, &agent_id, &turn_id, turn_scope, Some(1)),
+        "first answer",
+        first_anchor.clone(),
+    );
+    let second_origin = indexed_origin(&session_id, &agent_id, &turn_id, turn_scope, Some(2));
+    let (generation, block) = model
+        .write_answer(&second_origin, Some(&session_id), "second answer", false)
+        .expect("writes the second indexed answer block");
+    assert!(
+        !model.mark_final_reply(
+            &session_id,
+            generation,
+            block,
+            first_anchor,
+            "second answer"
+        ),
+        "an exact anchor already bound to another answer block is rejected"
+    );
+    assert!(model.mark_final_reply(
+        &session_id,
+        generation,
+        block,
+        second_anchor.clone(),
+        "second answer"
+    ));
+    assert!(
+        model.mark_final_reply(&session_id, generation, block, second_anchor, "second answer"),
+        "repeating the same block's exact anchor is idempotent"
+    );
+    let before_metrics = indexed_transcript_lines(&model, 80);
+    assert!(!before_metrics
+        .iter()
+        .any(|line| line.starts_with("out ")));
+    let metrics = indexed_metrics(
+        "execution-many",
+        None,
+        &agent_id,
+        &turn_id,
+        vec![
+            indexed_interval("execution-many", 0, None, 11),
+            indexed_interval("execution-many", 1, Some("tool-batch-execution"), 22),
+            indexed_interval("execution-many", 2, None, 33),
+        ],
+        66,
+        rcode_protocol::TurnCompletionStatus::Failed,
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![metrics]);
+    let lines = indexed_transcript_lines(&model, 80);
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing transcript line {text:?}: {lines:#?}"))
+    };
+    let first_answer = position("first answer");
+    let first_footer = position("out 11");
+    let second_answer = position("second answer");
+    let second_footer = position("out 33");
+    assert!(first_answer < first_footer);
+    assert!(first_footer < second_answer);
+    assert!(second_answer < second_footer);
+    assert_eq!(lines.iter().filter(|line| *line == "out 11").count(), 1);
+    assert_eq!(lines.iter().filter(|line| *line == "out 33").count(), 1);
+    assert!(!lines.iter().any(|line| line.contains("out 22")));
+}
+
+#[test]
+fn indexed_response_footer_never_falls_back_and_preserves_legacy_projection() {
+    let record = "no-fallback-record";
+    let (mut model, session_id, agent_id, turn_id) =
+        indexed_live_model_with_reply("no-fallback", record, None, "index-less answer", &["out {turn_output_tokens}"]);
+    let legacy_shaped_modern = indexed_metrics(
+        record,
+        None,
+        &agent_id,
+        &turn_id,
+        vec![indexed_interval(record, 0, None, 11)],
+        77,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![legacy_shaped_modern]);
+    assert!(
+        !indexed_transcript_lines(&model, 80)
+            .iter()
+            .any(|line| line.starts_with("out ")),
+        "a response-ledger record with an index-less anchor never falls back to latest"
+    );
+
+    let empty_record = "empty-ledger-record";
+    let (mut model, session_id, agent_id, turn_id) = indexed_live_model_with_reply(
+        "empty-ledger",
+        empty_record,
+        Some(0),
+        "empty ledger answer",
+        &["out {turn_output_tokens}"],
+    );
+    let empty_ledger = indexed_metrics(
+        empty_record,
+        None,
+        &agent_id,
+        &turn_id,
+        Vec::new(),
+        77,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![empty_ledger]);
+    assert!(
+        !indexed_transcript_lines(&model, 80)
+            .iter()
+            .any(|line| line.starts_with("out ")),
+        "a response-ledger record with no intervals never falls back to whole-execution totals"
+    );
+
+    let tool_record = "tool-interval-record";
+    let (mut model, session_id, agent_id, turn_id) = indexed_live_model_with_reply(
+        "tool-interval",
+        tool_record,
+        Some(0),
+        "final answer over tool interval",
+        &["out {turn_output_tokens}"],
+    );
+    let tool_interval = indexed_metrics(
+        tool_record,
+        None,
+        &agent_id,
+        &turn_id,
+        vec![indexed_interval(tool_record, 0, Some("exec-tool"), 11)],
+        77,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![tool_interval]);
+    assert!(
+        !indexed_transcript_lines(&model, 80)
+            .iter()
+            .any(|line| line.starts_with("out ")),
+        "a final reply anchor never selects a tool-batch interval"
+    );
+
+    let out_of_range = "out-of-range-record";
+    let (mut model, session_id, agent_id, turn_id) = indexed_live_model_with_reply(
+        "out-of-range",
+        out_of_range,
+        Some(1),
+        "missing interval answer",
+        &["out {turn_output_tokens}"],
+    );
+    let short_record = indexed_metrics(
+        out_of_range,
+        None,
+        &agent_id,
+        &turn_id,
+        vec![indexed_interval(out_of_range, 0, None, 11)],
+        77,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![short_record]);
+    assert!(
+        !indexed_transcript_lines(&model, 80)
+            .iter()
+            .any(|line| line.starts_with("out ")),
+        "an out-of-range interval index never falls back to another interval"
+    );
+
+    let legacy_record = "legacy-record";
+    let (mut model, session_id, agent_id, turn_id) = indexed_live_model_with_reply(
+        "legacy-projection",
+        legacy_record,
+        None,
+        "legacy answer",
+        &["out {turn_output_tokens}"],
+    );
+    let mut legacy = indexed_metrics(
+        legacy_record,
+        None,
+        &agent_id,
+        &turn_id,
+        Vec::new(),
+        44,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    legacy.record.response_ledger = false;
+    model.hydrate_turn_footer_metrics(&session_id, vec![legacy]);
+    let legacy_lines = indexed_transcript_lines(&model, 80);
+    assert_eq!(
+        legacy_lines
+            .iter()
+            .filter(|line| line.as_str() == "out 44")
+            .count(),
+        1,
+        "legacy records keep their whole-execution projection: {legacy_lines:#?}"
+    );
+}
+
+#[test]
+fn root_replay_binds_indexed_multi_reply_footers_and_rejects_duplicate_anchors() {
+    let session_id = rcode_protocol::SessionId::new("indexed-replay-session");
+    let agent_id = rcode_protocol::AgentId::new("indexed-replay-agent");
+    let turn_id = rcode_protocol::TurnId::new("indexed-replay-turn");
+    let input = indexed_root_input_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "root-multi-record",
+    );
+    let first_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "root-multi-record",
+        "root-multi-record",
+        None,
+        None,
+        None,
+        Some(0),
+    );
+    let second_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "root-multi-record",
+        "root-multi-record",
+        None,
+        None,
+        None,
+        Some(2),
+    );
+    let metrics = indexed_metrics(
+        "root-multi-record",
+        None,
+        &agent_id,
+        &turn_id,
+        vec![
+            indexed_interval("root-multi-record", 0, None, 11),
+            indexed_interval("root-multi-record", 1, Some("root-tool"), 22),
+            indexed_interval("root-multi-record", 2, None, 33),
+        ],
+        66,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    let mut model = indexed_model(&["out {turn_output_tokens}"]);
+    model.focus_session(Some(&session_id));
+    let retained = model.seed_session_replay(
+        &session_id,
+        SessionReplay {
+            root_messages: vec![
+                indexed_replay_message(
+                    rcode_protocol::Role::User,
+                    "root prompt",
+                    Some(input.clone()),
+                ),
+                indexed_replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "first root answer",
+                    Some(first_anchor),
+                ),
+                indexed_replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "second root answer",
+                    Some(second_anchor),
+                ),
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
+        },
+    );
+    assert_eq!(retained, vec!["root-multi-record".to_string()]);
+    model.hydrate_turn_footer_metrics(&session_id, vec![metrics.clone()]);
+    let lines = indexed_transcript_lines(&model, 80);
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing replay line {text:?}: {lines:#?}"))
+    };
+    assert!(position("first root answer") < position("out 11"));
+    assert!(position("out 11") < position("second root answer"));
+    assert!(position("second root answer") < position("out 33"));
+    assert!(!lines.iter().any(|line| line.contains("out 22")));
+
+    let mut duplicate_model = indexed_model(&["out {turn_output_tokens}"]);
+    duplicate_model.focus_session(Some(&session_id));
+    let duplicate_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "root-duplicate-record",
+        "root-duplicate-record",
+        None,
+        None,
+        None,
+        Some(0),
+    );
+    let duplicate_metrics = indexed_metrics(
+        "root-duplicate-record",
+        None,
+        &agent_id,
+        &turn_id,
+        vec![indexed_interval("root-duplicate-record", 0, None, 11)],
+        11,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    let duplicate_input = indexed_root_input_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "root-duplicate-record",
+    );
+    let retained = duplicate_model.seed_session_replay(
+        &session_id,
+        SessionReplay {
+            root_messages: vec![
+                indexed_replay_message(
+                    rcode_protocol::Role::User,
+                    "duplicate prompt",
+                    Some(duplicate_input),
+                ),
+                indexed_replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "duplicate answer one",
+                    Some(duplicate_anchor.clone()),
+                ),
+                indexed_replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "duplicate answer two",
+                    Some(duplicate_anchor),
+                ),
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
+        },
+    );
+    assert!(retained.is_empty(), "duplicate anchors are ineligible");
+    duplicate_model.hydrate_turn_footer_metrics(&session_id, vec![duplicate_metrics]);
+    let duplicate_lines = indexed_transcript_lines(&duplicate_model, 80);
+    assert!(duplicate_lines.iter().any(|line| line.contains("duplicate answer one")));
+    assert!(duplicate_lines.iter().any(|line| line.contains("duplicate answer two")));
+    assert!(
+        !duplicate_lines.iter().any(|line| line.starts_with("out ")),
+        "ambiguous duplicate anchors never receive a footer: {duplicate_lines:#?}"
+    );
+}
+
+#[tokio::test]
+async fn child_inspector_binds_indexed_multi_reply_footers_with_late_metrics() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("indexed-child", true);
+    let child_id = summary.child_agent_id.clone();
+    let parent_id = summary.parent_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("indexed-child-session");
+    let child_turn = rcode_protocol::TurnId::new("indexed-child-turn");
+    let first_anchor = indexed_final_anchor(
+        &session_id,
+        &child_id,
+        &child_turn,
+        "indexed-child-record",
+        "indexed-root-record",
+        Some("indexed-root-record"),
+        Some(&parent_id),
+        Some(1),
+        Some(0),
+    );
+    let second_anchor = indexed_final_anchor(
+        &session_id,
+        &child_id,
+        &child_turn,
+        "indexed-child-record",
+        "indexed-root-record",
+        Some("indexed-root-record"),
+        Some(&parent_id),
+        Some(2),
+        Some(2),
+    );
+    let mut first_message = subagent_message(
+        rcode_protocol::Role::Assistant,
+        "first child indexed answer",
+    );
+    first_message.anchor = Some(first_anchor);
+    let mut second_message = subagent_message(
+        rcode_protocol::Role::Assistant,
+        "second child indexed answer",
+    );
+    second_message.anchor = Some(second_anchor);
+    let mut view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![
+            subagent_message(rcode_protocol::Role::User, "child prompt"),
+            first_message,
+            second_message,
+        ],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+    let before_metrics = indexed_inspector_lines(&surface);
+    assert!(!before_metrics
+        .iter()
+        .any(|line| line.starts_with("out ")));
+    view.metrics = vec![indexed_metrics(
+        "indexed-child-record",
+        Some("indexed-root-record"),
+        &child_id,
+        &child_turn,
+        vec![
+            indexed_interval("indexed-child-record", 0, None, 11),
+            indexed_interval("indexed-child-record", 1, Some("child-tool"), 22),
+            indexed_interval("indexed-child-record", 2, None, 33),
+        ],
+        66,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    )];
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+    let lines = indexed_inspector_lines(&surface);
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing inspector line {text:?}: {lines:#?}"))
+    };
+    assert!(position("first child indexed answer") < position("out 11"));
+    assert!(position("out 11") < position("second child indexed answer"));
+    assert!(position("second child indexed answer") < position("out 33"));
+    assert!(!lines.iter().any(|line| line.contains("out 22")));
+    assert!(surface.model.lines.is_empty());
+}
+
+#[tokio::test]
+async fn child_inspector_rejects_duplicate_child_final_anchors() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("duplicate-child", false);
+    let child_id = summary.child_agent_id.clone();
+    let parent_id = summary.parent_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("duplicate-child-session");
+    let child_turn = rcode_protocol::TurnId::new("duplicate-child-turn");
+    let anchor = indexed_final_anchor(
+        &session_id,
+        &child_id,
+        &child_turn,
+        "duplicate-child-record",
+        "root-record",
+        Some("root-record"),
+        Some(&parent_id),
+        Some(1),
+        Some(0),
+    );
+    let mut first_message = subagent_message(rcode_protocol::Role::Assistant, "child copy one");
+    first_message.anchor = Some(anchor.clone());
+    let mut second_message = subagent_message(rcode_protocol::Role::Assistant, "child copy two");
+    second_message.anchor = Some(anchor);
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![first_message, second_message],
+        live: Vec::new(),
+        metrics: vec![indexed_metrics(
+            "duplicate-child-record",
+            Some("root-record"),
+            &child_id,
+            &child_turn,
+            vec![indexed_interval("duplicate-child-record", 0, None, 11)],
+            11,
+            rcode_protocol::TurnCompletionStatus::Completed,
+        )],
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+    let lines = indexed_inspector_lines(&surface);
+    assert!(lines.iter().any(|line| line.contains("child copy one")));
+    assert!(lines.iter().any(|line| line.contains("child copy two")));
+    assert!(
+        !lines.iter().any(|line| line.starts_with("out ")),
+        "duplicate child anchors never receive a footer: {lines:#?}"
+    );
+}
+
+#[test]
+fn merge_dedups_exact_anchors_and_preserves_indexed_footers() {
+    let session_id = rcode_protocol::SessionId::new("indexed-merge-session");
+    let agent_id = rcode_protocol::AgentId::new("indexed-merge-agent");
+    let turn_id = rcode_protocol::TurnId::new("indexed-merge-turn");
+    let turn_scope = indexed_scope_id();
+    let live_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "merge-record",
+        "merge-record",
+        None,
+        None,
+        None,
+        Some(0),
+    );
+    let second_anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "merge-record",
+        "merge-record",
+        None,
+        None,
+        None,
+        Some(2),
+    );
+    let metrics = indexed_metrics(
+        "merge-record",
+        None,
+        &agent_id,
+        &turn_id,
+        vec![
+            indexed_interval("merge-record", 0, None, 11),
+            indexed_interval("merge-record", 1, Some("merge-tool"), 22),
+            indexed_interval("merge-record", 2, None, 33),
+        ],
+        66,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    let mut model = indexed_model(&["out {turn_output_tokens}"]);
+    model.focus_session(Some(&session_id));
+    indexed_live_answer(
+        &mut model,
+        &session_id,
+        &indexed_origin(&session_id, &agent_id, &turn_id, turn_scope, Some(1)),
+        "live duplicate answer",
+        live_anchor.clone(),
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![metrics.clone()]);
+    assert!(indexed_transcript_lines(&model, 80)
+        .iter()
+        .any(|line| line == "out 11"));
+    let retained = model.seed_session_replay(
+        &session_id,
+        SessionReplay {
+            root_messages: vec![
+                indexed_replay_message(
+                    rcode_protocol::Role::User,
+                    "merge prompt",
+                    Some(indexed_root_input_anchor(
+                        &session_id,
+                        &agent_id,
+                        &turn_id,
+                        "merge-record",
+                    )),
+                ),
+                indexed_replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "replayed duplicate answer",
+                    Some(live_anchor),
+                ),
+                indexed_replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "replayed second answer",
+                    Some(second_anchor),
+                ),
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
+        },
+    );
+    assert_eq!(retained, vec!["merge-record".to_string()]);
+    model.hydrate_turn_footer_metrics(&session_id, vec![metrics]);
+    let lines = indexed_transcript_lines(&model, 80);
+    assert!(!lines.iter().any(|line| line.contains("live duplicate answer")));
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing merged line {text:?}: {lines:#?}"))
+    };
+    assert!(position("replayed duplicate answer") < position("out 11"));
+    assert!(position("out 11") < position("replayed second answer"));
+    assert!(position("replayed second answer") < position("out 33"));
+    assert_eq!(lines.iter().filter(|line| *line == "out 11").count(), 1);
+    assert_eq!(lines.iter().filter(|line| *line == "out 33").count(), 1);
+    assert!(!lines.iter().any(|line| line.contains("out 22")));
+}
+
+#[test]
+fn root_live_trusted_active_status_binds_footer_before_terminal_metrics() {
+    let session_id = rcode_protocol::SessionId::new("root-active-status-session");
+    let agent_id = rcode_protocol::AgentId::new("root-active-status-agent");
+    let other_agent = rcode_protocol::AgentId::new("root-active-status-other");
+    let turn_id = rcode_protocol::TurnId::new("root-active-status-turn");
+    let anchor = indexed_final_anchor(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "root-active-record",
+        "root-active-record",
+        None,
+        None,
+        None,
+        Some(1),
+    );
+    let mut model = indexed_model(&["out {turn_output_tokens}"]);
+    model.focus_session(Some(&session_id));
+    indexed_live_answer(
+        &mut model,
+        &session_id,
+        &indexed_origin(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            indexed_scope_id(),
+            Some(1),
+        ),
+        "active root answer",
+        anchor.clone(),
+    );
+    let active = indexed_selected_status("root-active-record", None, &agent_id, &turn_id, 22);
+    assert!(
+        model.hydrate_turn_footer_status(&session_id, &anchor, active.clone()),
+        "trusted active status binds before terminal metrics"
+    );
+    let lines = indexed_transcript_lines(&model, 80);
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing active footer line {text:?}: {lines:#?}"))
+    };
+    assert!(position("active root answer") < position("out 22"));
+    assert_eq!(lines.iter().filter(|line| *line == "out 22").count(), 1);
+    assert!(!lines.iter().any(|line| line.contains("out 11")));
+    assert!(!lines.iter().any(|line| line.contains("out 33")));
+
+    let mismatched = indexed_selected_status("root-active-record", None, &other_agent, &turn_id, 99);
+    assert!(!model.hydrate_turn_footer_status(&session_id, &anchor, mismatched));
+    let unchanged = indexed_transcript_lines(&model, 80);
+    assert_eq!(unchanged.iter().filter(|line| *line == "out 22").count(), 1);
+    assert!(!unchanged.iter().any(|line| line.contains("out 99")));
+
+    let terminal = indexed_metrics(
+        "root-active-record",
+        None,
+        &agent_id,
+        &turn_id,
+        vec![
+            indexed_interval("root-active-record", 0, Some("root-active-tool"), 11),
+            indexed_interval("root-active-record", 1, None, 22),
+        ],
+        33,
+        rcode_protocol::TurnCompletionStatus::Completed,
+    );
+    model.hydrate_turn_footer_metrics(&session_id, vec![terminal]);
+    assert!(
+        !model.hydrate_turn_footer_status(&session_id, &anchor, active),
+        "full terminal metrics supersede trusted active status"
+    );
+    let terminal_lines = indexed_transcript_lines(&model, 80);
+    let terminal_position = |text: &str| {
+        terminal_lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing terminal footer line {text:?}: {terminal_lines:#?}"))
+    };
+    assert!(terminal_position("active root answer") < terminal_position("out 22"));
+    assert_eq!(
+        terminal_lines
+            .iter()
+            .filter(|line| *line == "out 22")
+            .count(),
+        1
+    );
+    assert!(!terminal_lines.iter().any(|line| line.contains("out 11")));
+    assert!(!terminal_lines.iter().any(|line| line.contains("out 33")));
+    assert!(!terminal_lines.iter().any(|line| line.contains("out 99")));
+}
+
+#[tokio::test]
+async fn child_inspector_hydrates_active_reply_before_terminal() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("active-child", true);
+    let child_id = summary.child_agent_id.clone();
+    let parent_id = summary.parent_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("active-child-session");
+    let child_turn = rcode_protocol::TurnId::new("active-child-turn");
+    let anchor = indexed_final_anchor(
+        &session_id,
+        &child_id,
+        &child_turn,
+        "active-child-record",
+        "active-root-record",
+        Some("active-root-record"),
+        Some(&parent_id),
+        Some(1),
+        Some(1),
+    );
+    let mut message = subagent_message(rcode_protocol::Role::Assistant, "active child answer");
+    message.anchor = Some(anchor);
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: Vec::new(),
+        live: vec![rcode_protocol::SubagentActivity::Message(message)],
+        metrics: vec![indexed_metrics(
+            "active-child-record",
+            Some("active-root-record"),
+            &child_id,
+            &child_turn,
+            vec![
+                indexed_interval("active-child-record", 0, Some("active-child-tool"), 11),
+                indexed_interval("active-child-record", 1, None, 22),
+            ],
+            33,
+            rcode_protocol::TurnCompletionStatus::Completed,
+        )],
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+    let lines = indexed_inspector_lines(&surface);
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line == text)
+            .unwrap_or_else(|| panic!("missing active child line {text:?}: {lines:#?}"))
+    };
+    assert!(position("active child answer") < position("out 22"));
+    assert_eq!(lines.iter().filter(|line| *line == "out 22").count(), 1);
+    assert!(!lines.iter().any(|line| line.contains("out 11")));
+    assert!(!lines.iter().any(|line| line.contains("out 33")));
+    assert!(surface.model.lines.is_empty());
 }

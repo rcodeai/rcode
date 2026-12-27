@@ -126,21 +126,34 @@ impl Surface for PlainSurface {
         self.interactive
     }
 
-    async fn set_shell_approval(
+    async fn set_shell_approvals(
         &mut self,
-        request: Option<&rcode_protocol::ShellApprovalRequest>,
+        requests: &[rcode_protocol::ShellApprovalRequest],
     ) -> CoreResult<()> {
-        match request {
-            Some(request) if self.interactive => {
+        match requests.first().filter(|_| self.interactive) {
+            Some(request) => {
+                if self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|(request_id, _, _)| request_id == &request.request_id)
+                {
+                    return Ok(());
+                }
                 let text = format!("\n{}\n[a] Allow once  [d] Deny  [f] Deny with feedback: ", crate::approval::describe(request));
                 self.arm_approval(request.request_id.clone(), false, &text).await
             }
-            _ => {
+            None => {
                 self.approval = None;
                 *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = self.normal_preview_generation;
                 Ok(())
             }
         }
+    }
+
+    fn active_shell_approval_id(&self) -> Option<&str> {
+        self.approval
+            .as_ref()
+            .map(|(request_id, _, _)| request_id.as_str())
     }
 
     async fn write(
@@ -415,15 +428,21 @@ mod tests {
             args: vec![format!("--payload={} ARG-END-MARKER", "y".repeat(120))],
             cwd: "/tmp".into(),
         };
-        let decision = broker.request(SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"), "call".into(), &operation);
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation, "echo ORIGINAL-COMMAND-MARKER", "bash",
+            "show approval details",
+        );
         let request = owner.snapshot().remove(0);
+        assert_eq!(request.description, "show approval details");
         let (input, _input_writer) = tokio::io::duplex(64);
         let (output, mut output_reader) = tokio::io::duplex(4096);
         let mut surface = PlainSurface::new(Box::new(tokio::io::BufReader::new(input)), Box::new(output));
         surface.interactive = true;
         let sender = surface.input_sender.as_ref().unwrap().clone();
         sender.send(Ok(Some(("draft".into(), None)))).await.unwrap();
-        surface.set_shell_approval(Some(&request)).await.unwrap();
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(surface.active_shell_approval_id(), Some(request.request_id.as_str()));
         let generation = surface.approval.as_ref().unwrap().1;
         sender.send(Ok(Some(("f".into(), Some(generation))))).await.unwrap();
         let feedback_sender = sender.clone();
@@ -453,10 +472,71 @@ mod tests {
         assert!(rendered.contains("child"));
         assert!(rendered.contains("echo"));
         assert!(rendered.contains("ARG-END-MARKER"));
-        surface.set_shell_approval(None).await.unwrap();
+        assert!(rendered.contains("ORIGINAL-COMMAND-MARKER"));
+        assert!(rendered.contains("Dialect: \"bash\""));
+        surface.set_shell_approvals(&[]).await.unwrap();
+        assert_eq!(surface.active_shell_approval_id(), None);
         assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
             line: "draft".into(), preview_generation: None,
         }));
+    }
+
+    #[tokio::test]
+    async fn plain_keeps_feedback_when_later_requests_arrive_and_rearms_on_first_change() {
+        use rcode_protocol::{
+            AgentId, SessionId, ShellApprovalBroker, ShellOperation, ShellOperationKind, TurnId,
+        };
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec![],
+            cwd: "/tmp".into(),
+        };
+        let _first = broker.request(
+            SessionId::new("one"), AgentId::new("agent"), TurnId::new("turn-1"),
+            "first".into(), &operation, "echo one", "bash", "run first command",
+        );
+        let _second = broker.request(
+            SessionId::new("two"), AgentId::new("agent"), TurnId::new("turn-2"),
+            "second".into(), &operation, "echo two", "bash", "run second command",
+        );
+        let requests = owner.snapshot();
+        assert_eq!(requests.len(), 2);
+        let (input, _input_writer) = tokio::io::duplex(64);
+        let mut surface = PlainSurface::new(
+            Box::new(tokio::io::BufReader::new(input)),
+            Box::new(tokio::io::sink()),
+        );
+        surface.interactive = true;
+        surface.set_shell_approvals(&requests).await.unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[0].request_id.as_str())
+        );
+        let feedback_generation = surface.next_approval_generation;
+        surface
+            .arm_approval(requests[0].request_id.clone(), true, "What to do instead? ")
+            .await
+            .unwrap();
+        surface.set_shell_approvals(&requests).await.unwrap();
+        assert_eq!(
+            surface.approval,
+            Some((
+                requests[0].request_id.clone(),
+                feedback_generation,
+                true
+            ))
+        );
+        surface.set_shell_approvals(&requests[1..]).await.unwrap();
+        assert_eq!(
+            surface.active_shell_approval_id(),
+            Some(requests[1].request_id.as_str())
+        );
+        let (_, generation, feedback) = surface.approval.as_ref().unwrap();
+        assert!(!*feedback);
+        assert!(*generation < feedback_generation);
     }
 
     #[tokio::test]
@@ -465,12 +545,16 @@ mod tests {
         let broker = ShellApprovalBroker::new();
         let owner = broker.subscribe_general().unwrap();
         let operation = ShellOperation { kind: ShellOperationKind::Builtin, target: "cd".into(), args: vec![], cwd: "/tmp".into() };
-        let decision = broker.request(SessionId::new("session"), AgentId::new("agent"), TurnId::new("turn"), "call".into(), &operation);
+        let decision = broker.request(
+            SessionId::new("session"), AgentId::new("agent"), TurnId::new("turn"),
+            "call".into(), &operation, "cd /tmp", "bash", "change directory",
+        );
         let request = owner.snapshot().remove(0);
         let (input, mut writer) = tokio::io::duplex(64);
         let mut surface = PlainSurface::new(Box::new(tokio::io::BufReader::new(input)), Box::new(tokio::io::sink()));
         assert!(!surface.interactive_approvals());
-        surface.set_shell_approval(Some(&request)).await.unwrap();
+        surface.set_shell_approvals(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(surface.active_shell_approval_id(), None);
         writer.write_all(b"a\n").await.unwrap();
         assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
             line: "a".into(), preview_generation: None,

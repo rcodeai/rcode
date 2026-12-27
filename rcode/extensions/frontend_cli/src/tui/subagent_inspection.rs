@@ -39,8 +39,12 @@ impl SubagentInspection {
             match activity {
                 SubagentActivity::Message(message) => {
                     let dialog = inspected_dialog(message);
-                    let anchor =
-                        inspected_final_anchor(&dialog, &session_id, child_agent_id);
+                    let anchor = inspected_final_anchor(&dialog, &session_id, child_agent_id)
+                        .filter(|anchor| {
+                            !transcript.streams.answer_blocks.values().any(|answer| {
+                                answer.anchor.as_ref() == Some(anchor)
+                            })
+                        });
                     append_inspected_message(
                         &mut transcript,
                         message,
@@ -451,19 +455,13 @@ fn seed_inspected_history(
     if transcript.lines.is_empty() {
         let roots = root_input_anchors(session_id, dialogs);
         let root_finals = unique_root_final_anchors(session_id, dialogs, &roots, &[]);
+        let child_finals = unique_child_final_anchors(session_id, dialogs, child_agent_id);
         for (index, message) in messages.iter().enumerate() {
             let dialog = &dialogs[index];
-            let final_anchor = root_finals.get(&index).cloned().or_else(|| {
-                (dialog.role == rcode_protocol::Role::Assistant
-                    && dialog.tool_calls.is_empty()
-                    && !dialog.content.is_empty())
-                .then(|| dialog.turn_display_anchor())
-                .flatten()
-                .filter(|anchor| {
-                    anchor.agent_id == *child_agent_id
-                        && valid_child_final_anchor(anchor, session_id)
-                })
-            });
+            let final_anchor = root_finals
+                .get(&index)
+                .cloned()
+                .or_else(|| child_finals.get(&index).cloned());
             append_inspected_message(transcript, message, dialog, session_id, final_anchor);
         }
         finish_transcript_block(

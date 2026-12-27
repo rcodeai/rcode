@@ -1,0 +1,1282 @@
+//! Local bottom shell approval panel and F2 fullscreen detail popup (`CLI-API-03`).
+//!
+//! The panel overlays a bounded region above the input bar so the transcript and the
+//! original input remain visible. Decisions stay private to this module's state: the
+//! normal input draft, history, completion selection and focus are never touched. The
+//! feedback editor is drawn by the caller in the real input area; this module only
+//! owns the approval state and its compact/F2 presentation.
+
+use super::transcript_reading::horizontal_content_area;
+use super::{
+    completion_row_style, editor_insert_text, popup_vertical_layout, render_divider_bar,
+    str_display_width, style_selected_item_row, wrap_str_words, COMPLETION_SELECTED_MARKER,
+    COMPLETION_UNSELECTED_MARKER,
+};
+use crossterm::event::KeyEvent;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::Frame;
+use rcode_protocol::{ShellApprovalRequest, ShellOperationKind};
+
+const MAX_COLLAPSED_DETAIL_ROWS: usize = 8;
+const MIN_BORDERED_HEIGHT: usize = 9;
+const MIN_BORDERED_WIDTH: usize = 5;
+const APPROVE_LABEL: &str = "Approve";
+const ESC_TO_APPROVE_LABEL: &str = "Esc to Approve";
+const REJECT_LABEL: &str = "Reject & Send what to do instead";
+
+/// Display-only source context for the pending request (never raw IDs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ApprovalSource {
+    pub(super) session: String,
+    pub(super) agent: String,
+}
+
+impl Default for ApprovalSource {
+    fn default() -> Self {
+        Self {
+            session: "session 1".to_string(),
+            agent: "agent 1".to_string(),
+        }
+    }
+}
+
+impl ApprovalSource {
+    fn session_label(&self) -> String {
+        let text = display_text(self.session.trim());
+        if text.is_empty() {
+            "session".to_string()
+        } else {
+            text
+        }
+    }
+
+    fn agent_label(&self) -> String {
+        let text = display_text(self.agent.trim());
+        if text.is_empty() {
+            "agent".to_string()
+        } else {
+            text
+        }
+    }
+}
+
+/// Escapes only control characters; printable Unicode stays verbatim.
+fn display_text(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            output.extend(ch.escape_default());
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+fn display_path(path: &std::path::Path) -> String {
+    display_text(&path.to_string_lossy())
+}
+
+/// Quotes an expanded argument, escaping quotes, backslashes and controls only.
+fn display_quoted(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            ch if ch.is_control() => output.extend(ch.escape_default()),
+            ch => output.push(ch),
+        }
+    }
+    output.push('"');
+    output
+}
+
+fn truncate_left_to_width(text: &str, width: usize) -> String {
+    let line = Line::raw(text);
+    let graphemes: Vec<(&str, usize)> = line
+        .styled_graphemes(Style::default())
+        .map(|grapheme| (grapheme.symbol, str_display_width(grapheme.symbol)))
+        .collect();
+    let mut used = 0usize;
+    let mut start = graphemes.len();
+    while start > 0 {
+        let grapheme_width = graphemes[start - 1].1;
+        if used.saturating_add(grapheme_width) > width {
+            break;
+        }
+        used = used.saturating_add(grapheme_width);
+        start -= 1;
+    }
+    graphemes[start..]
+        .iter()
+        .map(|(symbol, _)| *symbol)
+        .collect()
+}
+
+fn compact_cwd(path: &std::path::Path, max_width: usize) -> String {
+    let full = display_path(path);
+    if max_width == 0 {
+        return String::new();
+    }
+    if str_display_width(&full) <= max_width {
+        return full;
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let tail = truncate_left_to_width(&full, max_width - 1);
+    format!("…{tail}")
+}
+
+fn operation_kind_label(kind: ShellOperationKind) -> &'static str {
+    match kind {
+        ShellOperationKind::External => "external",
+        ShellOperationKind::Builtin => "builtin",
+        ShellOperationKind::Function => "function",
+        ShellOperationKind::Source => "source",
+        ShellOperationKind::Redirect => "redirect",
+    }
+}
+
+fn display_arg(arg: &str) -> String {
+    let needs_quote = arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\\'));
+    if needs_quote {
+        display_quoted(arg)
+    } else {
+        display_text(arg)
+    }
+}
+
+fn blocked_operation_text(request: &ShellApprovalRequest) -> String {
+    let kind = operation_kind_label(request.kind);
+    let target = display_text(&request.target);
+    let mut text = if target.is_empty() {
+        format!("Blocked: {kind}")
+    } else {
+        format!("Blocked: {kind} · {target}")
+    };
+    for arg in &request.args {
+        text.push(' ');
+        text.push_str(&display_arg(arg));
+    }
+    text
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApprovalAction {
+    Approve,
+    Reject,
+}
+
+impl ApprovalAction {
+    fn label(self) -> &'static str {
+        match self {
+            ApprovalAction::Approve => APPROVE_LABEL,
+            ApprovalAction::Reject => REJECT_LABEL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApprovalMode {
+    Actions,
+    Advice,
+}
+
+pub(super) struct TuiApproval {
+    pub(super) request: ShellApprovalRequest,
+    pub(super) mode: ApprovalMode,
+    pub(super) selected: ApprovalAction,
+    pub(super) advice: String,
+    pub(super) advice_cursor: usize,
+    pub(super) expanded: bool,
+    pub(super) scroll: u16,
+    pub(super) detail_viewport: u16,
+    pub(super) max_scroll: u16,
+    pub(super) popup_scroll: u16,
+    pub(super) popup_viewport: u16,
+    pub(super) popup_max_scroll: u16,
+    pub(super) overflow: bool,
+    pub(super) visible: bool,
+    command_lines: Vec<Line<'static>>,
+    source: ApprovalSource,
+    detail_source: Vec<DetailLine>,
+    wrapped_width: Option<usize>,
+    wrapped_lines: Vec<Line<'static>>,
+    compact_width: Option<usize>,
+    compact_command: Vec<Line<'static>>,
+    compact_operation: Vec<Line<'static>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailWrap {
+    Words,
+    Exact,
+}
+
+struct DetailLine {
+    line: Line<'static>,
+    wrap: DetailWrap,
+}
+
+impl TuiApproval {
+    pub(super) fn new(request: ShellApprovalRequest) -> Self {
+        let command_lines = super::markdown::highlight_shell(&request.command, &request.shell_type);
+        let source = ApprovalSource::default();
+        let detail_source = build_detail_source(&request, &source, &command_lines);
+        Self {
+            request,
+            mode: ApprovalMode::Actions,
+            selected: ApprovalAction::Approve,
+            advice: String::new(),
+            advice_cursor: 0,
+            expanded: false,
+            scroll: 0,
+            detail_viewport: 0,
+            max_scroll: 0,
+            popup_scroll: 0,
+            popup_viewport: 0,
+            popup_max_scroll: 0,
+            overflow: false,
+            visible: false,
+            command_lines,
+            source,
+            detail_source,
+            wrapped_width: None,
+            wrapped_lines: Vec::new(),
+            compact_width: None,
+            compact_command: Vec::new(),
+            compact_operation: Vec::new(),
+        }
+    }
+
+    fn sync_source(&mut self, source: &ApprovalSource) {
+        if self.source == *source {
+            return;
+        }
+        self.source = source.clone();
+        self.detail_source = build_detail_source(&self.request, &self.source, &self.command_lines);
+        self.wrapped_width = None;
+        self.wrapped_lines.clear();
+    }
+
+    pub(super) fn on_empty_area(&mut self) {
+        self.visible = false;
+        self.scroll = 0;
+        self.detail_viewport = 0;
+        self.max_scroll = 0;
+        self.popup_scroll = 0;
+        self.popup_viewport = 0;
+        self.popup_max_scroll = 0;
+        self.overflow = false;
+    }
+
+    pub(super) fn insert_advice_paste(&mut self, text: &str) -> bool {
+        if self.mode != ApprovalMode::Advice || self.expanded {
+            return false;
+        }
+        editor_insert_text(&mut self.advice, &mut self.advice_cursor, text)
+    }
+
+    pub(super) fn insert_advice_text(&mut self, text: &str) -> bool {
+        editor_insert_text(&mut self.advice, &mut self.advice_cursor, text)
+    }
+
+    pub(super) fn edit_advice_key(&mut self, key: &KeyEvent) -> bool {
+        !matches!(
+            super::editor_edit_key(&mut self.advice, &mut self.advice_cursor, key),
+            super::EditorEdit::Ignored
+        )
+    }
+
+    fn ensure_wrapped(&mut self, width: usize) {
+        if self.wrapped_width == Some(width) {
+            return;
+        }
+        self.wrapped_width = Some(width);
+        self.wrapped_lines = wrap_detail_lines(&self.detail_source, width);
+    }
+
+    fn ensure_compact(&mut self, inner_width: usize) {
+        if self.compact_width == Some(inner_width) {
+            return;
+        }
+        let mut command = Vec::new();
+        for line in &self.command_lines {
+            let mut prominent = line.clone();
+            prominent.style = prominent.style.add_modifier(Modifier::BOLD);
+            command.extend(wrap_styled_line(&prominent, inner_width));
+        }
+        let operation = Line::from(Span::styled(
+            blocked_operation_text(&self.request),
+            operation_style(),
+        ));
+        self.compact_command = command;
+        self.compact_operation = wrap_styled_words(&operation, inner_width);
+        self.compact_width = Some(inner_width);
+    }
+
+    fn action_lines_for(&self, action: ApprovalAction, inner_width: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let available = inner_width.saturating_sub(3).max(1);
+        let reject_selected = self.selected == ApprovalAction::Reject;
+        let selected = self.selected == action;
+        let style = completion_row_style(selected);
+        let marker = if selected {
+            COMPLETION_SELECTED_MARKER
+        } else {
+            COMPLETION_UNSELECTED_MARKER
+        };
+        let label = if action == ApprovalAction::Approve && reject_selected {
+            ESC_TO_APPROVE_LABEL
+        } else {
+            action.label()
+        };
+        for (index, segment) in wrap_str_words(label, available).iter().enumerate() {
+            let prefix = if index == 0 {
+                format!(" {marker}")
+            } else {
+                format!(" {COMPLETION_UNSELECTED_MARKER}")
+            };
+            let line = Line::from(Span::styled(format!("{prefix}{segment}"), style));
+            let line = if selected {
+                style_selected_item_row(line, inner_width)
+            } else {
+                line
+            };
+            lines.push(line);
+        }
+        lines
+    }
+
+    fn action_lines(&self, inner_width: usize) -> Vec<Line<'static>> {
+        let mut lines = self.action_lines_for(ApprovalAction::Approve, inner_width);
+        lines.extend(self.action_lines_for(ApprovalAction::Reject, inner_width));
+        lines
+    }
+
+    fn visible_action_lines(&self, inner_width: usize, rows: usize) -> Vec<Line<'static>> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        let approve = self.action_lines_for(ApprovalAction::Approve, inner_width);
+        let reject = self.action_lines_for(ApprovalAction::Reject, inner_width);
+        if approve.len().saturating_add(reject.len()) <= rows {
+            let mut lines = approve;
+            lines.extend(reject);
+            return lines;
+        }
+        if rows == 1 {
+            return match self.selected {
+                ApprovalAction::Approve => approve.into_iter().take(1).collect(),
+                ApprovalAction::Reject => reject.into_iter().take(1).collect(),
+            };
+        }
+        approve.into_iter().chain(reject).take(rows).collect()
+    }
+}
+
+const POPUP_HINTS: &[&str] = &[
+    "↑↓/PgUp/PgDn/Home/End scroll · Esc back · Ctrl-C reject",
+    "↑↓ PgUp/PgDn scroll · Esc back · Ctrl-C reject",
+    "PgUp/PgDn scroll · Esc back",
+    "Esc back",
+];
+
+fn popup_hint(width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    for candidate in POPUP_HINTS {
+        if str_display_width(candidate) <= width {
+            return (*candidate).to_string();
+        }
+    }
+    let fallback = POPUP_HINTS.last().copied().unwrap_or("");
+    truncate_to_width(fallback, width)
+}
+
+fn truncate_to_width(text: &str, width: usize) -> String {
+    let mut output = String::new();
+    let mut used: usize = 0;
+    let line = Line::raw(text);
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let grapheme_width = str_display_width(grapheme.symbol);
+        if used.saturating_add(grapheme_width) > width {
+            break;
+        }
+        output.push_str(grapheme.symbol);
+        used = used.saturating_add(grapheme_width);
+    }
+    output
+}
+
+fn title_style() -> Style {
+    Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn label_style() -> Style {
+    Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn hint_style() -> Style {
+    Style::default().fg(Color::Cyan)
+}
+
+fn operation_style() -> Style {
+    Style::default().fg(Color::Gray)
+}
+
+fn build_detail_source(
+    request: &ShellApprovalRequest,
+    source: &ApprovalSource,
+    command_lines: &[Line<'static>],
+) -> Vec<DetailLine> {
+    let label = label_style();
+    let value = Style::default();
+    let mut lines = Vec::new();
+    let words = |line: Line<'static>| DetailLine {
+        line,
+        wrap: DetailWrap::Words,
+    };
+    let exact = |line: Line<'static>| DetailLine {
+        line,
+        wrap: DetailWrap::Exact,
+    };
+
+    lines.push(words(Line::from(vec![
+        Span::styled("Description: ", label),
+        Span::styled(display_text(&request.description), value),
+    ])));
+    lines.push(words(Line::from(Span::styled("Command:", label))));
+    lines.extend(command_lines.iter().cloned().map(exact));
+    lines.push(words(Line::from(vec![
+        Span::styled("Operation: ", label),
+        Span::styled(
+            format!(
+                "{} · {}",
+                operation_kind_label(request.kind),
+                display_text(&request.target)
+            ),
+            value,
+        ),
+    ])));
+    if request.args.is_empty() {
+        lines.push(words(Line::from(vec![
+            Span::styled("Arguments: ", label),
+            Span::styled("(none)", value),
+        ])));
+    } else {
+        lines.push(words(Line::from(Span::styled("Arguments:", label))));
+        for arg in &request.args {
+            lines.push(exact(Line::from(Span::styled(
+                format!("  {}", display_quoted(arg)),
+                value,
+            ))));
+        }
+    }
+    lines.push(words(Line::from(vec![
+        Span::styled("Shell: ", label),
+        Span::styled(display_text(&request.shell_type), value),
+    ])));
+    lines.push(words(Line::from(vec![
+        Span::styled("Directory: ", label),
+        Span::styled(display_path(&request.cwd), value),
+    ])));
+    lines.push(words(Line::from(vec![
+        Span::styled("Source: ", label),
+        Span::styled(source.session_label(), value),
+        Span::styled(" · ", value),
+        Span::styled(source.agent_label(), value),
+    ])));
+    lines
+}
+
+fn wrap_detail_lines(source: &[DetailLine], width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return source.iter().map(|line| line.line.clone()).collect();
+    }
+    let mut lines = Vec::with_capacity(source.len());
+    for detail in source {
+        match detail.wrap {
+            DetailWrap::Words => lines.extend(wrap_styled_words(&detail.line, width)),
+            DetailWrap::Exact => lines.extend(wrap_styled_line(&detail.line, width)),
+        }
+    }
+    lines
+}
+
+fn wrap_styled_words(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return vec![line.clone()];
+    }
+    let line_style = line.style;
+    let mut graphemes: Vec<(String, Style)> = Vec::new();
+    for span in &line.spans {
+        let style = line_style.patch(span.style);
+        let source = Line::raw(span.content.as_ref());
+        for grapheme in source.styled_graphemes(style) {
+            graphemes.push((grapheme.symbol.to_string(), style));
+        }
+    }
+    if graphemes.is_empty() {
+        return vec![Line::from(Span::styled("", line_style))];
+    }
+    let widths: Vec<usize> = graphemes
+        .iter()
+        .map(|(symbol, _)| str_display_width(symbol))
+        .collect();
+    let is_space = |symbol: &str| symbol.chars().all(char::is_whitespace);
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    while start < graphemes.len() {
+        let mut end = start;
+        let mut row_width = 0usize;
+        let mut last_break: Option<usize> = None;
+        while end < graphemes.len() {
+            let grapheme_width = widths[end];
+            if end > start && row_width.saturating_add(grapheme_width) > width {
+                break;
+            }
+            row_width = row_width.saturating_add(grapheme_width);
+            if is_space(&graphemes[end].0) {
+                last_break = Some(end + 1);
+            }
+            end += 1;
+        }
+        if end < graphemes.len() && !is_space(&graphemes[end].0) {
+            if let Some(break_at) = last_break {
+                if break_at > start && break_at < end {
+                    end = break_at;
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        for (symbol, style) in &graphemes[start..end] {
+            append_styled_text(&mut spans, symbol, *style);
+        }
+        rows.push(Line::from(spans));
+        start = end;
+    }
+    rows
+}
+
+fn wrap_styled_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return vec![line.clone()];
+    }
+    let line_style = line.style;
+    let mut rows = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut row_width = 0usize;
+    let mut has_content = false;
+    for span in &line.spans {
+        let style = line_style.patch(span.style);
+        let content: &str = span.content.as_ref();
+        let source_line = Line::raw(content);
+        for grapheme in source_line.styled_graphemes(style) {
+            let symbol = grapheme.symbol;
+            let grapheme_width = str_display_width(symbol);
+            if has_content && row_width.saturating_add(grapheme_width) > width {
+                rows.push(Line::from(std::mem::take(&mut spans)));
+                row_width = 0;
+            }
+            append_styled_text(&mut spans, symbol, style);
+            row_width = row_width.saturating_add(grapheme_width);
+            has_content = true;
+        }
+    }
+    if has_content || spans.is_empty() {
+        if spans.is_empty() && line_style != Style::default() {
+            rows.push(Line::from(Span::styled("", line_style)));
+        } else {
+            rows.push(Line::from(spans));
+        }
+    } else {
+        rows.push(Line::from(spans));
+    }
+    rows
+}
+
+fn append_styled_text(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.content.to_mut().push_str(text);
+            return;
+        }
+    }
+    spans.push(Span::styled(text.to_string(), style));
+}
+
+fn valid_position(position: (usize, usize)) -> Option<(usize, usize)> {
+    let (pos, count) = position;
+    (count > 1).then(|| (pos.clamp(1, count), count))
+}
+
+fn fit_cluster(content_width: usize, candidates: &[String]) -> String {
+    if content_width == 0 {
+        return String::new();
+    }
+    let comfortable = content_width.saturating_sub(2);
+    for candidate in candidates {
+        if str_display_width(candidate) <= comfortable {
+            return candidate.clone();
+        }
+    }
+    for candidate in candidates {
+        if str_display_width(candidate) <= content_width {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .last()
+        .map(|candidate| truncate_to_width(candidate, content_width))
+        .unwrap_or_default()
+}
+
+fn multi_queue_candidates(pos: usize, count: usize, details: bool) -> Vec<String> {
+    if details {
+        vec![
+            format!("{pos}/{count} · Ctrl+←/→ · F2 details"),
+            format!("{pos}/{count} · Ctrl+←/→ · F2"),
+            format!("{pos}/{count} · Ctrl+←/→"),
+            format!("{pos}/{count} · F2"),
+            format!("{pos}/{count}"),
+        ]
+    } else {
+        vec![
+            format!("{pos}/{count} · Ctrl+←/→ · F2"),
+            format!("{pos}/{count} · Ctrl+←/→"),
+            format!("{pos}/{count} · F2"),
+            format!("{pos}/{count}"),
+        ]
+    }
+}
+
+fn collapsed_right_text(content_width: usize, position: (usize, usize)) -> String {
+    if let Some((pos, count)) = valid_position(position) {
+        return fit_cluster(content_width, &multi_queue_candidates(pos, count, true));
+    }
+    if content_width >= 24 {
+        "F2 details".to_string()
+    } else if content_width >= 2 {
+        "F2".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn header_line(
+    shell: &str,
+    cwd: &std::path::Path,
+    inner_width: usize,
+    divider_color: Color,
+    position: (usize, usize),
+) -> Line<'static> {
+    let content_width = inner_width.saturating_sub(2);
+    if content_width == 0 {
+        return Line::raw("");
+    }
+    let hint = collapsed_right_text(content_width, position);
+    let hint_width = str_display_width(&hint);
+    let show_hint = hint_width > 0;
+    let raw_left_budget = if show_hint {
+        content_width.saturating_sub(hint_width)
+    } else {
+        content_width
+    };
+    let gap = usize::from(show_hint && raw_left_budget >= 2);
+    let left_budget = raw_left_budget.saturating_sub(gap);
+    let shell_style = Style::default()
+        .fg(divider_color)
+        .add_modifier(Modifier::BOLD);
+    let cwd_style = Style::default().fg(Color::Gray);
+    let shell_text = {
+        let text = display_text(shell.trim());
+        if text.is_empty() {
+            "shell".to_string()
+        } else {
+            text
+        }
+    };
+    let separator = " · ";
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    if left_budget > str_display_width(separator) + 1 {
+        let shell_trunc = truncate_to_width(
+            &shell_text,
+            left_budget.saturating_sub(str_display_width(separator)),
+        );
+        used = used.saturating_add(str_display_width(&shell_trunc));
+        spans.push(Span::styled(shell_trunc, shell_style));
+        let remaining = left_budget.saturating_sub(used);
+        if remaining > str_display_width(separator) + 1 {
+            spans.push(Span::styled(separator.to_string(), cwd_style));
+            used = used.saturating_add(str_display_width(separator));
+            let cwd_text = compact_cwd(cwd, left_budget.saturating_sub(used));
+            used = used.saturating_add(str_display_width(&cwd_text));
+            spans.push(Span::styled(cwd_text, cwd_style));
+        }
+    } else if left_budget > 0 {
+        let text = truncate_to_width(&shell_text, left_budget);
+        used = used.saturating_add(str_display_width(&text));
+        spans.push(Span::styled(text, shell_style));
+    }
+    if show_hint {
+        let padding = content_width.saturating_sub(used.saturating_add(hint_width));
+        if padding > 0 {
+            spans.push(Span::styled(" ".repeat(padding), Style::default()));
+        }
+        spans.push(Span::styled(hint, hint_style()));
+    }
+    Line::from(spans)
+}
+
+/// Clips `text` to at most `budget` display cells, appending `…` when cut.
+fn clip_top_title(text: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let line = Line::raw(text);
+    let total: usize = line
+        .styled_graphemes(Style::default())
+        .map(|grapheme| str_display_width(grapheme.symbol))
+        .sum();
+    if total <= budget {
+        return text.to_string();
+    }
+    if budget == 1 {
+        return "…".to_string();
+    }
+    let max_prefix = budget - 1;
+    let mut output = String::new();
+    let mut used = 0usize;
+    for grapheme in Line::raw(text).styled_graphemes(Style::default()) {
+        let grapheme_width = str_display_width(grapheme.symbol);
+        if used.saturating_add(grapheme_width) > max_prefix {
+            break;
+        }
+        output.push_str(grapheme.symbol);
+        used = used.saturating_add(grapheme_width);
+    }
+    output.push('…');
+    output
+}
+
+/// Top border of the compact approval frame, aligned with tool result frames.
+///
+/// `┌─ ` places the short description at the same column as an unframed tool title's
+/// title, with one space on each side. Rules and corners stay in the theme divider
+/// color and the description is clipped so both corners remain intact.
+fn frame_top_line(description: &str, width: usize, divider_color: Color) -> Line<'static> {
+    let border = Style::default().fg(divider_color);
+    if width == 0 {
+        return Line::raw("");
+    }
+    let title = display_text(description);
+    if title.is_empty() || width < 6 {
+        if width == 1 {
+            return Line::from(Span::styled("┌", border));
+        }
+        return Line::from(vec![
+            Span::styled("┌", border),
+            Span::styled("─".repeat(width - 2), border),
+            Span::styled("┐", border),
+        ]);
+    }
+    let content_budget = width - 5;
+    let fitted = clip_top_title(&title, content_budget);
+    let fill = content_budget.saturating_sub(str_display_width(&fitted));
+    let text_style = Style::default().fg(Color::Reset);
+    let mut spans = Vec::with_capacity(5);
+    spans.push(Span::styled("┌─", border));
+    spans.push(Span::styled(" ", text_style));
+    spans.push(Span::styled(fitted, text_style));
+    spans.push(Span::styled(" ", text_style));
+    if fill > 0 {
+        spans.push(Span::styled("─".repeat(fill), border));
+    }
+    spans.push(Span::styled("┐", border));
+    Line::from(spans)
+}
+
+fn inner_rule_line(width: usize, divider_color: Color) -> Line<'static> {
+    let style = Style::default().fg(divider_color);
+    if width == 0 {
+        return Line::raw("");
+    }
+    if width == 1 {
+        return Line::from(Span::styled("─", style));
+    }
+    let mut text = String::with_capacity(width);
+    text.push('├');
+    for _ in 0..width - 2 {
+        text.push('─');
+    }
+    text.push('┤');
+    Line::from(Span::styled(text, style))
+}
+
+pub(super) fn render(
+    frame: &mut Frame,
+    area: Rect,
+    approval: &mut TuiApproval,
+    source: &ApprovalSource,
+    divider_color: Color,
+    max_panel_height: usize,
+    position: (usize, usize),
+) {
+    if approval.expanded {
+        render_expanded(frame, area, approval, source, divider_color, position);
+    } else {
+        render_collapsed(
+            frame,
+            area,
+            approval,
+            source,
+            divider_color,
+            max_panel_height,
+            position,
+        );
+    }
+}
+
+struct CollapsedLayout {
+    detail_viewport: usize,
+    action_rows: usize,
+    header_rows: usize,
+    panel_height: usize,
+    scroll: u16,
+    bordered: bool,
+    rules: usize,
+    middle_rule: bool,
+    inner_width: usize,
+    text_width: usize,
+}
+
+pub(super) fn collapsed_panel_height(
+    approval: &mut TuiApproval,
+    width: usize,
+    height: usize,
+    max_panel_height: usize,
+) -> usize {
+    if width == 0 || height == 0 {
+        approval.on_empty_area();
+        return 0;
+    }
+    collapsed_layout(approval, width, height, max_panel_height).panel_height
+}
+
+fn collapsed_layout(
+    approval: &mut TuiApproval,
+    width: usize,
+    height: usize,
+    max_panel_height: usize,
+) -> CollapsedLayout {
+    let max_panel = if height >= 2 { height - 1 } else { height };
+    let panel_limit = max_panel.min(max_panel_height).min(height);
+    if width == 0 || height == 0 || panel_limit == 0 {
+        approval.scroll = 0;
+        approval.detail_viewport = 0;
+        approval.max_scroll = 0;
+        approval.overflow = false;
+        return CollapsedLayout {
+            detail_viewport: 0,
+            action_rows: 0,
+            header_rows: 0,
+            panel_height: 0,
+            scroll: 0,
+            bordered: false,
+            rules: 0,
+            middle_rule: false,
+            inner_width: 0,
+            text_width: 0,
+        };
+    }
+
+    let bordered = panel_limit >= MIN_BORDERED_HEIGHT && width >= MIN_BORDERED_WIDTH;
+    let inner_width = if bordered {
+        width.saturating_sub(2)
+    } else {
+        width
+    };
+    let text_width = if bordered {
+        inner_width.saturating_sub(2)
+    } else {
+        inner_width
+    };
+    approval.ensure_compact(text_width);
+    let inner_capacity = if bordered {
+        panel_limit.saturating_sub(2)
+    } else {
+        panel_limit
+    };
+    let action_total = approval.action_lines(inner_width).len();
+    let header_rows = usize::from(bordered && inner_capacity >= 2);
+
+    let mut rules = 0usize;
+    let mut middle_rule = false;
+    if bordered {
+        let rest = inner_capacity.saturating_sub(header_rows);
+        if rest >= action_total.saturating_add(4) {
+            rules = 2;
+            middle_rule = true;
+        } else if rest >= action_total.saturating_add(2) {
+            rules = 1;
+        }
+    }
+
+    let body_total = approval
+        .compact_command
+        .len()
+        .saturating_add(approval.compact_operation.len())
+        .saturating_add(usize::from(middle_rule));
+    let reserve_body = bordered || inner_capacity >= 2;
+    let reserved_body = usize::from(
+        reserve_body
+            && inner_capacity > header_rows.saturating_add(rules),
+    );
+    let action_rows = action_total.min(
+        inner_capacity.saturating_sub(header_rows.saturating_add(rules).saturating_add(reserved_body)),
+    );
+    let body_budget =
+        inner_capacity.saturating_sub(header_rows.saturating_add(rules).saturating_add(action_rows));
+    let half_cap = height / 2;
+    let max_detail_limit = body_total
+        .min(MAX_COLLAPSED_DETAIL_ROWS)
+        .min(half_cap);
+    let detail_viewport = max_detail_limit.min(body_budget);
+
+    let panel_height = if bordered {
+        2usize
+            .saturating_add(header_rows)
+            .saturating_add(rules)
+            .saturating_add(detail_viewport)
+            .saturating_add(action_rows)
+    } else {
+        detail_viewport.saturating_add(action_rows)
+    }
+    .min(panel_limit);
+
+    let max_scroll = body_total
+        .saturating_sub(detail_viewport)
+        .min(u16::MAX as usize) as u16;
+    let scroll = approval.scroll.min(max_scroll);
+    let overflow = body_total > detail_viewport;
+    approval.scroll = scroll;
+    approval.detail_viewport = detail_viewport.min(u16::MAX as usize) as u16;
+    approval.max_scroll = max_scroll;
+    approval.overflow = overflow;
+    CollapsedLayout {
+        detail_viewport,
+        action_rows,
+        header_rows,
+        panel_height,
+        scroll,
+        bordered,
+        rules,
+        middle_rule,
+        inner_width,
+        text_width,
+    }
+}
+
+fn render_collapsed(
+    frame: &mut Frame,
+    area: Rect,
+    approval: &mut TuiApproval,
+    source: &ApprovalSource,
+    divider_color: Color,
+    max_panel_height: usize,
+    position: (usize, usize),
+) {
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    if width == 0 || height == 0 {
+        approval.on_empty_area();
+        return;
+    }
+    approval.sync_source(source);
+    let layout = collapsed_layout(approval, width, height, max_panel_height);
+    approval.visible = layout.panel_height > 0;
+    if layout.panel_height == 0 {
+        return;
+    }
+
+    let panel_y = area
+        .y
+        .saturating_add((height.saturating_sub(layout.panel_height)) as u16);
+    let clear_rect = Rect::new(area.x, panel_y, area.width, layout.panel_height as u16);
+    frame.render_widget(Clear, clear_rect);
+    let box_rect = Rect::new(area.x, panel_y, area.width, layout.panel_height as u16);
+    let border_style = Style::default().fg(divider_color);
+
+    let inner_rect = if layout.bordered {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style);
+        frame.render_widget(block, box_rect);
+        frame.render_widget(
+            Paragraph::new(frame_top_line(
+                &approval.request.description,
+                usize::from(box_rect.width),
+                divider_color,
+            )),
+            Rect::new(box_rect.x, box_rect.y, box_rect.width, 1),
+        );
+        Rect::new(
+            box_rect.x.saturating_add(1),
+            box_rect.y.saturating_add(1),
+            box_rect.width.saturating_sub(2),
+            box_rect.height.saturating_sub(2),
+        )
+    } else {
+        Rect::new(area.x, panel_y, area.width, layout.panel_height as u16)
+    };
+
+    let mut y = inner_rect.y;
+    if layout.header_rows > 0 {
+        let header = header_line(
+            &approval.request.shell_type,
+            &approval.request.cwd,
+            layout.inner_width,
+            divider_color,
+            position,
+        );
+        frame.render_widget(
+            Paragraph::new(header),
+            Rect::new(
+                inner_rect.x.saturating_add(1),
+                y,
+                layout.text_width as u16,
+                1,
+            ),
+        );
+        y = y.saturating_add(1);
+    }
+    if layout.rules >= 2 {
+        frame.render_widget(
+            Paragraph::new(inner_rule_line(usize::from(box_rect.width), divider_color)),
+            Rect::new(box_rect.x, y, box_rect.width, 1),
+        );
+        y = y.saturating_add(1);
+    }
+    if layout.detail_viewport > 0 {
+        let command_count = approval.compact_command.len();
+        let operation_count = approval.compact_operation.len();
+        let middle_rule = layout.middle_rule;
+        let body_total = command_count
+            .saturating_add(operation_count)
+            .saturating_add(usize::from(middle_rule));
+        let body_x = if layout.bordered {
+            inner_rect.x.saturating_add(1)
+        } else {
+            inner_rect.x
+        };
+        let start = usize::from(layout.scroll);
+        for offset in 0..layout.detail_viewport {
+            let index = start.saturating_add(offset);
+            if index >= body_total {
+                break;
+            }
+            let row_y = y.saturating_add(offset as u16);
+            if middle_rule && index == command_count {
+                frame.render_widget(
+                    Paragraph::new(inner_rule_line(
+                        usize::from(box_rect.width),
+                        divider_color,
+                    )),
+                    Rect::new(box_rect.x, row_y, box_rect.width, 1),
+                );
+                continue;
+            }
+            let line = if index < command_count {
+                approval.compact_command[index].clone()
+            } else {
+                let operation_index =
+                    index.saturating_sub(command_count.saturating_add(usize::from(middle_rule)));
+                approval.compact_operation[operation_index].clone()
+            };
+            frame.render_widget(
+                Paragraph::new(line),
+                Rect::new(body_x, row_y, layout.text_width as u16, 1),
+            );
+        }
+        y = y.saturating_add(layout.detail_viewport as u16);
+    }
+    if layout.rules >= 1 {
+        frame.render_widget(
+            Paragraph::new(inner_rule_line(usize::from(box_rect.width), divider_color)),
+            Rect::new(box_rect.x, y, box_rect.width, 1),
+        );
+        y = y.saturating_add(1);
+    }
+    if layout.action_rows > 0 {
+        let lines = approval.visible_action_lines(layout.inner_width, layout.action_rows);
+        if !lines.is_empty() {
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect::new(inner_rect.x, y, inner_rect.width, layout.action_rows as u16),
+            );
+        }
+    }
+}
+
+fn expanded_header_lines(width: usize, position: (usize, usize)) -> Vec<Line<'static>> {
+    let title = "Shell approval · full details";
+    let Some((pos, count)) = valid_position(position) else {
+        return wrap_styled_line(
+            &Line::from(Span::styled(title, title_style())),
+            width,
+        );
+    };
+    let cluster = fit_cluster(width, &multi_queue_candidates(pos, count, false));
+    let title_width = str_display_width(title);
+    let cluster_width = str_display_width(&cluster);
+    if title_width
+        .saturating_add(cluster_width)
+        .saturating_add(1)
+        <= width
+    {
+        let gap = width.saturating_sub(title_width.saturating_add(cluster_width));
+        return vec![Line::from(vec![
+            Span::styled(title.to_string(), title_style()),
+            Span::styled(" ".repeat(gap), Style::default()),
+            Span::styled(cluster, hint_style()),
+        ])];
+    }
+    let mut lines = wrap_styled_line(
+        &Line::from(Span::styled(title, title_style())),
+        width,
+    );
+    if width >= cluster_width {
+        let padding = width.saturating_sub(cluster_width);
+        lines.push(Line::from(vec![
+            Span::styled(" ".repeat(padding), Style::default()),
+            Span::styled(cluster, hint_style()),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&cluster, width),
+            hint_style(),
+        )));
+    }
+    lines
+}
+
+fn render_expanded(
+    frame: &mut Frame,
+    area: Rect,
+    approval: &mut TuiApproval,
+    source: &ApprovalSource,
+    divider_color: Color,
+    position: (usize, usize),
+) {
+    let content = horizontal_content_area(area);
+    let width = usize::from(content.width);
+    let height = usize::from(area.height);
+    if width == 0 || height == 0 {
+        approval.on_empty_area();
+        return;
+    }
+    approval.visible = true;
+    approval.sync_source(source);
+    approval.ensure_wrapped(width);
+    let total_details = approval.wrapped_lines.len();
+
+    let header_lines = expanded_header_lines(width, position);
+    let footer_source = Line::from(Span::styled(popup_hint(width), hint_style()));
+    let footer_lines = wrap_styled_line(&footer_source, width);
+    let layout = popup_vertical_layout(height, header_lines.len(), footer_lines.len());
+
+    approval.popup_viewport = layout.body_height.min(u16::MAX as usize) as u16;
+    let max_scroll = total_details
+        .saturating_sub(layout.body_height)
+        .min(u16::MAX as usize) as u16;
+    approval.popup_max_scroll = max_scroll;
+    let popup_scroll = approval.popup_scroll.min(max_scroll);
+    approval.popup_scroll = popup_scroll;
+
+    frame.render_widget(Clear, area);
+
+    if layout.header_height > 0 {
+        let header_area = Rect::new(content.x, area.y, content.width, layout.header_height as u16);
+        let visible: Vec<Line<'static>> = header_lines
+            .into_iter()
+            .take(layout.header_height)
+            .collect();
+        frame.render_widget(Paragraph::new(visible), header_area);
+    }
+    if layout.top_separator_height > 0 {
+        let separator_y = area.y.saturating_add(layout.header_height as u16);
+        render_divider_bar(
+            frame,
+            Rect::new(
+                area.x,
+                separator_y,
+                area.width,
+                layout.top_separator_height as u16,
+            ),
+            divider_color,
+        );
+    }
+    let body_y = area
+        .y
+        .saturating_add((layout.header_height + layout.top_separator_height) as u16);
+    if layout.bottom_separator_height > 0 {
+        let separator_y = body_y.saturating_add(layout.body_height as u16);
+        render_divider_bar(
+            frame,
+            Rect::new(
+                area.x,
+                separator_y,
+                area.width,
+                layout.bottom_separator_height as u16,
+            ),
+            divider_color,
+        );
+    }
+    if layout.body_height > 0 {
+        let start = usize::from(popup_scroll);
+        let visible: Vec<Line<'static>> = approval
+            .wrapped_lines
+            .iter()
+            .skip(start)
+            .take(layout.body_height)
+            .cloned()
+            .collect();
+        let body_area = Rect::new(content.x, body_y, content.width, layout.body_height as u16);
+        frame.render_widget(Paragraph::new(visible), body_area);
+    }
+    if layout.footer_height > 0 {
+        let footer_y = area
+            .y
+            .saturating_add((height.saturating_sub(layout.footer_height)) as u16);
+        let footer_area = Rect::new(
+            content.x,
+            footer_y,
+            content.width,
+            layout.footer_height as u16,
+        );
+        let visible: Vec<Line<'static>> = footer_lines
+            .into_iter()
+            .take(layout.footer_height)
+            .collect();
+        frame.render_widget(Paragraph::new(visible), footer_area);
+    }
+}

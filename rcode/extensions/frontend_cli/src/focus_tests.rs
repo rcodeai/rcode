@@ -9,6 +9,7 @@ use rcode_protocol::{
     OperationContext, OperationId, OperationIdIssuer, OperationResult, OperationSource,
     InjectionRequest, InjectionRole, InjectionTarget, PendingInjection,
     TurnInjectionStatus, TurnInjectionUpdatedEvent, UserInjectionCommittedEvent,
+    SystemInjectionCommittedEvent,
     SessionCloseOutcome,
     SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
     SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
@@ -1147,7 +1148,8 @@ struct SurfaceLog {
     echoed_submissions: Vec<String>,
     injection_views: Vec<(SessionId, Vec<InjectionTarget>, Vec<PendingInjection>)>,
     restored_drafts: Vec<String>,
-    committed_injections: Vec<(SessionId, String)>,
+    committed_injections: Vec<(SessionId, InjectionRole, String)>,
+    forgotten_committed_injections: Vec<(SessionId, CommittedInjectionIdentity)>,
     presentations: Vec<(Option<SessionId>, bool)>,
     presentation_outputs: Vec<(String, bool)>,
     presentation_targets: Vec<PresentationTarget>,
@@ -1210,12 +1212,30 @@ impl Surface for TestSurface {
             .push(content);
     }
 
-    fn committed_injection(&mut self, session_id: &SessionId, content: &str) {
+    fn committed_injection(
+        &mut self,
+        session_id: &SessionId,
+        _identity: &CommittedInjectionIdentity,
+        role: InjectionRole,
+        content: &str,
+    ) {
         self.log
             .lock()
             .expect("surface lock")
             .committed_injections
-            .push((session_id.clone(), content.to_string()));
+            .push((session_id.clone(), role, content.to_string()));
+    }
+
+    fn forget_committed_injections(
+        &mut self,
+        session_id: &SessionId,
+        identities: &[CommittedInjectionIdentity],
+    ) {
+        let mut log = self.log.lock().expect("surface lock");
+        for identity in identities {
+            log.forgotten_committed_injections
+                .push((session_id.clone(), identity.clone()));
+        }
     }
 
     async fn write(&mut self, _kind: OutputKind, content: &str, _chunk: bool) -> CoreResult<()> {
@@ -1521,6 +1541,47 @@ fn answer_footer_ui(
     )
 }
 
+struct PlainInjectionSurface {
+    log: Arc<Mutex<SurfaceLog>>,
+}
+
+#[async_trait]
+impl Surface for PlainInjectionSurface {
+    fn accepts_input_while_busy(&self) -> bool {
+        true
+    }
+
+    async fn write(
+        &mut self,
+        _kind: OutputKind,
+        content: &str,
+        _stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .writes
+            .push(content.to_string());
+        Ok(())
+    }
+
+    async fn finish_stream(&mut self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+        Ok(None)
+    }
+
+    fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
 fn replay_controller(
     scope: &Scope,
     replay: Option<SessionReplay>,
@@ -1585,6 +1646,7 @@ fn replay_child_reply(
             parent_agent_id: Some(AgentId::new("root-agent")),
             kind: TurnDisplayAnchorKind::FinalReply,
             root_reply_ordinal: Some(1),
+            interval_index: None,
         },
     }
 }
@@ -1605,6 +1667,7 @@ fn replay_metrics(
             duration_ms: 12,
             totals: TurnMetricsTotals::default(),
             intervals: Vec::new(),
+            response_ledger: false,
         },
         total_tokens: Some(5),
     }
@@ -2393,6 +2456,7 @@ async fn active_replay_hydrates_only_projected_live_tool_intervals() {
             completed_at_ms: 1,
             totals: TurnMetricsTotals::default(),
         }),
+        consumed_report_execution_ids: Vec::new(),
     };
     let mut inactive_row = active_row.clone();
     inactive_row.execution_id = "exec-inactive".to_string();
@@ -2472,6 +2536,7 @@ async fn tools_detail_keeps_failed_reference_error_and_links_but_hides_succeeded
         result_max_lines: None,
         result_header_suffix: None,
         hook_rewritten: false,
+        consumed_report_execution_ids: Vec::new(),
         }
     };
     let failed_reference = build(
@@ -4278,6 +4343,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
         parent_agent_id: None,
         kind: TurnDisplayAnchorKind::FinalReply,
         root_reply_ordinal: None,
+        interval_index: None,
     };
     let mut message = DialogMessage::assistant("first external answer", Vec::new(), 1);
     message.extra.insert(
@@ -4326,6 +4392,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
             duration_ms: 12,
             totals: TurnMetricsTotals::default(),
             intervals: Vec::new(),
+            response_ledger: false,
         },
         total_tokens: Some(5),
     };
@@ -6946,7 +7013,11 @@ async fn busy_ordinary_input_enqueues_root_user_injection_and_restores_rejected_
             .lock()
             .expect("surface lock")
             .committed_injections,
-        vec![(session_id.clone(), "queued input".to_string())]
+        vec![(
+            session_id.clone(),
+            InjectionRole::User,
+            "queued input".to_string()
+        )]
     );
 
     let views_before_child = harness
@@ -7605,7 +7676,7 @@ async fn replay_and_live_committed_injections_reconcile_by_id_and_use_output_hoo
 
     ui.handle_event(BusEvent::UserInjectionCommitted(Arc::new(
         UserInjectionCommittedEvent {
-            target: root_target,
+            target: root_target.clone(),
             id: "inj-live".to_string(),
             source_id: "daemon".to_string(),
             content: "live injected".to_string(),
@@ -7615,16 +7686,38 @@ async fn replay_and_live_committed_injections_reconcile_by_id_and_use_output_hoo
     .expect("live commit processes");
     assert_eq!(
         log.lock().expect("surface lock").committed_injections,
-        vec![(session.clone(), "LIVE INJECTED".to_string())],
+        vec![(
+            session.clone(),
+            InjectionRole::User,
+            "LIVE INJECTED".to_string()
+        )],
         "isolated TUI commits pass through the output hook"
     );
     ui.seed_session_history(&session)
         .await
         .expect("replay seeds after live commit");
-    let replayed = log.lock().expect("surface lock").replayed.clone();
+    let log_guard = log.lock().expect("surface lock");
+    let replayed = log_guard.replayed.clone();
     assert_eq!(replayed.len(), 1);
-    assert_eq!(replayed[0].1.root_messages.len(), 1);
+    assert_eq!(
+        replayed[0].1.root_messages.len(),
+        2,
+        "durable replay keeps the injection at its persisted position"
+    );
     assert_eq!(replayed[0].1.root_messages[0].content, "old");
+    assert_eq!(replayed[0].1.root_messages[1].content, "durable injected");
+    assert_eq!(
+        log_guard.forgotten_committed_injections,
+        vec![(
+            session.clone(),
+            CommittedInjectionIdentity {
+                target: root_target,
+                injection_id: "inj-live".to_string(),
+            }
+        )],
+        "live block dedup uses the full target and injection identity"
+    );
+    drop(log_guard);
 
     let replay_first_session = SessionId::new("reconcile-replay-first");
     let replay_first_target = InjectionTarget {
@@ -7675,4 +7768,608 @@ async fn replay_and_live_committed_injections_reconcile_by_id_and_use_output_hoo
         .expect("surface lock")
         .committed_injections
         .is_empty());
+    assert!(log
+        .lock()
+        .expect("surface lock")
+        .forgotten_committed_injections
+        .is_empty());
+}
+
+#[tokio::test]
+async fn committed_user_and_system_injections_keep_role_order_dedup_and_child_isolation() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let session_id = SessionId::new("session-injection-roles");
+    let session = meta("session-injection-roles", Some("focused"));
+    let harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let root_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-root".to_string(),
+    };
+    let system = SystemInjectionCommittedEvent {
+        target: root_target.clone(),
+        id: "system-1".to_string(),
+        source_id: "daemon".to_string(),
+        content: "system note".to_string(),
+    };
+    let user = UserInjectionCommittedEvent {
+        target: root_target.clone(),
+        id: "injection-1".to_string(),
+        source_id: "daemon".to_string(),
+        content: "queued input".to_string(),
+    };
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            system.clone(),
+        )
+        .await
+        .expect("system committed event publishes");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            user.clone(),
+        )
+        .await
+        .expect("user committed event publishes");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .committed_injections
+                .len()
+                == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both committed ordinary injection roles are displayed");
+    let views_before = harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .injection_views
+        .len();
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            system,
+        )
+        .await
+        .expect("duplicate system commit publishes");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            user,
+        )
+        .await
+        .expect("duplicate user commit publishes");
+    let child_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: AgentId::new(format!("{}.agent-0.child-1", session_id.0)),
+        execution_id: "exec-child".to_string(),
+    };
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_SYSTEM_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            SystemInjectionCommittedEvent {
+                target: child_target.clone(),
+                id: "child-system".to_string(),
+                source_id: "daemon".to_string(),
+                content: "child system secret".to_string(),
+            },
+        )
+        .await
+        .expect("child system commit publishes");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            UserInjectionCommittedEvent {
+                target: child_target,
+                id: "child-user".to_string(),
+                source_id: "daemon".to_string(),
+                content: "child user secret".to_string(),
+            },
+        )
+        .await
+        .expect("child user commit publishes");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &harness.scope,
+            "frontend_cli_focus_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: root_target,
+                id: None,
+                source_id: None,
+                status: TurnInjectionStatus::Opened,
+            },
+        )
+        .await
+        .expect("invalidation follows injection commits");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .injection_views
+                .len()
+                > views_before
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("injection commits are processed before the invalidation refresh");
+    assert_eq!(
+        harness
+            .log
+            .lock()
+            .expect("surface lock")
+            .committed_injections,
+        vec![
+            (
+                session_id.clone(),
+                InjectionRole::System,
+                "system note".to_string()
+            ),
+            (
+                session_id.clone(),
+                InjectionRole::User,
+                "queued input".to_string()
+            ),
+        ]
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn system_and_user_replay_injections_reconcile_by_id_and_reports_stay_separate() {
+    let session = SessionId::new("reconcile-system-live-first");
+    let root_target = InjectionTarget {
+        session_id: session.clone(),
+        agent_id: root_agent_id(&session),
+        execution_id: "exec-root".to_string(),
+    };
+    let durable_user = {
+        let mut message = DialogMessage::user("durable user injected", 2);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "inj-user", "source_id": "daemon"}),
+        );
+        message
+    };
+    let durable_system = {
+        let mut message = DialogMessage::system("durable system injected", 3);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "inj-system", "source_id": "daemon"}),
+        );
+        message
+    };
+    let report = {
+        let mut message = DialogMessage::system("report body", 4);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "task-1", "source_id": "background_task"}),
+        );
+        message.extra.insert(
+            rcode_protocol::BGTASK_REPORT_KEY.to_string(),
+            json!({"task_id": "task-1"}),
+        );
+        message
+    };
+    let scope = Scope::new_root(ConfigDocument::new());
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, uppercase_output_hook)
+        .expect("hook registers");
+    let replay = SessionReplay {
+        root_messages: vec![
+            DialogMessage::user("old", 1),
+            durable_system,
+            durable_user,
+            report,
+        ],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
+    };
+    let controller = replay_controller(&scope, Some(replay), Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+    ui.handle_event(BusEvent::SystemInjectionCommitted(Arc::new(
+        SystemInjectionCommittedEvent {
+            target: root_target.clone(),
+            id: "inj-system".to_string(),
+            source_id: "daemon".to_string(),
+            content: "live system injected".to_string(),
+        },
+    )))
+    .await
+    .expect("live system commit processes");
+    assert_eq!(
+        log.lock().expect("surface lock").committed_injections,
+        vec![(
+            session.clone(),
+            InjectionRole::System,
+            "LIVE SYSTEM INJECTED".to_string()
+        )],
+        "isolated TUI system commits pass through the output hook"
+    );
+    ui.seed_session_history(&session)
+        .await
+        .expect("replay seeds after live system commit");
+    let log_guard = log.lock().expect("surface lock");
+    let replayed = log_guard.replayed.clone();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(
+        replayed[0].1.root_messages.len(),
+        4,
+        "durable replay keeps ordinary injections and the mandatory report at their persisted positions"
+    );
+    assert_eq!(replayed[0].1.root_messages[1].content, "durable system injected");
+    assert_eq!(
+        log_guard.forgotten_committed_injections,
+        vec![(
+            session.clone(),
+            CommittedInjectionIdentity {
+                target: root_target,
+                injection_id: "inj-system".to_string(),
+            }
+        )]
+    );
+    drop(log_guard);
+    let ids = replayed[0]
+        .1
+        .root_messages
+        .iter()
+        .map(|message| {
+            message
+                .extra
+                .get("turn_injection")
+                .and_then(|value| value.get("id"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec![
+            "".to_string(),
+            "inj-system".to_string(),
+            "inj-user".to_string(),
+            "task-1".to_string()
+        ]
+    );
+    assert!(replayed[0].1.root_messages.iter().any(|message| {
+        message.content == "report body"
+            && message
+                .extra
+                .contains_key(rcode_protocol::BGTASK_REPORT_KEY)
+    }));
+
+    let replay_first_session = SessionId::new("reconcile-system-replay-first");
+    let replay_first_target = InjectionTarget {
+        session_id: replay_first_session.clone(),
+        agent_id: root_agent_id(&replay_first_session),
+        execution_id: "exec-root".to_string(),
+    };
+    let replay_scope = Scope::new_root(ConfigDocument::new());
+    let durable_system_replay = {
+        let mut message = DialogMessage::system("durable replay system", 2);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "inj-system-replay", "source_id": "daemon"}),
+        );
+        message
+    };
+    let durable_user_replay = {
+        let mut message = DialogMessage::user("durable replay user", 3);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "inj-user-replay", "source_id": "daemon"}),
+        );
+        message
+    };
+    let report_replay = {
+        let mut message = DialogMessage::system("replay report body", 4);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "task-2", "source_id": "background_task"}),
+        );
+        message.extra.insert(
+            rcode_protocol::BGTASK_REPORT_KEY.to_string(),
+            json!({"task_id": "task-2"}),
+        );
+        message
+    };
+    let replay = SessionReplay {
+        root_messages: vec![durable_system_replay, durable_user_replay, report_replay],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
+    };
+    let controller = replay_controller(&replay_scope, Some(replay), Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &replay_scope,
+        Arc::clone(&controller),
+        &replay_first_session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+    ui.seed_session_history(&replay_first_session)
+        .await
+        .expect("replay seeds first");
+    assert_eq!(
+        log.lock().expect("surface lock").replayed[0]
+            .1
+            .root_messages
+            .len(),
+        3,
+        "ordinary injections and the mandatory report are all kept"
+    );
+    ui.handle_event(BusEvent::SystemInjectionCommitted(Arc::new(
+        SystemInjectionCommittedEvent {
+            target: replay_first_target.clone(),
+            id: "inj-system-replay".to_string(),
+            source_id: "daemon".to_string(),
+            content: "duplicate replay system".to_string(),
+        },
+    )))
+    .await
+    .expect("duplicate system live commit processes");
+    ui.handle_event(BusEvent::UserInjectionCommitted(Arc::new(
+        UserInjectionCommittedEvent {
+            target: replay_first_target.clone(),
+            id: "inj-user-replay".to_string(),
+            source_id: "daemon".to_string(),
+            content: "duplicate replay user".to_string(),
+        },
+    )))
+    .await
+    .expect("duplicate user live commit processes");
+    assert!(log
+        .lock()
+        .expect("surface lock")
+        .committed_injections
+        .is_empty());
+    ui.handle_event(BusEvent::SystemInjectionCommitted(Arc::new(
+        SystemInjectionCommittedEvent {
+            target: replay_first_target,
+            id: "task-2".to_string(),
+            source_id: "daemon".to_string(),
+            content: "ordinary system with report id".to_string(),
+        },
+    )))
+    .await
+    .expect("ordinary system live commit with report marker id processes");
+    assert_eq!(
+        log.lock().expect("surface lock").committed_injections,
+        vec![(
+            replay_first_session,
+            InjectionRole::System,
+            "ordinary system with report id".to_string()
+        )],
+        "mandatory report identities never suppress ordinary system commits"
+    );
+}
+
+#[tokio::test]
+async fn plain_committed_injections_preserve_role_flow_and_output_hook() {
+    let session = SessionId::new("plain-injection-roles");
+    let root_target = InjectionTarget {
+        session_id: session.clone(),
+        agent_id: root_agent_id(&session),
+        execution_id: "exec-root".to_string(),
+    };
+    let scope = Scope::new_root(ConfigDocument::new());
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, uppercase_output_hook)
+        .expect("hook registers");
+    let controller = replay_controller(&scope, None, Vec::new());
+    let service: Arc<dyn SessionController> = controller;
+    scope
+        .register_service::<dyn SessionController>(service)
+        .expect("controller registers");
+    let state = Arc::new(Mutex::new(CliState::default()));
+    lock(&state).focused = Some(session.clone());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+    let mut ui = Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(PlainInjectionSurface {
+            log: Arc::clone(&log),
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    );
+    ui.handle_event(BusEvent::UserInjectionCommitted(Arc::new(
+        UserInjectionCommittedEvent {
+            target: root_target.clone(),
+            id: "plain-user".to_string(),
+            source_id: "daemon".to_string(),
+            content: "queued input".to_string(),
+        },
+    )))
+    .await
+    .expect("plain user commit processes");
+    ui.handle_event(BusEvent::SystemInjectionCommitted(Arc::new(
+        SystemInjectionCommittedEvent {
+            target: root_target,
+            id: "plain-system".to_string(),
+            source_id: "daemon".to_string(),
+            content: "system note".to_string(),
+        },
+    )))
+    .await
+    .expect("plain system commit processes");
+    assert_eq!(
+        log.lock().expect("surface lock").writes,
+        vec![
+            "QUEUED INPUT".to_string(),
+            "[system] SYSTEM NOTE".to_string(),
+        ],
+        "plain live output preserves both roles and applies the output hook once"
+    );
+}
+
+#[tokio::test]
+async fn committed_child_injection_refreshes_selected_inspector_only_for_that_child() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("inspector-injection");
+    let child = AgentId::new("inspector-injection.agent-0.child-1");
+    let other_child = AgentId::new("inspector-injection.agent-0.child-2");
+    let scope_id = scope.id();
+    let controller = replay_controller(&scope, None, Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        controller,
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+    ui.live_session_scopes.insert(
+        session.clone(),
+        LiveSessionScope::new(scope_id, 0),
+    );
+    ui.subagent_focus = Some(SubagentFocusKey {
+        session_id: session.clone(),
+        scope_id,
+    });
+    ui.subagent_focus_generation = 2;
+    ui.subagent_inspector_open = true;
+    ui.subagent_selected = Some(child.clone());
+    let before = ui.subagent_revision;
+
+    let child_target = InjectionTarget {
+        session_id: session.clone(),
+        agent_id: child,
+        execution_id: "execution-child".to_string(),
+    };
+    ui.refresh_subagent_from_event(&BusEvent::SystemInjectionCommitted(Arc::new(
+        SystemInjectionCommittedEvent {
+            target: child_target.clone(),
+            id: "child-system".to_string(),
+            source_id: "daemon".to_string(),
+            content: "child system".to_string(),
+        },
+    )));
+    assert_eq!(
+        ui.subagent_revision,
+        before + 1,
+        "selected inspector refreshes on a child system commit"
+    );
+    ui.refresh_subagent_from_event(&BusEvent::UserInjectionCommitted(Arc::new(
+        UserInjectionCommittedEvent {
+            target: child_target,
+            id: "child-user".to_string(),
+            source_id: "daemon".to_string(),
+            content: "child user".to_string(),
+        },
+    )));
+    assert_eq!(
+        ui.subagent_revision,
+        before + 2,
+        "selected inspector refreshes on a child user commit"
+    );
+    ui.refresh_subagent_from_event(&BusEvent::SystemInjectionCommitted(Arc::new(
+        SystemInjectionCommittedEvent {
+            target: InjectionTarget {
+                session_id: session.clone(),
+                agent_id: other_child,
+                execution_id: "execution-other".to_string(),
+            },
+            id: "other-child".to_string(),
+            source_id: "daemon".to_string(),
+            content: "other child".to_string(),
+        },
+    )));
+    assert_eq!(
+        ui.subagent_revision,
+        before + 2,
+        "another child's commit does not refresh the selected inspector"
+    );
+    ui.refresh_subagent_from_event(&BusEvent::UserInjectionCommitted(Arc::new(
+        UserInjectionCommittedEvent {
+            target: InjectionTarget {
+                session_id: session.clone(),
+                agent_id: root_agent_id(&session),
+                execution_id: "execution-root".to_string(),
+            },
+            id: "root-user".to_string(),
+            source_id: "daemon".to_string(),
+            content: "root user".to_string(),
+        },
+    )));
+    assert_eq!(
+        ui.subagent_revision,
+        before + 2,
+        "root commit does not refresh a selected child inspector"
+    );
 }

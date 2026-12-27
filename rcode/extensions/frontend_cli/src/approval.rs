@@ -11,7 +11,7 @@ pub(crate) fn quoted(value: &str) -> String {
     result
 }
 
-fn quoted_path(path: &std::path::Path) -> String {
+pub(crate) fn quoted_path(path: &std::path::Path) -> String {
     let mut result = String::from("\"");
     for byte in path.as_os_str().as_encoded_bytes() {
         match *byte {
@@ -27,11 +27,14 @@ fn quoted_path(path: &std::path::Path) -> String {
 
 pub(crate) fn describe(request: &ShellApprovalRequest) -> String {
     let mut text = format!(
-        "Shell approval\nSession: {}\nAgent: {}\nTurn: {}\nCall: {}\nOperation: {:?}\nTarget: {}\nDirectory: {}\nArguments:",
+        "Shell approval\nSession: {}\nAgent: {}\nTurn: {}\nCall: {}\nDescription: {}\nCommand: {}\nDialect: {}\nOperation: {:?}\nTarget: {}\nDirectory: {}\nArguments:",
         quoted(&request.session_id.0),
         quoted(&request.agent_id.0),
         quoted(&request.turn_id.0),
         quoted(&request.call_id),
+        quoted(&request.description),
+        quoted(&request.command),
+        quoted(&request.shell_type),
         request.kind,
         quoted(&request.target),
         quoted_path(&request.cwd),
