@@ -1016,7 +1016,7 @@ mod tests {
         };
         assert_eq!(
             project_status_value(&input, "model", std::iter::empty()),
-            Some(Cow::Owned("prov ider/mod el".to_string()))
+            Some(Cow::Owned("prov ider/mod el:default".to_string()))
         );
     }
 

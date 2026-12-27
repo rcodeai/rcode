@@ -4448,6 +4448,7 @@ mod tests {
         assert_eq!(live_metadata.get("display_eligible"), Some(&json!(true)));
         assert_eq!(live_metadata.get("display_id"), Some(&json!("render-v1")));
         seen_extras.lock().unwrap().clear();
+        seen_flags.lock().unwrap().clear();
 
         let legacy_message = DialogMessage::tool_result(
             &result_for("call-legacy", "render", "body", false, false),
