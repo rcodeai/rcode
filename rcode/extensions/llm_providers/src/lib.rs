@@ -1218,11 +1218,10 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openai"))]
 mod tests {
     use super::{provider_kind_descriptor, provider_settings, LlmProvidersExtension};
     use crate::config::{ApiKeySource, EnvSource, ProviderEntryConfig};
-    #[cfg(feature = "openai")]
     use crate::config::ThinkingSource;
     use rcode_core::{
         ConfigDocument, ConfigValidationPayload, Extension, HookOutcome, Scope,
@@ -1257,7 +1256,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "openai")]
     #[test]
     fn same_kind_entries_share_static_endpoint_and_environment_defaults() {
         assert_eq!(
@@ -1280,7 +1278,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "openai")]
     #[test]
     fn provider_thinking_source_is_resolved_per_settings_snapshot() {
         let live_first = provider_settings("live", &openai_entry()).expect("default settings");
@@ -1296,7 +1293,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "openai")]
     #[tokio::test]
     async fn invalid_startup_configuration_never_constructs_http_client() {
         let mut document = ConfigDocument::new();
