@@ -234,7 +234,7 @@ const TURN_METRICS_SUMMARY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand 
     ..EMPTY_STATUS_VALUE_DEMAND
 };
 
-static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 29] = [
+static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 30] = [
     StatusVariableDeclaration {
         key: "background_busy",
         demand: BACKGROUND_BUSY_STATUS_DEMAND,
@@ -298,6 +298,10 @@ static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 29] = [
     StatusVariableDeclaration {
         key: "recorded_subagent_turns",
         demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
+    },
+    StatusVariableDeclaration {
+        key: "role",
+        demand: SESSION_METADATA_STATUS_DEMAND,
     },
     StatusVariableDeclaration {
         key: "session",
@@ -381,6 +385,8 @@ pub struct StatusDisplayInput<'a> {
     /// `None` is a valid no-focus input.
     pub session_id: Option<&'a SessionId>,
     pub title: Option<&'a str>,
+    /// Selected main role name, when the focused session has one.
+    pub role: Option<&'a str>,
     pub created_at_ms: Option<u64>,
     pub busy: Option<bool>,
     pub turn_active: Option<bool>,
@@ -439,7 +445,7 @@ pub fn project_status_value<'a>(
     let declaration_index = status_variable_index(key)?;
     if matches!(
         declaration_index,
-        2 | 3 | 4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
+        2 | 3 | 4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28
     ) {
         return project_summary_status_value(input, declaration_index);
     }
@@ -458,6 +464,10 @@ pub fn project_status_value<'a>(
             sanitize_status_value(Cow::Owned(input.primary_model?.to_string()))
         }
         16 => {
+            input.session_id?;
+            Cow::Borrowed(input.role.unwrap_or(""))
+        }
+        17 => {
             let session_id = input.session_id?;
             let title = input.title.and_then(|title| {
                 safe_status_title(
@@ -469,11 +479,11 @@ pub fn project_status_value<'a>(
             });
             title.unwrap_or(Cow::Borrowed("session"))
         }
-        17 => {
+        18 => {
             input.session_id?;
             Cow::Owned(input.created_at_ms?.to_string())
         }
-        18 => {
+        19 => {
             let state = if input.session_id.is_none() {
                 "unknown"
             } else if input.busy == Some(true) || input.turn_active == Some(true) {
@@ -488,7 +498,7 @@ pub fn project_status_value<'a>(
             };
             Cow::Borrowed(state)
         }
-        28 => {
+        29 => {
             input.session_id?;
             if input.busy == Some(true) || input.turn_active == Some(true) {
                 Cow::Borrowed("turn running")
@@ -544,33 +554,33 @@ fn project_summary_status_value<'a>(
         13 => Some(lower_bound_counter(summary.totals.completed_responses)),
         14 => Some(lower_bound_counter(summary.root_turns)),
         15 => Some(lower_bound_counter(summary.subagent_turns)),
-        19 => {
+        20 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.cache_read_input_tokens, totals.completed_responses)
         }
-        20 => {
+        21 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.cache_write_input_tokens, totals.completed_responses)
         }
-        21 => {
+        22 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.input_tokens, totals.completed_responses)
         }
-        22 => {
+        23 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.output_tokens, totals.completed_responses)
         }
-        23 => Some(lower_bound_counter(
+        24 => Some(lower_bound_counter(
             summary.subagent_totals.as_ref()?.completed_responses,
         )),
-        24 => Some(lower_bound_counter(
+        25 => Some(lower_bound_counter(
             summary.subagent_totals.as_ref()?.tool_failures,
         )),
-        25 => Some(lower_bound_counter(
+        26 => Some(lower_bound_counter(
             summary.subagent_totals.as_ref()?.tool_successes,
         )),
-        26 => Some(lower_bound_counter(summary.totals.tool_failures)),
-        27 => Some(lower_bound_counter(summary.totals.tool_successes)),
+        27 => Some(lower_bound_counter(summary.totals.tool_failures)),
+        28 => Some(lower_bound_counter(summary.totals.tool_successes)),
         _ => None,
     }
 }
@@ -1021,6 +1031,51 @@ mod tests {
     }
 
     #[test]
+    fn role_status_projection_renders_selected_name_or_empty_string() {
+        let session_id = SessionId("session".to_string());
+        let focused = StatusDisplayInput {
+            session_id: Some(&session_id),
+            role: Some("writer"),
+            ..StatusDisplayInput::default()
+        };
+        assert_eq!(
+            project_status_value(&focused, "role", std::iter::empty()),
+            Some(Cow::Borrowed("writer"))
+        );
+        assert_eq!(
+            project_status_value(
+                &StatusDisplayInput {
+                    role: None,
+                    ..focused
+                },
+                "role",
+                std::iter::empty()
+            ),
+            Some(Cow::Borrowed(""))
+        );
+        assert_eq!(
+            project_status_value(
+                &StatusDisplayInput {
+                    session_id: None,
+                    role: Some("writer"),
+                    ..StatusDisplayInput::default()
+                },
+                "role",
+                std::iter::empty()
+            ),
+            None
+        );
+        assert_eq!(
+            project_status_value(
+                &StatusDisplayInput::default(),
+                "role",
+                std::iter::empty()
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn status_variable_declarations_exactly_cover_projectable_builtin_keys() {
         let expected_keys = [
             "background_busy",
@@ -1039,6 +1094,7 @@ mod tests {
             "provider_completed_responses",
             "recorded_root_turns",
             "recorded_subagent_turns",
+            "role",
             "session",
             "session_created_at_ms",
             "session_state",
@@ -1108,6 +1164,7 @@ mod tests {
         let input = StatusDisplayInput {
             session_id: Some(&session_id),
             title: Some("Target title"),
+            role: Some("writer"),
             created_at_ms: Some(1),
             busy: Some(false),
             turn_active: Some(false),
@@ -1237,6 +1294,13 @@ mod tests {
             })
         );
         assert_eq!(
+            status_value_demand("role"),
+            Some(StatusValueDemand {
+                session_metadata: true,
+                ..StatusValueDemand::default()
+            })
+        );
+        assert_eq!(
             status_value_demand("session_created_at_ms"),
             Some(StatusValueDemand {
                 session_metadata: true,
@@ -1335,6 +1399,7 @@ mod tests {
         }
         for key in [
             "busy",
+            "role",
             "session",
             "turn_status",
             "background_busy",
