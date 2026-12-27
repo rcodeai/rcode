@@ -57,8 +57,8 @@
 
 use crate::common::{
     child_name_conflicts, child_registration_matches, data_error, duplicate_session,
-    model_metadata_is_valid, patch_session_model_meta, released, released_lease, sort_sessions,
-    unknown_session, validate_recovery_record,
+    initialize_session_settings_meta, model_metadata_is_valid, patch_session_model_meta, released,
+    released_lease, sort_sessions, unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -70,8 +70,9 @@ use rcode_protocol::prompt_cache::{
 use rcode_protocol::{
     child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage,
     MessageAppendReceipt, SessionId, SessionLease, SessionMeta, SessionModelPatch,
-    StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord,
-    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
+    SessionSettingsInitializer, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -560,6 +561,50 @@ impl JsonlSessionStore {
             let written = write_atomic_sync(&path, &encoded, fsync);
             written?;
             Ok(StoreModelPatchOutcome { meta, changed: true })
+        })
+        .await;
+        released(result, lease.release().await)
+    }
+
+    /// Applies one missing-only session settings initialization to the latest metadata under
+    /// one exclusive session lease (`PROTO-API-06`, `CQC-INV-90`). Validation and initializer
+    /// errors leave persisted metadata untouched, and a no-op performs no write.
+    // Spec: PROTO-API-06, STR-API-03
+    pub(crate) async fn initialize_session_settings(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let lease = self.existing_lease(session_id).await?;
+        let meta = lease
+            .validated_meta
+            .clone()
+            .expect("existing lease carries validated session metadata");
+        let merged = match initialize_session_settings_meta(&meta, initializer) {
+            Ok(Some(merged)) => merged,
+            Ok(None) => {
+                return released(
+                    Ok(StoreModelPatchOutcome { meta, changed: false }),
+                    lease.release().await,
+                );
+            }
+            Err(error) => return released(Err(error), lease.release().await),
+        };
+        let operation = lease.begin_operation().await?;
+        let path = self.meta_path(session_id);
+        let fsync = self.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = self.test_pause();
+        let result = run_blocking(operation, move || -> CoreResult<StoreModelPatchOutcome> {
+            let encoded = serde_json::to_vec_pretty(&merged).map_err(|error| {
+                data_error(format!("failed to encode session metadata: {error}"))
+            })?;
+            #[cfg(test)]
+            let written = write_atomic_sync(&path, &encoded, fsync, &pause);
+            #[cfg(not(test))]
+            let written = write_atomic_sync(&path, &encoded, fsync);
+            written?;
+            Ok(StoreModelPatchOutcome { meta: merged, changed: true })
         })
         .await;
         released(result, lease.release().await)

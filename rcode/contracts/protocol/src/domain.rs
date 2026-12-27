@@ -737,12 +737,19 @@ impl std::fmt::Display for ModelSpec {
     }
 }
 
-/// Reserved `SessionMeta.metadata` keys for per-session main-agent model selection.
+/// Reserved `SessionMeta` keys for per-session main-agent model selection (`metadata`) and
+/// runtime-owned qualified settings (`extra`).
 ///
 /// Spec: PROTO-API-01
 pub mod session_metadata_keys {
     pub const MODEL: &str = "model";
     pub const MODEL_FALLBACKS: &str = "model_fallbacks";
+    /// Reserved `SessionMeta.extra` key for the runtime-owned JSON object of qualified session
+    /// settings (`CQC-INV-90`). Reject caller injection; preserve it across metadata and model
+    /// edits.
+    ///
+    /// Spec: PROTO-API-01
+    pub const SESSION_SETTINGS: &str = "session_settings_v1";
 }
 
 /// Primary model and ordered fallbacks configured for one session.

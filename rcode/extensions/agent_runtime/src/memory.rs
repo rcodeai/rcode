@@ -12,8 +12,8 @@ use rcode_protocol::prompt_cache::SessionPromptCacheState;
 use rcode_protocol::{
     session_metadata_keys, AgentId, AgentRecovery, ChildConversation, DialogMessage,
     ModelFieldPatch, ModelSpec, SessionId, SessionLease, SessionMeta, SessionModelConfig,
-    SessionModelPatch, SessionPromptCache, SessionStore, StoreDeleteOutcome,
-    StoreModelPatchOutcome,
+    SessionModelPatch, SessionPromptCache, SessionSettingsInitializer, SessionStore,
+    StoreDeleteOutcome, StoreModelPatchOutcome,
     TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
@@ -55,6 +55,80 @@ fn apply_child_fork_locked(
         .to_vec();
     messages.insert(target_agent.clone(), child_history);
     Ok(())
+}
+
+/// Runs one missing-only session settings initialization on a private candidate under the
+/// already-held fallback lease (`PROTO-API-06`, `CQC-INV-90`). Returns `None` for a no-op.
+fn initialize_session_settings_meta(
+    authoritative: &SessionMeta,
+    initializer: &dyn SessionSettingsInitializer,
+) -> CoreResult<Option<SessionMeta>> {
+    match authoritative.extra.get(session_metadata_keys::SESSION_SETTINGS) {
+        None | Some(serde_json::Value::Object(_)) => {}
+        Some(_) => {
+            return Err(external(
+                "reserved session settings must be a JSON object".to_string(),
+            ))
+        }
+    }
+    SessionModelConfig::from_metadata(&authoritative.metadata)?;
+
+    let mut candidate = authoritative.clone();
+    initializer.initialize(&mut candidate)?;
+
+    match candidate.extra.get(session_metadata_keys::SESSION_SETTINGS) {
+        None | Some(serde_json::Value::Object(_)) => {}
+        Some(_) => {
+            return Err(external(
+                "reserved session settings must be a JSON object".to_string(),
+            ))
+        }
+    }
+    SessionModelConfig::from_metadata(&candidate.metadata)?;
+
+    let mut merged = authoritative.clone();
+    let mut changed = false;
+    if let Some(serde_json::Value::Object(candidate_settings)) =
+        candidate.extra.get(session_metadata_keys::SESSION_SETTINGS)
+    {
+        match merged.extra.get_mut(session_metadata_keys::SESSION_SETTINGS) {
+            Some(serde_json::Value::Object(existing)) => {
+                for (key, value) in candidate_settings {
+                    if !existing.contains_key(key) {
+                        existing.insert(key.clone(), value.clone());
+                        changed = true;
+                    }
+                }
+            }
+            None => {
+                if !candidate_settings.is_empty() {
+                    merged.extra.insert(
+                        session_metadata_keys::SESSION_SETTINGS.to_string(),
+                        serde_json::Value::Object(candidate_settings.clone()),
+                    );
+                    changed = true;
+                }
+            }
+            Some(_) => {
+                return Err(external(
+                    "reserved session settings must be a JSON object".to_string(),
+                ))
+            }
+        }
+    }
+    for key in [session_metadata_keys::MODEL, session_metadata_keys::MODEL_FALLBACKS] {
+        if !merged.metadata.contains_key(key) {
+            if let Some(value) = candidate.metadata.get(key) {
+                merged.metadata.insert(key.to_string(), value.clone());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    SessionModelConfig::from_metadata(&merged.metadata)?;
+    Ok(Some(merged))
 }
 
 /// One process-local session's mutable state. Its exclusive lease is keyed by `SessionId` in the
@@ -367,6 +441,25 @@ impl SessionStore for InMemorySessionStore {
             meta: meta.clone(),
             changed,
         })
+    }
+
+    /// Atomically initializes only missing session settings and model selections under the
+    /// session's exclusive lease (`PROTO-API-06`, `CQC-INV-90`). Errors and no-ops write nothing.
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let _lease = self.acquire_internal(session_id).await?;
+        let slot = self.slot(session_id)?;
+        let mut meta = lock_or_recover(&slot.meta);
+        match initialize_session_settings_meta(&meta, initializer)? {
+            Some(merged) => {
+                *meta = merged.clone();
+                Ok(StoreModelPatchOutcome { meta: merged, changed: true })
+            }
+            None => Ok(StoreModelPatchOutcome { meta: meta.clone(), changed: false }),
+        }
     }
 
     /// Removes the session and reports whether it existed under the same-ID lease (`PROTO-API-06`).
@@ -829,6 +922,73 @@ mod tests {
             tags: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
             extra: serde_json::Map::new(),
+        }
+    }
+
+    struct SettingsInit<F> {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        apply: F,
+    }
+
+    impl<F> SessionSettingsInitializer for SettingsInit<F>
+    where
+        F: Fn(&mut SessionMeta) -> CoreResult<()> + Send + Sync,
+    {
+        fn initialize(&self, meta: &mut SessionMeta) -> CoreResult<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (self.apply)(meta)
+        }
+    }
+
+    fn settings_init<F>(
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+        apply: F,
+    ) -> SettingsInit<F>
+    where
+        F: Fn(&mut SessionMeta) -> CoreResult<()> + Send + Sync,
+    {
+        SettingsInit { calls: Arc::clone(calls), apply }
+    }
+
+    struct ConcurrentFallbackInitializer {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        provider: &'static str,
+        unique_key: &'static str,
+        other_key: &'static str,
+        saw_other: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SessionSettingsInitializer for ConcurrentFallbackInitializer {
+        fn initialize(&self, meta: &mut SessionMeta) -> CoreResult<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut settings = meta
+                .extra
+                .get(session_metadata_keys::SESSION_SETTINGS)
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if settings.contains_key(self.other_key) {
+                self.saw_other
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            settings.insert(
+                "agent_runtime.default_provider".to_string(),
+                serde_json::json!(self.provider),
+            );
+            settings.insert(self.unique_key.to_string(), serde_json::json!(self.provider));
+            meta.extra.insert(
+                session_metadata_keys::SESSION_SETTINGS.to_string(),
+                serde_json::Value::Object(settings),
+            );
+            meta.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                format!("{}/primary:default", self.provider),
+            );
+            meta.metadata.insert(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                String::new(),
+            );
+            Ok(())
         }
     }
 
@@ -2574,5 +2734,411 @@ mod tests {
             .await
             .is_err());
         lease.release().await.expect("release lease");
+    }
+
+    #[tokio::test]
+    async fn initialize_session_settings_preserves_existing_and_skips_noops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let store = InMemorySessionStore::new();
+        let session_id = SessionId::new("settings-init");
+        let mut meta = session_meta(&session_id.0);
+        meta.metadata.insert("owner".to_string(), "tester".to_string());
+        meta.metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "kept/primary:xhigh".to_string(),
+        );
+        meta.metadata
+            .insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), String::new());
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "agent_runtime.default_provider".to_string(),
+            serde_json::json!("kept-provider"),
+        );
+        settings.insert("tool_runtime.edit_rules".to_string(), serde_json::json!([]));
+        settings.insert("unknown.path".to_string(), serde_json::Value::Null);
+        meta.extra.insert(
+            session_metadata_keys::SESSION_SETTINGS.to_string(),
+            serde_json::Value::Object(settings),
+        );
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create settings session");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let expected_candidate = meta.clone();
+        let overwrite = settings_init(&calls, move |candidate| {
+            assert_eq!(&*candidate, &expected_candidate);
+            candidate.title = Some("mutated title".to_string());
+            candidate.extra.insert("unrelated_extra".to_string(), serde_json::json!(true));
+            candidate.metadata.insert("unrelated".to_string(), "ignored".to_string());
+            let settings = candidate
+                .extra
+                .get_mut(session_metadata_keys::SESSION_SETTINGS)
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("candidate carries latest settings");
+            settings.insert(
+                "agent_runtime.default_provider".to_string(),
+                serde_json::json!("overwritten-provider"),
+            );
+            settings.insert(
+                "agent_runtime.default_thinking_level".to_string(),
+                serde_json::json!("low"),
+            );
+            settings.insert(
+                "tool_runtime.edit_rules".to_string(),
+                serde_json::json!(["overwritten"]),
+            );
+            settings.remove("unknown.path");
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                "overwritten/model:low".to_string(),
+            );
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                "overwritten/fallback:default".to_string(),
+            );
+            Ok(())
+        });
+        let outcome = store
+            .initialize_session_settings(&session_id, &overwrite)
+            .await
+            .expect("initialize existing settings session");
+        assert!(outcome.changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut expected = meta.clone();
+        expected
+            .extra
+            .get_mut(session_metadata_keys::SESSION_SETTINGS)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("expected settings object")
+            .insert(
+                "agent_runtime.default_thinking_level".to_string(),
+                serde_json::json!("low"),
+            );
+        assert_eq!(outcome.meta, expected);
+        assert_eq!(outcome.meta.title.as_deref(), Some("original"));
+        assert_eq!(outcome.meta.extra.get("unrelated_extra"), None);
+        assert_eq!(outcome.meta.metadata.get("unrelated"), None);
+        assert_eq!(outcome.meta.metadata.get("owner").map(String::as_str), Some("tester"));
+        assert_eq!(
+            outcome
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("kept/primary:xhigh")
+        );
+        assert_eq!(
+            outcome
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
+        let merged = outcome
+            .meta
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS)
+            .and_then(serde_json::Value::as_object)
+            .expect("merged settings object");
+        assert_eq!(
+            merged.get("agent_runtime.default_provider"),
+            Some(&serde_json::json!("kept-provider"))
+        );
+        assert_eq!(
+            merged.get("agent_runtime.default_thinking_level"),
+            Some(&serde_json::json!("low"))
+        );
+        assert_eq!(
+            merged.get("tool_runtime.edit_rules"),
+            Some(&serde_json::json!([]))
+        );
+        assert_eq!(merged.get("unknown.path"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            store
+                .load_session(&session_id)
+                .await
+                .expect("reload initialized settings"),
+            expected
+        );
+
+        let noop_calls = Arc::new(AtomicUsize::new(0));
+        let noop = settings_init(&noop_calls, |candidate| {
+            candidate.extra.remove(session_metadata_keys::SESSION_SETTINGS);
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                "noop/model:low".to_string(),
+            );
+            Ok(())
+        });
+        let noop_outcome = store
+            .initialize_session_settings(&session_id, &noop)
+            .await
+            .expect("no-op initialization succeeds");
+        assert!(!noop_outcome.changed);
+        assert_eq!(noop_outcome.meta, expected);
+        assert_eq!(noop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .load_session(&session_id)
+                .await
+                .expect("reload after no-op"),
+            expected
+        );
+
+        let fresh_id = SessionId::new("settings-fill");
+        store
+            .create_session(session_meta(&fresh_id.0))
+            .await
+            .expect("create fresh settings session");
+        let fill_calls = Arc::new(AtomicUsize::new(0));
+        let fill = settings_init(&fill_calls, |candidate| {
+            candidate.extra.insert(
+                session_metadata_keys::SESSION_SETTINGS.to_string(),
+                serde_json::json!({"agent_runtime.default_model": "model-a"}),
+            );
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                "default/model-a:default".to_string(),
+            );
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                String::new(),
+            );
+            Ok(())
+        });
+        let filled = store
+            .initialize_session_settings(&fresh_id, &fill)
+            .await
+            .expect("fill missing settings");
+        assert!(filled.changed);
+        assert_eq!(
+            filled.meta.metadata.get(session_metadata_keys::MODEL).map(String::as_str),
+            Some("default/model-a:default")
+        );
+        assert_eq!(
+            filled
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            filled
+                .meta
+                .extra
+                .get(session_metadata_keys::SESSION_SETTINGS)
+                .and_then(serde_json::Value::as_object)
+                .and_then(|settings| settings.get("agent_runtime.default_model")),
+            Some(&serde_json::json!("model-a"))
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_session_settings_rejects_invalid_and_missing_without_mutation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let store = InMemorySessionStore::new();
+
+        let session_id = SessionId::new("settings-invalid-candidate");
+        let meta = session_meta(&session_id.0);
+        store.create_session(meta.clone()).await.expect("create session");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invalid = settings_init(&calls, |candidate| {
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                "legacy/suffixless".to_string(),
+            );
+            Ok(())
+        });
+        let error = store
+            .initialize_session_settings(&session_id, &invalid)
+            .await
+            .expect_err("invalid supplied model metadata rejected");
+        assert!(matches!(error, CoreError::Config(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.load_session(&session_id).await.expect("load unchanged"),
+            meta
+        );
+
+        let failing_calls = Arc::new(AtomicUsize::new(0));
+        let failing = settings_init(&failing_calls, |candidate| {
+            candidate.metadata.insert(
+                session_metadata_keys::MODEL.to_string(),
+                "x/y:default".to_string(),
+            );
+            Err(CoreError::Config("initializer rejected".to_string()))
+        });
+        let error = store
+            .initialize_session_settings(&session_id, &failing)
+            .await
+            .expect_err("initializer error propagates");
+        assert!(matches!(error, CoreError::Config(_)));
+        assert_eq!(
+            store.load_session(&session_id).await.expect("load after error"),
+            meta
+        );
+
+        let malformed_id = SessionId::new("settings-malformed");
+        let mut malformed_meta = session_meta(&malformed_id.0);
+        malformed_meta.extra.insert(
+            session_metadata_keys::SESSION_SETTINGS.to_string(),
+            serde_json::json!("not an object"),
+        );
+        store
+            .create_session(malformed_meta.clone())
+            .await
+            .expect("create malformed session");
+        let malformed_calls = Arc::new(AtomicUsize::new(0));
+        let malformed = settings_init(&malformed_calls, |_| Ok(()));
+        let error = store
+            .initialize_session_settings(&malformed_id, &malformed)
+            .await
+            .expect_err("malformed reserved settings rejected");
+        assert_eq!(external_identity(&error), crate::SOURCE);
+        assert_eq!(malformed_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store
+                .load_session(&malformed_id)
+                .await
+                .expect("load malformed unchanged"),
+            malformed_meta
+        );
+
+        let legacy_id = SessionId::new("settings-legacy");
+        let mut legacy_meta = session_meta(&legacy_id.0);
+        legacy_meta.metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "legacy/suffixless".to_string(),
+        );
+        store
+            .create_session(legacy_meta.clone())
+            .await
+            .expect("create legacy session");
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let legacy = settings_init(&legacy_calls, |_| Ok(()));
+        let error = store
+            .initialize_session_settings(&legacy_id, &legacy)
+            .await
+            .expect_err("invalid stored model metadata rejected");
+        assert!(matches!(error, CoreError::Config(_)));
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.load_session(&legacy_id).await.expect("load legacy unchanged"),
+            legacy_meta
+        );
+
+        let missing = SessionId::new("settings-missing");
+        let missing_calls = Arc::new(AtomicUsize::new(0));
+        let missing_init = settings_init(&missing_calls, |_| Ok(()));
+        let error = store
+            .initialize_session_settings(&missing, &missing_init)
+            .await
+            .expect_err("missing session rejected");
+        assert_eq!(external_identity(&error), crate::SOURCE);
+        assert_eq!(missing_calls.load(Ordering::SeqCst), 0);
+        assert!(store
+            .list_sessions()
+            .await
+            .expect("list sessions")
+            .iter()
+            .all(|meta| meta.session_id != missing));
+    }
+
+    #[tokio::test]
+    async fn initialize_session_settings_serializes_concurrent_initializers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let store = Arc::new(InMemorySessionStore::new());
+        let session_id = SessionId::new("settings-concurrent");
+        let mut initial = session_meta(&session_id.0);
+        initial.metadata.insert("owner".to_string(), "tester".to_string());
+        store
+            .create_session(initial.clone())
+            .await
+            .expect("create concurrent settings session");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_first_other = Arc::new(AtomicBool::new(false));
+        let saw_second_other = Arc::new(AtomicBool::new(false));
+        let first = ConcurrentFallbackInitializer {
+            calls: Arc::clone(&calls),
+            provider: "provider-a",
+            unique_key: "tool_runtime.edit_mode",
+            other_key: "session_store.fsync_on_append",
+            saw_other: Arc::clone(&saw_first_other),
+        };
+        let second = ConcurrentFallbackInitializer {
+            calls: Arc::clone(&calls),
+            provider: "provider-b",
+            unique_key: "session_store.fsync_on_append",
+            other_key: "tool_runtime.edit_mode",
+            saw_other: Arc::clone(&saw_second_other),
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let first_barrier = Arc::clone(&barrier);
+        let first_future = async {
+            first_barrier.wait().await;
+            store.initialize_session_settings(&session_id, &first).await
+        };
+        let second_barrier = Arc::clone(&barrier);
+        let second_future = async {
+            second_barrier.wait().await;
+            store.initialize_session_settings(&session_id, &second).await
+        };
+        let (first_result, second_result) = tokio::join!(first_future, second_future);
+        let first_outcome = first_result.expect("first concurrent initialization");
+        let second_outcome = second_result.expect("second concurrent initialization");
+        assert!(first_outcome.changed);
+        assert!(second_outcome.changed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_ne!(
+            saw_first_other.load(Ordering::SeqCst),
+            saw_second_other.load(Ordering::SeqCst),
+            "exactly one concurrent initializer observes the other's committed settings"
+        );
+        let final_meta = store
+            .load_session(&session_id)
+            .await
+            .expect("reload concurrent settings");
+        assert_eq!(final_meta.title, initial.title);
+        assert_eq!(final_meta.metadata.get("owner").map(String::as_str), Some("tester"));
+        let settings = final_meta
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS)
+            .and_then(serde_json::Value::as_object)
+            .expect("concurrent settings object");
+        let provider = settings
+            .get("agent_runtime.default_provider")
+            .and_then(serde_json::Value::as_str)
+            .expect("concurrent provider setting");
+        assert!(matches!(provider, "provider-a" | "provider-b"));
+        assert_eq!(
+            settings.get("tool_runtime.edit_mode").and_then(serde_json::Value::as_str),
+            Some("provider-a")
+        );
+        assert_eq!(
+            settings
+                .get("session_store.fsync_on_append")
+                .and_then(serde_json::Value::as_str),
+            Some("provider-b")
+        );
+        let expected_model = format!("{provider}/primary:default");
+        assert_eq!(
+            final_meta
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some(expected_model.as_str()),
+            "the winning provider and model stay paired"
+        );
+        assert_eq!(
+            final_meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
     }
 }

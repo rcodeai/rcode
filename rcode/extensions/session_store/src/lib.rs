@@ -48,8 +48,8 @@ use rcode_core::{
     HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
-    SessionId, SessionLease, SessionMeta, SessionModelPatch, SessionStore, StoreDeleteOutcome,
-    StoreModelPatchOutcome,
+    SessionId, SessionLease, SessionMeta, SessionModelPatch, SessionSettingsInitializer,
+    SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -687,6 +687,16 @@ impl SessionStore for SessionStoreFacade {
         self.backend()?.patch_session_model(session_id, patch).await
     }
 
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        self.backend()?
+            .initialize_session_settings(session_id, initializer)
+            .await
+    }
+
     async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
         self.backend()?.delete_session(session_id).await
     }
@@ -779,6 +789,19 @@ impl SessionStore for BackendStore {
         match self {
             Self::Memory(store) => store.delete_session(session_id).await,
             Self::Jsonl(store) => store.delete_session(session_id).await,
+        }
+    }
+
+    // Spec: PROTO-API-06, STR-API-03
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        id::validate_session_id(session_id)?;
+        match self {
+            Self::Memory(store) => store.initialize_session_settings(session_id, initializer).await,
+            Self::Jsonl(store) => store.initialize_session_settings(session_id, initializer).await,
         }
     }
 

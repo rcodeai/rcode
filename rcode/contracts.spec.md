@@ -170,9 +170,12 @@ All core domain `StateKey<T>` constants are defined in `rcode-protocol` (`PROTO-
 | `turn.state` | `TurnState` | Turn Scope | `rcode-agent-runtime` | Frontends, `tool_runtime`, `observability`, user extensions | Turn ID, iteration counter, active model/provider, start timestamp |
 | `child.display_sink` | `Arc<dyn ChildDisplaySink>` | Child turn scope (inherited) | `agent_runtime` installs and owns the sink; concurrent producer calls | `agent_runtime`, `tool_runtime` | `PROTO-API-02`: synchronous display-only capture per execution. Nested children shadow the sink. Not checkpointed. |
 | `workspace.policy` | `WorkspacePolicy` | Root / Session / AgentContext (inherited) | `rcode-tool-runtime` / `rcode-agent-runtime` | `tool_runtime`, user extensions | Effective `workspace_root`, shell execution policy, timeout & output caps; child scopes may only narrow |
-An explicitly selected session directory supplies the captured relative `workspace.policy` base (`PROTO-API-01`, `TOOL-API-03/04`), not a new policy owner or writable shared setting. Absolute boundaries and monotonic narrowing stay fixed. Non-session and legacy calls use the prior process-cwd base.
 | `shared.artifacts` | `Arc<ArtifactStore>` | Session Scope (inherited by subagents) | Concurrent append-only (`ArtifactStore`) | `agent_runtime`, `tool_runtime`, subagents, user extensions | Explicit collaborative artifact store for `ContextMode::SharedWorkspace` subagents |
 | `agent.mailbox` | `Arc<AgentMailbox>` | AgentContext Scope | Concurrent bounded queue (`AgentMailbox`) | `agent_runtime`, `tool_runtime`, user extensions | Bounded per-agent inbox fed by `agent.mailbox.message` events for cross-agent coordination |
+
+Session defaults are captured only through registered owner projections (`rcode/contracts/config/spec.md`, NewSession). Session initialization in `PROTO-API-06` is one missing-only transaction, independent of explicit model updates. Session-bound readers use the immutable settings, not current root defaults.
+
+An explicitly selected session directory supplies the captured relative `workspace.policy` base (`PROTO-API-01`, `TOOL-API-03/04`), not a new policy owner or writable shared setting. Absolute boundaries and monotonic narrowing stay fixed. Non-session and legacy calls use the prior process-cwd base.
 
 The live tool-batch provenance used for a child-only fork remains private typed turn-local runtime state; it adds no shared `StateKey<T>` or new cross-extension state entry.
 

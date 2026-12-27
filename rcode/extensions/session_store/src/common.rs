@@ -4,8 +4,9 @@ use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{
     agent_history_binding_bytes, session_metadata_keys, validate_agent_recovery_record, AgentId,
     AgentRecovery, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, SessionId,
-    SessionMeta, SessionModelPatch,
+    SessionMeta, SessionModelPatch, SessionSettingsInitializer,
 };
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 
@@ -209,6 +210,86 @@ pub(crate) fn patch_session_model_meta(
     }
 
     Ok(changed)
+}
+
+/// Validates the reserved runtime-owned settings slot when present (`PROTO-API-01`,
+/// `CQC-INV-90`).
+fn validate_session_settings_object(extra: &serde_json::Map<String, Value>) -> CoreResult<()> {
+    match extra.get(session_metadata_keys::SESSION_SETTINGS) {
+        None | Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(data_error("reserved session settings must be a JSON object")),
+    }
+}
+
+/// Runs one missing-only session settings initialization on a private candidate under an
+/// already-held lease (`PROTO-API-06`, `CQC-INV-90`).
+///
+/// Authoritative present model metadata and the reserved settings object are validated before
+/// the initializer runs. The initializer receives a clone of the latest metadata and its
+/// mutations are adopted only for absent flat setting paths and missing reserved model keys;
+/// every existing value, unknown entry and unrelated field stays authoritative. Returns `None`
+/// for a no-op so callers skip writes.
+// Spec: PROTO-API-06, STR-API-03
+pub(crate) fn initialize_session_settings_meta(
+    authoritative: &SessionMeta,
+    initializer: &dyn SessionSettingsInitializer,
+) -> CoreResult<Option<SessionMeta>> {
+    validate_session_settings_object(&authoritative.extra)?;
+    if !model_metadata_is_valid(authoritative) {
+        return Err(data_error("stored session contains invalid model metadata"));
+    }
+
+    let mut candidate = authoritative.clone();
+    initializer.initialize(&mut candidate)?;
+
+    validate_session_settings_object(&candidate.extra)?;
+    if !model_metadata_is_valid(&candidate) {
+        return Err(data_error("initialized session contains invalid model metadata"));
+    }
+
+    let mut merged = authoritative.clone();
+    let mut changed = false;
+
+    if let Some(Value::Object(candidate_settings)) =
+        candidate.extra.get(session_metadata_keys::SESSION_SETTINGS)
+    {
+        match merged.extra.get_mut(session_metadata_keys::SESSION_SETTINGS) {
+            Some(Value::Object(existing)) => {
+                for (key, value) in candidate_settings {
+                    if !existing.contains_key(key) {
+                        existing.insert(key.clone(), value.clone());
+                        changed = true;
+                    }
+                }
+            }
+            None => {
+                if !candidate_settings.is_empty() {
+                    merged.extra.insert(
+                        session_metadata_keys::SESSION_SETTINGS.to_string(),
+                        Value::Object(candidate_settings.clone()),
+                    );
+                    changed = true;
+                }
+            }
+            // The authoritative slot was validated above and cannot change shape here.
+            Some(_) => return Err(data_error("reserved session settings must be a JSON object")),
+        }
+    }
+
+    for key in [session_metadata_keys::MODEL, session_metadata_keys::MODEL_FALLBACKS] {
+        if !merged.metadata.contains_key(key) {
+            if let Some(value) = candidate.metadata.get(key) {
+                merged.metadata.insert(key.to_string(), value.clone());
+                changed = true;
+            }
+        }
+    }
+
+    if !model_metadata_is_valid(&merged) {
+        return Err(data_error("initialized session contains invalid model metadata"));
+    }
+
+    Ok(changed.then_some(merged))
 }
 
 /// Orders passive listings ascending by `SessionId` (`PROTO-API-06`).

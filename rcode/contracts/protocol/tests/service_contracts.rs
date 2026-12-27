@@ -1437,6 +1437,88 @@ fn session_store_metadata_update_is_unsupported_by_default() {
     ));
 }
 
+struct TestSettingsInitializer {
+    calls: AtomicUsize,
+}
+
+impl SessionSettingsInitializer for TestSettingsInitializer {
+    fn initialize(&self, meta: &mut SessionMeta) -> CoreResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let settings = meta
+            .extra
+            .entry(session_metadata_keys::SESSION_SETTINGS.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let settings = settings
+            .as_object_mut()
+            .ok_or_else(|| store_error("session settings must be an object"))?;
+        settings
+            .entry("tool.edit_mode".to_string())
+            .or_insert_with(|| json!("ask"));
+        if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+            let primary = ModelSpec::parse("openai/o3:high").expect("parse model spec");
+            meta.metadata
+                .insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn session_settings_initializer_is_dyn_compatible_and_mutates_candidate() {
+    let initializer = TestSettingsInitializer {
+        calls: AtomicUsize::new(0),
+    };
+    let mut candidate = meta(&SessionId::new("session-1"));
+    candidate
+        .metadata
+        .insert("origin".to_string(), "kept".to_string());
+    let dynamic: &dyn SessionSettingsInitializer = &initializer;
+
+    dynamic.initialize(&mut candidate).expect("initializer succeeds");
+
+    assert_eq!(initializer.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        candidate
+            .metadata
+            .get(session_metadata_keys::MODEL)
+            .map(String::as_str),
+        Some("openai/o3:high")
+    );
+    assert_eq!(
+        candidate.metadata.get("origin").map(String::as_str),
+        Some("kept")
+    );
+    assert_eq!(
+        candidate
+            .extra
+            .get(session_metadata_keys::SESSION_SETTINGS),
+        Some(&json!({"tool.edit_mode": "ask"}))
+    );
+}
+
+#[test]
+fn session_store_initialize_settings_is_unsupported_by_default() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
+    let session_id = SessionId::new("session-1");
+    let initializer = TestSettingsInitializer {
+        calls: AtomicUsize::new(0),
+    };
+    let error = poll_ready(store.initialize_session_settings(&session_id, &initializer))
+        .expect_err("default session-store settings initialization is unsupported");
+
+    assert!(matches!(
+        error,
+        CoreError::External { extension, message }
+            if extension == "rcode-protocol"
+                && message == "initialize_session_settings is not supported by this session store"
+    ));
+    assert_eq!(
+        initializer.calls.load(Ordering::SeqCst),
+        0,
+        "the default implementation must not invoke the initializer"
+    );
+}
+
 // --- PROTO-API-06: SessionController ---
 
 #[derive(Default)]

@@ -673,6 +673,19 @@ pub struct StoreModelPatchOutcome {
     pub changed: bool,
 }
 
+/// Synchronous initializer for missing runtime-owned session settings and model selections.
+///
+/// It operates only on a private candidate under the session lease, without I/O or reentry.
+/// Only missing session settings and model selections may be supplied. Store implementations
+/// commit only after successful validation.
+///
+/// Spec: PROTO-API-06
+pub trait SessionSettingsInitializer: Send + Sync {
+    /// Applies missing-only session settings and model selections to one private metadata
+    /// candidate.
+    fn initialize(&self, meta: &mut SessionMeta) -> CoreResult<()>;
+}
+
 /// Message persistence backend registered as a root `Service`.
 ///
 /// Session errors use the existing `CoreError::External` variant populated with the store
@@ -722,6 +735,24 @@ pub trait SessionStore: Send + Sync {
         session_id: &SessionId,
         patch: SessionModelPatch,
     ) -> CoreResult<StoreModelPatchOutcome>;
+    /// Atomically initializes only missing runtime-owned session settings and model metadata
+    /// under one internally acquired exclusive lease. Invokes `initializer` synchronously on the
+    /// latest metadata inside the transaction, validates and merges only absent setting paths
+    /// and model selections, and writes only when changed. The default reports unsupported for
+    /// stores without atomic initialization.
+    ///
+    /// Spec: PROTO-API-06
+    async fn initialize_session_settings(
+        &self,
+        _session_id: &SessionId,
+        _initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "initialize_session_settings is not supported by this session store"
+                .to_string(),
+        })
+    }
     /// Deletes stored metadata and history under one internally acquired session lease.
     /// Returns whether this call actually removed the session or found it absent.
     async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome>;

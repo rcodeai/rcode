@@ -11,9 +11,9 @@
 //! internally and release it before returning (`STR-API-05`).
 
 use crate::common::{
-    child_name_conflicts, data_error, duplicate_session, model_metadata_is_valid,
-    patch_session_model_meta, released, released_lease, sort_sessions, unknown_session,
-    validate_recovery_record,
+    child_name_conflicts, data_error, duplicate_session, initialize_session_settings_meta,
+    model_metadata_is_valid, patch_session_model_meta, released, released_lease, sort_sessions,
+    unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::KeyedLocks;
@@ -21,8 +21,9 @@ use rcode_core::CoreResult;
 use rcode_protocol::{
     child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage,
     MessageAppendReceipt, SessionId, SessionLease, SessionMeta, SessionModelPatch,
-    StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord,
-    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
+    SessionSettingsInitializer, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState,
@@ -288,6 +289,29 @@ impl MemorySessionStore {
             let mut meta = crate::locks::lock_or_recover(&session.meta);
             let changed = patch_session_model_meta(&mut meta, &patch)?;
             Ok(StoreModelPatchOutcome { meta: meta.clone(), changed })
+        });
+        released(result, lease.release().await)
+    }
+
+    /// Applies one missing-only session settings initialization to the latest metadata under
+    /// the session's exclusive lease (`PROTO-API-06`, `CQC-INV-90`). Nothing is written on an
+    /// error or no-op.
+    // Spec: PROTO-API-06, STR-API-03
+    pub(crate) async fn initialize_session_settings(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        initializer: &dyn SessionSettingsInitializer,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let lease = self.existing_lease(session_id).await?;
+        let result = self.session(session_id).and_then(|session| {
+            let mut stored = crate::locks::lock_or_recover(&session.meta);
+            match initialize_session_settings_meta(&stored, initializer)? {
+                Some(merged) => {
+                    *stored = merged.clone();
+                    Ok(StoreModelPatchOutcome { meta: merged, changed: true })
+                }
+                None => Ok(StoreModelPatchOutcome { meta: stored.clone(), changed: false }),
+            }
         });
         released(result, lease.release().await)
     }
