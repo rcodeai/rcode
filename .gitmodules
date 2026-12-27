@@ -1,3 +1,6 @@
 [submodule "rcode/vendor/rubash"]
 	path = rcode/vendor/rubash
 	url = https://github.com/rcodeai/rubash.git
+[submodule "rcode/vendor/omp-edit"]
+	path = rcode/vendor/omp-edit
+	url = https://github.com/rcodeai/omp-edit.git
