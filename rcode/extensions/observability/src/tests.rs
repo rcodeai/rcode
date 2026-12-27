@@ -1538,13 +1538,14 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
         .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
         .expect("observe config.reloaded");
 
-    // A lexically equal spelling with redundant and trailing separators is raw-only.
+    // A lexically equal file-shaped spelling with redundant separators and a nonterminal `.`
+    // component is raw-only (`OBS-API-04`, `OBS-ACC-08`).
     let parent = active_log.parent().expect("active log parent").display();
     let file_name = active_log
         .file_name()
         .expect("active log file name")
         .to_string_lossy();
-    let equivalent = format!("{parent}//{file_name}//");
+    let equivalent = format!("{parent}//./{file_name}");
     assert_ne!(equivalent, active_value);
     let mut equivalent_document = root.config().document().clone();
     equivalent_document
@@ -1626,7 +1627,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
     // Comparing nonexistent paths must not canonicalize, stat, or open them.
     let missing_dir = dir.path().join("missing-directory");
     let missing_log = missing_dir.join("observability.log");
-    let missing_equivalent = format!("{}//observability.log//", missing_dir.display());
+    let missing_equivalent = format!("{}//./observability.log", missing_dir.display());
     let active_document = document(json!({ "log_file": missing_log.to_string_lossy() }));
     let desired_document = document(json!({ "log_file": missing_equivalent }));
     assert!(
