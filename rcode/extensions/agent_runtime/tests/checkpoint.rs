@@ -19,9 +19,9 @@ use rcode_core::{
     InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentContextState, AgentId, AgentMailboxMessage, ArtifactEntry,
-    ArtifactStore, ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
-    Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore, SubagentResume,
+    hooks, keys, topics, AgentId, AgentMailboxMessage, ArtifactEntry,
+    ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
+    Role, SessionController, SessionId, SessionMeta, SessionStore, SubagentResume,
     SubagentSpawner, OperationSource,
     TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
@@ -2113,6 +2113,10 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
         root.config_store()
             .freeze_startup()
             .expect("freeze startup configuration");
+        extension
+            .post_init(&root)
+            .await
+            .expect("post init activation");
         let participant = participant_of(&extension);
         let prepared = participant
             .prepare_restore(&root, 2, &payload)
@@ -2750,19 +2754,28 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
             let entered = entered.clone();
             let release = release.clone();
             let cancelled = cancelled.clone();
-            move |scope, _request, _index| {
+            move |scope, _request, index| {
                 let entered = entered.clone();
                 let release = release.clone();
                 let cancelled = cancelled.clone();
                 Box::pin(async move {
-                    entered.open();
-                    tokio::select! {
-                        biased;
-                        _ = scope.cancellation().cancelled() => {
-                            cancelled.open();
-                            Err(CoreError::Cancelled)
+                    match index {
+                        0 => Ok(tool_response(
+                            "delegating",
+                            vec![tool_call("spawn-child-call", "spawn-child", &[])],
+                        )),
+                        1 => {
+                            entered.open();
+                            tokio::select! {
+                                biased;
+                                _ = scope.cancellation().cancelled() => {
+                                    cancelled.open();
+                                    Err(CoreError::Cancelled)
+                                }
+                                _ = release.wait() => Ok(text_response("child done")),
+                            }
                         }
-                        _ = release.wait() => Ok(text_response("child done")),
+                        _ => Ok(text_response("parent done")),
                     }
                 })
             }
@@ -2776,48 +2789,65 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
         };
         let (engine, root, _extension) =
             build_engine(&config, &backend, Some(&store), Some(Arc::clone(&provider)));
+        let executor = FakeExecutor::new(Arc::new(move |scope, _batch_id, calls| {
+            Box::pin(async move {
+                let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                let result = spawner
+                    .run_subagent(
+                        &scope,
+                        None,
+                        subagent_spec(
+                            "Shutdown Drain Child",
+                            "child task",
+                            ContextMode::Isolated,
+                        ),
+                    )
+                    .await?;
+                assert_eq!(result.status, TurnCompletionStatus::Completed);
+                assert_eq!(result.output, "child done");
+                Ok(ok_results(&calls))
+            })
+        }));
+        root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+            .expect("tool executor service");
+        let mut completed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("completed subscription");
         engine.init().await.expect("engine init");
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("controller");
-        let spawner = root
-            .require_service::<dyn SubagentSpawner>()
-            .expect("spawner");
         let run = tokio::spawn(async move { engine.run().await });
 
-        let session = controller.create_session(common::operation_context(), Some("nested-drain".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("session").outcome;
-        let lease = store
-            .lease_session(&session.session_id)
+        let session = controller
+            .create_session(
+                common::operation_context(),
+                Some("nested-drain".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+            )
             .await
-            .expect("manual parent turn lease");
-
-        // Build a real depth-0 parent turn scope outside the session worker so the child can hold
-        // its quota while the session worker itself remains idle.
-        let parent_scope = root.fork();
-        parent_scope.set_local(&keys::SESSION_META, session.clone());
-        parent_scope.set_local(&keys::SHARED_ARTIFACTS, Arc::new(ArtifactStore::new()));
-        parent_scope.set_local(
-            &keys::AGENT_CONTEXT,
-            AgentContextState {
-                session_id: session.session_id.clone(),
-                agent_id: AgentId::new(format!("{}.agent-0", session.session_id.0)),
-                parent_agent_id: None,
-                depth: 0,
-                context_mode: ContextMode::Isolated,
-                role: None,
-                allowed_tools: None,
-            },
-        );
-        let lease_key: rcode_core::StateKey<Arc<dyn SessionLease>> =
-            rcode_core::StateKey::new("agent_runtime.session_lease");
-        parent_scope.set_local(&lease_key, Arc::clone(&lease));
-
-        let child = tokio::spawn(async move {
-            spawner
-                .await
-        });
-        entered.wait().await;
-        assert!(!child.is_finished(), "the child is held inside its turn");
+            .expect("session")
+            .outcome;
+        let parent_turn = TurnId::new("parent-turn");
+        submit(
+            &root,
+            &session.session_id,
+            parent_turn.0.as_str(),
+            "parent-input",
+        )
+        .await;
+        tokio::select! {
+            biased;
+            event = common::Harness::next_completion(&mut completed, &parent_turn) => panic!(
+                "parent turn finished before the child reached its provider: {event:?}"
+            ),
+            _ = entered.wait() => {}
+        }
+        assert!(!release.is_open(), "the child is held inside its turn");
+        assert_eq!(provider.call_count(), 2);
 
         root.request_shutdown();
 
@@ -2825,7 +2855,10 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
         // has waited for every admitted turn and nested tree. While the child still holds its
         // quota, a controller call is admitted through to the store instead of being rejected.
         let probe = SessionId::new("shutdown-seal-probe");
-        match controller.attach_session(common::operation_context(), &probe).await {
+        match controller
+            .attach_session(common::operation_context(), &probe)
+            .await
+        {
             Err(CoreError::External { .. }) => {}
             other => panic!(
                 "graceful preparation must keep controller admission open while the child runs: \
@@ -2847,12 +2880,13 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
                 "shutdown finished while the active child still held its quota"
             );
             assert!(
-                !child.is_finished(),
-                "the child finished before its provider gate was released"
-            );
-            assert!(
                 !cancelled.is_open(),
                 "graceful shutdown cancelled the active child"
+            );
+            assert_eq!(
+                provider.call_count(),
+                2,
+                "the parent turn advanced before its child was released"
             );
             assert_eq!(
                 backend.latest_generation(),
@@ -2863,17 +2897,16 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
         }
 
         release.open();
-        let result = child.await.expect("child task join").expect("child subagent");
-        assert_eq!(result.status, TurnCompletionStatus::Completed);
-        assert_eq!(result.output, "child done");
-        lease.release().await.expect("release parent lease");
+        let completion = common::Harness::next_completion(&mut completed, &parent_turn).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(completion.final_content.as_deref(), Some("parent done"));
         wait_for_idle_leases(&store).await;
 
         run.await
             .expect("engine run join")
             .expect("graceful shutdown lifecycle");
         assert!(!cancelled.is_open(), "the child completed without cancellation");
-        assert_eq!(provider.call_count(), 1);
+        assert_eq!(provider.call_count(), 3);
         assert!(
             matches!(
                 controller.attach_session(common::operation_context(), &probe).await,
