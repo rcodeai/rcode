@@ -1228,10 +1228,11 @@ impl ChildResumeRootProvider {
                             }
                         }
                         ChildResumeRetryMode::UnverifiedDurability => {
+                            let expected_refusal = format!(
+                                "resume_subagent: child '{child_id}' cannot retry without input: unverified freshness; no automatic replay; supply a new nonempty 'task' to continue."
+                            );
                             if !child_resume_result_is_error(result)
-                                || !result
-                                    .content
-                                    .contains("agent retry rejected: unverified freshness")
+                                || !result.content.contains(&expected_refusal)
                             {
                                 return Err(child_resume_error(format!(
                                     "task omission across reopen must be refused for unverified durability: {}",
@@ -1262,7 +1263,10 @@ impl ChildResumeRootProvider {
                             "completed child retry was not rejected as an error result",
                         ));
                     }
-                    if !result.content.contains("agent retry rejected: completed") {
+                    let expected_refusal = format!(
+                        "resume_subagent: child '{child_id}' completed; supply a new nonempty 'task' to continue."
+                    );
+                    if !result.content.contains(&expected_refusal) {
                         return Err(child_resume_error(format!(
                             "unexpected completed-child refusal: {}",
                             result.content
@@ -2005,9 +2009,10 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
             "task omission across reopen must be refused as a tool error"
         );
         assert!(
-            retry_result
-                .content
-                .contains("agent retry rejected: unverified freshness"),
+            retry_result.content.contains(&format!(
+                "resume_subagent: child '{}' cannot retry without input: unverified freshness; no automatic replay; supply a new nonempty 'task' to continue.",
+                child_id.0
+            )),
             "unexpected unverified reopen refusal: {}",
             retry_result.content
         );
@@ -2228,7 +2233,10 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
         "completed child retry must be rejected as a tool error"
     );
     assert!(
-        refusal_result.content.contains("agent retry rejected: completed"),
+        refusal_result.content.contains(&format!(
+            "resume_subagent: child '{}' completed; supply a new nonempty 'task' to continue.",
+            child_id.0
+        )),
         "unexpected refusal result: {}",
         refusal_result.content
     );

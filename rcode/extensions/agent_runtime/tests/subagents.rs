@@ -507,7 +507,7 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
 }
 
 #[tokio::test]
-async fn child_llm_short_circuit_reply_is_anchored_without_provider_measurements() {
+async fn child_llm_short_circuit_reply_is_unanchored_without_provider_measurements() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
@@ -612,11 +612,15 @@ async fn child_llm_short_circuit_reply_is_anchored_without_provider_measurements
                     && message.content == "short-circuited child reply"
             })
             .expect("short-circuit reply persisted for replay");
-        let anchor = turn_display_anchor(child_reply);
-        assert_eq!(anchor.kind, TurnDisplayAnchorKind::FinalReply);
-        assert_eq!(anchor.record_id, child_metrics.record.record_id);
-        assert_eq!(anchor.root_record_id, root_record.record_id);
-        assert_eq!(anchor.root_reply_ordinal, Some(1));
+        assert_eq!(
+            child_metrics.record.parent_record_id.as_deref(),
+            Some(root_record.record_id.as_str()),
+            "child metrics retain the exact root execution lineage"
+        );
+        assert!(
+            !child_reply.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY),
+            "synthetic short-circuit reply must not carry a provider response interval anchor"
+        );
         harness.stop().await;
     })
     .await;

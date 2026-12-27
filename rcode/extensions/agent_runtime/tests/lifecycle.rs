@@ -48,6 +48,10 @@ async fn init_registers_services_and_uses_default_config_when_section_absent() {
         root.config_store()
             .freeze_startup()
             .expect("freeze standalone startup configuration");
+        extension
+            .post_init(&root)
+            .await
+            .expect("post init activation");
 
         let controller = root
             .require_service::<dyn SessionController>()
@@ -1272,10 +1276,10 @@ async fn agent_context_state_is_published_on_the_main_agent_scope() {
             .get_inherited(&keys::SHARED_ARTIFACTS)
             .unwrap()
             .is_some());
-        // A turn scope pins a snapshot and publishes its iteration counter.
+        // The iteration dispatch scope inherits the turn's pinned state and counter.
         assert!(turn_scope.config().version() >= 1);
         let turn_state = turn_scope
-            .get_local(&keys::TURN_STATE)
+            .get_inherited(&keys::TURN_STATE)
             .unwrap()
             .expect("turn state");
         assert_eq!(turn_state.iteration, 1);

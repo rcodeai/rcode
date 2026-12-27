@@ -179,6 +179,10 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
         root.config_store()
             .freeze_startup()
             .expect("freeze startup configuration");
+        extension
+            .post_init(&root)
+            .await
+            .expect("post init activation");
         let error = participant
             .capture(&root)
             .await
@@ -205,13 +209,17 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             ),
             "attach after StopIngress must reach the store, not the seal"
         );
-        assert!(matches!(
-            controller
-                .close_session(common::operation_context(), &SessionId::new("missing"), "missing".to_string())
-                .await
-                .expect_err("missing session close"),
-            CoreError::Config(_)
-        ));
+        let (close_operation, close_operation_id) = common::operation_context_with_id();
+        let close = controller
+            .close_session(
+                close_operation,
+                &SessionId::new("missing"),
+                "missing".to_string(),
+            )
+            .await
+            .expect("close after StopIngress remains admitted");
+        assert_eq!(close.operation_id, close_operation_id);
+        assert!(!close.outcome.closed);
         assert!(matches!(
             controller
                 .cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
@@ -2009,6 +2017,10 @@ async fn legacy_fallback_checkpoint_restores_history_without_metrics() {
         root.config_store()
             .freeze_startup()
             .expect("freeze startup configuration");
+        extension
+            .post_init(&root)
+            .await
+            .expect("post init activation");
         let participant = participant_of(&extension);
         let prepared = participant
             .prepare_restore(&root, 1, &payload)
