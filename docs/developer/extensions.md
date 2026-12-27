@@ -24,7 +24,7 @@ Extensions are linked at compile time; discovery uses neither `dlopen` nor a scr
 | `rcode-config-command` | [`rcode/extensions/config_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_command/) | Optional shared caller-bound `/config` command, independent of Loader and frontend implementations | `/config` |
 | `rcode-session-store` | [`rcode/extensions/session_store/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/session_store/) | Session and history persistence: `memory` and append-only `jsonl` with a multi-process lease | — |
 | `rcode-llm-providers` | [`rcode/extensions/llm_providers/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/llm_providers/) | Provider streaming and tool-calling adapters for OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat Completions (including opt-in DeepSeek/Kimi Chat dialects), and DeepSeek Responses | `openai`, `anthropic`, `openai_compat`, `deepseek_responses` |
-| `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace policy, managed shell policy, parallel batches, and background task controls | `read_file`, `write_file`, `shell`, `spawn_subagent`, `bgtask_list`, `bgtask_get`, `bgtask_stop`, `bgtask_wait` |
+| `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace and file policy, edit modes, managed shell policy, parallel batches, and background task controls | `read`, `write`, `edit`, `shell`, `spawn_subagent`, `bgtask_list`, `bgtask_get`, `bgtask_stop`, `bgtask_wait` |
 | `rcode-config-loader` | [`rcode/extensions/config_loader/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_loader/) | Layered defaults, TOML, `RCODE__*`, and owner-scoped extension overrides; file watch, `SIGHUP`, and programmatic atomic reload | — |
 | `rcode-frontend-cli` | [`rcode/extensions/frontend_cli/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_cli/) | Multi-session interactive CLI with streaming output, slash commands, turn cancellation, and opt-in `tui` | — |
 | `rcode-frontend-daemon` | [`rcode/extensions/frontend_daemon/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_daemon/) | Headless JSON-RPC 2.0 / NDJSON server over loopback TCP, stdio, or Unix socket, plus scheduled triggers | — |
@@ -309,11 +309,15 @@ For an executable raw schema, adding the projected framework fields must be prov
 
 The framework removes `bgtask` before original argument validation, hooks, and execution; it is never forwarded to tools. Validation covers framework fields separately from tool arguments, including after hook rewrites. Only tools declaring a required description receive the validated top-level `description` alongside normalized arguments. Original calls retain their description for presentation, background identity, and replay; approval uses the post-hook description paired with the effective command.
 
+Custom tool names must not collide with reserved built-in names (`read`, `write`, `edit`, `shell`, spawn, and background-management tools). Reservations are unconditional from `init`, even when a built-in is disabled. Rename any custom tool that used `read` or `write`, and update `allowed_tools` references from the old `read_file`/`write_file` names to `read`/`write`.
+
 ## Tool presentation providers
 
 Tools control only display hints and display projections for their invocations; they never change canonical results, hooks, model input, or feedback. `Tool::presentation(&self, call)` returns `ToolPresentationHints { mode, title?, summary? }`, defaulting to the generic `collapsible` mode with no live body.
 
 When a tool declares no distinct provider title, the original invocation `description` becomes the presentation title. Meaningful provider titles such as subagent names are retained. Provider mode and summary hints keep their declared values and defaults, and failure reasons remain independent of the title.
+
+For `read`, `write`, and `edit`, the presentation title combines a distinct invocation description with a compact path title (full basename, shortened parents, for example `…/src/main.rs`), separated by ` · `; moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only, never file contents.
 
 A tool that needs live updates overrides `Tool::execute_presented` and uses the supplied `ToolPresentationHandle`; the default delegates unchanged to `Tool::execute`. `ToolPresentationHandle::set_preview(Option<ToolPreview>)` replaces or clears a transient preview with a revisioned snapshot, never a synthetic raw chunk.
 
@@ -325,17 +329,19 @@ A tool that needs live updates overrides `Tool::execute_presented` and uses the 
 
 `kind` is `status`, `thinking`, `answer`, or `tool`. Producers supply `max_lines` 1–32 (normalized) and keep the combined title prefix and message tail within 4096 UTF-8 bytes. Unchanged or sealed updates are suppressed, and terminal snapshots omit `preview`. Revisioned preview replacements are published for the invoking tool, including parent-agent tools, and are cleared on settlement, cancellation, or ownership loss.
 
-`Tool::render_result(&self, call: &ToolCallRequest, result: &ToolCallResult, extra: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<ToolResultDisplay>` is an optional deterministic display-only callback defaulting to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, and optional accepted provider extra. Reference bridges are excluded; panics or failures never alter execution or re-execute the tool.
+`Tool::render_result(&self, call: &ToolCallRequest, result: &ToolCallResult, extra: Option<&serde_json::Map<String, serde_json::Value>>, hook_rewritten: bool) -> Option<ToolResultDisplay>` is an optional deterministic display-only callback defaulting to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, optional accepted provider extra, and the framework's rewrite flag. The flag applies to live, replayed, and background results; legacy history defaults it to false. Reference bridges are excluded; panics or failures never alter execution or re-execute tools.
 
 `ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, and `header_suffix: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 4), preserved only with Markdown and never a server-side cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header, and may stand alone with empty Markdown.
 
 Nonempty Markdown is capped at 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary. This byte cap is separate from the advisory visual-row line hint. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render framed Markdown below the tool according to shared clipping and visibility rules.
 
-When a before or after tool hook actually changes arguments or the outcome, the executor sets `hook_rewritten` (not on hook presence alone) by comparing with the hook input, excluding ordinary normalization, bounding, and framework options. Clients show a separate rewrite notice once even when result frames are hidden; never store extra raw data for this.
+When a before or after tool hook actually changes arguments or the outcome, the executor sets `hook_rewritten` (not on hook presence alone) by comparing with the hook input, excluding ordinary normalization, bounding, and framework options. The flag reaches live, replayed, and background callbacks, with legacy records defaulting to false. Clients show a separate rewrite notice once even when result frames are hidden; never store extra raw data for this.
 
 `ToolPresentationHandle::submit_extra(Map<String, Value>)` accepts one provider display object per invocation, at most 16 KiB as compact JSON. Duplicate, late, or oversized submissions are rejected without replacing accepted data, and submission closes at execution return or cancellation. Only a confirmed result retains it; unobserved, malformed, rejected, or unknown outcomes discard it.
 
 Accepted extra persists only as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical tool result. It is storage metadata, not conversation content: exclude it from model input, hooks, raw events, presentation DTOs, token accounting, continuation fingerprints, and cache identity. Callback Markdown is never stored there.
+
+Tools MUST NOT use extra, background report data, checkpoints, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
 
 Optionally return a stable nonempty `Tool::display_id(&self)` to verify replay ownership. Display eligibility and that ID are recorded in compact private metadata, never emitted in presentation DTOs. Replay validates the ordered assistant batch, position, session, call, and tool attribution, then pairs the current provider and passes saved extra only when the stable ID matches.
 
@@ -347,9 +353,19 @@ A settled wait's presentation carries ordered `consumed_report_execution_ids` fr
 
 Background task descriptions resolve from the original top-level description, otherwise the invocation summary, otherwise the tool name. Stored tasks, acknowledgements, and reports retain the resolved description, and the report presentation uses it as its title.
 
-Built-in display choices include `shell` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data.
+Built-in display choices include `shell` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
 
-`write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut. Only `write_file` and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client, and running previews keep independent limits.
+`write` shows the original requested content as additions only on confirmed success, without reading the old file. Only when hooks rewrite it does the fence receive an original-request label; the label is not evidence of actual file contents.
+
+`edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
+
+`edit` stores only confirmed file operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim source lines, EOF state), and individual diagnostics or omission markers, within the 16 KiB compact-JSON extra limit (`PROTO-API-13`). Markers, range rows, file titles, fences, and Markdown are generated only by `render_result`.
+
+`write` and `edit` share a literal-safe `diff` fence with no leading caption or blank row on ordinary success. Their display data is bounded provider-extra metadata excluded from model input, hooks, and canonical output and uses the engine's editable view rather than the compact model preview.
+
+`bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; other built-ins use generic `collapsible` without a frame. No built-in performs a server-side line cut.
+
+Only `write`, `edit`, and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client, and running previews keep independent limits.
 
 See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
 

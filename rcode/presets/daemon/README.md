@@ -173,6 +173,8 @@ config.extension.conflict
 config.extension.restart_rejected
 ```
 
+Building requires initialized vendored submodules and a C compiler for the native grammar code; see [Getting Started](../../../docs/guide/getting-started.md#source-checkout).
+
 From the repository root, build a local composition variant or the direct stock preset:
 
 ```sh

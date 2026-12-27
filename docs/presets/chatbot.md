@@ -9,7 +9,9 @@ description: Build and use rcode-chatbot in line-oriented CLI or full-screen TUI
 
 ## Build and run
 
-Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant, forwards the invocation working directory and arguments, and uses an independent local lockfile:
+Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant, forwards the invocation working directory and arguments, and uses an independent local lockfile.
+
+Building requires initialized vendored submodules and a C compiler for the native grammar code; see [Getting Started](/guide/getting-started#source-checkout).
 
 ```sh
 # Line-oriented CLI (default)
@@ -184,7 +186,9 @@ The display modes are:
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
 
-When a tool declares no distinct provider title, the original invocation description becomes the presentation title; meaningful provider titles are retained, and failure reasons stay independent of the title.
+Tool headers show the tool name once; a title equivalent to the name ignoring case is omitted. For `read`, `write`, and `edit`, the title appends the compact target path after a distinct intent description, separated by ` · ` — for example, `intent · …/src/main.rs` before the tool name and status. Moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only.
+
+When a tool declares no distinct provider title, the original invocation description becomes the presentation title; meaningful provider titles are retained, and failure reasons stay independent of the title. Without a target, keep the normal fallback.
 
 Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
@@ -194,7 +198,7 @@ A tool preview contains `title`, `message` (plain text), `max_lines` (1–32 vis
 
 Clients use different colors for title and message, prioritize the single-line title, and truncate only its end with an ellipsis if necessary. The wrapped message keeps its latest rows within `max_lines`, marking a clipped beginning with an ellipsis. Insert `: ` only between a visible title and visible message text; if no message fits, show only the title. Apply this at the client's width.
 
-A tool may implement the optional deterministic callback `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`, defaulting to `None`. It is called once after hooks, output limits, and validation with the original call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
+A tool may implement the optional deterministic callback `Tool::render_result(&self, call, result, extra, hook_rewritten) -> Option<ToolResultDisplay>`, defaulting to `None`. It is called once after hooks, output limits, and validation with the original call, canonical result, optional accepted provider display object, and the framework's rewrite flag. The flag covers live, replay, and background reports; legacy history defaults it to false. Callback failure or panic never changes execution or re-executes tools.
 
 Nonempty Markdown renders below the tool in a four-sided frame spanning the transcript width, with one space inside each vertical border where space permits. The header sits in the top edge: the corner replaces the status glyph, the title aligns with unframed titles after their glyph and space, and one space separates header text from each rule where width permits. Status colors apply to text only; corners and rules use the neutral frame color. Tools without a result are unframed.
 
@@ -220,7 +224,19 @@ Only the focused session's root execution text, thinking, and root tool presenta
 
 Built-in `shell` uses `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown code. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-ins use generic `collapsible` unless noted below.
 
-`read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame. Only `write_file` and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
+`read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
+
+`write` shows the original requested content as additions only on confirmed success, without reading the old file. Only when hooks rewrite it does the fence receive an original-request label; the label is not evidence of actual file contents.
+
+`edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
+
+`edit` uses the engine's editable view, not the compact model preview. Its provider extra stores only confirmed operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim lines, EOF state), and diagnostics or omission markers within 16 KiB compact JSON (`PROTO-API-13`); `render_result` generates markers, ranges, fences, and Markdown.
+
+`write` and `edit` share a literal-safe `diff` fence with no leading caption or blank row on ordinary success. Display data is excluded from model input, hooks, and canonical output.
+
+`bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame.
+
+Only `write`, `edit`, and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
 
 Legacy stored tool messages without valid presentation metadata use the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the complete display and replay rules.
 
@@ -247,19 +263,23 @@ Both forms are available while the session is busy, do not attach a session or c
 /tools tool:5:rec-1:0:0
 ```
 
-### Shell approvals
+### Shell and file approvals
 
-When `[shell]` policy chooses `ask` for an operation, the chatbot prompts before the managed worker performs it. Unmatched operations use `default_action = "ask"`; conservative built-in allows run without prompting. The prompt shows enough source context to distinguish the session and agent without raw identifiers, and keeps the original command, executing dialect, working directory, and expanded rule-blocked operation visible as inert text.
+When `[shell]` policy chooses `ask`, or `tool_runtime.file_policy` or the workspace default asks for a file operation, the chatbot prompts before effects. Shell prompts show original command, executing dialect, working directory, and expanded rule-blocked operation. File prompts show the action, effective workspace, requested path, resolved target, and move destination without reading file contents. A narrowed child workspace denies before asking.
 
-The request's required `description` expresses intent only and never substitutes for the original command or expanded operation; approval pairs the effective call's post-hook description with the effective command.
+Prompts show enough source context to distinguish the session and agent without raw identifiers. All request values are inert text. Unmatched shell operations use `default_action`; conservative built-in allows and user `allow` rules run without prompting.
 
-Plain offers Allow, Deny, and Deny with feedback (`What to do instead?`) and handles pending requests sequentially. Plain displays the short description as an escaped `Description:` line. Allow grants only that operation once. Deny with feedback opens a separate prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history, preserving the current draft and focus.
+The request's required `description` expresses intent only and never substitutes for the original command or expanded operation; approval pairs the effective call's post-hook description with the effective operation.
 
-The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar, leaving the conversation visible. It keeps that status bar and the configured prompt in place, and uses the real input bar for both the original draft and the feedback draft.
+Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain offers Deny and Deny with feedback (`What to do instead?`) and handles pending requests sequentially.
 
-The panel's top border title shows the short invocation description, clipped with an ellipsis when the border cannot fit it. The inner header row carries the executing dialect and working directory, and the framed choices sit above the status bar.
+Plain displays the short description as an escaped `Description:` line. Approval grants only that operation once. Deny with feedback opens a separate prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history, preserving the current draft and focus. The TUI is unchanged.
 
-Inside, divider lines separate the shell and directory header, the original command, and the rule-blocked operation, which appear as inert text; another divider precedes the choices. Source highlighting uses the executing dialect, falling back to the default shell grammar for unknown types. Routine turn and call identifiers and debug fields are omitted.
+The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar, leaving the conversation visible. It keeps that status bar and the configured prompt in place, and uses the real input bar for both the original draft and the feedback draft. Shell and file requests share this panel, focus flow, and navigation.
+
+The panel's top border title shows the short invocation description, clipped with an ellipsis when the border cannot fit it. The inner header row carries the executing dialect and working directory for shell requests and the workspace with file targets for file requests; the framed choices sit above the status bar.
+
+Inside, divider lines separate the header, primary request details, and secondary details, which appear as inert text; another divider precedes the choices. Shell requests show the original command and rule-blocked operation with source highlighting, falling back to the default shell grammar for unknown types. File requests show the action, path, resolved target, and move destination without shell syntax highlighting. Routine identifiers and debug fields are omitted.
 
 Collapsed details are limited to eight wrapped rows and at most half the screen. `F2` opens the complete scrollable fullscreen popup, whose details begin with the full `Description:` line, and `Esc` returns to the same decision; reading to the end is not required before approval.
 
@@ -267,11 +287,11 @@ The TUI offers `Approve`, which grants only the displayed operation once, and `R
 
 In the draft, empty `Enter` denies without advice and nonblank input submits rejection with that advice. `Esc` returns to the action selection with `Approve` selected, without making a decision, and restores the original draft. `Ctrl-C` rejects only the current request. The previous editor and focus are restored when the request ends.
 
-The TUI queues concurrent approvals in arrival order and shows the active position and pending count (for example `1/3`) at the upper right when more than one is pending. `Ctrl+Left` and `Ctrl+Right` cycle through pending requests, including while editing feedback or viewing fullscreen details. Plain remains sequential.
+The TUI queues concurrent shell and file approvals in arrival order and shows the active position and pending count (for example `1/3`) at the upper right when more than one is pending. `Ctrl+Left` and `Ctrl+Right` cycle through pending requests, including while editing feedback or viewing fullscreen details. Plain remains sequential.
 
 Each request retains its own selection, feedback draft, cursor, detail expansion, and scroll state. The active request stays stable as others arrive or retire; retired state is removed immediately, and if the active request retires, the next remaining request is selected. Buffered input or a response never applies to a different request.
 
-Interrupting input, exiting the client, closing the session, disconnecting, unsubscribing, shutdown, delivery failure, or a missing responder refuses outstanding requests automatically as unavailable, preserving the actual cause rather than reporting a manual denial. Noninteractive input never grants permission. An explicit denial with feedback returns a canonical error labelled `User denied. What to do instead:` with the supplied text; it is never shown as a separate conversation message or injected separately.
+Interrupting input, exiting the client, closing the session, disconnecting, unsubscribing, shutdown, delivery failure, or a missing responder refuses outstanding requests automatically as unavailable, preserving the actual cause rather than reporting a manual denial. Noninteractive input never grants permission. An explicit denial with feedback returns a canonical tool error labelled `User denied. What to do instead:` with the supplied text; it is never shown as a separate conversation message or injected separately.
 
 ### Model catalog and target syntax
 

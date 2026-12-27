@@ -45,7 +45,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 .
 ├── .github/
 │   └── workflows/
-│       └── docs.yml
+│       ├── docs.yml
+│       └── presets.yml
 ├── .gitignore
 ├── AGENTS.md
 ├── README.md

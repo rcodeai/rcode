@@ -11,7 +11,9 @@ The daemon binary has no command-line flags or subcommands; it reads the selecte
 
 ## Build and run
 
-Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant and forwards the invocation working directory and arguments:
+Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant and forwards the invocation working directory and arguments.
+
+Building requires initialized vendored submodules and a C compiler for the native grammar code; see [Getting Started](/guide/getting-started#source-checkout).
 
 ```sh
 cargo rcode-preset run daemon
@@ -180,10 +182,10 @@ Read methods return their listed result shape directly. Business actions return 
 | `command.list` | None; use `{}` or omit `params`. | Shared `CommandSpec` descriptors from the registry for every accepted stream, or `[]` if no registry is registered. Frontend-local commands are omitted. Descriptors carry the grammar and optional argument `syntax_label` fields, never a `usage` field. |
 | `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution.<br>For `/config`, completion offers only verified static path metadata plus owner-approved `set` syntax hints (booleans, quotes, quoted enum choices, and array brackets/elements), never actual configured values or dynamically enumerated collection members; a candidate may carry `cursor_offset` to place the cursor inside its insertion.<br>`/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O.<br>Completion labels and hints use compact grammar-generated syntax with descriptor descriptions and no ANSI styling. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation or `/config reload` returns an operation result with the exact Loader-issued ID. Confirmation is ordinary command input and uses no client-supplied proof. |
-| `shell.approval.subscribe` | Required `session_id` (string) for a live session. | `{}` acknowledgement. The calling connection becomes the sole approval owner for that session. |
-| `shell.approval.list` | Required `session_id` (string). | `ShellApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, `cwd`, `command`, `shell_type`, and `description`, complete and untruncated. |
-| `shell.approval.respond` | `request_id` (string), `allow` (boolean), and optional nonblank `what_to_do_instead` (string, only with `allow: false`). | `{}` acknowledgement. Unknown, stale, and foreign responses fail without changing pending state. |
-| `shell.approval.unsubscribe` | Required `session_id` (string). | `{}` acknowledgement. Closes ownership and denies pending requests for that session. |
+| `approval.subscribe` | Required `session_id` (string) for a live session. | `{}` acknowledgement. The calling connection becomes the sole approval owner for that session. |
+| `approval.list` | Required `session_id` (string). | `ApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `description`, and nested `operation`, complete and untruncated. |
+| `approval.respond` | `request_id` (string), `allow` (boolean), and optional nonblank `what_to_do_instead` (string, only with `allow: false`). | `{}` acknowledgement. Unknown, stale, and foreign responses fail without changing pending state. |
+| `approval.unsubscribe` | Required `session_id` (string). | `{}` acknowledgement. Closes ownership and denies pending requests for that session. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
 
@@ -227,34 +229,42 @@ Child conversations, including legacy unnamed children, are not resumed by a dae
 
 `turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
 
-### Shell approvals
+### Shell and file approvals
 
-The `shell` tool asks for approval when `[shell]` policy chooses `ask`. A daemon connection must subscribe to a live session before it can receive or answer those requests. Subscriptions use reliable RPC replies, not events or command confirmations, so approval remains serviceable while a turn is pending, including background and child work.
+The `shell` tool and built-in file tools ask through one approval service. Shell asks come from `[shell]` policy; file asks come from `tool_runtime.file_policy` action `ask` or unmatched targets outside the effective workspace. Strictly narrowed child workspaces deny instead of asking.
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"shell.approval.subscribe","params":{"session_id":"sess-1"}}
-{"jsonrpc":"2.0","id":2,"method":"shell.approval.list","params":{"session_id":"sess-1"}}
-```
-
-`shell.approval.list` returns pending requests owned by that connection without truncating them for display. Each request identifies the session, agent, turn, call, operation kind, expanded target, arguments, and working directory, plus the original command, executing shell type, and short invocation description:
+A daemon connection must subscribe to a live session before it can receive or answer requests. Subscriptions use reliable RPC replies, not events or command confirmations, so approval remains serviceable while a turn is pending, including background and child work.
 
 ```json
-[{"request_id":"req-1","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-1","kind":"external","target":"/usr/bin/git","args":["push"],"cwd":"/repo","command":"git push origin main","shell_type":"bash","description":"Push current branch"}]
+{"jsonrpc":"2.0","id":1,"method":"approval.subscribe","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":2,"method":"approval.list","params":{"session_id":"sess-1"}}
 ```
 
-`command` is the complete original shell source before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields are display context only, never substitute for the command or expanded operation, and do not grant other operations in the same command.
+`approval.list` returns pending requests owned by that connection without truncating them for display. Each request identifies the session, agent, turn, call, description, and nested `operation` tagged by `type`: `shell` or `file`:
+
+```json
+[{"request_id":"req-1","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-1","description":"Push current branch","operation":{"type":"shell","kind":"external","target":"/usr/bin/git","args":["push"],"cwd":"/repo","command":"git push origin main","shell_type":"bash"}}]
+```
+
+```json
+[{"request_id":"req-2","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-2","description":"Edit file","operation":{"type":"file","action":"edit","workspace_root":"/repo","path":"/repo/src/main.rs","resolved_path":"/repo/src/main.rs"}}]
+```
+
+File operations carry `action`, `workspace_root`, `path`, and `resolved_path`; moves add `destination` and `resolved_destination`, and absent destinations are omitted. Request construction never reads target content.
+
+`command` is the complete original shell source before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields and file targets are display context only, never substitute for the operation, and do not grant other operations in the same command.
 
 Answer one pending request with `allow: true` or `allow: false`. Include `what_to_do_instead` only with a denial:
 
 ```json
-{"jsonrpc":"2.0","id":3,"method":"shell.approval.respond","params":{"request_id":"req-1","allow":false,"what_to_do_instead":"Use a dry run first"}}
+{"jsonrpc":"2.0","id":3,"method":"approval.respond","params":{"request_id":"req-1","allow":false,"what_to_do_instead":"Use a dry run first"}}
 ```
 
 `allow: true` grants only that one operation. Unknown, stale, duplicate, or foreign responses are rejected; another connection cannot answer for the owner. Clients must display request fields as inert data and ask the user for an explicit allow-once or deny decision.
 
-An explicit responder denial with feedback becomes a canonical `shell` tool error labelled `User denied. What to do instead:` with the supplied text. The same result feeds background reports; the feedback is never executed, separately injected, or sent to the worker.
+An explicit responder denial with feedback becomes a canonical tool error labelled `User denied. What to do instead:` with the supplied text. The same result feeds background reports; the feedback is never executed, separately injected, or sent to the worker.
 
-Unsubscribing or disconnecting ends ownership and automatically refuses that session's pending requests as unavailable. A missing owner, closed session, shutdown, or delivery failure also refuses automatically with its actual cause, not as manual user denial. Approvals are not conversation messages, model input, or generic output. See [daemon frontend configuration](/configuration/frontend-daemon#shell-approvals) for the parameter rules.
+`approval.unsubscribe` or disconnect ends ownership and automatically refuses that session's pending requests as unavailable. A missing owner, closed session, shutdown, or delivery failure also refuses automatically with its actual cause, not as manual user denial. Approvals are not conversation messages, model input, or generic output. See [daemon frontend configuration](/configuration/frontend-daemon#shell-and-file-approvals) for the parameter rules.
 
 #### Model catalog methods
 
@@ -336,7 +346,7 @@ The view returns a display-only `SubagentView` as a direct read result (not an `
         "mode": "reference",
         "status": "running",
         "references": [{"kind": "subagent", "child_agent_id": "agent-3"}],
-        "preview": {"title": "Tool", "message": "read_file", "max_lines": 1, "kind": "tool"}
+        "preview": {"title": "Tool", "message": "read", "max_lines": 1, "kind": "tool"}
       }
     }
   ],
@@ -426,7 +436,9 @@ A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `c
 
 `consumed_report_execution_ids` is an ordered list of report presentation identities from a successfully settled wait, including transferred waits; it is omitted when empty and missing defaults empty. Preserve it in compact presentation metadata on replay. Never accept provider-authored links or use it for model input or request identity.
 
-When a tool declares no distinct provider title, `title` is the original invocation description; meaningful provider titles such as child names are retained.
+`title` preserves compact target titles (`TOOL-API-04`): for `read`, `write`, and `edit`, it appends the short target path after a distinct invocation description, separated by ` · `, such as `intent · …/src/main.rs`. Moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only, never file contents.
+
+When a tool declares no distinct provider title, `title` is the original invocation description; meaningful provider titles such as child names are retained, and the normal fallback applies without a target.
 
 `mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, or `backgrounded`; each reference is `{"kind":"subagent","child_agent_id":"..."}`. A `backgrounded` acknowledgement settles a transferred invocation without final content or callback.
 

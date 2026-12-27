@@ -7,19 +7,20 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 
 ## Source checkout
 
-Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so `rcode/vendor/rubash` and its nested submodules are checked out:
+Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so both pinned vendor forks are checked out: `rcode/vendor/rubash` (with its nested `third_party/bash` submodule) and `rcode/vendor/omp-edit`.
 
 ```sh
 git clone --recurse-submodules https://github.com/rcodeai/rcode.git
 ```
 
-In an existing checkout, run `git submodule update --init --recursive` from the repository root. After pulling or switching revisions that change the submodule pointer, re-run it before running any Cargo command.
+If you cloned your own fork without submodules, run `git submodule update --init --recursive` from the repository root. Re-run it after pulling or switching revisions that change a submodule pointer, before any Cargo command.
 
 Source archives such as GitHub zip or tarball downloads omit submodule contents; clone the repository instead.
 
 ## Prerequisites
 
 - **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml).
+- **C compiler:** a native C compiler (`clang`, `gcc`, or MSVC build tools) is required for native build dependencies, including the vendored grammar code in `rcode/vendor/omp-edit`.
 - **Cargo commands:** run repository-root Cargo aliases (`cargo rcode-preset`, `cargo rcode-<command>`) from the repository root; they are defined in the repository-root `.cargo/config.toml`. Direct stock Cargo commands target `rcode/Cargo.toml` or a preset with `--manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root.
 - **LLM credentials:** when `rcode-chatbot` or `rcode-daemon` invokes an LLM, provide an API key environment variable such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or configure an `openai_compat` endpoint such as a local server.
 
@@ -104,17 +105,21 @@ Explicit Cargo `--release`, `-r`, or `--profile` selections are honored without 
 
 Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged.
 
-## Shell approval on first run
+## Shell and file approvals on first run
 
-The chatbot uses a managed `shell` tool instead of the removed `execute_command` tool. Commands run Bash-compatible syntax in a dedicated worker process of the same binary and ask for approval by default. Prompts show the original command, executing dialect, and rule-blocked operation as inert text. Each shell call supplies a short intent description of at most 32 Unicode scalar values; Plain prints it as an escaped `Description:` line. Noninteractive input never grants approval.
+The chatbot uses managed `shell`, `read`, `write`, and `edit` tools instead of the removed `execute_command` tool. Shell commands run Bash-compatible syntax in a dedicated worker process and ask by default. Built-in file operations follow `tool_runtime.file_policy`; unmatched targets allow inside the workspace and ask outside. Narrowed child workspaces deny outside their ceiling.
 
-Plain offers Allow, Deny, and Deny with feedback. The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar. It keeps that status bar, the configured prompt, and the original input in place. The panel shows the short description in its top border and separates the original command and the rule-blocked operation with divider lines, then frames `Approve` and `Reject & Send what to do instead`.
+Prompts show shell commands, executing dialect, and rule-blocked operations as inert text; file prompts show the action, workspace, requested path, resolved target, and any move destination without reading contents. Each shell call supplies a short intent description of at most 32 Unicode scalar values; Plain prints it as an escaped `Description:` line. Noninteractive input never grants approval.
+
+Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain offers Deny and Deny with feedback and handles requests sequentially.
+
+The TUI is unchanged. It draws a bordered approval panel above the status bar that sits above the prompt and input bar. It keeps that status bar, the configured prompt, and the original input in place. The panel shows the short description in its top border and separates request details with divider lines, then frames `Approve` and `Reject & Send what to do instead`; file requests use the same frame without shell highlighting.
 
 Selecting `Reject & Send what to do instead` immediately focuses an independent feedback draft in the real input bar, with no second `Enter`; the `Approve` label then reads `Esc to Approve`. Empty `Enter` denies without advice, nonblank input submits rejection with that advice, and `Esc` returns to selection with `Approve` selected, restoring the original draft. `F2` opens the full details popup, which includes the complete description.
 
 With multiple pending TUI approvals, the upper right shows the active position and count, and `Ctrl+Left` and `Ctrl+Right` cycle between them, including while editing feedback or viewing details; each request keeps its own draft and scroll state. Plain handles approvals sequentially. Only explicit rejection counts as manual denial; interruption or missing responders refuse automatically as unavailable.
 
-Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `shell.approval.*` for each live session.
+Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Add `[[tool_runtime.file_policy]]` rules and choose `tool_runtime.edit_mode` (`replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`); see [File policy](/configuration/tool-runtime#file-policy-and-authorization) and [File editing and hashline](/configuration/tool-runtime#file-editing-and-hashline). Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `approval.*` for each live session.
 
 ## Default data locations
 

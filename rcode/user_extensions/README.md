@@ -109,21 +109,35 @@ Use the public typed hook constants in `rcode-protocol` for core protocol hooks 
 
 For tools and other shared capabilities, use the public protocol registry/service and preserve caller-supplied snapshots such as `&WorkspacePolicy`. Keep operations within the requested capabilities and output limits.
 
+Reserved tool names cannot be registered as custom tools, even when the corresponding built-in is disabled: `read`, `write`, `edit`, `shell`, the subagent tools, and the `bgtask_*` tools reserve their names at startup. Rename a custom tool that used `read` or `write`, and update any `allowed_tools` entries from the old `read_file`/`write_file` names to `read`/`write`.
+
 ### Tool presentation
 
 Tool providers control only display hints and projections, never execution, model input, hooks, or feedback. Override `Tool::presentation` to return `ToolPresentationHints` (`mode`, optional `title` and `summary`); the default is the generic `collapsible` mode with no live body. Network and streaming tools should declare `stream`, and subagent bridge tools should declare `reference` with typed child links. When no distinct `title` is declared, the original invocation description becomes the presentation title.
 
+Built-in titles for `read`, `write`, and `edit` append a compact target path (`…/src/main.rs`) after a distinct invocation description, separated by ` · `; moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only.
+
 For live updates, override `Tool::execute_presented` and use the supplied `ToolPresentationHandle::set_preview(Some(ToolPreview))` (or `None` to clear). `ToolPreview` carries plain-text `title` and `message`, `kind` (`status`, `thinking`, `answer`, or `tool`), and `max_lines` (normalized to 1–32 visual rows); title plus message tail stay within 4096 UTF-8 bytes. Previews are revisioned replacements, cleared on settlement, cancellation, or ownership loss, and never stored or replayed.
 
-Optionally override `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>` from the original assistant call, final `ToolCallResult`, and accepted provider extra; the default returns `None`. It runs once after hooks, output limits, and validation, must never re-execute the tool or perform I/O, and is capped at 64 KiB with an explicit `[truncated]` omission marker.
+Optionally override `Tool::render_result(&self, call, result, extra, hook_rewritten) -> Option<ToolResultDisplay>` from the original assistant call, final `ToolCallResult`, accepted provider extra, and the framework's rewrite flag; the default returns `None`. The flag reaches live, replay, and background callbacks, with legacy history defaulting to false. It runs once after hooks, output limits, and validation, must never re-execute the tool or perform I/O, and is capped at 64 KiB with an explicit `[truncated]` omission marker.
 
 Returned `ToolResultDisplay` carries Markdown, an optional `max_lines` visual-row hint, and an optional `header_suffix`. `max_lines` is advisory for brief clients (default 4), preserved only with Markdown; `header_suffix` is single-line plain text of at most 256 UTF-8 bytes at the very end of the header and may stand alone with empty Markdown. Never store extra raw content for display.
 
 When a before or after tool hook actually changes arguments or outcome, clients show a separate rewrite notice once from the `hook_rewritten` flag, even when result frames are hidden. Callback Markdown is never stored; replay recomputes it.
 
-Built-ins include literal code for `shell`, reference links for subagent tools, a file-information suffix for `read_file`, an original-request additions-only diff for `write_file`, literal fenced `bgtask_get`/`bgtask_list` output, and no frame for `bgtask_wait`/`bgtask_stop`. Only `write_file` and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
+Built-ins include literal code for `shell`, reference links for subagent tools, and a file-information suffix for `read` (with `hashline` snapshot tags and line numbers). `write` renders the original requested content as additions only on confirmed success, labelled as the original request only when rewritten. `edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text.
+
+Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
+
+`edit` uses the engine's editable view, not the compact model preview, and stores only confirmed operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim lines, EOF state), and diagnostics or omission markers within 16 KiB compact JSON under `PROTO-API-13`. `render_result` generates all markers, ranges, fences, and Markdown; no formatting is stored.
+
+`write` and `edit` share a literal-safe `diff` fence with no leading caption or blank row on ordinary success. Display data is bounded provider-extra metadata, excluded from model input, hooks, and canonical output.
+
+`bgtask_get`/`bgtask_list` render literal fenced text; `bgtask_wait`/`bgtask_stop` add no frame. Only `write`, `edit`, and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
 
 Use `ToolPresentationHandle::submit_extra` to supply one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored under `DialogMessage.extra.tool_presentation.provider_extra` and excluded from model input, hooks, raw events, DTOs, token accounting, fingerprints, and cache identity. Return a stable `Tool::display_id` so replay can verify the provider before passing saved extra; unmatched or unknown cases produce no frame. See the [provider guide](../../docs/developer/extensions.md#tool-presentation-providers) and [CLI renderer rules](../../docs/configuration/frontend-cli.md#tool-presentation).
+
+Tools MUST NOT use extra, background report data, checkpoints, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
 
 Every exposed tool, including user extensions, receives the reserved top-level `description` field (required only when `Tool::requires_description` returns true; default false) and the optional reserved `bgtask` object in its provider schema. A supplied description is a nonblank single-line phrase without control characters of at most 32 Unicode scalar values.
 

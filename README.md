@@ -23,15 +23,17 @@ Read the [rcode documentation site](https://rcodeai.github.io/rcode/) for config
 
 ## Get the Source
 
-Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so `rcode/vendor/rubash` and its nested submodules are checked out:
+Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so both pinned vendor forks are checked out: `rcode/vendor/rubash` (with its nested `third_party/bash` submodule) and `rcode/vendor/omp-edit`.
 
 ```sh
 git clone --recurse-submodules https://github.com/rcodeai/rcode.git
 ```
 
-In an existing checkout, run `git submodule update --init --recursive` from the repository root. After pulling or switching revisions that change the submodule pointer, re-run it before running any Cargo command.
+If you cloned your own fork without submodules, run `git submodule update --init --recursive` from the repository root. Re-run it after pulling or switching revisions that change a submodule pointer, before any Cargo command.
 
 Source archives such as GitHub zip or tarball downloads omit submodule contents; clone the repository instead.
+
+Builds require a stable Rust toolchain and a C compiler (`clang`, `gcc`, or MSVC build tools) for native build dependencies, including the vendored grammar code in `rcode/vendor/omp-edit`.
 
 ## Quick Start
 

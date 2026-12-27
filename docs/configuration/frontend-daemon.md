@@ -123,19 +123,23 @@ The Loader's `config.extension.conflict` startup warning is a global `operation.
 
 Daemon clients must explicitly subscribe to the global notification scope before publication; warnings are not replayed to later connections. See [operation-message notifications](/configuration/frontend#operation-message-notifications) for the canonical kinds and delivery details.
 
-## Shell approvals
+## Shell and file approvals
 
-Shell approvals are separate from command confirmations and daemon events. A connection explicitly opts in for one live session with `shell.approval.subscribe` and its `session_id`. Only the owning connection can read pending requests with `shell.approval.list` and answer one with `shell.approval.respond`.
+Shell and file approvals are separate from command confirmations and daemon events. Shell asks come from `[shell]` policy; file asks come from `tool_runtime.file_policy` action `ask` or unmatched targets outside the effective workspace. Strictly narrowed child workspaces deny instead of asking.
 
-`shell.approval.list` requires `session_id` and returns the owning connection's outstanding `ShellApprovalRequest` objects in arrival order. Each carries `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, `cwd`, `command`, `shell_type`, and `description`. The response is complete and is not truncated for display.
+A connection explicitly opts in for one live session with `approval.subscribe` and its `session_id`. Only the owning connection can read pending requests with `approval.list` and answer one with `approval.respond`. `approval.unsubscribe` or disconnect ends ownership.
 
-`command` is the complete original shell source submitted before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields are display context only, never substitute for the command or expanded operation, and authorize no other operation. Clients render all request values as inert data and ask for an explicit allow-once or deny decision.
+`approval.list` requires `session_id` and returns the owning connection's outstanding `ApprovalRequest` objects in arrival order. Each carries `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `description`, and nested `operation`; the response is complete and is not truncated for display.
 
-`shell.approval.respond` requires `request_id` and boolean `allow`. It accepts an optional nonblank `what_to_do_instead` string only when `allow` is `false`; blank strings, `null`, and advice with an allow decision are rejected. Responses are single-use, and unknown, stale, or foreign responses fail without changing pending state.
+`operation` is tagged by `type`. A `shell` operation carries `kind`, `target`, `args`, `cwd`, `command`, and `shell_type`; a `file` operation carries `action`, `workspace_root`, `path`, and `resolved_path`, plus `destination` and `resolved_destination` for moves when present. Absent destinations are omitted.
 
-Approval uses reliable RPC replies, independent of lossy events, so the owning connection can answer while its turn is pending, including background and child work. `shell.approval.unsubscribe` or disconnect ends ownership and automatically refuses its pending requests as unavailable, preserving the specific cause rather than treating them as manual denials. Missing subscribers, closed sessions, shutdown, and delivery failures also refuse automatically; approvals never appear as conversation messages or model input.
+`command` is the complete original shell source submitted before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields and file targets are display context only, never substitute for the operation, and authorize nothing else. Clients render all request values as inert data and ask for an explicit allow-once or deny decision.
 
-When an explicit responder denial includes feedback, the canonical `shell` tool result is an error labelled `User denied. What to do instead:` with the supplied text, including in background reports. Automatic unavailability never carries advice. The feedback is never separately injected or sent to the worker.
+`approval.respond` requires `request_id` and boolean `allow`. It accepts an optional nonblank `what_to_do_instead` string only when `allow` is `false`; blank strings, `null`, and advice with an allow decision are rejected. Responses are single-use, and unknown, stale, or foreign responses fail without changing pending state.
+
+Approval uses reliable RPC replies, independent of lossy events, so the owning connection can answer while its turn is pending, including background and child work. `approval.unsubscribe` or disconnect ends ownership and automatically refuses its pending requests as unavailable, preserving the specific cause rather than treating them as manual denials. Missing subscribers, closed sessions, shutdown, and delivery failures also refuse automatically; approvals never appear as conversation messages or model input.
+
+When an explicit responder denial includes feedback, the canonical tool result is an error labelled `User denied. What to do instead:` with the supplied text, including in background reports. Automatic unavailability never carries advice. The feedback is never separately injected or sent to the worker.
 
 ## Model catalog RPC
 

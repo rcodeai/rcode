@@ -110,7 +110,7 @@ These sections support partial TOML tables: include only the values you want to 
 - `[vault]`
 - `[observability]`
 
-`[tool_runtime]` and `[shell]` use built-in defaults when omitted and support partial tables; omitted fields use defaults, and unknown keys and null sections are rejected. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable examples.
+`[tool_runtime]` and `[shell]` use built-in defaults when omitted and support partial tables; omitted fields use defaults, and unknown keys and null sections are rejected. Ordered file rules use `[[tool_runtime.file_policy]]` tables. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable examples.
 
 `[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only `data_dir`.
 
@@ -131,6 +131,7 @@ These settings require a process restart to take effect:
 | Setting | Why a restart is needed |
 | --- | --- |
 | `config_loader.path` | The process already selected which file to load and watch. |
+| `tool_runtime.edit_mode` | The `edit` tool's selected grammar and argument schema are fixed at startup. |
 | `checkpoint.directory` | The checkpoint storage location is fixed for the running process. |
 | `session_store.backend` | Changing the persistence implementation cannot replace the active store safely. |
 | `session_store.data_dir` | Existing sessions and the active store keep using the current storage location. |
@@ -158,7 +159,7 @@ The pages below document the shared frontend templates and each configuration co
 | `llm_providers` | [LLM providers](/configuration/llm-providers) | Provider IDs, API endpoints, credentials, and provider-level request fallbacks. |
 | `agent_runtime` | [Agent runtime](/configuration/agent-runtime) | Default model behavior, turn/tool-loop limits, sessions, and subagents. |
 | `session_store` | [Session store](/configuration/session-store) | In-memory or JSONL conversation persistence. |
-| `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, background task controls, and execution limits. |
+| `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, file policy, edit modes, background task controls, and execution limits. |
 | `shell` | [Tool runtime](/configuration/tool-runtime#shell-configuration) | Managed `shell` policy, ordered operation rules, and worker startup scripts. |
 | `checkpoint` | [Checkpoint](/configuration/checkpoint) | Graceful checkpoint storage and restore behavior. |
 | `vault` | [Chatbot vault](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [Daemon vault](/presets/daemon#vault-and-macos-keychain) | Encrypted local storage paths, tri-state custody selection, and migration behavior. |

@@ -65,9 +65,11 @@ mailbox_capacity = 32
 [agent_runtime.subagent_roles.scout]
 description = "Fast read-only codebase exploration"
 model = "openai/gpt-4o-mini:low"
-allowed_tools = ["read_file"]
+allowed_tools = ["read"]
 max_iterations = 6
 ```
+
+Existing role `allowed_tools` entries that use the former `read_file` or `write_file` names must be updated to `read` and `write`; the old names are not aliases, and built-in tool names stay reserved by `tool_runtime` even when built-in file tools are hidden.
 
 
 ## Private configuration inspection

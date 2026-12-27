@@ -5,13 +5,15 @@ description: Compare the standalone rcode binary presets and choose one for your
 
 # Presets
 
-`rcode/presets/` contains ready-to-build, pre-composed Cargo binary projects. Each preset has its own `Cargo.toml` and `Cargo.lock` and is excluded from the `rcode/` root Cargo workspace (`exclude = ["presets/*"]` in the [workspace manifest](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml)).
+`rcode/presets/` contains ready-to-build, pre-composed Cargo binary projects. Each preset has its own `Cargo.toml` and `Cargo.lock` and is excluded from the `rcode/` root Cargo workspace (`exclude = ["presets", "vendor"]` in the [workspace manifest](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml)).
 
 This keeps each preset's dependency resolution and lockfile independent from the root workspace.
 
 ## Building and testing presets
 
 Run Cargo commands from the repository root. The repository-root aliases live in `.cargo/config.toml` and are root-only; do not `cd rcode` before using them. Direct stock commands use `--manifest-path rcode/presets/<preset>/Cargo.toml` instead.
+
+Before building, initialize both vendored forks with `git submodule update --init --recursive` from the repository root, including in a fork without initialized submodules. Builds also require a C compiler for the vendored native grammar code in `rcode/vendor/omp-edit`; see [Getting Started](/guide/getting-started#prerequisites).
 
 - **Local composition:** `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`.
 
@@ -51,7 +53,7 @@ If the default file is missing at startup and no explicit selector is set, they 
 
 `RCODE_CONFIG` is the highest-priority selector and overrides the default; explicitly selected missing files fail startup rather than being created. `rcode-minimal` has no configuration loader and reads neither source.
 
-See the [configuration overview](/configuration/) for full selector precedence. For common settings, see [LLM providers](/configuration/llm-providers), [agent runtime](/configuration/agent-runtime), [chatbot CLI](/configuration/frontend-cli), [daemon frontend](/configuration/frontend-daemon), and [observability](/configuration/observability).
+See the [configuration overview](/configuration/) for full selector precedence. For common settings, see [LLM providers](/configuration/llm-providers), [agent runtime](/configuration/agent-runtime), [tool runtime](/configuration/tool-runtime), [chatbot CLI](/configuration/frontend-cli), [daemon frontend](/configuration/frontend-daemon), and [observability](/configuration/observability).
 
 The shared `/config` command is registered only by the optional `rcode-config-command` extension, which the chatbot and daemon include. Frontends do not synthesize it: a custom composition without the extension has no `/config` command.
 

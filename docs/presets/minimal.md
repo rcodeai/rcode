@@ -26,6 +26,8 @@ On startup, the preset restores the latest complete checkpoint generation before
 
 ## Build and test
 
+Building requires initialized vendored submodules and a C compiler for the native grammar code; see [Getting Started](/guide/getting-started#source-checkout).
+
 From the repository root:
 
 ```sh

@@ -1,6 +1,6 @@
 ---
 title: Tool Runtime
-description: Configure workspace access, built-in tools, background tasks, shell execution policy, and execution limits.
+description: Configure workspace access, built-in tools, file policy, edit modes, background tasks, shell execution policy, and execution limits.
 ---
 
 # Tool runtime
@@ -11,17 +11,19 @@ description: Configure workspace access, built-in tools, background tasks, shell
 
 | Field | Default | Behavior and constraints |
 | --- | --- | --- |
-| `workspace_root` | `"."` | Filesystem boundary for file tools and the allowed working-directory boundary for commands. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. Paths outside the root, including paths reached through symlinks, are rejected by the built-in file tools. It must be a non-empty path without an interior NUL byte. |
-| `default_timeout_ms` | `1800000` | Maximum duration for a tool call, in milliseconds (30 minutes by default). Must be at least `50`. A call already in progress keeps its captured timeout after a reload. |
+| `workspace_root` | `"."` | Effective workspace boundary for file tools and the allowed working-directory boundary for commands. Only a leading `~` or `~/` (or `~\` on Windows) expands against the injected home directory; `~user` is not expanded. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. It must be a non-empty path without an interior NUL byte. |
+| `edit_mode` | `"sloppy"` | Selects the `edit` tool grammar: `replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`. Unknown values are rejected. Restart-required. |
+| `file_policy` | `[]` | Ordered rules for `read`, `write`, and `edit`; first match wins. Each rule has nonempty `path`, optional `operation` (`read`, `write`, or `edit`), `recursive` (default `false`), and required `action` (`allow`, `deny`, or `ask`). Hot-reloadable; see [File policy and authorization](#file-policy-and-authorization). |
+| `default_timeout_ms` | `1800000` | Maximum duration for a tool call, in milliseconds (30 minutes by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`); the resulting duration must be at least 50 ms. A call already in progress keeps its captured timeout after a reload. |
 | `bgtask_auto_after_ms` | `120000` | Threshold after which an `auto` background-capable call transfers the same running invocation, in milliseconds (120 seconds by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`). This is a transfer threshold, not a hard execution deadline; each invocation captures it at admission. |
 | `bgtask_wake_delay_ms` | `5000` | Trailing-edge quiet window for eligible background-completion wakes, in milliseconds (5 seconds by default). Accepts the same duration syntax. Each new eligible completion restarts the window; this is not a hard execution deadline. |
-| `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. For `shell`, stdout and stderr share the bounded capture. Must be at least `256`. |
+| `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. Accepts an integer or a strict byte size string (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`); the resulting size must be at least 256 bytes. For `shell`, stdout and stderr share the bounded capture. |
 | `max_parallel_calls` | `8` | Maximum number of tool calls executed concurrently in a batch. Must be at least `1`. A batch already running retains the limit it captured. |
-| `enable_builtin_fs` | `true` | Makes the `read_file` and `write_file` tools visible. Set false to disable both for future calls. |
+| `enable_builtin_fs` | `true` | Makes the `read`, `write`, and `edit` tools visible. Set false to hide all three for future calls. These names remain reserved while hidden. |
 | `enable_builtin_subagent_tool` | `true` | Makes `spawn_subagent` visible and allows resuming children originally launched by `spawn_subagent` through `resume_subagent`. Subagent depth and per-session concurrency are configured separately in [Agent runtime](/configuration/agent-runtime). |
 | `enable_custom_subagent` | `false` | Makes `spawn_custom_subagent` visible (allowing ad-hoc `model`, `system_prompt`, and `max_iterations` overrides) and allows resuming children originally launched by that tool. Keep `false` to restrict the model to configured roles via `spawn_subagent` and to reject custom-launched resume targets. |
 
-The runtime rejects values below the numeric minimums above and rejects removed command settings such as `allowed_commands` and `enable_builtin_command`. Workspace policy, shell policy, and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing shell policy does not cancel work already in progress.
+The runtime rejects values below the numeric minimums above and rejects removed command settings such as `allowed_commands` and `enable_builtin_command`. `edit_mode` is selected at startup and requires a restart. Workspace policy, file policy, shell policy, and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing policy does not cancel work already in progress.
 
 ## Session-relative workspaces
 
@@ -35,10 +37,13 @@ This is per-call path resolution only: rcode never changes the process working d
 
 ## Built-in tools and their parameters
 
+**Renamed built-ins:** the file tools are now `read` and `write` instead of `read_file` and `write_file`, with no compatibility aliases. Update every `allowed_tools` entry from `read_file` and `write_file` to `read` and `write`, and rename any custom tool name or reservation that used `read` or `write`, which are now reserved built-in names. All built-in names stay reserved even when `enable_builtin_fs = false`, so conflicting custom tools fail registration.
+
 | Tool | Required parameters | Optional parameters | What it does |
 | --- | --- | --- | --- |
-| `read_file` | `path: string` | — | Reads a UTF-8 text file. `path` can be relative to `workspace_root` or absolute inside it. A path or symlink that escapes the workspace is rejected. |
-| `write_file` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes the complete UTF-8 content atomically to a file inside the workspace. Missing parent directories are created by default; set `create_parents = false` to require them to exist. |
+| `read` | `path: string` | `offset: integer`, `limit: integer` | Reads a bounded UTF-8 text file after workspace and file policy authorization. `path` can be relative to the workspace root or absolute; unmatched outside paths ask unless a narrowed workspace ceiling denies them. Truncation is reported. In `hashline` mode, output includes per-file snapshot tags and line numbers. |
+| `write` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes complete UTF-8 content atomically through a same-directory temporary file and rename after authorization. Missing parent directories are created by default; set `create_parents = false` to require them. Never reads the old file. |
+| `edit` | `path` (`replace`), `path` + `edits` (`patch`), or `input`/`_input` (`apply_patch`, `hashline`, `sloppy`) | `old_string`, `new_string`, `replace_all` (default `false`), `edits` (`replace`) | Edits files with the configured `tool_runtime.edit_mode` grammar. Authorizes each affected file before effects, associates snapshots with the calling session and agent, rejects stale pre-images, and returns a bounded diff with explicit partial failures. See [File editing and hashline](#file-editing-and-hashline). |
 | `shell` | `command: string`, required framework `description` | `cwd: string` (defaults to the workspace root) | Runs Bash-compatible commands in a fresh noninteractive managed Rubash interpreter in a dedicated worker process. The parent authorizes every operation before effects; matching operations may ask for approval. `description` is a short single-line intent phrase of at most 32 Unicode scalar values. `cwd` must resolve to a directory inside the workspace. Output is bounded, and a non-zero exit is reported as a tool error. |
 | `spawn_subagent` | `role: string`, `task: string`, `name: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings` | Spawns a new child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). `name` is the required nonblank public display title and must be unique after trimming among registered descendants. Omit `allowed_tools` to inherit the effective parent and role permissions, pass `[]` to disable all tools, or supply a subset to restrict tools further. The tool is create-only and accepts no resume target. |
 | `spawn_custom_subagent` | `task: string`, `name: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. `name` is the required nonblank public display title and must be unique after trimming among registered descendants. `allowed_tools` follows the same rules as `spawn_subagent`. The tool is create-only and accepts no resume target. |
@@ -60,7 +65,7 @@ Fresh child registration is admitted atomically and compares titles case-sensiti
 - `"forked_snapshot"`: copy the parent's current conversation history into a separate child history.
 - `"shared_workspace"`: start with fresh history while inheriting shared artifact access from ancestor agents.
 
-The optional `allowed_tools` value is a list of tool names such as `["read_file", "shell"]`. Omit it to inherit the effective permissions from the parent and role; pass `[]` to disable all tools; specify a subset only to restrict tools further. The child's final set can only be the intersection of its effective inherited tools and the requested list.
+The optional `allowed_tools` value is a list of tool names such as `["read", "shell"]`. Omit it to inherit the effective permissions from the parent and role; pass `[]` to disable all tools; specify a subset only to restrict tools further. The child's final set can only be the intersection of its effective inherited tools and the requested list.
 
 ### Resuming a child
 
@@ -90,15 +95,27 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
 
 ## Tool result presentation
 
-Tools may return display-only results through `Tool::render_result(&self, call, result, extra) -> Option<ToolResultDisplay>`, called once after hooks, limits, and batch validation; the default is `None`. `ToolResultDisplay` carries `markdown`, an optional `max_lines` visual-row hint, and an optional `header_suffix`; `ToolResultDisplay::markdown(text)` sets only Markdown.
+Tools may return display-only results through `Tool::render_result(&self, call, result, extra, hook_rewritten) -> Option<ToolResultDisplay>`, called once after hooks, limits, and batch validation; the default is `None`. The `hook_rewritten` flag signals an actual hook rewrite for live, replayed, and background results, defaulting to false for legacy history. `ToolResultDisplay` carries `markdown`, an optional `max_lines` visual-row hint, and an optional `header_suffix`; `ToolResultDisplay::markdown(text)` sets only Markdown.
 
 `max_lines` is advisory for `brief` mode (default 4 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 64 KiB including `[truncated]` at a UTF-8 boundary.
 
-When a tool declares no distinct presentation title, the original invocation `description` becomes the presentation title. Meaningful provider titles are retained, and provider modes, summaries, and failure reasons stay unchanged. The original description is kept for presentation, background identity, and replay.
+For `read`, `write`, and `edit`, the compact target path is appended to a distinct invocation `description` in the title, separated by ` · `, such as `intent · …/src/main.rs`; without a description, the target path is the title. Keep the full basename and a short parent hint, shortening directories before filenames. Show a move as `source → destination` and multiple targets as the first plus `+N` in request order.
 
-Exact built-in choices: `shell` renders canonical output as literal Markdown code; `read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use reference links; other built-ins use generic `collapsible`.
+Use only parsed path fields, never file contents, and keep the normal fallback when no target is available. When a tool declares no distinct presentation title, the original invocation `description` becomes the presentation title. Meaningful provider titles are retained, and provider modes, summaries, and failure reasons stay unchanged. The original description is kept for presentation, background identity, and replay.
 
-Only `write_file` and `shell` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the final row budget to the client. Running previews have independent limits.
+Exact built-in choices: `shell` renders canonical output as literal Markdown code; `read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
+
+`write` shows the original requested content as additions only on confirmed success, without reading the old file. Only when hooks rewrite it does the fence receive an original-request label; the label is not evidence of actual file contents.
+
+`edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
+
+`edit` uses the engine's editable view, not the compact model preview. Its provider-extra metadata stores only confirmed file operations and paths, ordered semantic hunks (old/new locations, typed changes, verbatim source lines, EOF state), and diagnostics with explicit omission markers, bounded to 16 KiB compact JSON (`PROTO-API-13`).
+
+`render_result` generates markers, range rows, file titles, the literal-safe `diff` fence, and Markdown; no formatting is stored. `write` and `edit` share the same `diff` fence with no leading caption or blank row on ordinary success. Display data is excluded from model input, hooks, and canonical results; replay reconstructs frames without rereading files.
+
+`bgtask_list` and `bgtask_get` render literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use reference links; other built-ins use generic `collapsible`.
+
+Only `write`, `edit`, and `shell` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the final row budget to the client. Running previews have independent limits.
 
 When a before or after tool hook actually changes arguments or the outcome, clients show a separate rewrite notice once, even when result frames are hidden; this uses the `hook_rewritten` flag and never replaces a confirmed failure reason.
 
@@ -165,6 +182,36 @@ A definition must not declare or require `description` or `bgtask` as a paramete
 
 Validation covers framework fields separately from tool arguments, including after hook rewrites. Only tools declaring a required description receive the validated top-level `description` alongside normalized arguments; `bgtask` is never forwarded. Original calls retain their description for presentation, background identity, and replay, while approval pairs the effective post-hook description with the command.
 
+## File policy and authorization
+
+`tool_runtime.file_policy` is an ordered array of rules applied to `read`, `write`, and `edit`. Each rule has a nonempty `path`, optional `operation` (`read`, `write`, or `edit`), `recursive` (default `false`), and required `action` (`allow`, `deny`, or `ask`). Unknown fields and invalid values are rejected.
+
+Rule paths resolve against the original policy root; absolute paths stay fixed, and relative rules keep that base even when a child workspace is narrower. Matching compares normalized absolute path components, never string prefixes. `recursive = true` includes descendants. Requested and resolved paths are both checked, including both endpoints of a move; the strictest decision wins: hard ceiling, deny, ask, allow.
+
+Rules are evaluated in order and the first match wins. Unmatched targets are allowed inside the effective workspace and ask outside it. A strictly narrowed child workspace root is a hard ceiling: rules and approval cannot widen it, and matching paths outside it are denied without prompting. `ask` routes to the approval broker before effects; `deny` never prompts. `file_policy` is hot-reloadable and a call keeps the policy it captured.
+
+File approval requests use the shared broker and carry `action`, `workspace_root`, requested `path`, and `resolved_path`. Move operations also carry `destination` and `resolved_destination`; absent destinations are omitted. No target content is read to construct a request. An `ask` operation fails closed when no responder is available, distinguishing automatic unavailability from an explicit denial; denial with advice reports `User denied. What to do instead:`.
+
+## File editing and hashline
+
+`tool_runtime.edit_mode` selects one `edit` grammar at startup and requires a restart to change. The default is `sloppy`. Only the selected mode's description and argument schema are advertised, while `enable_builtin_fs` controls visibility of `read`, `write`, and `edit` together.
+
+| Mode | Arguments | Behavior |
+| --- | --- | --- |
+| `replace` | `path`; `old_string`, `new_string`, optional `replace_all` (default `false`), or ordered `edits` | Single-file fuzzy string replacement; nonunique matches require more context or `replace_all`. |
+| `patch` | `path`; `edits` entries `{op, rename?, diff?}` | Hunk entries with `update`, `create`, or `delete` operations. |
+| `apply_patch` | `input` (or `_input` alias) | Patch input wrapped in `*** Begin Patch` and `*** End Patch` file sections. |
+| `hashline` | `input` (or `_input` alias) | `[PATH#TAG]` sections with line-anchored `PUT`, `CUT`, `REM`, and `MV` operations. |
+| `sloppy` | `input` (or `_input` alias) | File input using `@@:open`, `@@:find`, `@@:rep`, `@@:repn`, `@@:before`, and `@@:after` hunks. |
+
+All file tools share authorization and same-directory atomic replacement. The authorizer rejects stale targets, and `edit` compares each affected file against its recorded pre-image before committing, returning a bounded diff and explicit partial failures. Multi-file edits are not promised to be atomic. Snapshots and hashline read credit are isolated per session and agent.
+
+### Hashline mode
+
+In `hashline` mode, `read` renders each file as `[path#TAG]` followed by `LINE:TEXT` rows, where `TAG` is a four-hex snapshot tag. Only lines present in the final bounded, hook-accepted read result earn edit credit for the calling agent; replacement, cancellation, or failure discards credit. Tags from another agent, or from a superseded read, do not authorize edits.
+
+Use `PUT N.=M:` to replace inclusive lines, `PUT <N:` or `PUT >N:` to insert before or after, and `CUT`, `REM`, and `MV` for deletions and moves; named registers preserve copied blocks. Line numbers refer to the tagged snapshot, not previous hunks. Re-read after every edit to obtain a new tag and numbering.
+
 ## Shell configuration
 
 `[shell]` is a separate validated, hot-reloadable section. Its fields control the `shell` built-in and worker startup. Unknown keys, null sections, invalid actions or kinds, and malformed rules are rejected during validation.
@@ -201,9 +248,9 @@ With `load_profile` or `load_bashrc` enabled, the worker loads trusted system an
 
 ### Approvals, denials, and limitations
 
-An `ask` decision sends the expanded operation to a frontend through the approval broker. The request identifies the session, agent, turn, call, operation kind, expanded target, arguments, and working directory, plus the original command source and executing shell type (`bash` for managed Rubash).
+An `ask` decision sends one request through the shared approval broker; file requests use the same broker and decision semantics. Each request identifies the session, agent, turn, and call, carries a short `description`, and nests an `operation` object tagged by `type`. Shell operations include kind, expanded target, arguments, and working directory, plus the original command source and executing shell type (`bash` for managed Rubash).
 
-The request also carries the shell call's required `description` of intent; approval pairs the effective call's post-hook description with the executed command. These fields are display context only and never substitute for the command source or expanded operation.
+The shell call's required `description` expresses intent only; approval pairs the effective post-hook description with the executed command. These fields are display context only and never substitute for the command source or expanded operation. File operations carry their own `type = "file"` fields described under [File policy and authorization](#file-policy-and-authorization).
 
 The responder grants or denies that one operation only. An approval never covers a whole script or later operations, and the original command does not grant other operations in the same input. Missing responders, delivery failure, cancellation, timeout, disconnect, session close, unsubscribe, shutdown, and missing approval context all fail closed without claiming the user rejected anything.
 
@@ -241,7 +288,7 @@ Previously saved recovery ceilings may retain `allowed_commands` as an inert leg
 
 ## TOML examples
 
-`[tool_runtime]` and `[shell]` accept partial tables. This example adjusts background timings while keeping other fields at their defaults. Duration strings such as `"2m"` and `"5s"` are accepted for background timings:
+`[tool_runtime]` and `[shell]` accept partial tables. This example adjusts background timings while keeping other fields at their defaults. Strict duration strings such as `"2m"` and `"5s"` and byte-size strings are accepted where those fields allow them:
 
 ```toml
 [tool_runtime]
@@ -254,6 +301,8 @@ A complete `[tool_runtime]` table showing every field and its default:
 ```toml
 [tool_runtime]
 workspace_root = "."
+edit_mode = "sloppy"
+file_policy = []
 default_timeout_ms = 1800000
 bgtask_auto_after_ms = 120000
 bgtask_wake_delay_ms = 5000
@@ -263,6 +312,31 @@ enable_builtin_fs = true
 enable_builtin_subagent_tool = true
 enable_custom_subagent = false
 ```
+
+An ordered file policy example uses first-match-wins rules and `hashline` editing:
+
+```toml
+[tool_runtime]
+edit_mode = "hashline"
+
+[[tool_runtime.file_policy]]
+path = "secrets"
+operation = "read"
+recursive = true
+action = "deny"
+
+[[tool_runtime.file_policy]]
+path = "generated"
+operation = "write"
+recursive = true
+action = "ask"
+
+[[tool_runtime.file_policy]]
+path = "notes.md"
+action = "allow"
+```
+
+Here reads under `secrets` are denied, writes under `generated` ask, and all operations on `notes.md` allow. Rules evaluate in order; unmatched targets allow inside the workspace and ask outside. Relative rule paths stay anchored to the original policy root, and no rule or approval overrides a narrowed child workspace ceiling.
 
 A complete `[shell]` table showing the default fields (omit `native_executable`, which is reserved for the future native backend):
 
@@ -312,6 +386,6 @@ In this example, `git status` matches the first exact rule and runs without a pr
 
 ## Reload behavior
 
-Every `tool_runtime` and `shell` field is hot-reloadable; no process restart is required. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, shell policy, timeout, output limit, and captured background-transfer timing. A rejected candidate, including `backend = "native"`, leaves both the active policy and built-in visibility unchanged.
+`tool_runtime.edit_mode` is restart-required; every other `tool_runtime` and `shell` field is hot-reloadable. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, file policy, shell policy, timeout, output limit, and captured background-transfer timing. A rejected candidate, including `backend = "native"`, leaves the active policy, edit mode, and built-in visibility unchanged.
 
 The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent.

@@ -29,6 +29,8 @@ All public whole-document `ConfigStore` write entry points are removed, even for
 
 ## Build and test
 
+Building requires initialized vendored submodules and a C compiler for the native grammar code; see [Getting Started](../../../docs/guide/getting-started.md#source-checkout).
+
 From the repository root:
 
 ```sh
