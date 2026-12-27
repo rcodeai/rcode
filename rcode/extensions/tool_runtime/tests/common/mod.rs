@@ -32,6 +32,8 @@ pub fn section(workspace_root: &Path) -> Value {
         "max_output_bytes": 4_096,
         "max_parallel_calls": 2,
         "enable_builtin_fs": true,
+        "edit_mode": "sloppy",
+        "file_policy": [],
         "enable_builtin_subagent_tool": true,
         "enable_custom_subagent": false,
     })
@@ -334,6 +336,7 @@ pub fn policy(
         default_timeout_ms,
         max_output_bytes,
         shell: rcode_protocol::ShellPolicy::default(),
+        files: rcode_protocol::FilePolicy::default(),
     }
 }
 

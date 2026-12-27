@@ -82,8 +82,8 @@ async fn builtin_tools_declare_stream_and_reference_modes() {
         assert_eq!(hints.summary, None, "{name}");
     }
 
-    let read = registry.get("read_file").expect("read_file");
-    let read_call = call("read", "read_file", json!({ "path": "x" }));
+    let read = registry.get("read").expect("read");
+    let read_call = call("read", "read", json!({ "path": "x" }));
     assert_eq!(
         read.presentation(&read_call).mode,
         ToolPresentationMode::Collapsible
@@ -1368,7 +1368,7 @@ async fn managed_batch_rejects_unaligned_presentations_before_side_effects() {
         .execute_batch_presented(
             &caller,
             "mismatch".to_string(),
-            vec![call("call-1", "read_file", json!({ "path": "x" }))],
+            vec![call("call-1", "read", json!({ "path": "x" }))],
             Vec::new(),
         )
         .await

@@ -1,43 +1,612 @@
-//! `read_file` and `write_file` with canonical target containment and same-directory atomic
-//! replace writes.
+//! `read` and `write` with reusable file authorization, symlink-aware path identity,
+//! captured file policy, approval routing, and same-directory atomic replace writes.
 //!
-//! Spec: TOOL-API-04, TOOL-ACC-03
+//! Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03
 
-use crate::policy;
-use crate::tools::{additions_only_diff_markdown, bool_argument, parameter, string_argument};
+use super::render::compact_path;
+use crate::events::Identity;
+use crate::executor::DESCRIPTION_ARGUMENT;
+use crate::policy::{self, Boundaries, FilePolicyDecision};
+use crate::tools::{
+    additions_only_diff_markdown, bool_argument, parameter, string_argument, EditState,
+    CALL_ID_ARGUMENT,
+};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileOperation,
     ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
-    ToolResultDisplay, WorkspacePolicy,
+    ToolPresentationHints, ToolResultDisplay, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
+    validate_tool_description,
 };
 use serde_json::{Map, Value};
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PATH_ARGUMENT: &str = "path";
 const CONTENT_ARGUMENT: &str = "content";
 const CREATE_PARENTS_ARGUMENT: &str = "create_parents";
-const READ_FILE_DISPLAY_ID: &str = "rcode.read_file";
-const WRITE_FILE_DISPLAY_ID: &str = "rcode.write_file";
+const READ_FILE_DISPLAY_ID: &str = "rcode.read";
+const WRITE_FILE_DISPLAY_ID: &str = "rcode.write";
 const READ_FILE_LEN_EXTRA: &str = "file_len";
+const READ_FILE_FORMAT_EXTRA: &str = "format";
+const READ_FILE_FORMAT_HASHLINE: &str = "hashline";
+const READ_FILE_FORMAT_TEXT: &str = "text";
 const REQUESTED_ADDITIONS_LABEL: &str = "Requested additions";
+const MAX_SYMLINK_DEPTH: usize = 40;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static COMMIT_MUTEX: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+/// Serializes commit phases (revalidation, pre-image recheck, atomic replacement, move/delete)
+/// across `write` and `edit`. It is never held across authorization or approval waits.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03
+pub(crate) async fn commit_guard() -> tokio::sync::OwnedMutexGuard<()> {
+    Arc::clone(&*COMMIT_MUTEX).lock_owned().await
+}
+
+/// Canonical locations authorized for one file operation.
+///
+/// `resolved_path` and `resolved_destination` are the canonical actual targets produced by
+/// symlink-aware resolution; callers perform effects on these exact paths after revalidation.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03
+pub(crate) struct AuthorizedFile {
+    /// Authorized canonical actual source/target path.
+    pub(crate) resolved_path: PathBuf,
+    /// Authorized canonical actual move destination, when one was requested.
+    pub(crate) resolved_destination: Option<PathBuf>,
+    action: FileOperation,
+    requested_path: PathBuf,
+    requested_destination: Option<PathBuf>,
+    policy: WorkspacePolicy,
+    boundaries: Boundaries,
+    identity: Option<FileIdentity>,
+    destination_identity: Option<FileIdentity>,
+    scope: Scope,
+    caller: Option<Identity>,
+}
+
+impl AuthorizedFile {
+    /// Whether `other` authorizes the same actual target as this authorization.
+    ///
+    /// Matches either this authorization's source target or its authorized move destination,
+    /// requiring both the resolved path and the captured filesystem identity to agree. This
+    /// binds an independent read authorization to the file an edit authorization observed.
+    ///
+    /// Spec: TOOL-API-04, TOOL-ACC-03
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        if self.resolved_path == other.resolved_path
+            && self.identity.as_ref() == other.identity.as_ref()
+        {
+            return true;
+        }
+        self.resolved_destination.as_deref() == Some(other.resolved_path.as_path())
+            && self.destination_identity.as_ref() == other.identity.as_ref()
+    }
+
+    /// Revalidates this authorization, opens the authorized target, verifies the opened handle's
+    /// filesystem identity still matches the authorized identity, and returns the open handle.
+    ///
+    /// Spec: TOOL-API-04, TOOL-ACC-03
+    async fn open_checked(&self) -> CoreResult<tokio::fs::File> {
+        self.revalidate().await?;
+        let file = tokio::fs::File::open(&self.resolved_path)
+            .await
+            .map_err(|error| policy::io_error("read file", &self.resolved_path, error))?;
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|error| policy::io_error("inspect file identity", &self.resolved_path, error))?;
+        if Some(&identity_from_metadata(&metadata)) != self.identity.as_ref() {
+            return Err(unstable_identity_error(&self.resolved_path));
+        }
+        Ok(file)
+    }
+
+    /// Revalidates this authorization, opens the target, verifies the opened handle matches the
+    /// authorized identity, and reads the complete file contents.
+    ///
+    /// Spec: TOOL-API-04, TOOL-ACC-03
+    pub(crate) async fn read_validated(&self) -> CoreResult<Vec<u8>> {
+        let mut file = self.open_checked().await?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .await
+            .map_err(|error| policy::io_error("read file", &self.resolved_path, error))?;
+        Ok(bytes)
+    }
+
+    /// Revalidates the captured caller identity, policy boundaries, symlink-resolved path
+    /// identity, and (for read/edit operations) the filesystem identity of existing targets.
+    ///
+    /// Spec: TOOL-API-04, TOOL-ACC-03
+    pub(crate) async fn revalidate(&self) -> CoreResult<()> {
+        if let Some(expected) = &self.caller {
+            let caller = Identity::from_scope(&self.scope).map_err(|_| {
+                policy::tool_error("file operation caller identity is no longer available")
+            })?;
+            if caller.session_id != expected.session_id
+                || caller.agent_id != expected.agent_id
+                || caller.turn_id != expected.turn_id
+            {
+                return Err(policy::tool_error(
+                    "file operation caller identity changed during the operation",
+                ));
+            }
+        }
+
+        let boundaries =
+            policy::resolve_boundaries_from(&self.policy, &self.boundaries.base_directory)
+                .await?;
+        if boundaries.workspace_root != self.boundaries.workspace_root
+            || boundaries.ancestor_roots != self.boundaries.ancestor_roots
+            || boundaries.lexical_workspace_root != self.boundaries.lexical_workspace_root
+        {
+            return Err(policy::tool_error(
+                "workspace policy boundaries changed during the file operation",
+            ));
+        }
+
+        let resolved = resolve_actual_path(&self.requested_path).await?;
+        if resolved != self.resolved_path {
+            return Err(unstable_path_error(
+                &self.requested_path,
+                &self.resolved_path,
+                &resolved,
+            ));
+        }
+        if let (Some(requested), Some(expected)) =
+            (&self.requested_destination, &self.resolved_destination)
+        {
+            let resolved = resolve_actual_path(requested).await?;
+            if resolved != *expected {
+                return Err(unstable_path_error(requested, expected, &resolved));
+            }
+        }
+
+        // Overwrite operations are authorized for the path, not for one prior file incarnation:
+        // serialized write commits may legitimately replace the inode while another writer
+        // waits. Read/edit operations bind to the observed file identity so a swapped target is
+        // rejected instead of silently reading or editing a different file.
+        if self.action != FileOperation::Write {
+            let current = capture_identity(&self.resolved_path).await?;
+            if current != self.identity {
+                return Err(unstable_identity_error(&self.resolved_path));
+            }
+            if let Some(destination) = &self.resolved_destination {
+                let current = capture_identity(destination).await?;
+                if current != self.destination_identity {
+                    return Err(unstable_identity_error(destination));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unstable_path_error(requested: &Path, expected: &Path, actual: &Path) -> CoreError {
+    policy::tool_error(format!(
+        "file path identity is unstable: '{}' now resolves to '{}' instead of '{}'",
+        requested.display(),
+        actual.display(),
+        expected.display()
+    ))
+}
+
+fn unstable_identity_error(path: &Path) -> CoreError {
+    policy::tool_error(format!(
+        "file path identity is unstable: '{}' changed during the operation",
+        path.display()
+    ))
+}
+
+/// Authorizes one read/write/edit operation and its optional move destination.
+///
+/// Resolves the captured policy boundaries, normalizes the requested paths, resolves symlinks to
+/// canonical actual paths, evaluates ordered file rules over both requested and resolved paths,
+/// enforces the narrowed-child hard ceiling, routes `ask` decisions through the approval broker,
+/// and revalidates the result before returning. No file contents are read and no directories are
+/// created before this returns `Ok`.
+///
+/// Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03, PROTO-API-04
+pub(crate) async fn authorize(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    path: &Path,
+    destination: Option<&Path>,
+    call_id: &str,
+    description: Option<&str>,
+) -> CoreResult<AuthorizedFile> {
+    let boundaries = policy::resolve_boundaries(policy).await?;
+    let requested_path = normalize_requested_path(&boundaries, path);
+    let requested_destination = destination.map(|path| normalize_requested_path(&boundaries, path));
+
+    let resolved_path = resolve_actual_path(&requested_path).await?;
+    let resolved_destination = match &requested_destination {
+        Some(path) => Some(resolve_actual_path(path).await?),
+        None => None,
+    };
+
+    let mut decision = policy::evaluate_file_path(
+        &boundaries,
+        policy,
+        action,
+        &requested_path,
+        &resolved_path,
+    );
+    if let (Some(requested), Some(resolved)) = (&requested_destination, &resolved_destination) {
+        decision = decision.combine(policy::evaluate_file_path(
+            &boundaries,
+            policy,
+            action,
+            requested,
+            resolved,
+        ));
+    }
+    match decision {
+        FilePolicyDecision::DenyCeiling => {
+            let offending = first_outside_ceiling(
+                &boundaries,
+                &requested_path,
+                &resolved_path,
+                requested_destination.as_deref(),
+                resolved_destination.as_deref(),
+            );
+            return Err(policy::tool_error(format!(
+                "workspace policy violation: file {} target '{}' is outside the narrowed workspace root '{}'",
+                action_label(action),
+                offending.display(),
+                boundaries.workspace_root.display()
+            )));
+        }
+        FilePolicyDecision::DenyRule => {
+            return Err(policy::tool_error(format!(
+                "file operation denied by file policy: {}",
+                action_label(action)
+            )));
+        }
+        FilePolicyDecision::Allow | FilePolicyDecision::Ask => {}
+    }
+
+    // Capture identity before any approval wait so a target or symlink replaced while the
+    // request is pending fails revalidation instead of authorizing the replacement.
+    let identity = if action == FileOperation::Write {
+        None
+    } else {
+        capture_identity(&resolved_path).await?
+    };
+    let destination_identity = match (&resolved_destination, action) {
+        (Some(destination), action) if action != FileOperation::Write => {
+            capture_identity(destination).await?
+        }
+        _ => None,
+    };
+    let caller_before = Identity::from_scope(scope).ok();
+
+    if decision == FilePolicyDecision::Ask {
+        request_file_approval(
+            scope,
+            policy,
+            action,
+            call_id,
+            description,
+            &requested_path,
+            &resolved_path,
+            &requested_destination,
+            &resolved_destination,
+        )
+        .await?;
+    }
+
+    let authorized = AuthorizedFile {
+        resolved_path,
+        resolved_destination,
+        action,
+        requested_path,
+        requested_destination,
+        policy: policy.clone(),
+        boundaries,
+        identity,
+        destination_identity,
+        scope: scope.clone(),
+        caller: caller_before,
+    };
+    authorized.revalidate().await?;
+    Ok(authorized)
+}
+
+fn first_outside_ceiling(
+    boundaries: &Boundaries,
+    requested: &Path,
+    resolved: &Path,
+    requested_destination: Option<&Path>,
+    resolved_destination: Option<&Path>,
+) -> PathBuf {
+    for candidate in [Some(requested), Some(resolved), requested_destination, resolved_destination] {
+        if let Some(candidate) = candidate {
+            if !boundaries.contains_effective(candidate) {
+                return candidate.to_path_buf();
+            }
+        }
+    }
+    resolved.to_path_buf()
+}
+
+async fn request_file_approval(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    call_id: &str,
+    description: Option<&str>,
+    requested_path: &Path,
+    resolved_path: &Path,
+    requested_destination: &Option<PathBuf>,
+    resolved_destination: &Option<PathBuf>,
+) -> CoreResult<()> {
+    if scope.cancellation().is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let caller = Identity::from_scope(scope).map_err(|_| {
+        policy::tool_error("file operation approval unavailable: caller identity is unavailable")
+    })?;
+    let Some(broker) = scope.service::<ApprovalBroker>() else {
+        return Err(policy::tool_error(
+            "file operation approval unavailable: no approval broker is available",
+        ));
+    };
+    let operation = ApprovalOperation::File {
+        action,
+        workspace_root: policy.workspace_root.clone(),
+        path: requested_path.to_path_buf(),
+        resolved_path: resolved_path.to_path_buf(),
+        destination: requested_destination.clone(),
+        resolved_destination: resolved_destination.clone(),
+    };
+    let description = description
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or_else(|| action_description(action));
+    let request = broker.request(
+        caller.session_id.clone(),
+        caller.agent_id.clone(),
+        caller.turn_id.clone(),
+        call_id.to_string(),
+        description,
+        operation,
+    );
+    let decision = tokio::select! {
+        decision = request => decision,
+        _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+    };
+    match decision {
+        ApprovalDecision::Allow => Ok(()),
+        ApprovalDecision::Deny(advice) => Err(policy::tool_error(match advice {
+            Some(advice) => format!("User denied. What to do instead:\n{advice}"),
+            None => "User explicitly denied this file operation.".to_string(),
+        })),
+        ApprovalDecision::Unavailable(cause) => Err(policy::tool_error(format!(
+            "file operation approval unavailable: {}",
+            unavailable_reason(cause)
+        ))),
+    }
+}
+
+fn unavailable_reason(cause: ApprovalUnavailable) -> &'static str {
+    match cause {
+        ApprovalUnavailable::NoResponder => "no approval responder is subscribed",
+        ApprovalUnavailable::Disconnected => "the approval responder disconnected",
+        ApprovalUnavailable::Unsubscribed => "the approval responder unsubscribed",
+        ApprovalUnavailable::SessionClosed => "the approval session was closed",
+        ApprovalUnavailable::Shutdown => "the approval broker shut down",
+        ApprovalUnavailable::DeliveryFailed => "approval delivery failed",
+    }
+}
+
+fn action_label(action: FileOperation) -> &'static str {
+    match action {
+        FileOperation::Read => "read",
+        FileOperation::Write => "write",
+        FileOperation::Edit => "edit",
+    }
+}
+
+fn action_description(action: FileOperation) -> &'static str {
+    match action {
+        FileOperation::Read => "Read file",
+        FileOperation::Write => "Write file",
+        FileOperation::Edit => "Edit file",
+    }
+}
+
+/// Extracts an optional validated framework description passed as internal invocation context.
+fn take_file_description(arguments: &mut Map<String, Value>) -> CoreResult<Option<String>> {
+    let value = match arguments.remove(DESCRIPTION_ARGUMENT) {
+        Some(value) => Some(value),
+        None => arguments.remove(TOOL_DESCRIPTION_ARGUMENT),
+    };
+    validate_tool_description(value.as_ref(), false)
+        .map(|description| description.map(str::to_owned))
+}
+
+/// Projects only the parsed `path` field into a compact provider title. Missing, non-string, or
+/// empty targets leave the provider title unset so the executor keeps the normal fallback.
+///
+/// Spec: TOOL-API-04, PROTO-API-13
+fn path_presentation(call: &ToolCallRequest) -> ToolPresentationHints {
+    let title = call
+        .arguments
+        .get(PATH_ARGUMENT)
+        .and_then(Value::as_str)
+        .map(compact_path)
+        .filter(|title| !title.trim().is_empty());
+    ToolPresentationHints {
+        title,
+        ..ToolPresentationHints::default()
+    }
+}
+
+fn normalize_requested_path(boundaries: &Boundaries, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        boundaries.workspace_root.join(path)
+    };
+    policy::normalize_lexical(&joined)
+}
+
+/// Resolves a normalized absolute path to its canonical actual location, following symlinks even
+/// when the final target does not exist yet (nearest existing ancestor canonicalization).
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03
+async fn resolve_actual_path(path: &Path) -> CoreResult<PathBuf> {
+    resolve_actual_inner(policy::normalize_lexical(path), 0).await
+}
+
+fn resolve_actual_inner(
+    path: PathBuf,
+    depth: usize,
+) -> BoxFuture<'static, CoreResult<PathBuf>> {
+    Box::pin(async move {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(policy::tool_error(format!(
+                "file path identity is unstable: '{}' has too many levels of symbolic links",
+                path.display()
+            )));
+        }
+        match tokio::fs::canonicalize(&path).await {
+            Ok(canonical) => return Ok(canonical),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(policy::io_error("resolve file path", &path, error)),
+        }
+
+        let mut existing = path.clone();
+        let mut tail: Vec<OsString> = Vec::new();
+        loop {
+            match tokio::fs::symlink_metadata(&existing).await {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        let target = tokio::fs::read_link(&existing).await.map_err(|error| {
+                            policy::io_error("read symbolic link", &existing, error)
+                        })?;
+                        let parent = existing.parent().unwrap_or_else(|| Path::new(""));
+                        let joined = if target.is_absolute() {
+                            target
+                        } else {
+                            parent.join(target)
+                        };
+                        let normalized_target = policy::normalize_lexical(&joined);
+                        let mut rebuilt =
+                            resolve_actual_inner(normalized_target, depth + 1).await?;
+                        for name in tail.iter().rev() {
+                            rebuilt.push(name);
+                        }
+                        return Ok(policy::normalize_lexical(&rebuilt));
+                    }
+                    let canonical = tokio::fs::canonicalize(&existing)
+                        .await
+                        .map_err(|error| policy::io_error("resolve file path", &existing, error))?;
+                    let mut full = canonical;
+                    for name in tail.iter().rev() {
+                        full.push(name);
+                    }
+                    return Ok(policy::normalize_lexical(&full));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let Some(name) = existing.file_name() else {
+                        return Err(policy::tool_error(format!(
+                            "cannot resolve the nearest existing ancestor of '{}'",
+                            path.display()
+                        )));
+                    };
+                    tail.push(name.to_os_string());
+                    match existing.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => {
+                            existing = parent.to_path_buf();
+                        }
+                        _ => return Err(policy::io_error("resolve file path", &path, error)),
+                    }
+                }
+                Err(error) => {
+                    return Err(policy::io_error("resolve file path", &existing, error));
+                }
+            }
+        }
+    })
+}
+
+/// Filesystem identity captured for read/edit authorization stability checks.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified_nanos: Option<u128>,
+}
+
+fn identity_from_metadata(metadata: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        FileIdentity {
+            len: metadata.len(),
+            modified_nanos,
+        }
+    }
+}
+
+async fn capture_identity(path: &Path) -> CoreResult<Option<FileIdentity>> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) => Ok(Some(identity_from_metadata(&metadata))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(policy::io_error("inspect file identity", path, error)),
+    }
+}
 
 /// Reads a UTF-8 text file contained by the effective workspace root.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-03
-pub(crate) struct ReadFileTool;
+pub(crate) struct ReadFileTool {
+    state: Arc<EditState>,
+}
+
+impl ReadFileTool {
+    pub(crate) fn new(state: Arc<EditState>) -> Self {
+        Self { state }
+    }
+}
 
 #[async_trait]
 impl Tool for ReadFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "read_file".to_string(),
+            name: "read".to_string(),
             description: "Read a UTF-8 text file inside the workspace".to_string(),
             parameters: vec![parameter(
                 PATH_ARGUMENT,
@@ -54,6 +623,14 @@ impl Tool for ReadFileTool {
         Some(READ_FILE_DISPLAY_ID)
     }
 
+    /// Supplies only the compact requested path title; the executor composes any distinct
+    /// invocation description before it.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
+        path_presentation(call)
+    }
+
     /// Supplies only a file information header suffix; the read body itself is never framed.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
@@ -67,7 +644,13 @@ impl Tool for ReadFileTool {
         if result.is_error {
             return None;
         }
-        let suffix = read_file_header_suffix(result, extra);
+        // Replay uses the persisted original rendering format; absent/legacy extra is treated
+        // conservatively as plain text rather than consulting the live tool mode.
+        let hashline = extra
+            .and_then(|extra| extra.get(READ_FILE_FORMAT_EXTRA))
+            .and_then(Value::as_str)
+            == Some(READ_FILE_FORMAT_HASHLINE);
+        let suffix = read_file_header_suffix(result, extra, hashline);
         Some(ToolResultDisplay {
             markdown: String::new(),
             max_lines: None,
@@ -105,56 +688,107 @@ impl Tool for ReadFileTool {
 impl ReadFileTool {
     async fn execute_with_presentation(
         &self,
-        _scope: &Scope,
+        scope: &Scope,
         workspace_policy: &WorkspacePolicy,
-        arguments: Map<String, Value>,
+        mut arguments: Map<String, Value>,
         presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<String> {
+        let call_id = arguments
+            .remove(CALL_ID_ARGUMENT)
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let description = take_file_description(&mut arguments)?;
+        let execution_id = presentation
+            .as_ref()
+            .map(|presentation| presentation.snapshot().execution_id)
+            .unwrap_or_default();
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
-        let boundaries = policy::resolve_boundaries(workspace_policy).await?;
-        let target = policy::resolve_target(&boundaries, Path::new(path));
+        let authorized = authorize(
+            scope,
+            workspace_policy,
+            FileOperation::Read,
+            Path::new(path),
+            None,
+            &call_id,
+            description.as_deref(),
+        )
+        .await?;
+        let target = authorized.resolved_path.clone();
+        let hashline_mode = self.state.is_hashline();
 
-        let canonical = tokio::fs::canonicalize(&target)
-            .await
-            .map_err(|error| policy::io_error("read file", &target, error))?;
-        policy::ensure_within(&boundaries, &canonical, "read file")?;
-
-        let file = tokio::fs::File::open(&canonical)
-            .await
-            .map_err(|error| policy::io_error("read file", &canonical, error))?;
+        let file = authorized.open_checked().await?;
         let cap = workspace_policy.max_output_bytes;
-        let read_limit = cap.saturating_add(4);
         let observed_len = file.metadata().await.ok().map(|metadata| metadata.len());
-        let capacity = observed_len
-            .map(|len| {
-                usize::try_from(len)
-                    .unwrap_or(usize::MAX)
-                    .min(read_limit)
-            })
-            .unwrap_or(0);
-        let mut bytes = Vec::with_capacity(capacity);
-        let mut limited = file.take(u64::try_from(read_limit).unwrap_or(u64::MAX));
-        limited
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| policy::io_error("read file", &canonical, error))?;
-
-        let output = decode_text(bytes, cap)?;
-        if let (Some(len), Some(presentation)) = (observed_len, presentation) {
+        let bytes = if hashline_mode {
+            // Hashline tags cover the complete normalized file; the executor bounds display.
+            let capacity = observed_len
+                .map(|len| usize::try_from(len).unwrap_or(usize::MAX).min(1 << 20))
+                .unwrap_or(0);
+            let mut bytes = Vec::with_capacity(capacity);
+            file.take(u64::MAX)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|error| policy::io_error("read file", &target, error))?;
+            bytes
+        } else {
+            let read_limit = cap.saturating_add(4);
+            let capacity = observed_len
+                .map(|len| usize::try_from(len).unwrap_or(usize::MAX).min(read_limit))
+                .unwrap_or(0);
+            let mut bytes = Vec::with_capacity(capacity);
+            let mut limited = file.take(u64::try_from(read_limit).unwrap_or(u64::MAX));
+            limited
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|error| policy::io_error("read file", &target, error))?;
+            bytes
+        };
+        let output = if hashline_mode {
+            decode_text(bytes, usize::MAX)?
+        } else {
+            decode_text(bytes, cap)?
+        };
+        // Hashline credit is keyed by the unique presentation execution id, not the reusable
+        // protocol call id; direct execution without a presentation credits immediately.
+        let rendered = if execution_id.is_empty() {
+            self.state
+                .render_read(scope, workspace_policy, &target, output)
+        } else {
+            self.state
+                .render_read_call(scope, workspace_policy, &target, output, &execution_id)
+        };
+        if let Some(presentation) = presentation {
+            let format = if hashline_mode {
+                READ_FILE_FORMAT_HASHLINE
+            } else {
+                READ_FILE_FORMAT_TEXT
+            };
             let mut extra = Map::new();
-            extra.insert(READ_FILE_LEN_EXTRA.to_string(), Value::from(len));
+            extra.insert(
+                READ_FILE_FORMAT_EXTRA.to_string(),
+                Value::String(format.to_string()),
+            );
+            if let Some(len) = observed_len {
+                extra.insert(READ_FILE_LEN_EXTRA.to_string(), Value::from(len));
+            }
             // Display metadata is best-effort and never changes a successful read.
             let _ = presentation.submit_extra(extra);
         }
-        Ok(output)
+        Ok(rendered)
     }
 }
 
 fn read_file_header_suffix(
     result: &ToolCallResult,
     extra: Option<&Map<String, Value>>,
+    hashline: bool,
 ) -> String {
-    let lines = result.output.lines().count();
+    let output_lines = result.output.lines().count();
+    let lines = if hashline && output_lines > 0 {
+        output_lines - 1
+    } else {
+        output_lines
+    };
     let line_label = if lines == 1 {
         "1 line".to_string()
     } else {
@@ -190,7 +824,7 @@ pub(crate) struct WriteFileTool;
 impl Tool for WriteFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "write_file".to_string(),
+            name: "write".to_string(),
             description: "Atomically write a UTF-8 text file inside the workspace".to_string(),
             parameters: vec![
                 parameter(
@@ -223,9 +857,18 @@ impl Tool for WriteFileTool {
         Some(WRITE_FILE_DISPLAY_ID)
     }
 
+    /// Supplies only the compact requested path title; the executor composes any distinct
+    /// invocation description before it.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
+        path_presentation(call)
+    }
+
     /// Projects the original requested content as an additions-only fenced diff on confirmed
-    /// success without reading the old file. The unconditional label keeps the diff clearly the
-    /// requested content even when a hook rewrites the invocation or its outcome.
+    /// success without reading the old file. Ordinary success starts directly with the diff
+    /// fence; only a hook-rewritten invocation labels it as the original request rather than
+    /// evidence of actual file contents.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     fn render_result(
@@ -257,56 +900,75 @@ impl Tool for WriteFileTool {
 
     async fn execute(
         &self,
-        _scope: &Scope,
+        scope: &Scope,
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
+        let mut arguments = arguments;
+        let call_id = arguments
+            .remove(CALL_ID_ARGUMENT)
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let description = take_file_description(&mut arguments)?;
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
         let content = string_argument(&arguments, CONTENT_ARGUMENT)?;
         let create_parents = bool_argument(&arguments, CREATE_PARENTS_ARGUMENT)?;
-        let boundaries = policy::resolve_boundaries(workspace_policy).await?;
-        let target = policy::resolve_target(&boundaries, Path::new(path));
 
-        let parent = target.parent().ok_or_else(|| {
-            policy::tool_error("write_file path must include a file name")
-        })?;
-        if target.file_name().is_none() {
+        let requested = Path::new(path);
+        if requested.file_name().is_none() {
             return Err(policy::tool_error(
-                "write_file path must include a file name",
+                "write path must include a file name",
             ));
         }
+        // Authorization resolves symlinks, evaluates rules over requested and resolved paths,
+        // enforces the narrowed ceiling, and completes any approval wait before any directory or
+        // file effect.
+        let authorized = authorize(
+            scope,
+            workspace_policy,
+            FileOperation::Write,
+            requested,
+            None,
+            &call_id,
+            description.as_deref(),
+        )
+        .await?;
+        let target = authorized.resolved_path.clone();
+        if tokio::fs::metadata(&target)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(policy::tool_error(format!(
+                "write target '{}' is a directory",
+                target.display()
+            )));
+        }
+        let parent = target.parent().ok_or_else(|| {
+            policy::tool_error("write path must include a file name")
+        })?;
 
-        // Reject a target that already resolves outside the root (including symlink targets),
-        // otherwise require the nearest existing ancestor directory to be contained.
-        let existing = canonicalize_existing_or_ancestor(&target).await?;
-        policy::ensure_within(&boundaries, &existing, "write file")?;
-
+        // The commit guard serializes the final effect across write and edit; it is taken
+        // only after authorization and approval have completed.
+        let _guard = commit_guard().await;
+        authorized.revalidate().await?;
         if create_parents {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| policy::io_error("create parent directories", parent, error))?;
+            create_parent_directories(&target).await?;
         } else {
-            let metadata = tokio::fs::metadata(parent)
+            let metadata = tokio::fs::symlink_metadata(parent)
                 .await
                 .map_err(|error| policy::io_error("inspect parent directory", parent, error))?;
-            if !metadata.is_dir() {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 return Err(policy::tool_error(format!(
-                    "write_file parent '{}' is not a directory",
+                    "write parent '{}' is not a directory",
                     parent.display()
                 )));
             }
         }
-
-        // Re-resolve the parent after any directory creation and verify containment again.
-        let canonical_parent = tokio::fs::canonicalize(parent)
-            .await
-            .map_err(|error| policy::io_error("resolve write parent", parent, error))?;
-        policy::ensure_within(&boundaries, &canonical_parent, "write file")?;
-        if let Ok(canonical_target) = tokio::fs::canonicalize(&target).await {
-            policy::ensure_within(&boundaries, &canonical_target, "write file")?;
-        }
-
-        atomic_write(&target, content.as_bytes()).await?;
+        // Revalidate after directory creation so a concurrent symlink swap in the new path
+        // components rejects the write before any file is replaced.
+        authorized.revalidate().await?;
+        atomic_write(&target, content.as_bytes(), false).await?;
         Ok(format!(
             "wrote {} bytes to {}",
             content.len(),
@@ -315,36 +977,118 @@ impl Tool for WriteFileTool {
     }
 }
 
-async fn canonicalize_existing_or_ancestor(target: &Path) -> CoreResult<PathBuf> {
-    let mut current = target;
+/// Creates the missing parent directories of a canonical actual target one component at a time,
+/// rejecting a symlink or non-directory at any existing/racy component.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03
+async fn create_parent_directories(target: &Path) -> CoreResult<()> {
+    let parent = target.parent().ok_or_else(|| {
+        policy::tool_error(format!(
+            "write target '{}' must include a parent directory",
+            target.display()
+        ))
+    })?;
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut current = parent;
     loop {
-        match tokio::fs::canonicalize(current).await {
-            Ok(canonical) => return Ok(canonical),
+        match tokio::fs::symlink_metadata(current).await {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(policy::tool_error(format!(
+                        "write target parent '{}' is not a directory",
+                        current.display()
+                    )));
+                }
+                break;
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                current = current.parent().ok_or_else(|| {
-                    policy::tool_error(format!(
-                        "cannot resolve the nearest existing ancestor of '{}'",
-                        target.display()
-                    ))
-                })?;
+                missing.push(current);
+                match current.parent() {
+                    Some(next) if !next.as_os_str().is_empty() => current = next,
+                    _ => {
+                        return Err(policy::io_error(
+                            "resolve parent directory",
+                            current,
+                            error,
+                        ))
+                    }
+                }
             }
             Err(error) => {
-                return Err(policy::io_error("resolve write path", current, error));
+                return Err(policy::io_error("inspect parent directory", current, error));
             }
         }
     }
+    for directory in missing.into_iter().rev() {
+        match tokio::fs::create_dir(directory).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                let metadata = tokio::fs::symlink_metadata(directory)
+                    .await
+                    .map_err(|error| {
+                        policy::io_error("inspect parent directory", directory, error)
+                    })?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(policy::tool_error(format!(
+                        "write target parent '{}' is not a directory",
+                        directory.display()
+                    )));
+                }
+            }
+            Err(error) => {
+                return Err(policy::io_error("create parent directory", directory, error));
+            }
+        }
+    }
+    Ok(())
 }
 
-async fn atomic_write(target: &Path, contents: &[u8]) -> CoreResult<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| policy::tool_error("write_file path must include a parent directory"))?;
+/// Atomically writes bytes to `target` through a unique temporary file in the same parent
+/// directory. The caller must already be authorized for `target` and may hold [`commit_guard`]
+/// while rechecking pre-images and calling this writer.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03
+pub(crate) async fn atomic_write(
+    target: &Path,
+    contents: &[u8],
+    create_parents: bool,
+) -> CoreResult<()> {
+    if target.file_name().is_none() {
+        return Err(policy::tool_error(format!(
+            "write target '{}' must include a file name",
+            target.display()
+        )));
+    }
+    let parent = target.parent().ok_or_else(|| {
+        policy::tool_error(format!(
+            "write target '{}' must include a parent directory",
+            target.display()
+        ))
+    })?;
+    if create_parents {
+        create_parent_directories(target).await?;
+    }
+    let metadata = tokio::fs::symlink_metadata(parent)
+        .await
+        .map_err(|error| policy::io_error("inspect parent directory", parent, error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(policy::tool_error(format!(
+            "write target parent '{}' is not a directory",
+            parent.display()
+        )));
+    }
+    atomic_write_in_directory(parent, target, contents).await
+}
 
+async fn atomic_write_in_directory(
+    parent: &Path,
+    target: &Path,
+    contents: &[u8],
+) -> CoreResult<()> {
     let mut attempt = 0_u32;
     loop {
         let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temporary_name =
-            format!(".rcode-{}-{sequence}.tmp", std::process::id());
+        let temporary_name = format!(".rcode-{}-{sequence}.tmp", std::process::id());
         let temporary = parent.join(temporary_name);
 
         match tokio::fs::OpenOptions::new()
@@ -383,21 +1127,7 @@ async fn atomic_write(target: &Path, contents: &[u8]) -> CoreResult<()> {
 }
 
 async fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    match tokio::fs::rename(from, to).await {
-        Ok(()) => Ok(()),
-        // `std::fs::rename` cannot replace an existing destination on Windows.
-        #[cfg(windows)]
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
-            ) =>
-        {
-            tokio::fs::remove_file(to).await?;
-            tokio::fs::rename(from, to).await
-        }
-        Err(error) => Err(error),
-    }
+    tokio::fs::rename(from, to).await
 }
 
 fn decode_text(bytes: Vec<u8>, cap: usize) -> CoreResult<String> {

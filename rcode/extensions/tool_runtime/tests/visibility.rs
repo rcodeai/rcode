@@ -27,13 +27,14 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::sync::{Barrier, Notify};
 
-const BUILTIN_NAMES: [&str; 6] = [
-    "shell",
-    "read_file",
+const BUILTIN_NAMES: [&str; 7] = [
+    "edit",
+    "read",
     "resume_subagent",
+    "shell",
     "spawn_custom_subagent",
     "spawn_subagent",
-    "write_file",
+    "write",
 ];
 
 fn builtin_names(mut names: Vec<String>) -> Vec<String> {
@@ -73,19 +74,19 @@ async fn colliding_registration_before_init_fails_without_overwriting() {
     let workspace_root = workspace(&temp, "workspace");
 
     let root = Scope::new_root(config_document(section(&workspace_root)));
-    common::register_tool(&root, Arc::new(EchoTool::new("read_file")))
+    common::register_tool(&root, Arc::new(EchoTool::new("read")))
         .expect("pre-init colliding tool");
     let extension = rcode_tool_runtime::create_extension().expect("factory");
     let error = extension.init(&root).await.expect_err("collision must fail init");
     assert!(
-        error.to_string().contains("read_file"),
+        error.to_string().contains("duplicate tool name: read"),
         "unexpected init error: {error}"
     );
 
     let registry = root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
-    let surviving = registry.get("read_file").expect("colliding tool survives");
+    let surviving = registry.get("read").expect("colliding tool survives");
     assert_eq!(surviving.definition().description, "test echo tool");
 }
 
@@ -138,8 +139,8 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert!(registry.get("spawn_subagent").is_none());
 
     post_init(&extension, &root).await;
-    assert!(registry.is_registered("read_file"));
-    assert!(registry.is_registered("write_file"));
+    assert!(registry.is_registered("read"));
+    assert!(registry.is_registered("write"));
     assert!(registry.is_registered("shell"));
     assert!(registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_some());
@@ -153,8 +154,8 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
         "the registered shell tool requires an invocation description"
     );
     assert!(!registry
-        .get("read_file")
-        .expect("read_file tool")
+        .get("read")
+        .expect("read tool")
         .requires_description());
     let definitions = registry.definitions(None);
     let shell_definition = definitions
@@ -187,11 +188,12 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert_eq!(
         registered_builtins(&registry),
         vec![
-            "read_file".to_string(),
+            "edit".to_string(),
+            "read".to_string(),
             "resume_subagent".to_string(),
             "shell".to_string(),
             "spawn_subagent".to_string(),
-            "write_file".to_string()
+            "write".to_string()
         ]
     );
 
@@ -244,7 +246,7 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
         json!({ "enable_builtin_fs": false, "enable_custom_subagent": true }),
     )))
     .await;
-    assert!(registry.get("read_file").is_none());
+    assert!(registry.get("read").is_none());
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(!visible_builtin_definitions(&registry).contains(&"spawn_subagent".to_string()));
@@ -259,7 +261,7 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
         json!({ "enable_builtin_subagent_tool": true, "enable_custom_subagent": true }),
     )))
     .await;
-    assert!(registry.get("read_file").is_some());
+    assert!(registry.get("read").is_some());
 
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
@@ -384,11 +386,12 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
 
     let caller = caller(&root);
     for (id, name) in [
-        ("1", "read_file"),
+        ("1", "read"),
         ("2", "shell"),
         ("3", "spawn_subagent"),
         ("4", "spawn_custom_subagent"),
         ("5", "resume_subagent"),
+        ("6", "edit"),
     ] {
         let results = execute(&caller, vec![call(id, name, json!({}) )]).await;
         assert!(results[0].is_error, "{name} must not be callable while hidden");
@@ -396,9 +399,9 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     }
 
     // Collisions against a reserved, disabled built-in fail without overwriting anything.
-    assert!(registry.register(Arc::new(EchoTool::new("read_file"))).is_err());
-    assert!(registry.reserve("read_file").is_err());
-    assert!(registry.get("read_file").is_none());
+    assert!(registry.register(Arc::new(EchoTool::new("read"))).is_err());
+    assert!(registry.reserve("read").is_err());
+    assert!(registry.get("read").is_none());
 
     let mut run = PinnedRun::start(&extension, &root, &authority);
 
@@ -414,11 +417,19 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     .await;
     assert_eq!(
         registered_builtins(&registry),
-        vec!["read_file".to_string(), "write_file".to_string()]
+        vec![
+            "edit".to_string(),
+            "read".to_string(),
+            "write".to_string()
+        ]
     );
     assert_eq!(
         visible_builtin_definitions(&registry),
-        vec!["read_file".to_string(), "write_file".to_string()]
+        vec![
+            "edit".to_string(),
+            "read".to_string(),
+            "write".to_string()
+        ]
     );
     assert!(registry.get("shell").is_none());
     assert!(registry.get("spawn_subagent").is_none());
@@ -426,8 +437,8 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     assert!(registry.is_registered("spawn_subagent"));
 
     let read_definition = registry
-        .get("read_file")
-        .expect("visible read_file")
+        .get("read")
+        .expect("visible read")
         .definition();
     assert_ne!(read_definition.description, "test echo tool");
     assert!(read_definition
@@ -435,12 +446,12 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         .iter()
         .any(|parameter| parameter.name == "path" && parameter.param_type == ParamType::String));
     // Resident reservations are never released and never rebound by a second registration.
-    assert!(registry.register(Arc::new(EchoTool::new("read_file"))).is_err());
-    assert!(registry.reserve("read_file").is_err());
+    assert!(registry.register(Arc::new(EchoTool::new("read"))).is_err());
+    assert!(registry.reserve("read").is_err());
 
     let results = execute(
         &caller,
-        vec![call("4", "read_file", json!({ "path": "hello.txt" }))],
+        vec![call("4", "read", json!({ "path": "hello.txt" }))],
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
@@ -464,7 +475,11 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         .is_err());
     assert_eq!(
         registered_builtins(&registry),
-        vec!["read_file".to_string(), "write_file".to_string()]
+        vec![
+            "edit".to_string(),
+            "read".to_string(),
+            "write".to_string()
+        ]
     );
     assert!(registry.get("shell").is_none());
     assert!(registry.get("spawn_subagent").is_none());
@@ -494,21 +509,22 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         }),
     )))
     .await;
-    assert_eq!(registered_builtins(&registry).len(), 5);
+    assert_eq!(registered_builtins(&registry).len(), 6);
 
     assert_eq!(
         registered_builtins(&registry),
         vec![
-            "read_file".to_string(),
+            "edit".to_string(),
+            "read".to_string(),
             "resume_subagent".to_string(),
             "shell".to_string(),
             "spawn_subagent".to_string(),
-            "write_file".to_string()
+            "write".to_string()
         ]
     );
     assert_eq!(visible_builtin_definitions(&registry), registered_builtins(&registry));
-    assert!(registry.register(Arc::new(EchoTool::new("read_file"))).is_err());
-    assert!(registry.reserve("read_file").is_err());
+    assert!(registry.register(Arc::new(EchoTool::new("read"))).is_err());
+    assert!(registry.reserve("read").is_err());
 
     run.reload(config_document(section_with(
         &workspace_root,
@@ -663,7 +679,7 @@ async fn in_flight_builtin_call_survives_a_disable_reload() {
     let batch = tokio::spawn(async move {
         execute(
             &task_caller,
-            vec![call("inflight", "read_file", json!({ "path": "hello.txt" }))],
+            vec![call("inflight", "read", json!({ "path": "hello.txt" }))],
         )
         .await
     });
@@ -675,7 +691,7 @@ async fn in_flight_builtin_call_survives_a_disable_reload() {
         json!({ "enable_builtin_fs": false }),
     )))
     .await;
-    assert!(registry.get("read_file").is_none());
+    assert!(registry.get("read").is_none());
 
     release.notify_one();
     let results = batch.await.expect("in-flight batch");
@@ -684,11 +700,11 @@ async fn in_flight_builtin_call_survives_a_disable_reload() {
 
     let results = execute(
         &caller,
-        vec![call("after", "read_file", json!({ "path": "hello.txt" }))],
+        vec![call("after", "read", json!({ "path": "hello.txt" }))],
     )
     .await;
     assert!(results[0].is_error);
-    assert!(results[0].output.contains("unknown tool 'read_file'"));
+    assert!(results[0].output.contains("unknown tool 'read'"));
 
     run.stop().await;
 }
@@ -797,7 +813,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
     let target = second_root.join("new.txt").to_string_lossy().into_owned();
     let results = execute(
         &caller,
-        vec![call("after-root", "read_file", json!({ "path": target }))],
+        vec![call("after-root", "read", json!({ "path": target }))],
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
@@ -1126,10 +1142,11 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
         .expect("tool registry service");
 
     let old_group = vec![
-        "read_file".to_string(),
+        "edit".to_string(),
+        "read".to_string(),
         "resume_subagent".to_string(),
         "spawn_subagent".to_string(),
-        "write_file".to_string(),
+        "write".to_string(),
     ];
     assert_eq!(registered_builtins(&registry), old_group);
 
@@ -1166,7 +1183,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
         registered_builtins(&registry),
         vec!["shell".to_string()]
     );
-    assert!(registry.get("write_file").is_none());
+    assert!(registry.get("write").is_none());
     assert!(registry.get("spawn_subagent").is_none());
 
     run.stop().await;
@@ -1207,10 +1224,11 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
         .expect("tool registry service");
 
     let old_group = vec![
-        "read_file".to_string(),
+        "edit".to_string(),
+        "read".to_string(),
         "resume_subagent".to_string(),
         "spawn_subagent".to_string(),
-        "write_file".to_string(),
+        "write".to_string(),
     ];
     let new_group = vec!["shell".to_string()];
     assert_eq!(registered_builtins(&registry), old_group);
@@ -1276,7 +1294,7 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
     .await;
 
     // The reload handler's single `set_visibility_batch` commit is the only transition.
-    assert!(registry.get("shell").is_some() && registry.get("read_file").is_none());
+    assert!(registry.get("shell").is_some() && registry.get("read").is_none());
 
     resume.wait().await;
     for reader in readers {

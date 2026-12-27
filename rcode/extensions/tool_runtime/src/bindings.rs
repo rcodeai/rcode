@@ -1,13 +1,14 @@
-use crate::config::{self, ToolRuntimeConfig, NAMESPACE};
+use crate::config::{self, EditMode, ToolRuntimeConfig, NAMESPACE};
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
-    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration,
-    InputSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
+    InputDeclaration, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
-    SafeDisplayValue, SectionAbsent,
-    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
+    CONFIG_CONTRACT_PRESENTATION,
 };
+use rcode_protocol::FileRule;
 use rcode_core::{
     ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError,
     CoreResult, HookOutcome, Scope,
@@ -23,11 +24,13 @@ const BGTASK_WAKE_DELAY_MS_FIELD: FieldKey = FieldKey::new("bgtask_wake_delay_ms
 const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
+const EDIT_MODE_FIELD: FieldKey = FieldKey::new("edit_mode");
+const FILE_POLICY_FIELD: FieldKey = FieldKey::new("file_policy");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 9] = [
+const DECLARED_FIELDS: [FieldKey; 11] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
@@ -35,6 +38,8 @@ const DECLARED_FIELDS: [FieldKey; 9] = [
     MAX_OUTPUT_BYTES_FIELD,
     MAX_PARALLEL_CALLS_FIELD,
     ENABLE_BUILTIN_FS_FIELD,
+    EDIT_MODE_FIELD,
+    FILE_POLICY_FIELD,
     ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
     ENABLE_CUSTOM_SUBAGENT_FIELD,
 ];
@@ -53,6 +58,8 @@ const MAX_PARALLEL_CALLS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_parallel_calls"]);
 const ENABLE_BUILTIN_FS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_fs"]);
+const EDIT_MODE_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_mode"]);
+const FILE_POLICY_PATH: FieldPath = FieldPath::new(&["tool_runtime", "file_policy"]);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_subagent_tool"]);
 const ENABLE_CUSTOM_SUBAGENT_PATH: FieldPath =
@@ -72,6 +79,10 @@ const MAX_PARALLEL_CALLS_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_parallel_calls");
 const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_fs");
+const EDIT_MODE_DEFAULT: FactKey<EditMode> =
+    FactKey::new("tool_runtime.owner_default.edit_mode");
+const FILE_POLICY_DEFAULT: FactKey<Vec<FileRule>> =
+    FactKey::new("tool_runtime.owner_default.file_policy");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_DEFAULT: FactKey<bool> =
@@ -91,6 +102,10 @@ const MAX_PARALLEL_CALLS_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_parallel_calls");
 const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_fs");
+const EDIT_MODE_FINAL: FactKey<EditMode> =
+    FactKey::new("tool_runtime.owner_value.edit_mode");
+const FILE_POLICY_FINAL: FactKey<Vec<FileRule>> =
+    FactKey::new("tool_runtime.owner_value.file_policy");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FINAL: FactKey<bool> =
@@ -114,12 +129,18 @@ const MAX_PARALLEL_CALLS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_parallel_calls", MAX_PARALLEL_CALLS_PATH);
 const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_builtin_fs", ENABLE_BUILTIN_FS_PATH);
+const EDIT_MODE_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.edit_mode", EDIT_MODE_PATH);
+const FILE_POLICY_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.file_policy", FILE_POLICY_PATH);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION: PresentationKey = PresentationKey::new(
     "tool_runtime.enable_builtin_subagent_tool",
     ENABLE_BUILTIN_SUBAGENT_TOOL_PATH,
 );
 const ENABLE_CUSTOM_SUBAGENT_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_custom_subagent", ENABLE_CUSTOM_SUBAGENT_PATH);
+
+const EDIT_MODE_SYNTAX: &[&str] = &["replace", "patch", "apply_patch", "hashline", "sloppy"];
 
 #[derive(Clone)]
 pub(crate) struct OwnerBindings {
@@ -148,6 +169,8 @@ impl OwnerBindings {
             max_output_bytes: *evaluation.get(&MAX_OUTPUT_BYTES_FINAL)?,
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
+            edit_mode: *evaluation.get(&EDIT_MODE_FINAL)?,
+            file_policy: (*evaluation.get(&FILE_POLICY_FINAL)?).clone(),
             enable_builtin_subagent_tool: *evaluation.get(&ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL)?,
             enable_custom_subagent: *evaluation.get(&ENABLE_CUSTOM_SUBAGENT_FINAL)?,
         })
@@ -195,6 +218,14 @@ impl OwnerBindings {
         if let Some(value) = object.get(ENABLE_BUILTIN_FS_FIELD.name()) {
             configuration.enable_builtin_fs =
                 parse_bool(value, context, ENABLE_BUILTIN_FS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(EDIT_MODE_FIELD.name()) {
+            configuration.edit_mode =
+                config::parse_edit_mode(value, context, EDIT_MODE_FIELD.name())?;
+        }
+        if let Some(value) = object.get(FILE_POLICY_FIELD.name()) {
+            configuration.file_policy =
+                config::parse_file_policy(value, context, FILE_POLICY_FIELD.name())?;
         }
         if let Some(value) = object.get(ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD.name()) {
             configuration.enable_builtin_subagent_tool = parse_bool(
@@ -295,6 +326,24 @@ pub(crate) fn register(
     register_field(
         &registration,
         context,
+        EDIT_MODE_FIELD,
+        EDIT_MODE_DEFAULT,
+        EDIT_MODE_FINAL,
+        default_edit_mode,
+        edit_mode,
+    )?;
+    register_field(
+        &registration,
+        context,
+        FILE_POLICY_FIELD,
+        FILE_POLICY_DEFAULT,
+        FILE_POLICY_FINAL,
+        default_file_policy,
+        file_policy,
+    )?;
+    register_field(
+        &registration,
+        context,
         ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
         ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
         ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
@@ -382,6 +431,29 @@ fn declaration() -> OwnerDeclaration {
                 ENABLE_BUILTIN_FS_PATH,
                 ENABLE_BUILTIN_FS_FINAL,
                 ENABLE_BUILTIN_FS_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            FieldDeclaration::new(
+                EDIT_MODE_FIELD,
+                EDIT_MODE_PATH,
+                EDIT_MODE_FINAL.id(),
+                Some(EDIT_MODE_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::Restart,
+                Some(RestartDeclaration {
+                    path: EDIT_MODE_PATH,
+                    comparator_id: config::EDIT_MODE_COMPARATOR_ID,
+                    comparator: config::compare_edit_mode,
+                }),
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            field_declaration(
+                FILE_POLICY_FIELD,
+                FILE_POLICY_PATH,
+                FILE_POLICY_FINAL,
+                FILE_POLICY_DEFAULT,
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
@@ -510,11 +582,29 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         ENABLE_BUILTIN_FS_PRESENTATION,
-        "enable built-in file reading and writing",
+        "enable built-in file reading, writing, and editing",
         Some(InputSyntax::Bool),
         ENABLE_BUILTIN_FS_FIELD,
         ENABLE_BUILTIN_FS_DEFAULT,
         ENABLE_BUILTIN_FS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        EDIT_MODE_PRESENTATION,
+        "select the edit tool grammar and arguments at startup",
+        Some(InputSyntax::Enum(EDIT_MODE_SYNTAX)),
+        EDIT_MODE_FIELD,
+        EDIT_MODE_DEFAULT,
+        EDIT_MODE_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        FILE_POLICY_PRESENTATION,
+        "allow, deny, or ask file operations by ordered rule",
+        None,
+        FILE_POLICY_FIELD,
+        FILE_POLICY_DEFAULT,
+        FILE_POLICY_FINAL,
     )?;
     register_presentation(
         registration,
@@ -664,6 +754,28 @@ fn present(
             project_bool,
         );
     }
+    if selected == EDIT_MODE_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            EDIT_MODE_PRESENTATION,
+            EDIT_MODE_FIELD,
+            EDIT_MODE_DEFAULT,
+            EDIT_MODE_FINAL,
+            project_edit_mode,
+        );
+    }
+    if selected == FILE_POLICY_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            FILE_POLICY_PRESENTATION,
+            FILE_POLICY_FIELD,
+            FILE_POLICY_DEFAULT,
+            FILE_POLICY_FINAL,
+            project_file_rules,
+        );
+    }
     if selected == ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION {
         return project_field(
             payload,
@@ -720,13 +832,18 @@ pub(crate) fn project_field<T: Send + Sync + 'static>(
         .iter()
         .find(|field| *field.key() == field_key)
         .map_or(Disclosure::Withheld, |field| payload.evidence().source(field));
+    let apply = if payload.request().metadata.restart_paths().is_empty() {
+        ApplyTiming::NextUse
+    } else {
+        ApplyTiming::Restart
+    };
     payload.push(
         owner,
         PresentationRow::new(
             key,
             Disclosure::Known(Some(project(default.as_ref()))),
             Disclosure::Known(project(effective.as_ref())),
-            Disclosure::Known(ApplyTiming::NextUse),
+            Disclosure::Known(apply),
             source,
         ),
     )?;
@@ -747,6 +864,36 @@ fn project_usize(value: &usize) -> SafeDisplayValue {
 
 fn project_bool(value: &bool) -> SafeDisplayValue {
     SafeDisplayValue::boolean(*value)
+}
+
+fn project_edit_mode(value: &EditMode) -> SafeDisplayValue {
+    SafeDisplayValue::string(value.as_str())
+}
+
+fn project_file_rules(value: &Vec<FileRule>) -> SafeDisplayValue {
+    SafeDisplayValue::array(value.iter().map(project_file_rule).collect())
+}
+
+fn project_file_rule(rule: &FileRule) -> SafeDisplayValue {
+    let operation = match &rule.operation {
+        Some(operation) => SafeDisplayValue::string(config::file_operation_name(operation)),
+        None => SafeDisplayValue::absent(),
+    };
+    SafeDisplayValue::inline_table(vec![
+        (
+            "path".to_string(),
+            SafeDisplayValue::string(rule.path.to_string_lossy().into_owned()),
+        ),
+        ("operation".to_string(), operation),
+        (
+            "recursive".to_string(),
+            SafeDisplayValue::boolean(rule.recursive),
+        ),
+        (
+            "action".to_string(),
+            SafeDisplayValue::string(config::file_action_name(&rule.action)),
+        ),
+    ])
 }
 
 fn default_workspace_root(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<PathBuf> {
@@ -782,6 +929,14 @@ fn default_max_parallel_calls(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> Core
 
 fn default_enable_builtin_fs(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
     Ok(ToolRuntimeConfig::default().enable_builtin_fs)
+}
+
+fn default_edit_mode(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<EditMode> {
+    Ok(ToolRuntimeConfig::default().edit_mode)
+}
+
+fn default_file_policy(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<FileRule>> {
+    Ok(ToolRuntimeConfig::default().file_policy)
 }
 
 fn default_enable_builtin_subagent_tool(
@@ -883,6 +1038,29 @@ fn enable_builtin_fs(
         &ENABLE_BUILTIN_FS_FIELD,
         &ENABLE_BUILTIN_FS_DEFAULT,
         parse_bool,
+    )
+}
+
+fn edit_mode(candidate: &Candidate<'_>, inputs: &DeclaredInputs<'_>) -> CoreResult<EditMode> {
+    resolve_field(
+        candidate,
+        inputs,
+        &EDIT_MODE_FIELD,
+        &EDIT_MODE_DEFAULT,
+        config::parse_edit_mode,
+    )
+}
+
+fn file_policy(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Vec<FileRule>> {
+    resolve_field(
+        candidate,
+        inputs,
+        &FILE_POLICY_FIELD,
+        &FILE_POLICY_DEFAULT,
+        config::parse_file_policy,
     )
 }
 
@@ -1128,7 +1306,10 @@ mod tests {
             "max_output_bytes": 4_096,
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
+            "edit_mode": "sloppy",
+            "file_policy": [],
             "enable_builtin_subagent_tool": true,
+            "enable_custom_subagent": false,
         })
     }
 
@@ -1145,6 +1326,8 @@ mod tests {
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
         assert!(defaults.enable_builtin_fs);
+        assert_eq!(defaults.edit_mode, EditMode::Sloppy);
+        assert!(defaults.file_policy.is_empty());
         assert!(!defaults.enable_custom_subagent);
 
         let partial_scope = scope(Some(complete_section()));
@@ -1167,6 +1350,8 @@ mod tests {
         assert_eq!(minimal.max_output_bytes, 64 * 1024);
         assert_eq!(minimal.max_parallel_calls, 8);
         assert!(!minimal.enable_builtin_fs);
+        assert_eq!(minimal.edit_mode, EditMode::Sloppy);
+        assert!(minimal.file_policy.is_empty());
         assert!(minimal.enable_builtin_subagent_tool);
         assert!(!minimal.enable_custom_subagent);
 
@@ -1196,6 +1381,14 @@ mod tests {
             ("enable_builtin_fs", json!(1)),
             ("enable_builtin_subagent_tool", json!("true")),
             ("enable_custom_subagent", json!(null)),
+            ("edit_mode", json!(1)),
+            ("edit_mode", json!("fuzzy")),
+            ("edit_mode", json!(null)),
+            ("file_policy", json!({})),
+            ("file_policy", json!([1])),
+            ("file_policy", json!([{ "path": "", "action": "allow" }])),
+            ("file_policy", json!([{ "path": "a", "action": "permit" }])),
+            ("file_policy", json!([{ "path": "a", "action": "allow", "extra": 1 }])),
         ] {
             let mut section = complete_section();
             section
@@ -1257,17 +1450,29 @@ mod tests {
     }
 
     #[test]
-    fn all_static_process_fields_are_next_use_and_have_safe_metadata() {
+    fn edit_mode_is_restart_required_and_other_process_fields_are_next_use() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 9);
+        assert_eq!(declaration.fields.len(), 11);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
+        let restart = declaration
+            .fields
+            .iter()
+            .find(|field| field.key == EDIT_MODE_FIELD)
+            .expect("edit_mode field")
+            .restart
+            .expect("edit_mode restart declaration");
+        assert_eq!(restart.path, EDIT_MODE_PATH);
+        assert_eq!(restart.comparator_id, config::EDIT_MODE_COMPARATOR_ID);
         assert!(declaration.fields.iter().all(|field| {
-            field.apply == ApplyTiming::NextUse
-                && field.absent == FieldAbsent::DefaultFact
-                && field.restart.is_none()
+            field.absent == FieldAbsent::DefaultFact
                 && field.disclosure == DisclosurePolicy::OwnerSafeProjection
                 && field.persistence_sensitivity == PersistenceSensitivity::Ordinary
+                && if field.key == EDIT_MODE_FIELD {
+                    field.apply == ApplyTiming::Restart && field.restart.is_some()
+                } else {
+                    field.apply == ApplyTiming::NextUse && field.restart.is_none()
+                }
         }));
 
         let scope = scope(None);
@@ -1277,7 +1482,17 @@ mod tests {
             .presentation_metadata()
             .expect("verified safe presentation metadata");
         assert_eq!(metadata.len(), declaration.fields.len());
-        assert!(metadata.iter().all(|item| item.restart_paths().is_empty()));
+        for item in &metadata {
+            if item.key().name() == "tool_runtime.edit_mode" {
+                assert_eq!(item.restart_paths(), &[EDIT_MODE_PATH][..]);
+            } else {
+                assert!(
+                    item.restart_paths().is_empty(),
+                    "{} must not carry a restart path",
+                    item.key().name()
+                );
+            }
+        }
         let syntax = |name: &str| {
             metadata
                 .iter()
@@ -1296,6 +1511,11 @@ mod tests {
         ] {
             assert!(matches!(syntax(name), Some(InputSyntax::Bool)));
         }
+        assert!(matches!(
+            syntax("tool_runtime.edit_mode"),
+            Some(InputSyntax::Enum(values)) if values == EDIT_MODE_SYNTAX
+        ));
+        assert!(syntax("tool_runtime.file_policy").is_none());
         assert!(syntax("tool_runtime.default_timeout_ms").is_none());
         assert!(syntax("tool_runtime.bgtask_auto_after_ms").is_none());
         assert!(syntax("tool_runtime.bgtask_wake_delay_ms").is_none());
@@ -1322,6 +1542,8 @@ mod tests {
             "tool_runtime.bgtask_auto_after_ms",
             "tool_runtime.bgtask_wake_delay_ms",
             "tool_runtime.enable_builtin_fs",
+            "tool_runtime.edit_mode",
+            "tool_runtime.file_policy",
         ]
         .into_iter()
         .map(|name| {
@@ -1348,7 +1570,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 7);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -1374,6 +1596,14 @@ mod tests {
             row("tool_runtime.enable_builtin_fs").default,
             Disclosure::Known(Some(SafeDisplayValue::boolean(true)))
         );
+        assert_eq!(
+            row("tool_runtime.edit_mode").default,
+            Disclosure::Known(Some(SafeDisplayValue::string("sloppy")))
+        );
+        assert_eq!(
+            row("tool_runtime.file_policy").default,
+            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
+        );
         for row in &rows {
             assert_eq!(row.effective, Disclosure::Withheld);
             assert_eq!(row.apply, Disclosure::Withheld);
@@ -1381,5 +1611,104 @@ mod tests {
             assert_eq!(row.origin, Disclosure::Withheld);
             assert_eq!(row.source, Disclosure::Withheld);
         }
+    }
+
+    #[test]
+    fn owner_facts_parse_edit_mode_and_ordered_file_rules() {
+        use rcode_protocol::{FileAction, FileOperation, FileRule};
+
+        let configured_scope = scope(Some(json!({
+            "edit_mode": "hashline",
+            "file_policy": [
+                { "path": "src/main.rs", "operation": "edit", "action": "allow" },
+                { "path": "secrets", "recursive": true, "action": "deny" },
+                { "path": "/tmp/scratch", "operation": "write", "recursive": false, "action": "ask" }
+            ]
+        })));
+        let root_owner = owner(&configured_scope);
+        let configuration = root_owner
+            .evaluate_snapshot(configured_scope.config())
+            .expect("configured edit fields resolve");
+        assert_eq!(configuration.edit_mode, EditMode::Hashline);
+        assert_eq!(
+            configuration.file_policy,
+            vec![
+                FileRule {
+                    path: PathBuf::from("src/main.rs"),
+                    operation: Some(FileOperation::Edit),
+                    recursive: false,
+                    action: FileAction::Allow,
+                },
+                FileRule {
+                    path: PathBuf::from("secrets"),
+                    operation: None,
+                    recursive: true,
+                    action: FileAction::Deny,
+                },
+                FileRule {
+                    path: PathBuf::from("/tmp/scratch"),
+                    operation: Some(FileOperation::Write),
+                    recursive: false,
+                    action: FileAction::Ask,
+                },
+            ]
+        );
+        assert!(configuration.validate().is_ok());
+
+        for spelling in [
+            ("replace", EditMode::Replace),
+            ("patch", EditMode::Patch),
+            ("apply_patch", EditMode::ApplyPatch),
+            ("hashline", EditMode::Hashline),
+            ("sloppy", EditMode::Sloppy),
+        ] {
+            let candidate = scope(Some(json!({ "edit_mode": spelling.0 })));
+            let candidate_owner = owner(&candidate);
+            assert_eq!(
+                candidate_owner
+                    .evaluate_snapshot(candidate.config())
+                    .expect("edit mode resolves")
+                    .edit_mode,
+                spelling.1
+            );
+        }
+    }
+
+    #[test]
+    fn file_rule_presentation_keeps_optional_operation_marker_and_fields() {
+        use rcode_protocol::{FileAction, FileOperation, FileRule};
+
+        let rule = FileRule {
+            path: PathBuf::from("src/lib.rs"),
+            operation: None,
+            recursive: true,
+            action: FileAction::Deny,
+        };
+        let rendered = project_file_rule(&rule);
+        let entries = rendered.table_entries().expect("inline table");
+        let entry = |key: &str| {
+            entries
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str().to_string())
+                .expect("rule field")
+        };
+        assert_eq!(entry("path"), "\"src/lib.rs\"");
+        assert_eq!(entry("operation"), "absent");
+        assert_eq!(entry("recursive"), "true");
+        assert_eq!(entry("action"), "\"deny\"");
+
+        let with_operation = project_file_rule(&FileRule {
+            operation: Some(FileOperation::Read),
+            ..rule
+        });
+        let operation = with_operation
+            .table_entries()
+            .expect("inline table")
+            .iter()
+            .find(|(name, _)| name == "operation")
+            .map(|(_, value)| value.as_str().to_string())
+            .expect("operation field");
+        assert_eq!(operation, "\"read\"");
     }
 }

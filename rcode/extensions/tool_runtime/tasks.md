@@ -4,7 +4,7 @@
 - [x] `ToolRuntimeConfig`, `HOOK_CONFIG_VALIDATE`, and hot-reload update of the trusted root `keys::WORKSPACE_POLICY` with an empty `ancestor_roots` chain (`TOOL-API-02`)
 - [x] Structured JSON `ToolCallRequest` validator (`ParamType`, required checks, defaults, unknown keys) (`TOOL-API-03`, `TOOL-ACC-02`)
 - [x] `dyn ToolExecutor` concurrent ordered batch executor using caller's `&Scope`, enforcing per-operation canonical `ancestor_roots` boundary adjacency, firing `tool.before_execute`/`after_execute`/`on_error`, and publishing observational `tool.batch.*` / `tool.call.*` events (`TOOL-API-03`, `TOOL-ACC-05`)
-- [x] Built-in `read_file` and `write_file` tools with canonical target-path and multi-level `ancestor_roots` boundary containment (parent-chain adjacency, symlink-safe) and same-directory temp-file atomic rename (`TOOL-API-04`, `TOOL-ACC-03`)
+- [x] Built-in `read` and `write` tools with canonical target-path and multi-level `ancestor_roots` boundary containment (parent-chain adjacency, symlink-safe) and same-directory temp-file atomic rename (`TOOL-API-04`, `TOOL-ACC-03`)
 - [x] `spawn_subagent` bridge tool (`TOOL-API-04`, `TOOL-ACC-04`)
 - [ ] Pending managed `shell` checklist replacing the direct-argv `execute_command` completion claim (`TOOL-API-04`, `TOOL-ACC-04`):
   - [ ] Reserve `shell` at `init`, bind with `shell.enabled`, and describe managed Bash-compatible syntax; enforce canonical workspace and `ancestor_roots` bounds on the working directory; start a fresh noninteractive managed Rubash interpreter per call in a dedicated process of the same executable, requiring worker dispatch before normal preset initialization with no external interpreter fallback.

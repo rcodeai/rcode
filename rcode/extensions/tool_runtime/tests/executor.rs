@@ -344,7 +344,7 @@ async fn relative_boundaries_use_each_sessions_directory() {
         let results = execute(
             caller,
             vec![
-                call("read", "read_file", json!({ "path": "session.txt" })),
+                call("read", "read", json!({ "path": "session.txt" })),
                 call("capture", "capture_policy", json!({})),
             ],
         )
@@ -403,7 +403,7 @@ async fn absolute_boundaries_remain_fixed_with_a_session_directory() {
     let results = execute(
         &caller,
         vec![
-            call("read", "read_file", json!({ "path": "fixed.txt" })),
+            call("read", "read", json!({ "path": "fixed.txt" })),
             call("capture", "capture_policy", json!({})),
         ],
     )
@@ -487,7 +487,7 @@ async fn drive_relative_workspace_root_uses_matching_verbatim_session_base() {
     let caller = caller_with_session_directory(&root, Some(base));
     let results = execute(
         &caller,
-        vec![call("read", "read_file", json!({ "path": "hello.txt" }))],
+        vec![call("read", "read", json!({ "path": "hello.txt" }))],
     )
     .await;
 
@@ -509,7 +509,7 @@ async fn drive_relative_workspace_root_fails_closed_for_mismatched_or_indetermin
     let mismatched = caller_with_session_directory(&root, Some(base));
     let results = execute(
         &mismatched,
-        vec![call("mismatch", "read_file", json!({ "path": "file.txt" }))],
+        vec![call("mismatch", "read", json!({ "path": "file.txt" }))],
     )
     .await;
     assert!(results[0].is_error);
@@ -521,7 +521,7 @@ async fn drive_relative_workspace_root_fails_closed_for_mismatched_or_indetermin
     );
     let results = execute(
         &indeterminate,
-        vec![call("indeterminate", "read_file", json!({ "path": "file.txt" }))],
+        vec![call("indeterminate", "read", json!({ "path": "file.txt" }))],
     )
     .await;
     assert!(results[0].is_error);
@@ -706,7 +706,7 @@ async fn nonstreaming_tools_publish_no_output_chunks() {
     let results = execute(
         &caller,
         vec![
-            call("file", "read_file", json!({ "path": "note.txt" })),
+            call("file", "read", json!({ "path": "note.txt" })),
             call("long", "long_output", json!({ "size": 1_000 })),
         ],
     )

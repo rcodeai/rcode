@@ -9,7 +9,7 @@ use crate::executor_bgtask;
 use crate::output;
 use crate::policy;
 use crate::tools::{
-    ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
+    EditState, ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
     CALL_ID_ARGUMENT,
 };
 use crate::BgtaskTimingSampler;
@@ -35,6 +35,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 static NEXT_STANDALONE_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Internal-only invocation argument carrying the validated optional description to bound
+/// filesystem tools for approval display. It never appears in provider schemas or tool calls.
+pub(crate) const DESCRIPTION_ARGUMENT: &str = "__rcode_description";
 
 fn next_standalone_execution_id() -> String {
     let sequence = NEXT_STANDALONE_EXECUTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -94,6 +98,25 @@ fn insert_description(arguments: &mut Map<String, Value>, description: &str) {
     );
 }
 
+/// Composes the original validated invocation description with the compact target title of a
+/// bound built-in filesystem tool. Equivalent values are not repeated; either present value
+/// stands alone and both absent leaves the normal tool-name fallback.
+///
+/// Spec: TOOL-API-04, PROTO-API-13
+fn compose_filesystem_title(description: Option<&str>, target: Option<String>) -> Option<String> {
+    match (description, target) {
+        (Some(description), Some(target)) => {
+            if description.trim() == target.trim() {
+                Some(target)
+            } else {
+                Some(format!("{description} · {target}"))
+            }
+        }
+        (Some(description), None) => Some(description.to_string()),
+        (None, target) => target,
+    }
+}
+
 /// Whether a before-execute hook changed the invocation relative to its hook input.
 ///
 /// Framework options are executor-owned; identity and real argument changes count as rewrites.
@@ -149,6 +172,45 @@ impl Drop for WaitReceiptGuard {
     fn drop(&mut self) {
         if self.armed {
             release_bgtask_wait_receipt(&self.scope, &self.execution_id);
+        }
+    }
+}
+
+/// Settles or discards deferred hashline read credit for one bound `read` call.
+struct ReadCreditGuard {
+    state: Option<(Arc<EditState>, Scope, String)>,
+    settled: bool,
+}
+
+impl ReadCreditGuard {
+    fn new(state: Option<Arc<EditState>>, scope: &Scope, credit_id: String) -> Self {
+        Self {
+            state: state.map(|state| (state, scope.clone(), credit_id)),
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self, output: &str, truncated: bool) {
+        if let Some((state, scope, credit_id)) = &self.state {
+            state.settle_read_call(scope, credit_id, output, truncated);
+        }
+        self.settled = true;
+    }
+
+    fn discard(&mut self) {
+        if let Some((state, scope, credit_id)) = &self.state {
+            state.discard_read_call(scope, credit_id);
+        }
+        self.settled = true;
+    }
+}
+
+impl Drop for ReadCreditGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Some((state, scope, credit_id)) = &self.state {
+                state.discard_read_call(scope, credit_id);
+            }
         }
     }
 }
@@ -464,6 +526,25 @@ impl SubagentToolBindings {
     }
 }
 
+/// Identities of the bound built-in filesystem tools that receive the hidden call id.
+struct BoundFsTools {
+    read_file: Arc<dyn Tool>,
+    write_file: Arc<dyn Tool>,
+    edit: Arc<dyn Tool>,
+}
+
+impl BoundFsTools {
+    fn contains(&self, tool: &Arc<dyn Tool>) -> bool {
+        Arc::ptr_eq(tool, &self.read_file)
+            || Arc::ptr_eq(tool, &self.write_file)
+            || Arc::ptr_eq(tool, &self.edit)
+    }
+
+    fn is_read_file(&self, tool: &Arc<dyn Tool>) -> bool {
+        Arc::ptr_eq(tool, &self.read_file)
+    }
+}
+
 /// Executes tool batches directly under the caller's scope while preserving narrowed policy,
 /// per-agent allowlists, turn cancellation, and subagent ancestry.
 ///
@@ -475,6 +556,8 @@ pub(crate) struct ToolRuntimeExecutor {
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
     subagent_limits: Arc<RwLock<SubagentLimits>>,
+    edit_state: RwLock<Option<Arc<EditState>>>,
+    bound_fs_tools: RwLock<Option<BoundFsTools>>,
 }
 
 impl ToolRuntimeExecutor {
@@ -493,7 +576,48 @@ impl ToolRuntimeExecutor {
             max_parallel_calls,
             bgtask_timing,
             subagent_limits,
+            edit_state: RwLock::new(None),
+            bound_fs_tools: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_edit_state(&self, state: Arc<EditState>) {
+        *self.edit_state.write().unwrap_or_else(PoisonError::into_inner) = Some(state);
+    }
+
+    pub(crate) fn set_bound_fs_tools(
+        &self,
+        read_file: Arc<dyn Tool>,
+        write_file: Arc<dyn Tool>,
+        edit: Arc<dyn Tool>,
+    ) {
+        *self
+            .bound_fs_tools
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(BoundFsTools {
+            read_file,
+            write_file,
+            edit,
+        });
+    }
+
+    fn fs_tool_flags(&self, tool: &Arc<dyn Tool>) -> (bool, bool) {
+        match self
+            .bound_fs_tools
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            Some(bound) => (bound.contains(tool), bound.is_read_file(tool)),
+            None => (false, false),
+        }
+    }
+
+    fn edit_state(&self) -> Option<Arc<EditState>> {
+        self.edit_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -766,6 +890,12 @@ impl ToolRuntimeExecutor {
         // A child scope may shadow the registry service with a foreign tool under the reserved
         // name; name equality alone must never grant it the built-in's internal context.
         let is_bound_shell = Arc::ptr_eq(&tool, &self.shell_tool);
+        let (is_bound_fs, is_bound_read_file) = self.fs_tool_flags(&tool);
+        let read_credit_state = if is_bound_read_file {
+            self.edit_state()
+        } else {
+            None
+        };
         let resolved_owner = executor_bgtask::ResolvedOwner::from_scope(scope);
 
         if let Some(allowed) = caller.allowed_tools.as_ref() {
@@ -841,6 +971,9 @@ impl ToolRuntimeExecutor {
                         .await;
                 }
             };
+        // Effective intent phrase for this invocation: the validated user-supplied description,
+        // or the validated post-hook rewrite when before-execute hooks are present.
+        let mut effective_description = original_description.clone();
 
         let arguments = match definition.normalize_arguments(arguments) {
             Ok(arguments) => arguments,
@@ -886,7 +1019,11 @@ impl ToolRuntimeExecutor {
             .title
             .take()
             .filter(|title| !title.trim().is_empty());
-        hints.title = provider_title.or_else(|| original_description.clone());
+        hints.title = if is_bound_fs {
+            compose_filesystem_title(original_description.as_deref(), provider_title)
+        } else {
+            provider_title.or_else(|| original_description.clone())
+        };
         presentation.configure(hints);
         publish_presentation_start(scope, &presentation).await;
 
@@ -1024,10 +1161,11 @@ impl ToolRuntimeExecutor {
                         .await;
                 }
             };
+            effective_description = post_description;
             match definition.normalize_arguments(arguments) {
                 Ok(mut arguments) => {
                     if tool.requires_description() {
-                        if let Some(description) = post_description.as_deref() {
+                        if let Some(description) = effective_description.as_deref() {
                             insert_description(&mut arguments, description);
                         }
                     }
@@ -1201,11 +1339,24 @@ impl ToolRuntimeExecutor {
             // when a compliant before-execute hook renames the call. The key is still inserted only
             // after observable events/hooks and before dispatch; the shell strips it before
             // argument parsing.
-            if is_bound_shell {
+            if is_bound_shell || is_bound_fs {
                 arguments.insert(
                     CALL_ID_ARGUMENT.to_string(),
                     Value::String(call.id.clone()),
                 );
+            }
+            if is_bound_fs {
+                match effective_description.as_deref() {
+                    Some(description) => {
+                        arguments.insert(
+                            DESCRIPTION_ARGUMENT.to_string(),
+                            Value::String(description.to_string()),
+                        );
+                    }
+                    None => {
+                        arguments.remove(DESCRIPTION_ARGUMENT);
+                    }
+                }
             }
             let options = match executor_bgtask::resolve_background_options(
                 explicit_background.take(),
@@ -1246,6 +1397,7 @@ impl ToolRuntimeExecutor {
             let work_call_id = call.id.clone();
             let work_tool_name = call.name.clone();
             let work_tool = Arc::clone(&tool);
+            let work_read_credit_state = read_credit_state.clone();
             let max_output_bytes = workspace_policy.max_output_bytes;
             let factory = move |work_scope: Scope| async move {
                 ToolRuntimeExecutor::run_managed_work(
@@ -1263,6 +1415,7 @@ impl ToolRuntimeExecutor {
                     handoff_flag,
                     before_hook_rewrote,
                     resume_limits,
+                    work_read_credit_state,
                 )
                 .await
             };
@@ -1335,13 +1488,31 @@ impl ToolRuntimeExecutor {
         // when a compliant before-execute hook renames the call. The key is still inserted only
         // after observable events/hooks and before dispatch; the shell strips it before
         // argument parsing.
-        if is_bound_shell {
+        if is_bound_shell || is_bound_fs {
             arguments.insert(
                 CALL_ID_ARGUMENT.to_string(),
                 Value::String(call.id.clone()),
             );
         }
+        if is_bound_fs {
+            match effective_description.as_deref() {
+                Some(description) => {
+                    arguments.insert(
+                        DESCRIPTION_ARGUMENT.to_string(),
+                        Value::String(description.to_string()),
+                    );
+                }
+                None => {
+                    arguments.remove(DESCRIPTION_ARGUMENT);
+                }
+            }
+        }
         let policy = &workspace_policy;
+        let mut read_credit = ReadCreditGuard::new(
+            read_credit_state,
+            scope,
+            presentation.snapshot().execution_id,
+        );
         let execution_presentation = presentation.clone();
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
@@ -1453,6 +1624,7 @@ impl ToolRuntimeExecutor {
                 feedback,
                 ..
             })) => {
+                read_credit.discard();
                 extra.discard();
                 return self
                     .reject_post_capture_with_feedback(
@@ -1470,6 +1642,7 @@ impl ToolRuntimeExecutor {
                     .await;
             }
             Err(error) => {
+                read_credit.discard();
                 if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
                     extra.discard();
                 }
@@ -1524,6 +1697,7 @@ impl ToolRuntimeExecutor {
             presentation.mark_hook_rewritten();
         }
         if let Err(error) = after_outcome {
+            read_credit.discard();
             extra.discard();
             return self
                 .reject_post_capture(
@@ -1554,6 +1728,11 @@ impl ToolRuntimeExecutor {
         } else {
             ToolPresentationStatus::Succeeded
         };
+        if !after_rewritten && !result.is_error {
+            read_credit.settle(&result.output, result.truncated);
+        } else {
+            read_credit.discard();
+        }
         self.publish_completed(
             scope,
             caller,
@@ -1590,12 +1769,15 @@ impl ToolRuntimeExecutor {
         handed_off: Arc<AtomicBool>,
         before_hook_rewrote: bool,
         resume_limits: SubagentLimits,
+        read_credit_state: Option<Arc<EditState>>,
     ) -> ToolCallResult {
         let max_output_bytes = policy.max_output_bytes;
         let default_timeout_ms = policy.default_timeout_ms;
         let wait_execution_id = presentation.snapshot().execution_id;
         let mut wait_receipt_guard =
             WaitReceiptGuard::new(&scope, wait_execution_id.clone());
+        let mut read_credit =
+            ReadCreditGuard::new(read_credit_state, &scope, wait_execution_id.clone());
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
         let execution_presentation = presentation.clone();
@@ -1736,6 +1918,7 @@ impl ToolRuntimeExecutor {
                 }
                 if let Err(error) = after_outcome {
                     release_bgtask_wait_receipt(&scope, &wait_execution_id);
+                    read_credit.discard();
                     extra.discard();
                     let message = format!("tool.after_execute hook failed: {error}");
                     let (message, truncated) = output::truncate(message, max_output_bytes);
@@ -1767,6 +1950,11 @@ impl ToolRuntimeExecutor {
                     } else {
                         ToolPresentationStatus::Succeeded
                     };
+                    if !after_rewritten && !result.is_error {
+                        read_credit.settle(&result.output, result.truncated);
+                    } else {
+                        read_credit.discard();
+                    }
                     extra.finalize();
                     (result, status, ToolFeedback::Standard)
                 }
@@ -1777,6 +1965,7 @@ impl ToolRuntimeExecutor {
                 ..
             })) => {
                 release_bgtask_wait_receipt(&scope, &wait_execution_id);
+                read_credit.discard();
                 extra.discard();
                 let (message, truncated) = output::truncate(body, max_output_bytes);
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
@@ -1791,6 +1980,7 @@ impl ToolRuntimeExecutor {
             }
             Err(error) => {
                 release_bgtask_wait_receipt(&scope, &wait_execution_id);
+                read_credit.discard();
                 if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
                     extra.discard();
                 }

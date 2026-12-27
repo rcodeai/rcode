@@ -492,7 +492,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
                 "role": "researcher",
                 "task": "delegate",
                 "context_mode": "forked_snapshot",
-                "allowed_tools": ["read_file"],
+                "allowed_tools": ["read"],
                 "name": "research child"
             }),
         )],
@@ -514,7 +514,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .expect("spawner invoked");
     assert_eq!(spec.role.as_deref(), Some("researcher"));
     assert_eq!(spec.context_mode, ContextMode::ForkedSnapshot);
-    assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
+    assert_eq!(spec.allowed_tools, Some(vec!["read".to_string()]));
     assert_eq!(spec.name, "research child");
     assert!(spec.provider_override.is_none());
     assert!(spec.model_override.is_none());
@@ -705,7 +705,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
             json!({
                 "task": "delegate with a custom model",
                 "context_mode": "shared_workspace",
-                "allowed_tools": ["read_file", "write_file"],
+                "allowed_tools": ["read", "write"],
                 "name": "custom child",
                 "model": "openai/gpt-4.1:vendor-deliberate-v2",
                 "system_prompt": "Follow the custom prompt.",
@@ -742,7 +742,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     );
     assert_eq!(
         spec.allowed_tools,
-        Some(vec!["read_file".to_string(), "write_file".to_string()])
+        Some(vec!["read".to_string(), "write".to_string()])
     );
     assert_eq!(spec.max_iterations, Some(3));
     let defaulted = execute(

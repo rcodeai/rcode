@@ -188,9 +188,10 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
             "checkpoint_probe".to_string(),
-            "read_file".to_string(),
+            "edit".to_string(),
+            "read".to_string(),
             "shell".to_string(),
-            "write_file".to_string()
+            "write".to_string()
         ]
     );
 
@@ -257,10 +258,10 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
         ],
         "visibility must follow the current enable flags, not the previous generation"
     );
-    assert!(registry.get("read_file").is_none());
-    assert!(registry.is_registered("read_file"));
-    assert!(registry.is_reserved("read_file"));
-    assert!(registry.get("write_file").is_none());
+    assert!(registry.get("read").is_none());
+    assert!(registry.is_registered("read"));
+    assert!(registry.is_reserved("read"));
+    assert!(registry.get("write").is_none());
     assert!(registry.get("shell").is_some());
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));

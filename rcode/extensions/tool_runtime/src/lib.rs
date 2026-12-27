@@ -20,7 +20,7 @@ mod shell_config;
 mod shell_worker;
 mod tools;
 
-pub use config::ToolRuntimeConfig;
+pub use config::{EditMode, ToolRuntimeConfig};
 pub use shell_config::ShellConfig;
 pub use shell_worker::dispatch_shell_worker;
 
@@ -53,7 +53,10 @@ struct BuiltinBindings {
     registry: Arc<ToolRegistry>,
     read_file: ToolReservation,
     write_file: ToolReservation,
+    edit: ToolReservation,
     shell: ToolReservation,
+    /// Concrete executor retained so `post_init` can attach the shared edit state after hooks.
+    executor: Arc<executor::ToolRuntimeExecutor>,
     shell_tool: Arc<dyn Tool>,
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
@@ -83,9 +86,10 @@ impl BuiltinBindings {
         configuration: &ToolRuntimeConfig,
         shell: &ShellConfig,
     ) -> Vec<(&ToolReservation, ToolVisibility)> {
-        let mut updates = Vec::with_capacity(6);
+        let mut updates = Vec::with_capacity(7);
         updates.push((&self.read_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
+        updates.push((&self.edit, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.shell, visibility(shell.enabled)));
         if self.spawner_bound {
             updates.push((
@@ -262,8 +266,9 @@ impl Extension for ToolRuntimeExtension {
 
         // Reserve every built-in name unconditionally for the registry lifetime, even when the
         // tool is disabled or the spawner turns out to be unavailable at `post_init`.
-        let read_file = registry.reserve("read_file")?;
-        let write_file = registry.reserve("write_file")?;
+        let read_file = registry.reserve("read")?;
+        let write_file = registry.reserve("write")?;
+        let edit = registry.reserve("edit")?;
         let shell = registry.reserve("shell")?;
         let spawn_subagent = registry.reserve("spawn_subagent")?;
         let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
@@ -277,12 +282,22 @@ impl Extension for ToolRuntimeExtension {
         let shell_tool: Arc<dyn Tool> = Arc::new(tools::ShellTool);
         let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
         let subagent_limits = Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default()));
+        let executor = Arc::new(executor::ToolRuntimeExecutor::new(
+            Arc::clone(&registry),
+            Arc::clone(&shell_tool),
+            Arc::clone(&subagent_tools),
+            Arc::clone(&self.max_parallel_calls),
+            Arc::clone(&self.bgtask_timing),
+            Arc::clone(&subagent_limits),
+        ));
 
         *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
             registry: Arc::clone(&registry),
             read_file,
             write_file,
+            edit,
             shell,
+            executor: Arc::clone(&executor),
             shell_tool: Arc::clone(&shell_tool),
             spawn_subagent,
             spawn_custom_subagent,
@@ -291,20 +306,13 @@ impl Extension for ToolRuntimeExtension {
             bgtask_get,
             bgtask_stop,
             bgtask_wait,
-            subagent_tools: Arc::clone(&subagent_tools),
-            subagent_limits: Arc::clone(&subagent_limits),
+            subagent_tools,
+            subagent_limits,
             spawner_bound: false,
             post_initialized: false,
         });
 
-        let executor: Arc<dyn ToolExecutor> = Arc::new(executor::ToolRuntimeExecutor::new(
-            Arc::clone(&registry),
-            shell_tool,
-            subagent_tools,
-            Arc::clone(&self.max_parallel_calls),
-            Arc::clone(&self.bgtask_timing),
-            subagent_limits,
-        ));
+        let executor: Arc<dyn ToolExecutor> = executor;
         scope.register_service::<dyn ToolExecutor>(executor)?;
         Ok(())
     }
@@ -336,14 +344,31 @@ impl Extension for ToolRuntimeExtension {
         shell_configuration
             .validate()
             .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
+        // The edit grammar is fixed at startup (`edit_mode` is restart-required), so the shared
+        // state is attached once here and never replaced on reload.
+        let edit_state = Arc::new(tools::EditState::new(configuration.edit_mode));
+        bindings
+            .executor
+            .set_edit_state(Arc::clone(&edit_state));
+        let read_tool: Arc<dyn Tool> = Arc::new(tools::ReadFileTool::new(Arc::clone(&edit_state)));
+        let write_tool: Arc<dyn Tool> = Arc::new(tools::WriteFileTool);
+        let edit_tool: Arc<dyn Tool> = Arc::new(tools::EditTool::new(Arc::clone(&edit_state)));
+        bindings
+            .executor
+            .set_bound_fs_tools(Arc::clone(&read_tool), Arc::clone(&write_tool), Arc::clone(&edit_tool));
         bindings.registry.register_reserved(
             &bindings.read_file,
-            Arc::new(tools::ReadFileTool),
+            read_tool,
             visibility(configuration.enable_builtin_fs),
         )?;
         bindings.registry.register_reserved(
             &bindings.write_file,
-            Arc::new(tools::WriteFileTool),
+            write_tool,
+            visibility(configuration.enable_builtin_fs),
+        )?;
+        bindings.registry.register_reserved(
+            &bindings.edit,
+            edit_tool,
             visibility(configuration.enable_builtin_fs),
         )?;
         bindings.registry.register_reserved(
@@ -591,7 +616,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_core::ConfigDocument;
+    use rcode_core::{ConfigDocument, ConfigPath};
     use rcode_protocol::{
         keys, ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule, WorkspacePolicy,
     };
@@ -609,6 +634,8 @@ mod tests {
                 "max_output_bytes": 4_096,
                 "max_parallel_calls": 4,
                 "enable_builtin_fs": true,
+                "edit_mode": "sloppy",
+                "file_policy": [],
                 "enable_builtin_subagent_tool": true,
             }),
         );
@@ -624,9 +651,9 @@ mod tests {
         let registry = scope
             .require_service::<ToolRegistry>()
             .expect("registry service");
-        assert!(registry.is_reserved("read_file"));
+        assert!(registry.is_reserved("read"));
         assert!(registry.is_reserved("shell"));
-        assert!(!registry.is_registered("read_file"));
+        assert!(!registry.is_registered("read"));
         assert!(!registry.is_registered("shell"));
         assert!(scope.service::<dyn ToolExecutor>().is_some());
         assert!(scope.service::<ApprovalBroker>().is_some());
@@ -640,7 +667,7 @@ mod tests {
             .await
             .expect_err("missing home rejects activation");
         assert!(error.to_string().contains("missing_home"));
-        assert!(!registry.is_registered("read_file"));
+        assert!(!registry.is_registered("read"));
         assert!(scope
             .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
             .expect("policy state")
@@ -657,8 +684,8 @@ mod tests {
         let registry = scope
             .require_service::<ToolRegistry>()
             .expect("registry service");
-        assert!(registry.is_reserved("read_file"));
-        assert!(!registry.is_registered("read_file"));
+        assert!(registry.is_reserved("read"));
+        assert!(!registry.is_registered("read"));
         assert!(scope
             .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
             .expect("policy state")
@@ -676,7 +703,7 @@ mod tests {
                 .workspace_root,
             std::path::PathBuf::from("/home/user/project")
         );
-        assert!(registry.is_registered("read_file"));
+        assert!(registry.is_registered("read"));
         assert!(registry.is_registered("shell"));
         assert_eq!(
             scope
@@ -946,5 +973,153 @@ mod tests {
             extension.bgtask_timing.sample(),
             BgtaskTiming { auto_after_ms: 2_000, wake_delay_ms: 250 }
         );
+    }
+
+    #[tokio::test]
+    async fn committed_file_policy_reload_updates_the_root_policy_snapshot_hot() {
+        use rcode_protocol::{FileAction, FileOperation, FileRule};
+
+        let (scope, authority) = Scope::new_root_with_config_source(document(json!(".")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+        let registry = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+        let initial_policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert!(initial_policy.files.rules.is_empty());
+        assert!(registry.get("edit").is_some());
+        let captured = initial_policy.clone();
+
+        let mut reloaded = document(json!("."));
+        let section = reloaded
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert(
+            "file_policy".to_string(),
+            json!([
+                { "path": "src", "operation": "edit", "recursive": true, "action": "allow" },
+                { "path": "secrets", "action": "deny" }
+            ]),
+        );
+        let outcome = authority
+            .propose_reload(&scope, reloaded)
+            .await
+            .expect("valid file policy reload commits");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        assert!(outcome.pending_paths.is_empty());
+        extension.apply_reload(&scope);
+
+        let policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert_eq!(
+            policy.files.rules,
+            vec![
+                FileRule {
+                    path: std::path::PathBuf::from("src"),
+                    operation: Some(FileOperation::Edit),
+                    recursive: true,
+                    action: FileAction::Allow,
+                },
+                FileRule {
+                    path: std::path::PathBuf::from("secrets"),
+                    operation: None,
+                    recursive: false,
+                    action: FileAction::Deny,
+                },
+            ]
+        );
+        assert_eq!(
+            captured.files,
+            rcode_protocol::FilePolicy::default(),
+            "an already captured policy keeps its file rules"
+        );
+        assert!(registry.get("edit").is_some());
+    }
+
+    #[tokio::test]
+    async fn committed_edit_mode_reload_is_pending_while_hot_file_policy_applies() {
+        use rcode_protocol::{FileAction, FileRule};
+
+        let (scope, authority) = Scope::new_root_with_config_source(document(json!(".")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+
+        let mut changed = document(json!("."));
+        let section = changed
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("edit_mode".to_string(), json!("hashline"));
+        section.insert(
+            "file_policy".to_string(),
+            json!([{ "path": "deny.txt", "action": "deny" }]),
+        );
+        let outcome = authority
+            .propose_reload(&scope, changed)
+            .await
+            .expect("candidate with a restart-required field commits as partial");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+        assert_eq!(
+            outcome.pending_paths,
+            vec![ConfigPath::new([config::NAMESPACE, "edit_mode"]).expect("edit_mode path")]
+        );
+        extension.apply_reload(&scope);
+
+        // The restart-required edit mode stays at its active value, while the hot file policy
+        // from the same committed candidate is installed in the root policy snapshot.
+        let snapshot = scope.config();
+        assert_eq!(
+            snapshot.raw_section(config::NAMESPACE).and_then(|section| section.get("edit_mode")),
+            Some(&json!("sloppy"))
+        );
+        let policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert_eq!(
+            policy.files.rules,
+            vec![FileRule {
+                path: std::path::PathBuf::from("deny.txt"),
+                operation: None,
+                recursive: false,
+                action: FileAction::Deny,
+            }]
+        );
+
+        // A candidate that keeps edit_mode unchanged hot-reloads without pending paths.
+        let mut same_mode = document(json!("."));
+        let section = same_mode
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("max_parallel_calls".to_string(), json!(3));
+        let outcome = authority
+            .propose_reload(&scope, same_mode)
+            .await
+            .expect("pending edit_mode re-unioned with configured value clears");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        assert!(outcome.pending_paths.is_empty());
     }
 }

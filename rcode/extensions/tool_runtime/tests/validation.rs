@@ -757,9 +757,9 @@ async fn invalid_calls_fail_individually_and_complete_ordered_siblings() {
         &caller,
         "batch-1",
         vec![
-            call("1", "read_file", json!({})),
-            call("2", "read_file", json!({ "path": 7 })),
-            call("3", "read_file", json!({ "path": "file.txt", "extra": true })),
+            call("1", "read", json!({})),
+            call("2", "read", json!({ "path": 7 })),
+            call("3", "read", json!({ "path": "file.txt", "extra": true })),
             call("4", "missing_tool", json!({})),
             call("5", "echo", json!({ "tag": "kept" })),
         ],
@@ -784,7 +784,7 @@ async fn invalid_calls_fail_individually_and_complete_ordered_siblings() {
         .expect("error state recorded");
     assert_eq!(errors.len(), 4);
     assert_eq!(
-        errors.iter().filter(|entry| entry.starts_with("read_file:")).count(),
+        errors.iter().filter(|entry| entry.starts_with("read:")).count(),
         3
     );
     assert_eq!(

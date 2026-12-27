@@ -12022,7 +12022,7 @@ mod tests {
             turn_id: TurnId::new("tool-turn"),
             execution_id: execution_id.to_string(),
             call_id: call_id.to_string(),
-            name: "read_file".to_string(),
+            name: "read".to_string(),
             title: "Read file".to_string(),
             summary: "read a file".to_string(),
             is_root: true,
@@ -15934,7 +15934,7 @@ mod tests {
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let hidden = transcript_text(&model, 80).join("\n");
-        assert!(hidden.contains("⠋ Read file · read_file · running"));
+        assert!(hidden.contains("⠋ Read file · read · running"));
         assert!(!hidden.contains("reading input"));
         assert!(!hidden.contains("raw tool output"));
 
@@ -15963,7 +15963,7 @@ mod tests {
         config.show_tool_output = false;
         model.set_config(&config, &SharedFrontendTemplates::default(), false);
         let hidden_result = transcript_text(&model, 80).join("\n");
-        assert!(hidden_result.contains("⠋ Read file · read_file · running"));
+        assert!(hidden_result.contains("⠋ Read file · read · running"));
         assert!(!hidden_result.contains("final result body"));
         assert!(!hidden_result.contains("raw tool output"));
     }
@@ -16307,13 +16307,13 @@ mod tests {
         presentation.revision = 2;
         presentation.preview = Some(rcode_protocol::ToolPreview {
             title: "Working".to_string(),
-            message: "read_file".to_string(),
+            message: "read".to_string(),
             kind: ToolPreviewKind::Tool,
             max_lines: 1,
         });
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let output = transcript(&model);
-        assert!(output.contains("Working: read_file"), "{output}");
+        assert!(output.contains("Working: read"), "{output}");
         assert!(!output.contains("plan beta"), "{output}");
 
         presentation.revision = 3;
@@ -16984,7 +16984,7 @@ mod tests {
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let visible = transcript_text(&model, 80).join("\n");
-        assert!(visible.contains("✗ Read file · read_file · failed"));
+        assert!(visible.contains("✗ Read file · read · failed"));
         assert!(!visible.contains("secret failed body"));
         assert!(!visible.contains("second line"));
         assert!(model.lines.iter().all(|line| {
@@ -17052,7 +17052,7 @@ mod tests {
         assert_eq!(
             transcript_text(&model, 80)
                 .iter()
-                .filter(|line| line.contains("Read file · read_file"))
+                .filter(|line| line.contains("Read file · read"))
                 .count(),
             1
         );
@@ -17068,7 +17068,7 @@ mod tests {
         let visible = rows.join("\n");
         assert_eq!(
             rows.iter()
-                .filter(|line| line.contains("Read file · read_file"))
+                .filter(|line| line.contains("Read file · read"))
                 .count(),
             1
         );
@@ -17148,7 +17148,7 @@ mod tests {
             let text = content_row_text(&buffer, row);
             assert!(
                 text.starts_with(&format!(
-                    "{marker} Read file · read_file · {status} · read a file · 0.012 s"
+                    "{marker} Read file · read · {status} · read a file · 0.012 s"
                 )),
                 "{name} header: {text:?}"
             );
@@ -17222,8 +17222,8 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             None,
         );
-        duplicate.name = "read_file".to_string();
-        duplicate.title = "read_file".to_string();
+        duplicate.name = "read".to_string();
+        duplicate.title = "read".to_string();
         duplicate.summary = "duplicate summary".to_string();
         assert!(model.write_tool_presentation(Some(&session), &duplicate, true));
 
@@ -17266,10 +17266,10 @@ mod tests {
 
         let (_, duplicate_text) = row_text("duplicate summary");
         assert!(
-            duplicate_text.starts_with("✓ read_file · succeeded · duplicate summary"),
+            duplicate_text.starts_with("✓ read · succeeded · duplicate summary"),
             "duplicate name header: {duplicate_text:?}"
         );
-        assert_eq!(duplicate_text.matches("read_file").count(), 1);
+        assert_eq!(duplicate_text.matches("read").count(), 1);
     }
 
     #[test]
@@ -17577,7 +17577,7 @@ mod tests {
             .find(|row| row.contains("Read file"))
             .expect("running tool header is visible")
             .clone();
-        assert!(initial_header.starts_with("⠋ Read file · read_file · running · read a file · 0.005 s"));
+        assert!(initial_header.starts_with("⠋ Read file · read · running · read a file · 0.005 s"));
         let suffix: String = initial_header.chars().skip(1).collect();
         let cached_text = surface
             .model
@@ -17627,7 +17627,7 @@ mod tests {
         let terminal_rows = surface_rows(&surface);
         assert!(terminal_rows
             .iter()
-            .any(|row| row.starts_with("✓ Read file · read_file · succeeded · read a file · 0.005 s")));
+            .any(|row| row.starts_with("✓ Read file · read · succeeded · read a file · 0.005 s")));
         surface.tick_tool_animation().expect("inactive tick is a no-op");
         assert_eq!(surface_rows(&surface), terminal_rows);
     }
@@ -17663,7 +17663,7 @@ mod tests {
         let rows = surface_rows(&surface);
         assert!(rows
             .iter()
-            .any(|row| row.starts_with("⠋ Read file · read_file · running")));
+            .any(|row| row.starts_with("⠋ Read file · read · running")));
         surface
             .model
             .tool_spinner_frame = 4;
@@ -18893,7 +18893,7 @@ mod tests {
         assert!(!transcript_text(&model, 80).join("\n").contains("parked session output"));
         model.focus_session(Some(&session));
         let visible = transcript_text(&model, 80).join("\n");
-        assert!(visible.contains("Read file · read_file · succeeded"));
+        assert!(visible.contains("Read file · read · succeeded"));
         assert!(visible.contains("parked session output"));
         assert!(!visible.contains("raw parked content stays hidden"));
     }

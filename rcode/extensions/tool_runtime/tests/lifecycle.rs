@@ -50,12 +50,13 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
         "bgtask_list",
         "bgtask_stop",
         "bgtask_wait",
-        "shell",
-        "read_file",
+        "edit",
+        "read",
         "resume_subagent",
+        "shell",
         "spawn_custom_subagent",
         "spawn_subagent",
-        "write_file",
+        "write",
     ] {
         assert!(registry.is_reserved(name), "{name} must be reserved during init");
         assert!(!registry.is_registered(name), "{name} must not be bound during init");
@@ -69,6 +70,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
     assert_eq!(installed.default_timeout_ms, 5_000);
     assert_eq!(installed.max_output_bytes, 4_096);
     assert_eq!(installed.shell, rcode_protocol::ShellPolicy::default());
+    assert_eq!(installed.files, rcode_protocol::FilePolicy::default());
     assert_eq!(
         registry.list(),
         vec![
@@ -76,9 +78,10 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "read_file".to_string(),
+            "edit".to_string(),
+            "read".to_string(),
             "shell".to_string(),
-            "write_file".to_string()
+            "write".to_string()
         ]
     );
     assert!(registry.is_reserved("spawn_subagent"));
@@ -118,9 +121,10 @@ async fn absent_section_uses_fallback_defaults() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "read_file".to_string(),
+            "edit".to_string(),
+            "read".to_string(),
             "shell".to_string(),
-            "write_file".to_string()
+            "write".to_string()
         ]
     );
     assert!(registry.is_reserved("spawn_subagent"));
@@ -150,8 +154,9 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "read_file".to_string(),
-            "write_file".to_string()
+            "edit".to_string(),
+            "read".to_string(),
+            "write".to_string()
         ]
     );
 
@@ -183,8 +188,8 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
     let registry = unknown_root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
-    assert!(registry.is_reserved("read_file"));
-    assert!(!registry.is_registered("read_file"));
+    assert!(registry.is_reserved("read"));
+    assert!(!registry.is_registered("read"));
 
     let null_root = Scope::new_root(config_document(serde_json::Value::Null));
     let extension = rcode_tool_runtime::create_extension().expect("factory");
@@ -240,8 +245,8 @@ async fn invalid_startup_configuration_is_rejected_before_activation() {
     let registry = root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
-    assert!(registry.is_reserved("read_file"));
-    assert!(!registry.is_registered("read_file"));
+    assert!(registry.is_reserved("read"));
+    assert!(!registry.is_registered("read"));
     assert!(root.require_service::<dyn ToolExecutor>().is_ok());
 }
 
@@ -274,7 +279,7 @@ async fn builtin_tool_groups_can_be_disabled() {
         ],
         "management built-ins remain available while configurable groups are disabled"
     );
-    assert!(registry.get("read_file").is_none());
+    assert!(registry.get("read").is_none());
     assert!(registry.get("shell").is_none());
     assert!(registry.get("spawn_subagent").is_none());
     assert!(root.require_service::<dyn ToolExecutor>().is_ok());
@@ -295,8 +300,8 @@ async fn registry_shares_custom_tools_and_rejects_duplicates() {
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
     assert!(registry.get("echo").is_some());
-    assert!(registry.get("read_file").is_some());
-    assert!(registry.register(Arc::new(EchoTool::new("read_file"))).is_err());
+    assert!(registry.get("read").is_some());
+    assert!(registry.register(Arc::new(EchoTool::new("read"))).is_err());
     assert!(register_tool(&root, Arc::new(EchoTool::new("echo"))).is_err());
 }
 
@@ -315,7 +320,7 @@ async fn allowed_tools_filters_calls_without_aborting_siblings() {
     let results = execute(
         &caller,
         vec![
-            call("1", "read_file", json!({ "path": "file.txt" })),
+            call("1", "read", json!({ "path": "file.txt" })),
             call("2", "echo", json!({ "tag": "ok" })),
             call("3", "missing_tool", json!({})),
         ],
@@ -355,7 +360,7 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
                 "role": "general",
                 "task": "inspect the workspace",
                 "context_mode": "shared_workspace",
-                "allowed_tools": ["read_file"],
+                "allowed_tools": ["read"],
                 "name": "helper"
             }),
         )],
@@ -378,7 +383,7 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
         .expect("recorded subagent spec");
     assert_eq!(spec.task, "inspect the workspace");
     assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
-    assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
+    assert_eq!(spec.allowed_tools, Some(vec!["read".to_string()]));
     assert_eq!(spec.name, "helper");
     assert_eq!(
         *spawner.last_launch_kind.lock().unwrap(),
@@ -570,12 +575,12 @@ async fn hot_reload_widens_and_narrows_workspace_root() {
 
     let outside = execute(
         &caller,
-        vec![call("1", "read_file", json!({ "path": target.clone() }))],
+        vec![call("1", "read", json!({ "path": target.clone() }))],
     )
     .await;
     assert!(outside[0].is_error, "{}", outside[0].output);
     assert!(
-        outside[0].output.contains("workspace policy violation"),
+        outside[0].output.contains("file operation approval unavailable"),
         "{}",
         outside[0].output
     );
@@ -584,7 +589,7 @@ async fn hot_reload_widens_and_narrows_workspace_root() {
     assert_eq!(workspace_policy(&root).workspace_root, outer);
     let widened = execute(
         &caller,
-        vec![call("2", "read_file", json!({ "path": target.clone() }))],
+        vec![call("2", "read", json!({ "path": target.clone() }))],
     )
     .await;
     assert!(!widened[0].is_error, "{}", widened[0].output);
@@ -594,12 +599,12 @@ async fn hot_reload_widens_and_narrows_workspace_root() {
     assert_eq!(workspace_policy(&root).workspace_root, inner);
     let narrowed = execute(
         &caller,
-        vec![call("3", "read_file", json!({ "path": target }))],
+        vec![call("3", "read", json!({ "path": target }))],
     )
     .await;
     assert!(narrowed[0].is_error, "{}", narrowed[0].output);
     assert!(
-        narrowed[0].output.contains("workspace policy violation"),
+        narrowed[0].output.contains("file operation approval unavailable"),
         "{}",
         narrowed[0].output
     );

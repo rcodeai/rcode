@@ -1,0 +1,990 @@
+//! Configurable `edit` tool, per-agent snapshot state, and hashline `read` rendering/credit.
+
+mod apply;
+mod display;
+mod source;
+
+use super::render::{compact_path, diff_fence};
+use self::display::{DisplayFile, DisplayHunk, DisplayLine, decode_extra};
+use crate::config::EditMode as ConfigEditMode;
+use crate::executor::DESCRIPTION_ARGUMENT;
+use crate::policy;
+use crate::tools::{CALL_ID_ARGUMENT, fenced_literal_markdown, parameter};
+use async_trait::async_trait;
+use omp_edit::modes;
+use omp_edit::modes::hashline::format::{format_numbered_lines, split_addressable_file_lines};
+use omp_edit::modes::hashline::input::{
+    Patch as HashlinePatch, SplitOptions as HashlineSplitOptions,
+};
+use omp_edit::path_policy::PathPolicy;
+use omp_edit::store::{EditStore, file_hash, seen_lines_from_body};
+use omp_edit::text::{normalize_to_lf, strip_bom};
+use omp_edit::{
+    ArgSnapshot, ArgStream, EditMode as OmpEditMode, FileOpIntent, Inspection, Location,
+};
+use rcode_core::{CoreResult, Scope};
+use rcode_protocol::{
+    keys, validate_tool_description, AgentContextState, ParamType, Tool, ToolCallRequest,
+    ToolCallResult, ToolDefinition, ToolPresentationHandle, ToolPresentationHints,
+    ToolResultDisplay, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+const EDIT_DISPLAY_ID: &str = "rcode.edit";
+const MAX_AUTHORIZE_ROUNDS: usize = 16;
+
+fn omp_mode(mode: ConfigEditMode) -> OmpEditMode {
+    match mode {
+        ConfigEditMode::Replace => OmpEditMode::Replace,
+        ConfigEditMode::Patch => OmpEditMode::Patch,
+        ConfigEditMode::ApplyPatch => OmpEditMode::ApplyPatch,
+        ConfigEditMode::Hashline => OmpEditMode::Hashline,
+        ConfigEditMode::Sloppy => OmpEditMode::Sloppy,
+    }
+}
+
+/// Per-session, per-agent edit snapshots, clipboard state, and pending read-credit records.
+pub(crate) struct EditState {
+    mode: ConfigEditMode,
+    stores: Mutex<HashMap<(String, String), Arc<EditStore>>>,
+    settle_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    /// Pending hashline read credit keyed by the presentation execution ID, which is unique per
+    /// invocation even when model call IDs overlap.
+    pending_reads: Mutex<HashMap<(String, String), HashMap<String, PendingRead>>>,
+}
+
+struct PendingRead {
+    location: Location,
+    text: String,
+    rendered: String,
+    displayed: Vec<u32>,
+}
+
+fn agent_key(scope: &Scope) -> (String, String) {
+    match scope.get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT) {
+        Ok(Some(context)) => (context.session_id.0, context.agent_id.0),
+        _ => (String::new(), String::new()),
+    }
+}
+
+impl EditState {
+    pub(crate) fn new(mode: ConfigEditMode) -> Self {
+        Self {
+            mode,
+            stores: Mutex::new(HashMap::new()),
+            settle_locks: Mutex::new(HashMap::new()),
+            pending_reads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn lock_settlement(&self, scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = agent_key(scope);
+        let lock = {
+            let mut locks = self
+                .settle_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                locks
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        lock.lock_owned().await
+    }
+
+    fn mode(&self) -> ConfigEditMode {
+        self.mode
+    }
+
+    pub(crate) fn is_hashline(&self) -> bool {
+        matches!(self.mode, ConfigEditMode::Hashline)
+    }
+
+    fn store_for(&self, scope: &Scope) -> Arc<EditStore> {
+        let key = agent_key(scope);
+        self.stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| Arc::new(EditStore::new()))
+            .clone()
+    }
+
+    /// Renders a read result in hashline mode; `path` is the authorized absolute actual target.
+    ///
+    /// Spec: TOOL-API-04
+    pub(crate) fn render_read(
+        &self,
+        scope: &Scope,
+        policy: &WorkspacePolicy,
+        path: &Path,
+        text: String,
+    ) -> String {
+        self.render_read_call(scope, policy, path, text, "")
+    }
+
+    /// Execution-scoped hashline rendering whose seen-line credit is settled by the executor after
+    /// the final bounded hook-accepted result. `credit_id` is the presentation execution ID, not
+    /// the reusable protocol call ID.
+    ///
+    /// Spec: TOOL-API-04
+    pub(crate) fn render_read_call(
+        &self,
+        scope: &Scope,
+        policy: &WorkspacePolicy,
+        path: &Path,
+        text: String,
+        credit_id: &str,
+    ) -> String {
+        if !self.is_hashline() {
+            return text;
+        }
+        let (_, body) = strip_bom(&text);
+        let normalized = normalize_to_lf(body).into_owned();
+        let tag = file_hash(&normalized);
+        let display_path = read_display_path(policy, path);
+        let selected = split_addressable_file_lines(&normalized).join("\n");
+        let numbered = format_numbered_lines(&selected, 1);
+        let line_count = u32::try_from(numbered.split('\n').count()).unwrap_or(u32::MAX);
+        let displayed: Vec<u32> = (1..=line_count).collect();
+        let rendered = format!("[{display_path}#{tag}]\n{numbered}");
+        if credit_id.is_empty() {
+            // Direct execution has no executor hooks or bounds to wait for.
+            let store = self.store_for(scope);
+            credit_read(&store, &Location::Disk(path.to_path_buf()), &normalized, &displayed);
+            return rendered;
+        }
+        let pending = PendingRead {
+            location: Location::Disk(path.to_path_buf()),
+            text: normalized,
+            rendered: rendered.clone(),
+            displayed,
+        };
+        let key = agent_key(scope);
+        self.pending_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .insert(credit_id.to_string(), pending);
+        rendered
+    }
+
+    /// Credits complete hashline rows present in the final bounded, hook-accepted read result.
+    /// A replacement for the same execution discards earlier pending credit; no matching pending
+    /// read or a rewritten result records nothing.
+    pub(crate) fn settle_read_call(
+        &self,
+        scope: &Scope,
+        credit_id: &str,
+        output: &str,
+        truncated: bool,
+    ) {
+        if credit_id.is_empty() || !self.is_hashline() {
+            return;
+        }
+        let key = agent_key(scope);
+        let pending = self
+            .pending_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&key)
+            .and_then(|pending| pending.remove(credit_id));
+        let Some(pending) = pending else {
+            return;
+        };
+        let complete = if output == pending.rendered {
+            output
+        } else if truncated && pending.rendered.starts_with(output) {
+            // A bounded result cuts on a UTF-8 boundary; only lines terminated by a newline (or the
+            // exact whole output above) are complete.
+            match output.rfind('\n') {
+                Some(index) => &output[..=index],
+                None => "",
+            }
+        } else {
+            // Hook-rewritten or otherwise replaced output discards pending credit.
+            return;
+        };
+        let allowed: HashSet<u32> = pending.displayed.iter().copied().collect();
+        let mut credited: Vec<u32> = seen_lines_from_body(complete)
+            .into_iter()
+            .filter(|line| allowed.contains(line))
+            .collect();
+        credited.sort_unstable();
+        credited.dedup();
+        let store = self.store_for(scope);
+        credit_read(&store, &pending.location, &pending.text, &credited);
+    }
+
+    /// Discards pending read credit for a failed, rewritten, cancelled, or abandoned call.
+    pub(crate) fn discard_read_call(&self, scope: &Scope, credit_id: &str) {
+        if credit_id.is_empty() {
+            return;
+        }
+        let key = agent_key(scope);
+        if let Some(pending) = self
+            .pending_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&key)
+        {
+            pending.remove(credit_id);
+        }
+    }
+}
+
+fn credit_read(store: &EditStore, location: &Location, text: &str, lines: &[u32]) {
+    if lines.is_empty() {
+        // Line 0 is never an anchor and keeps the version's seen set restrictive.
+        store.record(location, text, Some(&[0]));
+        return;
+    }
+    let tag = store.record(location, text, Some(&[0]));
+    store.record_seen_lines(location, &tag, lines);
+}
+
+fn read_display_path(policy: &WorkspacePolicy, path: &Path) -> String {
+    let base = policy
+        .base_directory
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let root = if policy.workspace_root.is_absolute() {
+        policy.workspace_root.clone()
+    } else {
+        base.join(&policy.workspace_root)
+    };
+    let mut candidates = vec![root.clone()];
+    if let Ok(canonical) = std::fs::canonicalize(&root) {
+        if canonical != root {
+            candidates.push(canonical);
+        }
+    }
+    for candidate in candidates {
+        if let Ok(relative) = path.strip_prefix(&candidate) {
+            if !relative.as_os_str().is_empty() {
+                return relative.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// Built-in configurable edit tool.
+///
+/// Spec: TOOL-API-04
+pub(crate) struct EditTool {
+    state: Arc<EditState>,
+}
+
+impl EditTool {
+    pub(crate) fn new(state: Arc<EditState>) -> Self {
+        Self { state }
+    }
+
+    async fn execute_edit(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: Option<&ToolPresentationHandle>,
+    ) -> CoreResult<String> {
+        let mut arguments = arguments;
+        let call_id = match arguments.remove(CALL_ID_ARGUMENT) {
+            Some(Value::String(value)) => value,
+            Some(_) => {
+                return Err(policy::tool_error(
+                    "parameter '__rcode_call_id' must be a string",
+                ));
+            }
+            None => String::new(),
+        };
+        let internal_description = arguments.remove(DESCRIPTION_ARGUMENT);
+        let plain_description = arguments.remove(TOOL_DESCRIPTION_ARGUMENT);
+        let description = validate_tool_description(
+            internal_description.as_ref().or(plain_description.as_ref()),
+            false,
+        )?
+        .map(str::to_string);
+        let mode = omp_mode(self.state.mode());
+        let snapshot = build_snapshot(mode, &arguments)?;
+        if !snapshot.complete {
+            return Err(policy::tool_error("Edit arguments were incomplete"));
+        }
+        let engine = modes::engine_for(mode, true, 0.95, mode == OmpEditMode::Hashline, 0);
+        let inspection = engine.inspect(&snapshot);
+        let path_policy = path_policy_for(workspace_policy).await?;
+        let store = self.state.store_for(scope);
+        let mut auth = source::AuthorizedSet::load_initial(
+            scope,
+            workspace_policy,
+            path_policy,
+            &call_id,
+            description.as_deref(),
+            &inspection,
+        )
+        .await?;
+
+        // Probe against a forked store so authorization retries cannot consume live reveals,
+        // clipboard registers, or no-op counters.
+        let mut rounds = 0;
+        loop {
+            if rounds >= MAX_AUTHORIZE_ROUNDS {
+                return Err(policy::tool_error(
+                    "edit target authorization did not converge",
+                ));
+            }
+            rounds += 1;
+            if mode == OmpEditMode::Hashline {
+                verify_hashline_provenance(
+                    &auth,
+                    &store,
+                    snapshot.input.as_deref().unwrap_or_default(),
+                )?;
+            }
+            let probe_store = store.fork();
+            let (outcome, pending) = {
+                let mut files = auth.source();
+                let outcome = engine.stage(&snapshot, &mut files, &probe_store);
+                (outcome, files.take_pending())
+            };
+            if !pending.is_empty() {
+                let progressed = auth
+                    .authorize_pending(scope, workspace_policy, pending, &call_id)
+                    .await?;
+                if !progressed {
+                    return Err(policy::tool_error(
+                        "edit target authorization did not converge",
+                    ));
+                }
+                continue;
+            }
+            if let Ok(staged) = &outcome {
+                let missing = auth.missing_staged_targets(staged);
+                if !missing.is_empty() {
+                    let progressed = auth
+                        .authorize_pending(scope, workspace_policy, missing, &call_id)
+                        .await?;
+                    if progressed {
+                        continue;
+                    }
+                    return Err(policy::tool_error(
+                        "edit target authorization did not converge",
+                    ));
+                }
+            }
+            break;
+        }
+
+        // Final staging runs against the live store so hashline reveal/no-op/clipboard semantics
+        // and sloppy partial-failure accounting are preserved for the actual commit. The
+        // per-agent settlement lock spans final staging through commit settlement so parallel
+        // edits cannot snapshot stale clipboard registers; approval waits happen after releasing
+        // the lock and before re-entering it.
+        let mut final_rounds = 0;
+        loop {
+            if final_rounds >= MAX_AUTHORIZE_ROUNDS {
+                return Err(policy::tool_error(
+                    "edit target authorization did not converge",
+                ));
+            }
+            final_rounds += 1;
+            let settle_guard = self.state.lock_settlement(scope).await;
+            if mode == OmpEditMode::Hashline {
+                verify_hashline_provenance(
+                    &auth,
+                    &store,
+                    snapshot.input.as_deref().unwrap_or_default(),
+                )?;
+            }
+            let (outcome, pending) = {
+                let mut files = auth.source();
+                let outcome = engine.stage(&snapshot, &mut files, &store);
+                (outcome, files.take_pending())
+            };
+            if !pending.is_empty() {
+                drop(settle_guard);
+                let progressed = auth
+                    .authorize_pending(scope, workspace_policy, pending, &call_id)
+                    .await?;
+                if !progressed {
+                    return Err(policy::tool_error(
+                        "edit target authorization did not converge",
+                    ));
+                }
+                continue;
+            }
+            match outcome {
+                Ok(staged) => {
+                    let missing = auth.missing_staged_targets(&staged);
+                    if !missing.is_empty() {
+                        drop(settle_guard);
+                        let progressed = auth
+                            .authorize_pending(scope, workspace_policy, missing, &call_id)
+                            .await?;
+                        if progressed {
+                            continue;
+                        }
+                        return Err(policy::tool_error(
+                            "edit target authorization did not converge",
+                        ));
+                    }
+                    let result = apply::commit_and_format(&auth, staged, store, presentation).await;
+                    drop(settle_guard);
+                    return result;
+                }
+                Err(error) => {
+                    drop(settle_guard);
+                    return Err(policy::tool_error(error.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// Rejects hashline tags that have no provenance in this agent's snapshot store.
+///
+/// The engine intentionally treats a tag that happens to match current content as a recovery
+/// path after restarts or eviction. rcode's contract requires every hashline tag to come from
+/// a read or write already recorded for the calling agent, so unseen/stale tags that match the
+/// current file must not bypass the seen-line guard.
+fn verify_hashline_provenance(
+    auth: &source::AuthorizedSet,
+    store: &EditStore,
+    input: &str,
+) -> CoreResult<()> {
+    let Ok(patch) = HashlinePatch::parse(
+        input,
+        &HashlineSplitOptions {
+            cwd: Some(&auth.path_policy.cwd),
+            path: None,
+        },
+    ) else {
+        return Ok(());
+    };
+    for section in &patch.sections {
+        let Some(tag) = section.file_hash.as_deref() else {
+            continue;
+        };
+        if tag.is_empty() {
+            continue;
+        }
+        let Some(location) = auth.existing_location(&section.path) else {
+            continue;
+        };
+        if store.has_hash(&location, tag) {
+            continue;
+        }
+        let mut message = format!(
+            "Edit rejected for {}: hash #{} is not from this session.",
+            section.path, tag
+        );
+        let mut origins: Vec<String> = store
+            .paths_with_hash(tag)
+            .into_iter()
+            .filter(|origin| origin != &location)
+            .map(|origin| origin.display().into_owned())
+            .collect();
+        origins.sort();
+        origins.dedup();
+        for origin in origins {
+            message.push_str(&format!(
+                "\nHash #{tag} was issued in this session for {origin}."
+            ));
+        }
+        return Err(policy::tool_error(message));
+    }
+    Ok(())
+}
+
+async fn path_policy_for(workspace_policy: &WorkspacePolicy) -> CoreResult<PathPolicy> {
+    let boundaries = policy::resolve_boundaries(workspace_policy).await?;
+    Ok(PathPolicy {
+        cwd: boundaries.workspace_root.clone(),
+        home_dir: boundaries.workspace_root.clone(),
+        url_schemes: Vec::new(),
+        url_alias_schemes: Vec::new(),
+        // rcode has no plan mode; this root also scopes hashline tag path recovery to the
+        // effective workspace before policy re-authorization.
+        plan_writable_roots: vec![boundaries.workspace_root.clone()],
+        plan_active: false,
+        block_auto_generated: false,
+    })
+}
+
+fn build_snapshot(mode: OmpEditMode, arguments: &Map<String, Value>) -> CoreResult<ArgSnapshot> {
+    match mode {
+        OmpEditMode::Replace | OmpEditMode::Patch => {
+            let text = serde_json::to_string(arguments)
+                .map_err(|error| policy::tool_error(format!("invalid edit arguments: {error}")))?;
+            let mut stream = ArgStream::new(false);
+            stream.push(&text);
+            stream.finish();
+            Ok(stream.snapshot())
+        }
+        OmpEditMode::ApplyPatch | OmpEditMode::Hashline | OmpEditMode::Sloppy => {
+            let input = if let Some(value) = arguments.get("input") {
+                value.as_str().ok_or_else(|| {
+                    policy::tool_error("parameter 'input' must be a string")
+                })?
+                .to_owned()
+            } else if let Some(value) = arguments.get("_input") {
+                value.as_str().ok_or_else(|| {
+                    policy::tool_error("parameter '_input' must be a string")
+                })?
+                .to_owned()
+            } else {
+                return Err(policy::tool_error("missing required parameter 'input'"));
+            };
+            let mut stream = ArgStream::new(true);
+            stream.push(&input);
+            stream.finish();
+            Ok(stream.snapshot())
+        }
+    }
+}
+
+enum EditTarget {
+    File(String),
+    Move { from: String, to: String },
+}
+
+fn edit_target_title(mode: ConfigEditMode, arguments: &Map<String, Value>) -> Option<String> {
+    let mode = omp_mode(mode);
+    let snapshot = build_snapshot(mode, arguments).ok()?;
+    let engine = modes::engine_for(mode, true, 0.95, mode == OmpEditMode::Hashline, 0);
+    let inspection = engine.inspect(&snapshot);
+    inspection_title(&inspection)
+}
+
+fn inspection_title(inspection: &Inspection) -> Option<String> {
+    let targets = canonical_edit_targets(inspection);
+    let first = targets.first()?;
+    let label = match first {
+        EditTarget::File(path) => compact_path(path),
+        EditTarget::Move { from, to } => {
+            format!("{} → {}", compact_path(from), compact_path(to))
+        }
+    };
+    if targets.len() > 1 {
+        Some(format!("{label} +{}", targets.len() - 1))
+    } else {
+        Some(label)
+    }
+}
+
+/// Groups inspection targets into canonical operations in request order: ordinary targets keep
+/// their first position, a move becomes one `from → destination` unit, and duplicate paths or
+/// moves are dropped without hiding a distinct target.
+fn canonical_edit_targets(inspection: &Inspection) -> Vec<EditTarget> {
+    let mut pending_moves: Vec<(String, String)> = inspection
+        .file_ops
+        .iter()
+        .filter_map(|intent| match intent {
+            FileOpIntent::Move { from, to } if !from.is_empty() && !to.is_empty() => {
+                Some((from.clone(), to.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut targets = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_moves: HashSet<(String, String)> = HashSet::new();
+
+    for path in &inspection.paths {
+        if path.is_empty() || seen_paths.contains(path) {
+            continue;
+        }
+        if let Some(index) = pending_moves
+            .iter()
+            .position(|(from, _)| from == path)
+        {
+            let (from, to) = pending_moves.remove(index);
+            if !seen_moves.insert((from.clone(), to.clone())) {
+                continue;
+            }
+            seen_paths.insert(from.clone());
+            seen_paths.insert(to.clone());
+            targets.push(EditTarget::Move { from, to });
+        } else {
+            seen_paths.insert(path.clone());
+            targets.push(EditTarget::File(path.clone()));
+        }
+    }
+
+    for intent in &inspection.file_ops {
+        match intent {
+            FileOpIntent::Delete { path } => {
+                if !path.is_empty() && seen_paths.insert(path.clone()) {
+                    targets.push(EditTarget::File(path.clone()));
+                }
+            }
+            FileOpIntent::Move { from, to } => {
+                if from.is_empty() || to.is_empty() || seen_moves.contains(&(from.clone(), to.clone())) {
+                    continue;
+                }
+                if !seen_paths.contains(from) && !seen_paths.contains(to) {
+                    seen_moves.insert((from.clone(), to.clone()));
+                    seen_paths.insert(from.clone());
+                    seen_paths.insert(to.clone());
+                    targets.push(EditTarget::Move {
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                } else if seen_paths.contains(from) && !seen_paths.contains(to) {
+                    if let Some(index) = targets
+                        .iter()
+                        .position(|target| matches!(target, EditTarget::File(path) if path == from))
+                    {
+                        seen_moves.insert((from.clone(), to.clone()));
+                        seen_paths.insert(to.clone());
+                        targets[index] = EditTarget::Move {
+                            from: from.clone(),
+                            to: to.clone(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+#[async_trait]
+impl Tool for EditTool {
+    fn definition(&self) -> ToolDefinition {
+        definition_for(omp_mode(self.state.mode()))
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some(EDIT_DISPLAY_ID)
+    }
+
+    /// Supplies the compact path title for the original requested target; the executor combines
+    /// it with any invocation description for bound filesystem providers.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            title: edit_target_title(self.state.mode(), &call.arguments),
+            ..ToolPresentationHints::default()
+        }
+    }
+
+    /// Presents accepted confirmed changes through the shared diff fence, keeping warnings,
+    /// rejections, and partial failure diagnostics separate. A missing or malformed observation
+    /// renders no frame.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        result: &ToolCallResult,
+        extra: Option<&Map<String, Value>>,
+        hook_rewritten: bool,
+    ) -> Option<ToolResultDisplay> {
+        let markdown = render_edit_display(result, extra, hook_rewritten)?;
+        Some(ToolResultDisplay {
+            markdown,
+            max_lines: NonZeroU16::new(8),
+            header_suffix: None,
+        })
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.execute_edit(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_edit(scope, workspace_policy, arguments, Some(&presentation))
+            .await
+    }
+}
+
+fn render_edit_display(
+    result: &ToolCallResult,
+    extra: Option<&Map<String, Value>>,
+    hook_rewritten: bool,
+) -> Option<String> {
+    let observation = decode_extra(extra?)?;
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(diff) = render_display_files(&observation.files, hook_rewritten, result.is_error) {
+        sections.push(diff_fence(&diff));
+    }
+    if !observation.warnings.is_empty() {
+        sections.push(fenced_literal_markdown(&format!(
+            "Warnings:\n{}",
+            observation.warnings.join("\n")
+        ))?);
+    }
+    if !observation.rejections.is_empty() {
+        sections.push(fenced_literal_markdown(&format!(
+            "Rejections:\n{}",
+            observation.rejections.join("\n")
+        ))?);
+    }
+    if observation.truncated {
+        sections.push("[truncated]".to_string());
+    }
+    if result.is_error && !result.output.is_empty() {
+        sections.push(fenced_literal_markdown(&result.output)?);
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// Renders confirmed per-file semantic hunks. A single-file single-hunk success omits the path
+/// header and range rows; multi-file results, hook-rewritten requests, and partial failures
+/// identify each file once with both move endpoints, while body-less files keep their identity.
+fn render_display_files(
+    files: &[DisplayFile],
+    hook_rewritten: bool,
+    is_error: bool,
+) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let show_headers = files.len() > 1 || hook_rewritten || is_error;
+    let mut rendered = Vec::with_capacity(files.len());
+    for file in files {
+        let body = render_hunks(&file.hunks);
+        let show_path = show_headers || body.is_empty();
+        let mut section = String::new();
+        if show_path {
+            section.push_str(&file.path);
+            if let Some(move_to) = file.move_to.as_deref() {
+                section.push_str(" → ");
+                section.push_str(move_to);
+            }
+            if !body.is_empty() {
+                section.push('\n');
+            }
+        }
+        section.push_str(&body);
+        if !section.is_empty() {
+            rendered.push(section);
+        }
+    }
+    (!rendered.is_empty()).then(|| rendered.join("\n\n"))
+}
+
+fn render_hunks(hunks: &[DisplayHunk]) -> String {
+    if hunks.is_empty() {
+        return String::new();
+    }
+    let multiple = hunks.len() > 1;
+    let mut body = String::new();
+    for hunk in hunks {
+        let mut rows = String::new();
+        for line in &hunk.lines {
+            if !rows.is_empty() {
+                rows.push('\n');
+            }
+            match line {
+                DisplayLine::Context { text } => {
+                    rows.push(' ');
+                    rows.push_str(text);
+                }
+                DisplayLine::Removed { text } => {
+                    rows.push('-');
+                    rows.push_str(text);
+                }
+                DisplayLine::Added { text } => {
+                    rows.push('+');
+                    rows.push_str(text);
+                }
+                DisplayLine::Eof => rows.push_str("\\ No newline at end of file"),
+            }
+        }
+        if rows.is_empty() && !multiple {
+            continue;
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        if multiple {
+            body.push_str(&format!(
+                "@@ -{},{} +{},{} @@",
+                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+            ));
+            if !rows.is_empty() {
+                body.push('\n');
+            }
+        }
+        body.push_str(&rows);
+    }
+    body
+}
+
+fn definition_for(mode: OmpEditMode) -> ToolDefinition {
+    let description = omp_edit::description(mode).to_string();
+    match mode {
+        OmpEditMode::Replace => {
+            let parameters = vec![
+                parameter(
+                    "path",
+                    "Path of the file to edit",
+                    ParamType::String,
+                    true,
+                    None,
+                ),
+                parameter(
+                    "old_string",
+                    "Text to find and replace",
+                    ParamType::String,
+                    false,
+                    None,
+                ),
+                parameter(
+                    "new_string",
+                    "Replacement text",
+                    ParamType::String,
+                    false,
+                    None,
+                ),
+                parameter(
+                    "replace_all",
+                    "Replace every occurrence of old_string",
+                    ParamType::Boolean,
+                    false,
+                    Some(Value::Bool(false)),
+                ),
+                parameter(
+                    "edits",
+                    "Ordered list of {old_string, new_string, replace_all?} entries",
+                    ParamType::Array,
+                    false,
+                    None,
+                ),
+            ];
+            let raw_json_schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" },
+                    "replace_all": { "type": "boolean", "default": false },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            });
+            ToolDefinition {
+                name: "edit".to_string(),
+                description,
+                parameters,
+                raw_json_schema: Some(raw_json_schema),
+            }
+        }
+        OmpEditMode::Patch => {
+            let parameters = vec![
+                parameter(
+                    "path",
+                    "Path of the file to patch",
+                    ParamType::String,
+                    true,
+                    None,
+                ),
+                parameter(
+                    "edits",
+                    "Ordered list of {op, rename?, diff?} patch entries",
+                    ParamType::Array,
+                    true,
+                    None,
+                ),
+            ];
+            let raw_json_schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string" },
+                                "rename": { "type": "string" },
+                                "diff": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["path", "edits"],
+                "additionalProperties": false
+            });
+            ToolDefinition {
+                name: "edit".to_string(),
+                description,
+                parameters,
+                raw_json_schema: Some(raw_json_schema),
+            }
+        }
+        OmpEditMode::ApplyPatch | OmpEditMode::Hashline | OmpEditMode::Sloppy => {
+            let parameters = vec![
+                parameter(
+                    "input",
+                    "Edit payload in the selected mode's documented grammar",
+                    ParamType::String,
+                    false,
+                    None,
+                ),
+                parameter(
+                    "_input",
+                    "Alias for input; ignored when input is present",
+                    ParamType::String,
+                    false,
+                    None,
+                ),
+            ];
+            let raw_json_schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "_input": { "type": "string" }
+                },
+                "anyOf": [
+                    { "required": ["input"] },
+                    { "required": ["_input"] }
+                ],
+                "additionalProperties": false
+            });
+            ToolDefinition {
+                name: "edit".to_string(),
+                description,
+                parameters,
+                raw_json_schema: Some(raw_json_schema),
+            }
+        }
+    }
+}
