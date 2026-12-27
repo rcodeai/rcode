@@ -4,15 +4,16 @@
 //! Spec: TOOL-API-03, TOOL-ACC-01, TOOL-ACC-02, TOOL-ACC-05, TOOL-ACC-09, TOOL-EXC-04,
 //! CTR-DEC-07
 
+use crate::config::{self, EditMode as ConfigEditMode};
 use crate::events::{self, Identity};
 use crate::executor_bgtask;
 use crate::output;
 use crate::policy;
 use crate::tools::{
-    EditState, ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
-    CALL_ID_ARGUMENT,
+    EditState, EditTool, ReadFileTool, ResumeSubagentTool, SpawnCustomSubagentTool,
+    SpawnSubagentTool, SubagentLimits, CALL_ID_ARGUMENT, EDIT_MODE_ARGUMENT,
 };
-use crate::BgtaskTimingSampler;
+use crate::{BgtaskTimingSampler, EditModeSampler};
 use futures_util::pin_mut;
 use futures_util::stream::{self, StreamExt};
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
@@ -178,27 +179,34 @@ impl Drop for WaitReceiptGuard {
 
 /// Settles or discards deferred hashline read credit for one bound `read` call.
 struct ReadCreditGuard {
-    state: Option<(Arc<EditState>, Scope, String)>,
+    state: Option<(Arc<EditState>, Scope, String, ConfigEditMode)>,
     settled: bool,
 }
 
 impl ReadCreditGuard {
-    fn new(state: Option<Arc<EditState>>, scope: &Scope, credit_id: String) -> Self {
+    fn new(
+        state: Option<Arc<EditState>>,
+        mode: Option<ConfigEditMode>,
+        scope: &Scope,
+        credit_id: String,
+    ) -> Self {
         Self {
-            state: state.map(|state| (state, scope.clone(), credit_id)),
+            state: state
+                .zip(mode)
+                .map(|(state, mode)| (state, scope.clone(), credit_id, mode)),
             settled: false,
         }
     }
 
     fn settle(&mut self, output: &str, truncated: bool) {
-        if let Some((state, scope, credit_id)) = &self.state {
-            state.settle_read_call(scope, credit_id, output, truncated);
+        if let Some((state, scope, credit_id, mode)) = &self.state {
+            state.settle_read_call(scope, credit_id, output, truncated, *mode);
         }
         self.settled = true;
     }
 
     fn discard(&mut self) {
-        if let Some((state, scope, credit_id)) = &self.state {
+        if let Some((state, scope, credit_id, _)) = &self.state {
             state.discard_read_call(scope, credit_id);
         }
         self.settled = true;
@@ -208,7 +216,7 @@ impl ReadCreditGuard {
 impl Drop for ReadCreditGuard {
     fn drop(&mut self) {
         if !self.settled {
-            if let Some((state, scope, credit_id)) = &self.state {
+            if let Some((state, scope, credit_id, _)) = &self.state {
                 state.discard_read_call(scope, credit_id);
             }
         }
@@ -531,6 +539,8 @@ struct BoundFsTools {
     read_file: Arc<dyn Tool>,
     write_file: Arc<dyn Tool>,
     edit: Arc<dyn Tool>,
+    read_impl: Arc<ReadFileTool>,
+    edit_impl: Arc<EditTool>,
 }
 
 impl BoundFsTools {
@@ -542,6 +552,10 @@ impl BoundFsTools {
 
     fn is_read_file(&self, tool: &Arc<dyn Tool>) -> bool {
         Arc::ptr_eq(tool, &self.read_file)
+    }
+
+    fn is_edit(&self, tool: &Arc<dyn Tool>) -> bool {
+        Arc::ptr_eq(tool, &self.edit)
     }
 }
 
@@ -555,6 +569,7 @@ pub(crate) struct ToolRuntimeExecutor {
     subagent_tools: Arc<SubagentToolBindings>,
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
+    edit_mode_default: Arc<EditModeSampler>,
     subagent_limits: Arc<RwLock<SubagentLimits>>,
     edit_state: RwLock<Option<Arc<EditState>>>,
     bound_fs_tools: RwLock<Option<BoundFsTools>>,
@@ -567,6 +582,7 @@ impl ToolRuntimeExecutor {
         subagent_tools: Arc<SubagentToolBindings>,
         max_parallel_calls: Arc<AtomicUsize>,
         bgtask_timing: Arc<BgtaskTimingSampler>,
+        edit_mode_default: Arc<EditModeSampler>,
         subagent_limits: Arc<RwLock<SubagentLimits>>,
     ) -> Self {
         Self {
@@ -575,6 +591,7 @@ impl ToolRuntimeExecutor {
             subagent_tools,
             max_parallel_calls,
             bgtask_timing,
+            edit_mode_default,
             subagent_limits,
             edit_state: RwLock::new(None),
             bound_fs_tools: RwLock::new(None),
@@ -590,6 +607,8 @@ impl ToolRuntimeExecutor {
         read_file: Arc<dyn Tool>,
         write_file: Arc<dyn Tool>,
         edit: Arc<dyn Tool>,
+        read_impl: Arc<ReadFileTool>,
+        edit_impl: Arc<EditTool>,
     ) {
         *self
             .bound_fs_tools
@@ -598,19 +617,43 @@ impl ToolRuntimeExecutor {
             read_file,
             write_file,
             edit,
+            read_impl,
+            edit_impl,
         });
     }
 
-    fn fs_tool_flags(&self, tool: &Arc<dyn Tool>) -> (bool, bool) {
+    fn fs_tool_flags(&self, tool: &Arc<dyn Tool>) -> (bool, bool, bool) {
         match self
             .bound_fs_tools
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
-            Some(bound) => (bound.contains(tool), bound.is_read_file(tool)),
-            None => (false, false),
+            Some(bound) => (
+                bound.contains(tool),
+                bound.is_read_file(tool),
+                bound.is_edit(tool),
+            ),
+            None => (false, false, false),
         }
+    }
+
+    fn bound_read_tool(&self, tool: &Arc<dyn Tool>) -> Option<Arc<ReadFileTool>> {
+        self.bound_fs_tools
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|bound| {
+                Arc::ptr_eq(tool, &bound.read_file).then(|| Arc::clone(&bound.read_impl))
+            })
+    }
+
+    fn bound_edit_tool(&self, tool: &Arc<dyn Tool>) -> Option<Arc<EditTool>> {
+        self.bound_fs_tools
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|bound| Arc::ptr_eq(tool, &bound.edit).then(|| Arc::clone(&bound.edit_impl)))
     }
 
     fn edit_state(&self) -> Option<Arc<EditState>> {
@@ -870,8 +913,12 @@ impl ToolRuntimeExecutor {
         let registry = scope
             .service::<ToolRegistry>()
             .unwrap_or_else(|| Arc::clone(&self.registry));
-        let resolved = registry.get_with_definition(&call.name);
-        let Some((tool, definition)) = resolved else {
+        // Resolve the tool and its sampled definition on the original caller scope. Built-in
+        // read/edit tools derive their admitted mode from that exact definition below so
+        // validation, presentation, execution, background work and read settlement all observe
+        // the same mode. Foreign tools shadowing reserved names keep the original caller scope
+        // and never receive internal context.
+        let Some((tool, definition)) = registry.get_with_definition_scoped(scope, &call.name) else {
             publish_presentation_start(scope, &presentation).await;
             return self
                 .reject_pre_capture(
@@ -890,9 +937,35 @@ impl ToolRuntimeExecutor {
         // A child scope may shadow the registry service with a foreign tool under the reserved
         // name; name equality alone must never grant it the built-in's internal context.
         let is_bound_shell = Arc::ptr_eq(&tool, &self.shell_tool);
-        let (is_bound_fs, is_bound_read_file) = self.fs_tool_flags(&tool);
+        let (is_bound_fs, is_bound_read_file, is_bound_edit) = self.fs_tool_flags(&tool);
+        let bound_read_tool = if is_bound_read_file {
+            self.bound_read_tool(&tool)
+        } else {
+            None
+        };
+        let bound_edit_tool = if is_bound_edit {
+            self.bound_edit_tool(&tool)
+        } else {
+            None
+        };
+        let active_edit_mode = if is_bound_edit {
+            EditTool::mode_for_definition(&definition).or_else(|| {
+                Some(config::effective_edit_mode(scope, self.edit_mode_default.sample()))
+            })
+        } else if is_bound_read_file {
+            ReadFileTool::mode_for_definition(&definition).or_else(|| {
+                Some(config::effective_edit_mode(scope, self.edit_mode_default.sample()))
+            })
+        } else {
+            None
+        };
         let read_credit_state = if is_bound_read_file {
             self.edit_state()
+        } else {
+            None
+        };
+        let read_credit_mode = if is_bound_read_file {
+            active_edit_mode
         } else {
             None
         };
@@ -1009,7 +1082,17 @@ impl ToolRuntimeExecutor {
             name: name.clone(),
             arguments: presentation_arguments,
         };
-        let mut hints = tool.presentation(&presentation_call);
+        let mut hints = match active_edit_mode {
+            Some(mode) if is_bound_edit => bound_edit_tool
+                .as_ref()
+                .map(|edit| edit.presentation_with_mode(mode, &presentation_call))
+                .unwrap_or_else(|| tool.presentation(&presentation_call)),
+            Some(mode) if is_bound_read_file => bound_read_tool
+                .as_ref()
+                .map(|read| read.presentation_with_mode(mode, &presentation_call))
+                .unwrap_or_else(|| tool.presentation(&presentation_call)),
+            _ => tool.presentation(&presentation_call),
+        };
         let summary_hint = hints
             .summary
             .as_deref()
@@ -1358,6 +1441,14 @@ impl ToolRuntimeExecutor {
                     }
                 }
             }
+            if is_bound_read_file || is_bound_edit {
+                if let Some(mode) = active_edit_mode {
+                    arguments.insert(
+                        EDIT_MODE_ARGUMENT.to_string(),
+                        Value::String(mode.as_str().to_string()),
+                    );
+                }
+            }
             let options = match executor_bgtask::resolve_background_options(
                 explicit_background.take(),
                 original_description.as_deref(),
@@ -1398,6 +1489,7 @@ impl ToolRuntimeExecutor {
             let work_tool_name = call.name.clone();
             let work_tool = Arc::clone(&tool);
             let work_read_credit_state = read_credit_state.clone();
+            let work_read_credit_mode = read_credit_mode;
             let max_output_bytes = workspace_policy.max_output_bytes;
             let factory = move |work_scope: Scope| async move {
                 ToolRuntimeExecutor::run_managed_work(
@@ -1416,6 +1508,7 @@ impl ToolRuntimeExecutor {
                     before_hook_rewrote,
                     resume_limits,
                     work_read_credit_state,
+                    work_read_credit_mode,
                 )
                 .await
             };
@@ -1507,9 +1600,18 @@ impl ToolRuntimeExecutor {
                 }
             }
         }
+        if is_bound_read_file || is_bound_edit {
+            if let Some(mode) = active_edit_mode {
+                arguments.insert(
+                    EDIT_MODE_ARGUMENT.to_string(),
+                    Value::String(mode.as_str().to_string()),
+                );
+            }
+        }
         let policy = &workspace_policy;
         let mut read_credit = ReadCreditGuard::new(
             read_credit_state,
+            read_credit_mode,
             scope,
             presentation.snapshot().execution_id,
         );
@@ -1770,14 +1872,19 @@ impl ToolRuntimeExecutor {
         before_hook_rewrote: bool,
         resume_limits: SubagentLimits,
         read_credit_state: Option<Arc<EditState>>,
+        read_credit_mode: Option<ConfigEditMode>,
     ) -> ToolCallResult {
         let max_output_bytes = policy.max_output_bytes;
         let default_timeout_ms = policy.default_timeout_ms;
         let wait_execution_id = presentation.snapshot().execution_id;
         let mut wait_receipt_guard =
             WaitReceiptGuard::new(&scope, wait_execution_id.clone());
-        let mut read_credit =
-            ReadCreditGuard::new(read_credit_state, &scope, wait_execution_id.clone());
+        let mut read_credit = ReadCreditGuard::new(
+            read_credit_state,
+            read_credit_mode,
+            &scope,
+            wait_execution_id.clone(),
+        );
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
         let execution_presentation = presentation.clone();

@@ -4,14 +4,18 @@
 
 use crate::bindings::OwnerBindings;
 use crate::shell_config::ShellConfig;
+use rcode_config_contract::{session_setting, FieldPath};
 use rcode_core::{
-    ByteSizeResolver, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigResolutionContext,
-    ConfigSnapshot, ConfigValidationPayload, ConfigValueError, CoreResult, DurationResolver,
+    ByteSizeResolver, ConfigDiagnostic, ConfigResolutionContext, ConfigSnapshot,
+    ConfigValidationPayload, ConfigValueError, CoreError, CoreResult, DurationResolver,
     DurationUnit, HookOutcome, PathExpansion, PathResolver, Scope, HOOK_CONFIG_VALIDATE,
 };
 #[cfg(test)]
-use rcode_core::CoreError;
-use rcode_protocol::{FileAction, FileOperation, FilePolicy, FileRule, WorkspacePolicy};
+use rcode_core::ConfigDocument;
+use rcode_protocol::{
+    keys, session_metadata_keys, AgentContextState, FileAction, FileOperation, FilePolicy, FileRule,
+    ModelSpec, SessionMeta, ThinkingLevel, WorkspacePolicy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -29,14 +33,23 @@ const BGTASK_AUTO_AFTER_MS_FIELD: &str = "bgtask_auto_after_ms";
 const BGTASK_WAKE_DELAY_MS_FIELD: &str = "bgtask_wake_delay_ms";
 const MAX_OUTPUT_BYTES_FIELD: &str = "max_output_bytes";
 const EDIT_MODE_FIELD: &str = "edit_mode";
+const EDIT_RULES_FIELD: &str = "edit_rules";
 const FILE_POLICY_FIELD: &str = "file_policy";
 
-/// Stable comparator ID for the restart-required `["tool_runtime", "edit_mode"]` path.
-///
-/// Spec: TOOL-API-02, CTR-API-04
-pub(crate) const EDIT_MODE_COMPARATOR_ID: &str = "core.exact";
+const EDIT_MODE_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_mode"]);
+const EDIT_RULES_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_rules"]);
 
-const EDIT_MODE_GUIDANCE: &str = "use replace, patch, apply_patch, hashline, or sloppy";
+const EDIT_MODE_GUIDANCE: &str =
+    "use replace, patch, apply_patch, hashline, or sloppy in edit_mode and edit_rules rules";
+const EDIT_RULES_GUIDANCE: &str =
+    "use an array of edit_rules rule tables with mode and optional selectors";
+const EDIT_RULE_AGENT_GUIDANCE: &str = "use main or subagent for agent selectors in edit_rules";
+const EDIT_RULE_SELECTOR_GUIDANCE: &str =
+    "use nonempty string selectors in edit_rules; role, provider, model, and thinking_level accept '*'";
+const EDIT_RULE_THINKING_GUIDANCE: &str =
+    "use canonical thinking tokens in edit_rules thinking_level selectors";
+const EDIT_RULE_ALLOWED_KEYS: [&str; 6] =
+    ["mode", "agent", "role", "provider", "model", "thinking_level"];
 const FILE_POLICY_GUIDANCE: &str =
     "use rule tables with path, optional operation, optional recursive, and action";
 const FILE_RULE_ALLOWED_KEYS: [&str; 4] = ["path", "operation", "recursive", "action"];
@@ -124,6 +137,10 @@ pub(crate) fn parse_edit_mode(
     _context: &ConfigResolutionContext,
     field: &'static str,
 ) -> Result<EditMode, ConfigDiagnostic> {
+    parse_edit_mode_value(value, field)
+}
+
+fn parse_edit_mode_value(value: &Value, field: &'static str) -> Result<EditMode, ConfigDiagnostic> {
     let Some(text) = value.as_str() else {
         return Err(ConfigDiagnostic::new(
             NAMESPACE,
@@ -135,6 +152,399 @@ pub(crate) fn parse_edit_mode(
     EditMode::parse(text).ok_or_else(|| {
         ConfigDiagnostic::new(NAMESPACE, field, "invalid_value", EDIT_MODE_GUIDANCE)
     })
+}
+
+/// One ordered edit-mode override rule (`TOOL-API-02`).
+///
+/// A rule selects its `mode` when every present selector matches. Absent selectors impose no
+/// constraint, and a missing attribute never satisfies a selector. `agent` matches `main` or
+/// `subagent` exactly; the other selectors match case-sensitively against whole values where `*`
+/// matches zero or more characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EditRule {
+    pub mode: EditMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for EditRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        parse_edit_rule(&value, EDIT_RULES_FIELD).map_err(|diagnostic| {
+            <D::Error as serde::de::Error>::custom(diagnostic.to_string())
+        })
+    }
+}
+
+impl EditRule {
+    fn matches(&self, attributes: &EditRuleAttributes) -> bool {
+        self.agent
+            .as_deref()
+            .map_or(true, |selector| attributes.agent == Some(selector))
+            && selector_matches(self.role.as_deref(), attributes.role.as_deref())
+            && selector_matches(self.provider.as_deref(), attributes.provider.as_deref())
+            && selector_matches(self.model.as_deref(), attributes.model.as_deref())
+            && selector_matches(
+                self.thinking_level.as_deref(),
+                attributes.thinking_level.as_deref(),
+            )
+    }
+}
+
+/// Attributes available to selectors for one invocation (`TOOL-API-02`, `TOOL-API-03`).
+struct EditRuleAttributes {
+    agent: Option<&'static str>,
+    role: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    thinking_level: Option<String>,
+}
+
+fn selector_matches(selector: Option<&str>, attribute: Option<&str>) -> bool {
+    match selector {
+        None => true,
+        Some(selector) => attribute.is_some_and(|value| wildcard_matches(selector, value)),
+    }
+}
+
+/// Case-sensitive whole-string match where `*` matches zero or more characters.
+///
+/// Byte-wise scanning is equivalent for valid UTF-8: a literal segment starts with an ASCII or
+/// lead byte and cannot match at a continuation byte, so every accepted split stays on character
+/// boundaries and avoids per-match allocation.
+fn wildcard_matches(pattern: &str, value: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let value = value.as_bytes();
+    let (mut pattern_index, mut value_index) = (0, 0);
+    let mut star: Option<usize> = None;
+    let mut resume = 0;
+    while value_index < value.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            resume = value_index;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == value[value_index] {
+            pattern_index += 1;
+            value_index += 1;
+        } else if let Some(star_index) = star {
+            resume += 1;
+            value_index = resume;
+            pattern_index = star_index + 1;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+pub(crate) fn parse_edit_rules(
+    value: &Value,
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<Vec<EditRule>, ConfigDiagnostic> {
+    parse_edit_rules_value(value, field)
+}
+
+fn parse_edit_rules_value(
+    value: &Value,
+    field: &'static str,
+) -> Result<Vec<EditRule>, ConfigDiagnostic> {
+    let Some(items) = value.as_array() else {
+        return Err(ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            "invalid_type",
+            EDIT_RULES_GUIDANCE,
+        ));
+    };
+    items
+        .iter()
+        .map(|rule| parse_edit_rule(rule, field))
+        .collect()
+}
+
+fn parse_edit_rule(rule: &Value, field: &'static str) -> Result<EditRule, ConfigDiagnostic> {
+    let Some(object) = rule.as_object() else {
+        return Err(ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            "invalid_type",
+            EDIT_RULES_GUIDANCE,
+        ));
+    };
+    if object
+        .keys()
+        .any(|key| !EDIT_RULE_ALLOWED_KEYS.contains(&key.as_str()))
+    {
+        return Err(ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            "unknown_field",
+            "remove unknown keys from edit_rules rules",
+        ));
+    }
+    let Some(mode) = object.get("mode") else {
+        return Err(ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            "invalid_value",
+            "include mode in each edit_rules rule",
+        ));
+    };
+    let mode = parse_edit_mode_value(mode, field)?;
+    let agent = parse_edit_rule_selector(object, "agent", field)?;
+    if let Some(agent) = agent.as_deref() {
+        if !matches!(agent, "main" | "subagent") {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                field,
+                "invalid_value",
+                EDIT_RULE_AGENT_GUIDANCE,
+            ));
+        }
+    }
+    let role = parse_edit_rule_selector(object, "role", field)?;
+    let provider = parse_edit_rule_selector(object, "provider", field)?;
+    let model = parse_edit_rule_selector(object, "model", field)?;
+    let thinking_level = parse_edit_rule_selector(object, "thinking_level", field)?;
+    if let Some(thinking_level) = thinking_level.as_deref() {
+        if !thinking_level.contains('*')
+            && thinking_level != "default"
+            && ThinkingLevel::parse(thinking_level).is_none()
+        {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                field,
+                "invalid_value",
+                EDIT_RULE_THINKING_GUIDANCE,
+            ));
+        }
+    }
+    Ok(EditRule {
+        mode,
+        agent,
+        role,
+        provider,
+        model,
+        thinking_level,
+    })
+}
+
+fn parse_edit_rule_selector(
+    object: &serde_json::Map<String, Value>,
+    selector: &'static str,
+    field: &'static str,
+) -> Result<Option<String>, ConfigDiagnostic> {
+    let Some(value) = object.get(selector) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            "invalid_type",
+            EDIT_RULE_SELECTOR_GUIDANCE,
+        ));
+    };
+    if text.is_empty() {
+        return Err(ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            "invalid_value",
+            EDIT_RULE_SELECTOR_GUIDANCE,
+        ));
+    }
+    Ok(Some(text.to_string()))
+}
+
+fn validate_edit_rule(rule: &EditRule) -> Result<(), ConfigDiagnostic> {
+    for selector in [
+        &rule.agent,
+        &rule.role,
+        &rule.provider,
+        &rule.model,
+        &rule.thinking_level,
+    ] {
+        if let Some(text) = selector {
+            if text.is_empty() {
+                return Err(ConfigDiagnostic::new(
+                    NAMESPACE,
+                    EDIT_RULES_FIELD,
+                    "invalid_value",
+                    EDIT_RULE_SELECTOR_GUIDANCE,
+                ));
+            }
+        }
+    }
+    if let Some(agent) = rule.agent.as_deref() {
+        if !matches!(agent, "main" | "subagent") {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                EDIT_RULES_FIELD,
+                "invalid_value",
+                EDIT_RULE_AGENT_GUIDANCE,
+            ));
+        }
+    }
+    if let Some(thinking_level) = rule.thinking_level.as_deref() {
+        if !thinking_level.contains('*')
+            && thinking_level != "default"
+            && ThinkingLevel::parse(thinking_level).is_none()
+        {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                EDIT_RULES_FIELD,
+                "invalid_value",
+                EDIT_RULE_THINKING_GUIDANCE,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_edit_mode(value: &EditMode) -> CoreResult<Value> {
+    Ok(Value::String(value.as_str().to_string()))
+}
+
+pub(crate) fn validate_stored_edit_mode(value: &Value) -> CoreResult<()> {
+    let Some(text) = value.as_str() else {
+        return Err(CoreError::Config(
+            ConfigDiagnostic::new(NAMESPACE, EDIT_MODE_FIELD, "invalid_type", EDIT_MODE_GUIDANCE)
+                .to_string(),
+        ));
+    };
+    if EditMode::parse(text).is_none() {
+        return Err(CoreError::Config(
+            ConfigDiagnostic::new(NAMESPACE, EDIT_MODE_FIELD, "invalid_value", EDIT_MODE_GUIDANCE)
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_edit_rules(value: &Vec<EditRule>) -> CoreResult<Value> {
+    Ok(Value::Array(value.iter().map(edit_rule_to_value).collect()))
+}
+
+fn edit_rule_to_value(rule: &EditRule) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "mode".to_string(),
+        Value::String(rule.mode.as_str().to_string()),
+    );
+    for (key, selector) in [
+        ("agent", &rule.agent),
+        ("role", &rule.role),
+        ("provider", &rule.provider),
+        ("model", &rule.model),
+        ("thinking_level", &rule.thinking_level),
+    ] {
+        if let Some(selector) = selector {
+            object.insert(key.to_string(), Value::String(selector.clone()));
+        }
+    }
+    Value::Object(object)
+}
+
+pub(crate) fn validate_stored_edit_rules(value: &Value) -> CoreResult<()> {
+    parse_edit_rules_value(value, EDIT_RULES_FIELD)
+        .map(|_| ())
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+}
+
+/// Immutable session snapshot lookup and ordered rule matching for the edit tool mode.
+///
+/// A bound session uses its captured session settings; an unbound or legacy session falls back
+/// to the supplied owner default. Rules match the inherited trusted agent kind, role, and
+/// primary model attributes, and the first conjunctive match wins.
+pub(crate) fn effective_edit_mode(scope: &Scope, default: EditMode) -> EditMode {
+    let Ok(Some(meta)) = scope.get_inherited::<SessionMeta>(&keys::SESSION_META) else {
+        return default;
+    };
+    let Some(settings) = meta
+        .extra
+        .get(session_metadata_keys::SESSION_SETTINGS)
+        .and_then(Value::as_object)
+    else {
+        return default;
+    };
+    let session_default = session_setting(settings, EDIT_MODE_PATH)
+        .and_then(Value::as_str)
+        .and_then(EditMode::parse)
+        .unwrap_or(default);
+    let rules = session_setting(settings, EDIT_RULES_PATH)
+        .and_then(|value| parse_edit_rules_value(value, EDIT_RULES_FIELD).ok())
+        .unwrap_or_default();
+    select_edit_mode(&rules, &edit_rule_attributes(scope), session_default)
+}
+
+fn select_edit_mode(
+    rules: &[EditRule],
+    attributes: &EditRuleAttributes,
+    default: EditMode,
+) -> EditMode {
+    rules
+        .iter()
+        .find(|rule| rule.matches(attributes))
+        .map_or(default, |rule| rule.mode)
+}
+
+fn edit_rule_attributes(scope: &Scope) -> EditRuleAttributes {
+    let context = scope
+        .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+        .ok()
+        .flatten();
+    let (agent, role) = match context {
+        Some(context) => {
+            let agent = if context.parent_agent_id.is_none() && context.depth == 0 {
+                Some("main")
+            } else {
+                Some("subagent")
+            };
+            (agent, context.role)
+        }
+        None => (None, None),
+    };
+    let primary = scope
+        .get_inherited::<ModelSpec>(&keys::TOOL_PRIMARY_MODEL)
+        .ok()
+        .flatten();
+    let (provider, model, thinking_level) = match primary {
+        Some(spec) => (
+            Some(spec.provider),
+            Some(spec.model),
+            canonical_thinking_token(spec.thinking_level.as_ref()),
+        ),
+        None => (None, None, None),
+    };
+    EditRuleAttributes {
+        agent,
+        role,
+        provider,
+        model,
+        thinking_level,
+    }
+}
+
+fn canonical_thinking_token(thinking_level: Option<&ThinkingLevel>) -> Option<String> {
+    Some(thinking_level.map_or_else(
+        || "default".to_string(),
+        |level| level.as_str().to_string(),
+    ))
 }
 
 pub(crate) fn parse_file_policy(
@@ -289,28 +699,6 @@ pub(crate) const fn file_action_name(action: &FileAction) -> &'static str {
     }
 }
 
-/// Exact raw-JSON restart comparator mirroring Core's `core.exact` semantics.
-///
-/// Absence is distinct from JSON `null`, and no path, home, or filesystem normalization occurs.
-///
-/// Spec: TOOL-API-02, CORE-API-07
-pub(crate) fn compare_edit_mode(
-    active: &ConfigDocument,
-    desired: &ConfigDocument,
-    path: &ConfigPath,
-) -> CoreResult<bool> {
-    Ok(raw_value_at(active, path) == raw_value_at(desired, path))
-}
-
-fn raw_value_at<'a>(document: &'a ConfigDocument, path: &ConfigPath) -> Option<&'a Value> {
-    let mut segments = path.segments().iter();
-    let mut value = document.get(segments.next()?.as_str())?;
-    for segment in segments {
-        value = value.as_object()?.get(segment.as_str())?;
-    }
-    Some(value)
-}
-
 /// Samples the process home directory once for the owner's resolution lifetime.
 ///
 /// The value is captured as a native [`PathBuf`] by the extension constructor and reused for
@@ -358,6 +746,8 @@ struct RawToolRuntimeConfig {
     enable_builtin_fs: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     edit_mode: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    edit_rules: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     file_policy: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
@@ -409,6 +799,11 @@ impl RawToolRuntimeConfig {
                 .map_err(ConfigReadError::Config)?,
             None => defaults.edit_mode,
         };
+        let edit_rules = match self.edit_rules {
+            Some(value) => parse_edit_rules(&value, context, EDIT_RULES_FIELD)
+                .map_err(ConfigReadError::Config)?,
+            None => defaults.edit_rules,
+        };
         let file_policy = match self.file_policy {
             Some(value) => parse_file_policy(&value, context, FILE_POLICY_FIELD)
                 .map_err(ConfigReadError::Config)?,
@@ -433,6 +828,7 @@ impl RawToolRuntimeConfig {
             max_parallel_calls,
             enable_builtin_fs,
             edit_mode,
+            edit_rules,
             file_policy,
             enable_builtin_subagent_tool,
             enable_custom_subagent,
@@ -516,6 +912,7 @@ pub struct ToolRuntimeConfig {
     pub max_parallel_calls: usize,
     pub enable_builtin_fs: bool,
     pub edit_mode: EditMode,
+    pub edit_rules: Vec<EditRule>,
     pub file_policy: Vec<FileRule>,
     pub enable_builtin_subagent_tool: bool,
     pub enable_custom_subagent: bool,
@@ -535,6 +932,7 @@ impl Default for ToolRuntimeConfig {
             max_parallel_calls: 8,
             enable_builtin_fs: true,
             edit_mode: EditMode::Sloppy,
+            edit_rules: Vec::new(),
             file_policy: Vec::new(),
             enable_builtin_subagent_tool: true,
             enable_custom_subagent: false,
@@ -587,6 +985,9 @@ impl ToolRuntimeConfig {
                 "remove NUL characters from the workspace path",
             ));
         }
+        for rule in &self.edit_rules {
+            validate_edit_rule(rule)?;
+        }
         for rule in &self.file_policy {
             validate_file_rule_path(&rule.path, FILE_POLICY_FIELD)?;
         }
@@ -628,10 +1029,6 @@ pub(crate) fn register_validation(
     scope: &Scope,
     owner: OwnerBindings,
 ) -> CoreResult<()> {
-    scope.config_store().declare_restart_required(ConfigPath::new([
-        NAMESPACE,
-        EDIT_MODE_FIELD,
-    ])?)?;
     scope
         .hooks()
         .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
@@ -677,7 +1074,7 @@ fn validate_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_core::{ConfigDocument, ConfigValueErrorKind};
+    use rcode_core::ConfigValueErrorKind;
     use serde_json::json;
 
     fn context(home: Option<&str>) -> ConfigResolutionContext {
@@ -694,6 +1091,7 @@ mod tests {
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
             "edit_mode": "sloppy",
+            "edit_rules": [],
             "file_policy": [],
             "enable_builtin_subagent_tool": true,
             "enable_custom_subagent": false,
@@ -721,6 +1119,7 @@ mod tests {
         assert_eq!(configuration.max_output_bytes, 64 * 1024);
         assert_eq!(configuration.max_parallel_calls, 8);
         assert_eq!(configuration.edit_mode, EditMode::Sloppy);
+        assert!(configuration.edit_rules.is_empty());
         assert!(configuration.file_policy.is_empty());
         assert!(!configuration.enable_custom_subagent);
         assert!(configuration.validate().is_ok());
@@ -919,6 +1318,51 @@ mod tests {
             (json!({ "edit_mode": "fuzzy" }), "edit_mode", "invalid_value"),
             (json!({ "edit_mode": 1 }), "edit_mode", "invalid_type"),
             (json!({ "edit_mode": null }), "edit_mode", "invalid_type"),
+            (json!({ "edit_rules": {} }), "edit_rules", "invalid_type"),
+            (json!({ "edit_rules": [1] }), "edit_rules", "invalid_type"),
+            (json!({ "edit_rules": [{}] }), "edit_rules", "invalid_value"),
+            (json!({ "edit_rules": [{ "mode": "fuzzy" }] }), "edit_rules", "invalid_value"),
+            (json!({ "edit_rules": [{ "mode": 1 }] }), "edit_rules", "invalid_type"),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "agent": "other" }] }),
+                "edit_rules",
+                "invalid_value",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "agent": "*" }] }),
+                "edit_rules",
+                "invalid_value",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "agent": "" }] }),
+                "edit_rules",
+                "invalid_value",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "agent": null }] }),
+                "edit_rules",
+                "invalid_type",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "role": "" }] }),
+                "edit_rules",
+                "invalid_value",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "role": 1 }] }),
+                "edit_rules",
+                "invalid_type",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "thinking_level": "auto" }] }),
+                "edit_rules",
+                "invalid_value",
+            ),
+            (
+                json!({ "edit_rules": [{ "mode": "sloppy", "extra": 1 }] }),
+                "edit_rules",
+                "unknown_field",
+            ),
             (json!({ "file_policy": {} }), "file_policy", "invalid_type"),
             (json!({ "file_policy": [1] }), "file_policy", "invalid_type"),
             (
@@ -1016,6 +1460,7 @@ mod tests {
         assert_eq!(defaults.max_parallel_calls, 8);
         assert!(defaults.enable_builtin_fs);
         assert_eq!(defaults.edit_mode, EditMode::Sloppy);
+        assert!(defaults.edit_rules.is_empty());
         assert!(defaults.file_policy.is_empty());
         assert!(defaults.enable_builtin_subagent_tool);
         assert!(!defaults.enable_custom_subagent);
@@ -1034,6 +1479,7 @@ mod tests {
         assert_eq!(partial.workspace_root, PathBuf::from("."));
         assert!(!partial.enable_builtin_fs);
         assert_eq!(partial.edit_mode, EditMode::Sloppy);
+        assert!(partial.edit_rules.is_empty());
         assert!(partial.file_policy.is_empty());
         assert!(partial.enable_builtin_subagent_tool);
 
@@ -1063,13 +1509,22 @@ mod tests {
 
         let parsed: ToolRuntimeConfig = serde_json::from_value(json!({
             "edit_mode": "apply_patch",
+            "edit_rules": [{ "mode": "replace", "agent": "main", "model": "m*" }],
             "file_policy": [{ "path": "src", "operation": "edit", "recursive": true, "action": "allow" }]
         }))
         .expect("typed edit fields deserialize");
         assert_eq!(parsed.edit_mode, EditMode::ApplyPatch);
+        assert_eq!(parsed.edit_rules.len(), 1);
+        assert_eq!(parsed.edit_rules[0].mode, EditMode::Replace);
+        assert_eq!(parsed.edit_rules[0].agent.as_deref(), Some("main"));
+        assert_eq!(parsed.edit_rules[0].model.as_deref(), Some("m*"));
         assert_eq!(parsed.file_policy.len(), 1);
         assert_eq!(parsed.file_policy[0].path, PathBuf::from("src"));
         assert!(parsed.validate().is_ok());
+        assert!(serde_json::from_value::<ToolRuntimeConfig>(json!({
+            "edit_rules": [{ "mode": "sloppy", "agent": "other" }]
+        }))
+        .is_err());
     }
 
     #[test]
@@ -1165,23 +1620,362 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_restart_comparator_is_exact_raw_json() {
-        let mut active = ConfigDocument::new();
-        active.insert(NAMESPACE.to_string(), json!({ "edit_mode": "sloppy" }));
-        let mut desired = ConfigDocument::new();
-        desired.insert(NAMESPACE.to_string(), json!({ "edit_mode": "sloppy" }));
-        let path = ConfigPath::new([NAMESPACE, "edit_mode"]).expect("edit_mode path");
-        assert!(compare_edit_mode(&active, &desired, &path).expect("compare"));
+    fn edit_rules_parse_ordered_selectors_and_reject_invalid_forms() {
+        let parsed = parse_edit_rules(
+            &json!([
+                {
+                    "mode": "replace",
+                    "agent": "main",
+                    "role": "review*",
+                    "provider": "mock",
+                    "model": "gpt-*",
+                    "thinking_level": "default"
+                },
+                { "mode": "hashline", "thinking_level": "none" },
+                { "mode": "sloppy", "thinking_level": "high*" }
+            ]),
+            &context(None),
+            EDIT_RULES_FIELD,
+        )
+        .expect("valid edit rules parse");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].mode, EditMode::Replace);
+        assert_eq!(parsed[0].agent.as_deref(), Some("main"));
+        assert_eq!(parsed[0].role.as_deref(), Some("review*"));
+        assert_eq!(parsed[0].provider.as_deref(), Some("mock"));
+        assert_eq!(parsed[0].model.as_deref(), Some("gpt-*"));
+        assert_eq!(parsed[0].thinking_level.as_deref(), Some("default"));
+        assert_eq!(parsed[1].thinking_level.as_deref(), Some("none"));
 
-        desired.insert(NAMESPACE.to_string(), json!({ "edit_mode": "hashline" }));
-        assert!(!compare_edit_mode(&active, &desired, &path).expect("compare"));
+        for invalid in [
+            json!([{ "mode": "sloppy", "thinking_level": "auto" }]),
+            json!([{ "mode": "sloppy", "thinking_level": "" }]),
+            json!([{ "mode": "sloppy", "role": "" }]),
+            json!([{ "mode": "sloppy", "provider": null }]),
+            json!([{ "mode": "sloppy", "model": 7 }]),
+            json!([{ "mode": "sloppy", "agent": "Main" }]),
+            json!([{ "mode": "sloppy", "agent": "main*" }]),
+            json!([{ "mode": "sloppy", "unknown": true }]),
+            json!([{ "mode": "fuzzy" }]),
+            json!([{ "agent": "main" }]),
+        ] {
+            let error = parse_edit_rules(&invalid, &context(None), EDIT_RULES_FIELD)
+                .expect_err("invalid edit rules reject");
+            assert_eq!(error.owner(), NAMESPACE);
+            assert_eq!(error.field(), EDIT_RULES_FIELD);
+            assert!(!error.guidance().is_empty());
+        }
+    }
 
-        let absent = ConfigDocument::new();
-        let defaulted = {
-            let mut document = ConfigDocument::new();
-            document.insert(NAMESPACE.to_string(), json!({ "edit_mode": "sloppy" }));
-            document
+    #[test]
+    fn wildcard_matching_is_case_sensitive_whole_string_with_multiple_stars() {
+        assert!(wildcard_matches("*", ""));
+        assert!(wildcard_matches("*", "anything"));
+        assert!(wildcard_matches("", ""));
+        assert!(!wildcard_matches("", "nonempty"));
+        assert!(wildcard_matches("a*b*c", "abc"));
+        assert!(wildcard_matches("a*b*c", "abbbccc"));
+        assert!(!wildcard_matches("a*b*c", "abbb"));
+        assert!(wildcard_matches("review*", "reviewer"));
+        assert!(!wildcard_matches("Review*", "reviewer"));
+        assert!(!wildcard_matches("rev", "review"));
+        assert!(wildcard_matches("m?", "m?"));
+        assert!(!wildcard_matches("m?", "mx"));
+        assert!(wildcard_matches("é*", "éé"));
+        assert!(wildcard_matches("a*é", "a---é"));
+        assert!(!wildcard_matches("é", "e"));
+    }
+
+    #[test]
+    fn edit_rule_matching_is_ordered_conjunctive_and_requires_present_attributes() {
+        let attributes = EditRuleAttributes {
+            agent: Some("subagent"),
+            role: Some("reviewer".to_string()),
+            provider: Some("mock".to_string()),
+            model: Some("gpt-4o".to_string()),
+            thinking_level: Some("high".to_string()),
         };
-        assert!(!compare_edit_mode(&absent, &defaulted, &path).expect("compare"));
+        let matching = EditRule {
+            mode: EditMode::Replace,
+            agent: Some("subagent".to_string()),
+            role: Some("review*".to_string()),
+            provider: Some("mock".to_string()),
+            model: Some("gpt-*".to_string()),
+            thinking_level: Some("high".to_string()),
+        };
+        let fallback = EditRule {
+            mode: EditMode::Patch,
+            agent: Some("subagent".to_string()),
+            role: None,
+            provider: None,
+            model: None,
+            thinking_level: None,
+        };
+        let catch_all = EditRule {
+            mode: EditMode::Hashline,
+            agent: None,
+            role: None,
+            provider: None,
+            model: None,
+            thinking_level: None,
+        };
+        assert_eq!(
+            select_edit_mode(
+                &[matching.clone(), fallback.clone(), catch_all.clone()],
+                &attributes,
+                EditMode::Sloppy
+            ),
+            EditMode::Replace
+        );
+
+        let mut wrong_level = matching.clone();
+        wrong_level.thinking_level = Some("none".to_string());
+        assert_eq!(
+            select_edit_mode(
+                &[wrong_level, fallback.clone(), catch_all.clone()],
+                &attributes,
+                EditMode::Sloppy
+            ),
+            EditMode::Patch
+        );
+
+        let mut wrong_agent = fallback.clone();
+        wrong_agent.agent = Some("main".to_string());
+        assert_eq!(
+            select_edit_mode(&[wrong_agent], &attributes, EditMode::Hashline),
+            EditMode::Hashline
+        );
+
+        let empty = EditRuleAttributes {
+            agent: None,
+            role: None,
+            provider: None,
+            model: None,
+            thinking_level: None,
+        };
+        let provider_only = EditRule {
+            mode: EditMode::Replace,
+            agent: None,
+            role: None,
+            provider: Some("*".to_string()),
+            model: None,
+            thinking_level: None,
+        };
+        assert_eq!(
+            select_edit_mode(
+                &[provider_only, catch_all.clone()],
+                &empty,
+                EditMode::Sloppy
+            ),
+            EditMode::Hashline,
+            "missing attributes never satisfy a selector"
+        );
+        assert_eq!(
+            select_edit_mode(&[catch_all], &empty, EditMode::Sloppy),
+            EditMode::Hashline,
+            "omitted selectors impose no constraint"
+        );
+    }
+
+    #[test]
+    fn thinking_tokens_use_default_for_unspecified_levels() {
+        let attributes = EditRuleAttributes {
+            agent: Some("main"),
+            role: None,
+            provider: Some("mock".to_string()),
+            model: Some("gpt-4o".to_string()),
+            thinking_level: canonical_thinking_token(None),
+        };
+        assert_eq!(attributes.thinking_level.as_deref(), Some("default"));
+        let default_rule = EditRule {
+            mode: EditMode::Replace,
+            agent: None,
+            role: None,
+            provider: None,
+            model: None,
+            thinking_level: Some("default".to_string()),
+        };
+        let none_rule = EditRule {
+            mode: EditMode::Patch,
+            thinking_level: Some("none".to_string()),
+            ..default_rule.clone()
+        };
+        assert_eq!(
+            select_edit_mode(
+                &[default_rule.clone(), none_rule.clone()],
+                &attributes,
+                EditMode::Sloppy
+            ),
+            EditMode::Replace
+        );
+
+        let attributes_none = EditRuleAttributes {
+            thinking_level: canonical_thinking_token(Some(&ThinkingLevel::None)),
+            ..attributes
+        };
+        assert_eq!(attributes_none.thinking_level.as_deref(), Some("none"));
+        assert_eq!(
+            select_edit_mode(
+                &[default_rule, none_rule],
+                &attributes_none,
+                EditMode::Sloppy
+            ),
+            EditMode::Patch
+        );
+    }
+
+    #[test]
+    fn effective_edit_mode_uses_session_snapshot_attributes_and_first_match() {
+        use rcode_protocol::{AgentId, ContextMode, SessionId};
+
+        fn context_state(
+            parent_agent_id: Option<AgentId>,
+            depth: u32,
+            role: Option<&str>,
+        ) -> AgentContextState {
+            AgentContextState {
+                session_id: SessionId::new("s1"),
+                agent_id: AgentId::new("agent-x"),
+                parent_agent_id,
+                depth,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+                role: role.map(str::to_string),
+            }
+        }
+        fn model(thinking_level: Option<ThinkingLevel>) -> ModelSpec {
+            ModelSpec {
+                provider: "mock".to_string(),
+                model: "gpt-4o".to_string(),
+                thinking_level,
+            }
+        }
+        let settings = json!({
+            "tool_runtime.edit_mode": "patch",
+            "tool_runtime.edit_rules": [
+                {
+                    "mode": "replace",
+                    "agent": "subagent",
+                    "role": "review*",
+                    "provider": "mock",
+                    "model": "gpt-*",
+                    "thinking_level": "high"
+                },
+                {
+                    "mode": "hashline",
+                    "agent": "main",
+                    "provider": "mock",
+                    "model": "gpt-4o",
+                    "thinking_level": "default"
+                }
+            ]
+        });
+
+        let main_scope = session_scope(
+            settings.clone(),
+            Some(context_state(None, 0, None)),
+            Some(model(None)),
+        );
+        assert_eq!(
+            effective_edit_mode(&main_scope, EditMode::Sloppy),
+            EditMode::Hashline
+        );
+
+        let subagent_scope = session_scope(
+            settings.clone(),
+            Some(context_state(Some(AgentId::new("parent")), 1, Some("reviewer"))),
+            Some(model(Some(ThinkingLevel::High))),
+        );
+        assert_eq!(
+            effective_edit_mode(&subagent_scope, EditMode::Sloppy),
+            EditMode::Replace
+        );
+
+        let unmatched_subagent = session_scope(
+            settings.clone(),
+            Some(context_state(Some(AgentId::new("parent")), 1, Some("other"))),
+            Some(model(Some(ThinkingLevel::High))),
+        );
+        assert_eq!(
+            effective_edit_mode(&unmatched_subagent, EditMode::Sloppy),
+            EditMode::Patch,
+            "session captured default applies when no rule matches"
+        );
+
+        let unbound = Scope::new_root(ConfigDocument::new());
+        assert_eq!(
+            effective_edit_mode(&unbound, EditMode::ApplyPatch),
+            EditMode::ApplyPatch,
+            "unbound invocation uses the supplied owner default and no session rules"
+        );
+
+        let session_default_only = session_scope(
+            json!({ "tool_runtime.edit_mode": "hashline" }),
+            Some(context_state(None, 0, None)),
+            None,
+        );
+        assert_eq!(
+            effective_edit_mode(&session_default_only, EditMode::Sloppy),
+            EditMode::Hashline
+        );
+
+        let rule_without_model = session_scope(
+            json!({
+                "tool_runtime.edit_mode": "patch",
+                "tool_runtime.edit_rules": [
+                    { "mode": "replace", "provider": "mock" }
+                ]
+            }),
+            Some(context_state(None, 0, None)),
+            None,
+        );
+        assert_eq!(
+            effective_edit_mode(&rule_without_model, EditMode::Sloppy),
+            EditMode::Patch,
+            "a missing primary model attribute never satisfies a selector"
+        );
+
+        let malformed_settings = session_scope(
+            json!({
+                "tool_runtime.edit_mode": 7,
+                "tool_runtime.edit_rules": [{ "mode": "replace", "agent": "other" }]
+            }),
+            Some(context_state(None, 0, None)),
+            Some(model(None)),
+        );
+        assert_eq!(
+            effective_edit_mode(&malformed_settings, EditMode::ApplyPatch),
+            EditMode::ApplyPatch,
+            "malformed stored session settings fall back to the supplied owner default"
+        );
+    }
+
+    fn session_scope(
+        settings: Value,
+        context: Option<AgentContextState>,
+        primary: Option<ModelSpec>,
+    ) -> Scope {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut extra = serde_json::Map::new();
+        extra.insert(session_metadata_keys::SESSION_SETTINGS.to_string(), settings);
+        scope.set_local(
+            &keys::SESSION_META,
+            SessionMeta {
+                session_id: rcode_protocol::SessionId::new("s1"),
+                title: None,
+                directory: None,
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata: Default::default(),
+                extra,
+            },
+        );
+        if let Some(context) = context {
+            scope.set_local(&keys::AGENT_CONTEXT, context);
+        }
+        if let Some(primary) = primary {
+            scope.set_local(&keys::TOOL_PRIMARY_MODEL, primary);
+        }
+        scope
     }
 }

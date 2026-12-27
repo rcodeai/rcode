@@ -6,10 +6,11 @@ mod source;
 
 use super::render::{compact_path, diff_fence};
 use self::display::{DisplayFile, DisplayHunk, DisplayLine, decode_extra};
-use crate::config::EditMode as ConfigEditMode;
+use crate::config::{self, EditMode as ConfigEditMode};
 use crate::executor::DESCRIPTION_ARGUMENT;
 use crate::policy;
-use crate::tools::{CALL_ID_ARGUMENT, fenced_literal_markdown, parameter};
+use crate::tools::{fenced_literal_markdown, parameter, take_edit_mode_argument, CALL_ID_ARGUMENT};
+use crate::EditModeSampler;
 use async_trait::async_trait;
 use omp_edit::modes;
 use omp_edit::modes::hashline::format::{format_numbered_lines, split_addressable_file_lines};
@@ -32,7 +33,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 const EDIT_DISPLAY_ID: &str = "rcode.edit";
 const MAX_AUTHORIZE_ROUNDS: usize = 16;
@@ -48,8 +49,11 @@ fn omp_mode(mode: ConfigEditMode) -> OmpEditMode {
 }
 
 /// Per-session, per-agent edit snapshots, clipboard state, and pending read-credit records.
+///
+/// Edit mode is resolved per invocation and never stored here, so agent-local snapshots and
+/// clipboard state survive contextual mode changes.
 pub(crate) struct EditState {
-    mode: ConfigEditMode,
+    default_mode: Arc<EditModeSampler>,
     stores: Mutex<HashMap<(String, String), Arc<EditStore>>>,
     settle_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     /// Pending hashline read credit keyed by the presentation execution ID, which is unique per
@@ -72,13 +76,28 @@ fn agent_key(scope: &Scope) -> (String, String) {
 }
 
 impl EditState {
-    pub(crate) fn new(mode: ConfigEditMode) -> Self {
+    pub(crate) fn new(default_mode: Arc<EditModeSampler>) -> Self {
         Self {
-            mode,
+            default_mode,
             stores: Mutex::new(HashMap::new()),
             settle_locks: Mutex::new(HashMap::new()),
             pending_reads: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Current owner-default mode for unscoped definitions or direct invocations.
+    pub(crate) fn default_edit_mode(&self) -> ConfigEditMode {
+        self.default_mode.sample()
+    }
+
+    /// Resolves one invocation's mode, preferring an explicit pinned mode, then the contextual
+    /// session/default resolution.
+    pub(crate) fn resolve_mode(
+        &self,
+        scope: &Scope,
+        pinned: Option<ConfigEditMode>,
+    ) -> ConfigEditMode {
+        pinned.unwrap_or_else(|| config::effective_edit_mode(scope, self.default_edit_mode()))
     }
 
     async fn lock_settlement(&self, scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
@@ -95,14 +114,6 @@ impl EditState {
             )
         };
         lock.lock_owned().await
-    }
-
-    fn mode(&self) -> ConfigEditMode {
-        self.mode
-    }
-
-    pub(crate) fn is_hashline(&self) -> bool {
-        matches!(self.mode, ConfigEditMode::Hashline)
     }
 
     fn store_for(&self, scope: &Scope) -> Arc<EditStore> {
@@ -124,8 +135,9 @@ impl EditState {
         policy: &WorkspacePolicy,
         path: &Path,
         text: String,
+        mode: ConfigEditMode,
     ) -> String {
-        self.render_read_call(scope, policy, path, text, "")
+        self.render_read_call(scope, policy, path, text, "", mode)
     }
 
     /// Execution-scoped hashline rendering whose seen-line credit is settled by the executor after
@@ -140,8 +152,9 @@ impl EditState {
         path: &Path,
         text: String,
         credit_id: &str,
+        mode: ConfigEditMode,
     ) -> String {
-        if !self.is_hashline() {
+        if !matches!(mode, ConfigEditMode::Hashline) {
             return text;
         }
         let (_, body) = strip_bom(&text);
@@ -184,8 +197,9 @@ impl EditState {
         credit_id: &str,
         output: &str,
         truncated: bool,
+        mode: ConfigEditMode,
     ) {
-        if credit_id.is_empty() || !self.is_hashline() {
+        if credit_id.is_empty() {
             return;
         }
         let key = agent_key(scope);
@@ -198,6 +212,9 @@ impl EditState {
         let Some(pending) = pending else {
             return;
         };
+        if !matches!(mode, ConfigEditMode::Hashline) {
+            return;
+        }
         let complete = if output == pending.rendered {
             output
         } else if truncated && pending.rendered.starts_with(output) {
@@ -287,6 +304,34 @@ impl EditTool {
         Self { state }
     }
 
+    /// Derives the edit mode admitted by a definition sampled from this tool.
+    ///
+    /// Every edit mode has a distinct precomputed exact definition; matching the sampled
+    /// definition against those cached definitions pins the mode without reconstructing schemas,
+    /// matching descriptions heuristically, doing a second registry lookup, or forking the
+    /// caller scope.
+    pub(crate) fn mode_for_definition(definition: &ToolDefinition) -> Option<ConfigEditMode> {
+        EDIT_DEFINITIONS
+            .all()
+            .into_iter()
+            .find_map(|(cached, mode)| (cached == definition).then_some(mode))
+    }
+
+    /// Supplies the compact path title for the invocation-pinned mode, matching the mode used by
+    /// definition sampling, argument validation, and execution.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    pub(crate) fn presentation_with_mode(
+        &self,
+        mode: ConfigEditMode,
+        call: &ToolCallRequest,
+    ) -> ToolPresentationHints {
+        ToolPresentationHints {
+            title: edit_target_title(mode, &call.arguments),
+            ..ToolPresentationHints::default()
+        }
+    }
+
     async fn execute_edit(
         &self,
         scope: &Scope,
@@ -295,6 +340,7 @@ impl EditTool {
         presentation: Option<&ToolPresentationHandle>,
     ) -> CoreResult<String> {
         let mut arguments = arguments;
+        let pinned_mode = take_edit_mode_argument(&mut arguments)?;
         let call_id = match arguments.remove(CALL_ID_ARGUMENT) {
             Some(Value::String(value)) => value,
             Some(_) => {
@@ -311,7 +357,7 @@ impl EditTool {
             false,
         )?
         .map(str::to_string);
-        let mode = omp_mode(self.state.mode());
+        let mode = omp_mode(self.state.resolve_mode(scope, pinned_mode));
         let snapshot = build_snapshot(mode, &arguments)?;
         if !snapshot.complete {
             return Err(policy::tool_error("Edit arguments were incomplete"));
@@ -658,7 +704,11 @@ fn canonical_edit_targets(inspection: &Inspection) -> Vec<EditTarget> {
 #[async_trait]
 impl Tool for EditTool {
     fn definition(&self) -> ToolDefinition {
-        definition_for(omp_mode(self.state.mode()))
+        definition_for(omp_mode(self.state.default_edit_mode()))
+    }
+
+    fn definition_scoped(&self, scope: &Scope) -> ToolDefinition {
+        definition_for(omp_mode(self.state.resolve_mode(scope, None)))
     }
 
     fn display_id(&self) -> Option<&str> {
@@ -666,14 +716,13 @@ impl Tool for EditTool {
     }
 
     /// Supplies the compact path title for the original requested target; the executor combines
-    /// it with any invocation description for bound filesystem providers.
+    /// it with any invocation description for bound filesystem providers. Unscoped callers use
+    /// the current owner default; the executor calls [`Self::presentation_with_mode`] with the
+    /// invocation-pinned mode.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
-        ToolPresentationHints {
-            title: edit_target_title(self.state.mode(), &call.arguments),
-            ..ToolPresentationHints::default()
-        }
+        self.presentation_with_mode(self.state.default_edit_mode(), call)
     }
 
     /// Presents accepted confirmed changes through the shared diff fence, keeping warnings,
@@ -832,7 +881,7 @@ fn render_hunks(hunks: &[DisplayHunk]) -> String {
     body
 }
 
-fn definition_for(mode: OmpEditMode) -> ToolDefinition {
+fn build_definition_for(mode: OmpEditMode) -> ToolDefinition {
     let description = omp_edit::description(mode).to_string();
     match mode {
         OmpEditMode::Replace => {
@@ -987,4 +1036,52 @@ fn definition_for(mode: OmpEditMode) -> ToolDefinition {
             }
         }
     }
+}
+
+/// Immutable precomputed definitions shared by scoped discovery and mode derivation.
+struct EditDefinitionCache {
+    replace: ToolDefinition,
+    patch: ToolDefinition,
+    apply_patch: ToolDefinition,
+    hashline: ToolDefinition,
+    sloppy: ToolDefinition,
+}
+
+impl EditDefinitionCache {
+    fn new() -> Self {
+        Self {
+            replace: build_definition_for(OmpEditMode::Replace),
+            patch: build_definition_for(OmpEditMode::Patch),
+            apply_patch: build_definition_for(OmpEditMode::ApplyPatch),
+            hashline: build_definition_for(OmpEditMode::Hashline),
+            sloppy: build_definition_for(OmpEditMode::Sloppy),
+        }
+    }
+
+    fn for_mode(&self, mode: OmpEditMode) -> &ToolDefinition {
+        match mode {
+            OmpEditMode::Replace => &self.replace,
+            OmpEditMode::Patch => &self.patch,
+            OmpEditMode::ApplyPatch => &self.apply_patch,
+            OmpEditMode::Hashline => &self.hashline,
+            OmpEditMode::Sloppy => &self.sloppy,
+        }
+    }
+
+    fn all(&self) -> [(&ToolDefinition, ConfigEditMode); 5] {
+        [
+            (&self.replace, ConfigEditMode::Replace),
+            (&self.patch, ConfigEditMode::Patch),
+            (&self.apply_patch, ConfigEditMode::ApplyPatch),
+            (&self.hashline, ConfigEditMode::Hashline),
+            (&self.sloppy, ConfigEditMode::Sloppy),
+        ]
+    }
+}
+
+static EDIT_DEFINITIONS: LazyLock<EditDefinitionCache> =
+    LazyLock::new(EditDefinitionCache::new);
+
+fn definition_for(mode: OmpEditMode) -> ToolDefinition {
+    EDIT_DEFINITIONS.for_mode(mode).clone()
 }

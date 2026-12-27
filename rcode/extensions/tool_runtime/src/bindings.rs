@@ -1,12 +1,11 @@
-use crate::config::{self, EditMode, ToolRuntimeConfig, NAMESPACE};
+use crate::config::{self, EditMode, EditRule, ToolRuntimeConfig, NAMESPACE};
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
     FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
     InputDeclaration, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
-    RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
-    CONFIG_CONTRACT_PRESENTATION,
+    SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::FileRule;
 use rcode_core::{
@@ -25,12 +24,13 @@ const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
 const EDIT_MODE_FIELD: FieldKey = FieldKey::new("edit_mode");
+const EDIT_RULES_FIELD: FieldKey = FieldKey::new("edit_rules");
 const FILE_POLICY_FIELD: FieldKey = FieldKey::new("file_policy");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 11] = [
+const DECLARED_FIELDS: [FieldKey; 12] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
@@ -39,6 +39,7 @@ const DECLARED_FIELDS: [FieldKey; 11] = [
     MAX_PARALLEL_CALLS_FIELD,
     ENABLE_BUILTIN_FS_FIELD,
     EDIT_MODE_FIELD,
+    EDIT_RULES_FIELD,
     FILE_POLICY_FIELD,
     ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
     ENABLE_CUSTOM_SUBAGENT_FIELD,
@@ -59,6 +60,7 @@ const MAX_PARALLEL_CALLS_PATH: FieldPath =
 const ENABLE_BUILTIN_FS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_fs"]);
 const EDIT_MODE_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_mode"]);
+const EDIT_RULES_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_rules"]);
 const FILE_POLICY_PATH: FieldPath = FieldPath::new(&["tool_runtime", "file_policy"]);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_subagent_tool"]);
@@ -81,6 +83,8 @@ const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_fs");
 const EDIT_MODE_DEFAULT: FactKey<EditMode> =
     FactKey::new("tool_runtime.owner_default.edit_mode");
+const EDIT_RULES_DEFAULT: FactKey<Vec<EditRule>> =
+    FactKey::new("tool_runtime.owner_default.edit_rules");
 const FILE_POLICY_DEFAULT: FactKey<Vec<FileRule>> =
     FactKey::new("tool_runtime.owner_default.file_policy");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT: FactKey<bool> =
@@ -104,6 +108,8 @@ const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_fs");
 const EDIT_MODE_FINAL: FactKey<EditMode> =
     FactKey::new("tool_runtime.owner_value.edit_mode");
+const EDIT_RULES_FINAL: FactKey<Vec<EditRule>> =
+    FactKey::new("tool_runtime.owner_value.edit_rules");
 const FILE_POLICY_FINAL: FactKey<Vec<FileRule>> =
     FactKey::new("tool_runtime.owner_value.file_policy");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL: FactKey<bool> =
@@ -131,6 +137,8 @@ const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_builtin_fs", ENABLE_BUILTIN_FS_PATH);
 const EDIT_MODE_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.edit_mode", EDIT_MODE_PATH);
+const EDIT_RULES_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.edit_rules", EDIT_RULES_PATH);
 const FILE_POLICY_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.file_policy", FILE_POLICY_PATH);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION: PresentationKey = PresentationKey::new(
@@ -170,6 +178,7 @@ impl OwnerBindings {
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
             edit_mode: *evaluation.get(&EDIT_MODE_FINAL)?,
+            edit_rules: (*evaluation.get(&EDIT_RULES_FINAL)?).clone(),
             file_policy: (*evaluation.get(&FILE_POLICY_FINAL)?).clone(),
             enable_builtin_subagent_tool: *evaluation.get(&ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL)?,
             enable_custom_subagent: *evaluation.get(&ENABLE_CUSTOM_SUBAGENT_FINAL)?,
@@ -222,6 +231,10 @@ impl OwnerBindings {
         if let Some(value) = object.get(EDIT_MODE_FIELD.name()) {
             configuration.edit_mode =
                 config::parse_edit_mode(value, context, EDIT_MODE_FIELD.name())?;
+        }
+        if let Some(value) = object.get(EDIT_RULES_FIELD.name()) {
+            configuration.edit_rules =
+                config::parse_edit_rules(value, context, EDIT_RULES_FIELD.name())?;
         }
         if let Some(value) = object.get(FILE_POLICY_FIELD.name()) {
             configuration.file_policy =
@@ -335,6 +348,25 @@ pub(crate) fn register(
     register_field(
         &registration,
         context,
+        EDIT_RULES_FIELD,
+        EDIT_RULES_DEFAULT,
+        EDIT_RULES_FINAL,
+        default_edit_rules,
+        edit_rules,
+    )?;
+    registration.register_session_field::<EditMode>(
+        EDIT_MODE_FIELD,
+        config::encode_edit_mode,
+        config::validate_stored_edit_mode,
+    )?;
+    registration.register_session_field::<Vec<EditRule>>(
+        EDIT_RULES_FIELD,
+        config::encode_edit_rules,
+        config::validate_stored_edit_rules,
+    )?;
+    register_field(
+        &registration,
+        context,
         FILE_POLICY_FIELD,
         FILE_POLICY_DEFAULT,
         FILE_POLICY_FINAL,
@@ -440,12 +472,20 @@ fn declaration() -> OwnerDeclaration {
                 Some(EDIT_MODE_DEFAULT.id()),
                 FieldAbsent::DefaultFact,
                 FieldNull::Reject,
-                ApplyTiming::Restart,
-                Some(RestartDeclaration {
-                    path: EDIT_MODE_PATH,
-                    comparator_id: config::EDIT_MODE_COMPARATOR_ID,
-                    comparator: config::compare_edit_mode,
-                }),
+                ApplyTiming::NewSession,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                EDIT_RULES_FIELD,
+                EDIT_RULES_PATH,
+                EDIT_RULES_FINAL.id(),
+                Some(EDIT_RULES_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NewSession,
+                None,
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
             ),
@@ -591,11 +631,20 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         EDIT_MODE_PRESENTATION,
-        "select the edit tool grammar and arguments at startup",
+        "select the default edit tool grammar captured for new sessions",
         Some(InputSyntax::Enum(EDIT_MODE_SYNTAX)),
         EDIT_MODE_FIELD,
         EDIT_MODE_DEFAULT,
         EDIT_MODE_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        EDIT_RULES_PRESENTATION,
+        "override the edit tool grammar by ordered selector rules",
+        None,
+        EDIT_RULES_FIELD,
+        EDIT_RULES_DEFAULT,
+        EDIT_RULES_FINAL,
     )?;
     register_presentation(
         registration,
@@ -755,7 +804,7 @@ fn present(
         );
     }
     if selected == EDIT_MODE_PRESENTATION {
-        return project_field(
+        return project_field_with_apply(
             payload,
             owner,
             EDIT_MODE_PRESENTATION,
@@ -763,6 +812,19 @@ fn present(
             EDIT_MODE_DEFAULT,
             EDIT_MODE_FINAL,
             project_edit_mode,
+            ApplyTiming::NewSession,
+        );
+    }
+    if selected == EDIT_RULES_PRESENTATION {
+        return project_field_with_apply(
+            payload,
+            owner,
+            EDIT_RULES_PRESENTATION,
+            EDIT_RULES_FIELD,
+            EDIT_RULES_DEFAULT,
+            EDIT_RULES_FINAL,
+            project_edit_rules,
+            ApplyTiming::NewSession,
         );
     }
     if selected == FILE_POLICY_PRESENTATION {
@@ -810,6 +872,33 @@ pub(crate) fn project_field<T: Send + Sync + 'static>(
     final_fact: FactKey<T>,
     project: fn(&T) -> SafeDisplayValue,
 ) -> CoreResult<()> {
+    let apply = if payload.request().metadata.restart_paths().is_empty() {
+        ApplyTiming::NextUse
+    } else {
+        ApplyTiming::Restart
+    };
+    project_field_with_apply(
+        payload,
+        owner,
+        key,
+        field_key,
+        default_fact,
+        final_fact,
+        project,
+        apply,
+    )
+}
+
+pub(crate) fn project_field_with_apply<T: Send + Sync + 'static>(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+    key: PresentationKey,
+    field_key: FieldKey,
+    default_fact: FactKey<T>,
+    final_fact: FactKey<T>,
+    project: fn(&T) -> SafeDisplayValue,
+    apply: ApplyTiming,
+) -> CoreResult<()> {
     if payload.is_default_only() {
         if let Some(default) = payload.evaluation(owner, &key, &default_fact)? {
             payload.push(
@@ -832,11 +921,6 @@ pub(crate) fn project_field<T: Send + Sync + 'static>(
         .iter()
         .find(|field| *field.key() == field_key)
         .map_or(Disclosure::Withheld, |field| payload.evidence().source(field));
-    let apply = if payload.request().metadata.restart_paths().is_empty() {
-        ApplyTiming::NextUse
-    } else {
-        ApplyTiming::Restart
-    };
     payload.push(
         owner,
         PresentationRow::new(
@@ -868,6 +952,28 @@ fn project_bool(value: &bool) -> SafeDisplayValue {
 
 fn project_edit_mode(value: &EditMode) -> SafeDisplayValue {
     SafeDisplayValue::string(value.as_str())
+}
+
+fn project_edit_rules(value: &Vec<EditRule>) -> SafeDisplayValue {
+    SafeDisplayValue::array(value.iter().map(project_edit_rule).collect())
+}
+
+fn project_edit_rule(rule: &EditRule) -> SafeDisplayValue {
+    let selector = |selector: &Option<String>| match selector {
+        Some(value) => SafeDisplayValue::string(value.clone()),
+        None => SafeDisplayValue::absent(),
+    };
+    SafeDisplayValue::inline_table(vec![
+        (
+            "mode".to_string(),
+            SafeDisplayValue::string(rule.mode.as_str()),
+        ),
+        ("agent".to_string(), selector(&rule.agent)),
+        ("role".to_string(), selector(&rule.role)),
+        ("provider".to_string(), selector(&rule.provider)),
+        ("model".to_string(), selector(&rule.model)),
+        ("thinking_level".to_string(), selector(&rule.thinking_level)),
+    ])
 }
 
 fn project_file_rules(value: &Vec<FileRule>) -> SafeDisplayValue {
@@ -933,6 +1039,10 @@ fn default_enable_builtin_fs(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreR
 
 fn default_edit_mode(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<EditMode> {
     Ok(ToolRuntimeConfig::default().edit_mode)
+}
+
+fn default_edit_rules(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<EditRule>> {
+    Ok(ToolRuntimeConfig::default().edit_rules)
 }
 
 fn default_file_policy(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<FileRule>> {
@@ -1048,6 +1158,19 @@ fn edit_mode(candidate: &Candidate<'_>, inputs: &DeclaredInputs<'_>) -> CoreResu
         &EDIT_MODE_FIELD,
         &EDIT_MODE_DEFAULT,
         config::parse_edit_mode,
+    )
+}
+
+fn edit_rules(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Vec<EditRule>> {
+    resolve_field(
+        candidate,
+        inputs,
+        &EDIT_RULES_FIELD,
+        &EDIT_RULES_DEFAULT,
+        config::parse_edit_rules,
     )
 }
 
@@ -1307,6 +1430,7 @@ mod tests {
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
             "edit_mode": "sloppy",
+            "edit_rules": [],
             "file_policy": [],
             "enable_builtin_subagent_tool": true,
             "enable_custom_subagent": false,
@@ -1327,6 +1451,7 @@ mod tests {
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
         assert!(defaults.enable_builtin_fs);
         assert_eq!(defaults.edit_mode, EditMode::Sloppy);
+        assert!(defaults.edit_rules.is_empty());
         assert!(defaults.file_policy.is_empty());
         assert!(!defaults.enable_custom_subagent);
 
@@ -1351,6 +1476,7 @@ mod tests {
         assert_eq!(minimal.max_parallel_calls, 8);
         assert!(!minimal.enable_builtin_fs);
         assert_eq!(minimal.edit_mode, EditMode::Sloppy);
+        assert!(minimal.edit_rules.is_empty());
         assert!(minimal.file_policy.is_empty());
         assert!(minimal.enable_builtin_subagent_tool);
         assert!(!minimal.enable_custom_subagent);
@@ -1384,6 +1510,15 @@ mod tests {
             ("edit_mode", json!(1)),
             ("edit_mode", json!("fuzzy")),
             ("edit_mode", json!(null)),
+            ("edit_rules", json!({})),
+            ("edit_rules", json!([1])),
+            ("edit_rules", json!([{}])),
+            ("edit_rules", json!([{ "mode": "fuzzy" }])),
+            ("edit_rules", json!([{ "mode": "sloppy", "agent": "other" }])),
+            ("edit_rules", json!([{ "mode": "sloppy", "agent": "*" }])),
+            ("edit_rules", json!([{ "mode": "sloppy", "role": "" }])),
+            ("edit_rules", json!([{ "mode": "sloppy", "thinking_level": "auto" }])),
+            ("edit_rules", json!([{ "mode": "sloppy", "extra": 1 }])),
             ("file_policy", json!({})),
             ("file_policy", json!([1])),
             ("file_policy", json!([{ "path": "", "action": "allow" }])),
@@ -1450,29 +1585,22 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_is_restart_required_and_other_process_fields_are_next_use() {
+    fn edit_session_fields_are_new_session_and_other_fields_are_next_use() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 11);
+        assert_eq!(declaration.fields.len(), 12);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
-        let restart = declaration
-            .fields
-            .iter()
-            .find(|field| field.key == EDIT_MODE_FIELD)
-            .expect("edit_mode field")
-            .restart
-            .expect("edit_mode restart declaration");
-        assert_eq!(restart.path, EDIT_MODE_PATH);
-        assert_eq!(restart.comparator_id, config::EDIT_MODE_COMPARATOR_ID);
         assert!(declaration.fields.iter().all(|field| {
+            let expected_apply = if field.key == EDIT_MODE_FIELD || field.key == EDIT_RULES_FIELD {
+                ApplyTiming::NewSession
+            } else {
+                ApplyTiming::NextUse
+            };
             field.absent == FieldAbsent::DefaultFact
                 && field.disclosure == DisclosurePolicy::OwnerSafeProjection
                 && field.persistence_sensitivity == PersistenceSensitivity::Ordinary
-                && if field.key == EDIT_MODE_FIELD {
-                    field.apply == ApplyTiming::Restart && field.restart.is_some()
-                } else {
-                    field.apply == ApplyTiming::NextUse && field.restart.is_none()
-                }
+                && field.apply == expected_apply
+                && field.restart.is_none()
         }));
 
         let scope = scope(None);
@@ -1483,15 +1611,11 @@ mod tests {
             .expect("verified safe presentation metadata");
         assert_eq!(metadata.len(), declaration.fields.len());
         for item in &metadata {
-            if item.key().name() == "tool_runtime.edit_mode" {
-                assert_eq!(item.restart_paths(), &[EDIT_MODE_PATH][..]);
-            } else {
-                assert!(
-                    item.restart_paths().is_empty(),
-                    "{} must not carry a restart path",
-                    item.key().name()
-                );
-            }
+            assert!(
+                item.restart_paths().is_empty(),
+                "{} must not carry a restart path",
+                item.key().name()
+            );
         }
         let syntax = |name: &str| {
             metadata
@@ -1515,6 +1639,7 @@ mod tests {
             syntax("tool_runtime.edit_mode"),
             Some(InputSyntax::Enum(values)) if values == EDIT_MODE_SYNTAX
         ));
+        assert!(syntax("tool_runtime.edit_rules").is_none());
         assert!(syntax("tool_runtime.file_policy").is_none());
         assert!(syntax("tool_runtime.default_timeout_ms").is_none());
         assert!(syntax("tool_runtime.bgtask_auto_after_ms").is_none());
@@ -1543,6 +1668,7 @@ mod tests {
             "tool_runtime.bgtask_wake_delay_ms",
             "tool_runtime.enable_builtin_fs",
             "tool_runtime.edit_mode",
+            "tool_runtime.edit_rules",
             "tool_runtime.file_policy",
         ]
         .into_iter()
@@ -1570,7 +1696,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 8);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -1599,6 +1725,10 @@ mod tests {
         assert_eq!(
             row("tool_runtime.edit_mode").default,
             Disclosure::Known(Some(SafeDisplayValue::string("sloppy")))
+        );
+        assert_eq!(
+            row("tool_runtime.edit_rules").default,
+            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
         );
         assert_eq!(
             row("tool_runtime.file_policy").default,
@@ -1710,5 +1840,152 @@ mod tests {
             .map(|(_, value)| value.as_str().to_string())
             .expect("operation field");
         assert_eq!(operation, "\"read\"");
+    }
+
+    #[test]
+    fn owner_facts_parse_edit_rules_and_validate_selectors() {
+        let configured_scope = scope(Some(json!({
+            "edit_mode": "hashline",
+            "edit_rules": [
+                {
+                    "mode": "replace",
+                    "agent": "main",
+                    "provider": "mock",
+                    "model": "m*",
+                    "thinking_level": "high"
+                },
+                {
+                    "mode": "patch",
+                    "agent": "subagent",
+                    "role": "review*",
+                    "thinking_level": "default"
+                },
+                { "mode": "sloppy", "thinking_level": "*" }
+            ]
+        })));
+        let root_owner = owner(&configured_scope);
+        let configuration = root_owner
+            .evaluate_snapshot(configured_scope.config())
+            .expect("configured edit rules resolve");
+        assert_eq!(configuration.edit_mode, EditMode::Hashline);
+        assert_eq!(
+            configuration.edit_rules,
+            vec![
+                EditRule {
+                    mode: EditMode::Replace,
+                    agent: Some("main".to_string()),
+                    role: None,
+                    provider: Some("mock".to_string()),
+                    model: Some("m*".to_string()),
+                    thinking_level: Some("high".to_string()),
+                },
+                EditRule {
+                    mode: EditMode::Patch,
+                    agent: Some("subagent".to_string()),
+                    role: Some("review*".to_string()),
+                    provider: None,
+                    model: None,
+                    thinking_level: Some("default".to_string()),
+                },
+                EditRule {
+                    mode: EditMode::Sloppy,
+                    agent: None,
+                    role: None,
+                    provider: None,
+                    model: None,
+                    thinking_level: Some("*".to_string()),
+                },
+            ]
+        );
+        assert!(configuration.validate().is_ok());
+    }
+
+    #[test]
+    fn session_settings_capture_projects_edit_fields_and_validates_stored_values() {
+        use rcode_config_contract::session_setting;
+
+        let configured_scope = scope(Some(json!({
+            "edit_mode": "hashline",
+            "edit_rules": [{ "mode": "replace", "agent": "main" }]
+        })));
+        let root_owner = owner(&configured_scope);
+        let graph = root_owner.verify().expect("verified graph");
+        let document = graph
+            .capture_session_settings(configured_scope.config())
+            .expect("capture session settings");
+        assert_eq!(
+            session_setting(&document, EDIT_MODE_PATH),
+            Some(&json!("hashline"))
+        );
+        assert_eq!(
+            session_setting(&document, EDIT_RULES_PATH),
+            Some(&json!([{ "mode": "replace", "agent": "main" }]))
+        );
+        graph
+            .validate_session_settings(&document)
+            .expect("captured settings validate");
+
+        let default_scope = scope(None);
+        let default_owner = owner(&default_scope);
+        let default_graph = default_owner.verify().expect("verified default graph");
+        let defaults = default_graph
+            .capture_session_settings(default_scope.config())
+            .expect("capture default session settings");
+        assert_eq!(
+            session_setting(&defaults, EDIT_MODE_PATH),
+            Some(&json!("sloppy"))
+        );
+        assert_eq!(session_setting(&defaults, EDIT_RULES_PATH), Some(&json!([])));
+
+        for invalid in [
+            json!({ "tool_runtime.edit_mode": 1 }),
+            json!({ "tool_runtime.edit_mode": "fuzzy" }),
+            json!({ "tool_runtime.edit_mode": null }),
+            json!({ "tool_runtime.edit_rules": {} }),
+            json!({ "tool_runtime.edit_rules": [{ "mode": "fuzzy" }] }),
+            json!({ "tool_runtime.edit_rules": [{ "mode": "sloppy", "agent": "other" }] }),
+        ] {
+            let mut document = ConfigDocument::new();
+            for (key, value) in invalid.as_object().expect("invalid settings object") {
+                document.insert(key.clone(), value.clone());
+            }
+            assert!(
+                graph.validate_session_settings(&document).is_err(),
+                "{invalid} must reject"
+            );
+        }
+
+        let mut unknown = ConfigDocument::new();
+        unknown.insert("other.unknown".to_string(), json!({ "nested": true }));
+        graph
+            .validate_session_settings(&unknown)
+            .expect("unknown stored settings are preserved");
+    }
+
+    #[test]
+    fn edit_rule_presentation_keeps_optional_selector_markers() {
+        let rule = EditRule {
+            mode: EditMode::Replace,
+            agent: Some("main".to_string()),
+            role: None,
+            provider: None,
+            model: None,
+            thinking_level: Some("default".to_string()),
+        };
+        let rendered = project_edit_rule(&rule);
+        let entries = rendered.table_entries().expect("inline table");
+        let entry = |key: &str| {
+            entries
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str().to_string())
+                .expect("rule field")
+        };
+        assert_eq!(entry("mode"), "\"replace\"");
+        assert_eq!(entry("agent"), "\"main\"");
+        assert_eq!(entry("role"), "absent");
+        assert_eq!(entry("provider"), "absent");
+        assert_eq!(entry("model"), "absent");
+        assert_eq!(entry("thinking_level"), "\"default\"");
     }
 }

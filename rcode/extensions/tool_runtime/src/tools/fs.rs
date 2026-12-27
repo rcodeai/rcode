@@ -4,12 +4,13 @@
 //! Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03
 
 use super::render::compact_path;
+use crate::config::EditMode as ConfigEditMode;
 use crate::events::Identity;
 use crate::executor::DESCRIPTION_ARGUMENT;
 use crate::policy::{self, Boundaries, FilePolicyDecision};
 use crate::tools::{
-    additions_only_diff_markdown, bool_argument, parameter, string_argument, EditState,
-    CALL_ID_ARGUMENT,
+    additions_only_diff_markdown, bool_argument, parameter, string_argument,
+    take_edit_mode_argument, EditState, CALL_ID_ARGUMENT,
 };
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
@@ -589,6 +590,51 @@ async fn capture_identity(path: &Path) -> CoreResult<Option<FileIdentity>> {
     }
 }
 
+/// Immutable precomputed definitions shared by scoped discovery and mode derivation.
+struct ReadDefinitionCache {
+    plain: ToolDefinition,
+    hashline: ToolDefinition,
+}
+
+impl ReadDefinitionCache {
+    fn new() -> Self {
+        let parameters = || {
+            vec![parameter(
+                PATH_ARGUMENT,
+                "Path relative to the workspace root, or an absolute path inside it",
+                ParamType::String,
+                true,
+                None,
+            )]
+        };
+        Self {
+            plain: ToolDefinition {
+                name: "read".to_string(),
+                description: "Read a UTF-8 text file inside the workspace".to_string(),
+                parameters: parameters(),
+                raw_json_schema: None,
+            },
+            hashline: ToolDefinition {
+                name: "read".to_string(),
+                description: "Read a UTF-8 text file inside the workspace; hashline mode returns snapshot tags and numbered lines".to_string(),
+                parameters: parameters(),
+                raw_json_schema: None,
+            },
+        }
+    }
+
+    fn for_mode(&self, mode: ConfigEditMode) -> &ToolDefinition {
+        if matches!(mode, ConfigEditMode::Hashline) {
+            &self.hashline
+        } else {
+            &self.plain
+        }
+    }
+}
+
+static READ_DEFINITIONS: LazyLock<ReadDefinitionCache> =
+    LazyLock::new(ReadDefinitionCache::new);
+
 /// Reads a UTF-8 text file contained by the effective workspace root.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-03
@@ -600,23 +646,48 @@ impl ReadFileTool {
     pub(crate) fn new(state: Arc<EditState>) -> Self {
         Self { state }
     }
+
+    fn definition_for(mode: ConfigEditMode) -> ToolDefinition {
+        READ_DEFINITIONS.for_mode(mode).clone()
+    }
+
+    /// Derives the read mode admitted by a precomputed definition sampled from this tool.
+    ///
+    /// All non-hashline read modes share one exact definition and one rendering behavior;
+    /// hashline is the only distinct definition. The executor pins the sampled definition class
+    /// without reconstructing schemas, matching descriptions heuristically, doing a second
+    /// registry lookup, or forking the caller scope.
+    pub(crate) fn mode_for_definition(definition: &ToolDefinition) -> Option<ConfigEditMode> {
+        if definition == READ_DEFINITIONS.for_mode(ConfigEditMode::Hashline) {
+            Some(ConfigEditMode::Hashline)
+        } else if definition == READ_DEFINITIONS.for_mode(ConfigEditMode::Sloppy) {
+            Some(ConfigEditMode::Sloppy)
+        } else {
+            None
+        }
+    }
+
+    /// Supplies the compact requested path title; the executor composes any distinct invocation
+    /// description before it.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-13
+    pub(crate) fn presentation_with_mode(
+        &self,
+        _mode: ConfigEditMode,
+        call: &ToolCallRequest,
+    ) -> ToolPresentationHints {
+        path_presentation(call)
+    }
 }
 
 #[async_trait]
 impl Tool for ReadFileTool {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "read".to_string(),
-            description: "Read a UTF-8 text file inside the workspace".to_string(),
-            parameters: vec![parameter(
-                PATH_ARGUMENT,
-                "Path relative to the workspace root, or an absolute path inside it",
-                ParamType::String,
-                true,
-                None,
-            )],
-            raw_json_schema: None,
-        }
+        Self::definition_for(self.state.default_edit_mode())
+    }
+
+    fn definition_scoped(&self, scope: &Scope) -> ToolDefinition {
+        Self::definition_for(self.state.resolve_mode(scope, None))
     }
 
     fn display_id(&self) -> Option<&str> {
@@ -693,6 +764,8 @@ impl ReadFileTool {
         mut arguments: Map<String, Value>,
         presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<String> {
+        let pinned_mode = take_edit_mode_argument(&mut arguments)?;
+        let mode = self.state.resolve_mode(scope, pinned_mode);
         let call_id = arguments
             .remove(CALL_ID_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -714,7 +787,7 @@ impl ReadFileTool {
         )
         .await?;
         let target = authorized.resolved_path.clone();
-        let hashline_mode = self.state.is_hashline();
+        let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
 
         let file = authorized.open_checked().await?;
         let cap = workspace_policy.max_output_bytes;
@@ -752,10 +825,10 @@ impl ReadFileTool {
         // protocol call id; direct execution without a presentation credits immediately.
         let rendered = if execution_id.is_empty() {
             self.state
-                .render_read(scope, workspace_policy, &target, output)
+                .render_read(scope, workspace_policy, &target, output, mode)
         } else {
             self.state
-                .render_read_call(scope, workspace_policy, &target, output, &execution_id)
+                .render_read_call(scope, workspace_policy, &target, output, &execution_id, mode)
         };
         if let Some(presentation) = presentation {
             let format = if hashline_mode {

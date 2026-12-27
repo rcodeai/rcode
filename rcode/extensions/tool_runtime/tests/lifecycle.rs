@@ -613,6 +613,71 @@ async fn hot_reload_widens_and_narrows_workspace_root() {
 }
 
 #[tokio::test]
+async fn edit_mode_and_rules_reload_without_restart_and_reject_invalid_rules() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+
+    let changed = config_document(section_with(
+        &workspace,
+        json!({
+            "edit_mode": "hashline",
+            "edit_rules": [{ "mode": "replace", "agent": "main" }]
+        }),
+    ));
+    let outcome = authority
+        .propose_reload(&root, changed)
+        .await
+        .expect("edit session fields reload without a restart");
+    assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+    assert!(outcome.pending_paths.is_empty());
+    let snapshot = root.config();
+    let section = snapshot
+        .raw_section("tool_runtime")
+        .expect("tool_runtime section");
+    assert_eq!(section.get("edit_mode"), Some(&json!("hashline")));
+    assert_eq!(
+        section.get("edit_rules"),
+        Some(&json!([{ "mode": "replace", "agent": "main" }]))
+    );
+
+    let policy_before = workspace_policy(&root);
+    let invalid = config_document(section_with(
+        &workspace,
+        json!({
+            "edit_mode": "patch",
+            "edit_rules": [{ "mode": "sloppy", "agent": "other" }]
+        }),
+    ));
+    match authority
+        .propose_reload(&root, invalid)
+        .await
+        .expect_err("invalid edit rules reject the candidate")
+    {
+        rcode_core::CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "tool_runtime");
+            assert_eq!(reason.field(), "edit_rules");
+            assert_eq!(reason.code(), "invalid_value");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(workspace_policy(&root), policy_before);
+    let snapshot = root.config();
+    assert_eq!(
+        snapshot
+            .raw_section("tool_runtime")
+            .and_then(|section| section.get("edit_mode")),
+        Some(&json!("hashline"))
+    );
+}
+
+#[tokio::test]
 async fn hot_reload_updates_shell_policy() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");

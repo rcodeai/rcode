@@ -20,7 +20,7 @@ mod shell_config;
 mod shell_worker;
 mod tools;
 
-pub use config::{EditMode, ToolRuntimeConfig};
+pub use config::{EditMode, EditRule, ToolRuntimeConfig};
 pub use shell_config::ShellConfig;
 pub use shell_worker::dispatch_shell_worker;
 
@@ -159,12 +159,44 @@ impl BgtaskTimingSampler {
     }
 }
 
+/// Hot-reloadable owner-default edit grammar sampled once per invocation.
+///
+/// Session-bound invocations resolve their captured session settings first; direct invocations
+/// without a session binding use this current owner default pinned for the invocation.
+///
+/// Spec: TOOL-API-02, TOOL-API-04
+#[derive(Debug)]
+pub(crate) struct EditModeSampler {
+    current: RwLock<EditMode>,
+}
+
+impl Default for EditModeSampler {
+    fn default() -> Self {
+        Self {
+            current: RwLock::new(ToolRuntimeConfig::default().edit_mode),
+        }
+    }
+}
+
+impl EditModeSampler {
+    /// Samples the current owner default as one pinned value for an invocation.
+    pub(crate) fn sample(&self) -> EditMode {
+        *self.current.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Applies a committed effective configuration.
+    pub(crate) fn apply(&self, configuration: &ToolRuntimeConfig) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = configuration.edit_mode;
+    }
+}
+
 /// Official tool-runtime extension.
 ///
 /// Spec: TOOL-API-01
 pub struct ToolRuntimeExtension {
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
+    edit_mode_default: Arc<EditModeSampler>,
     builtins: Mutex<Option<BuiltinBindings>>,
     config_bindings: Mutex<Option<ConfigurationOwners>>,
     resolution: Arc<ConfigResolutionContext>,
@@ -177,6 +209,7 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     Ok(Arc::new(ToolRuntimeExtension {
         max_parallel_calls: Arc::new(AtomicUsize::new(1)),
         bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
+        edit_mode_default: Arc::new(EditModeSampler::default()),
         builtins: Mutex::new(None),
         config_bindings: Mutex::new(None),
         resolution: Arc::new(ConfigResolutionContext::new(system_home())),
@@ -191,6 +224,7 @@ impl ToolRuntimeExtension {
         Self {
             max_parallel_calls: Arc::new(AtomicUsize::new(1)),
             bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
+            edit_mode_default: Arc::new(EditModeSampler::default()),
             builtins: Mutex::new(None),
             config_bindings: Mutex::new(None),
             resolution: Arc::new(ConfigResolutionContext::new(home)),
@@ -288,6 +322,7 @@ impl Extension for ToolRuntimeExtension {
             Arc::clone(&subagent_tools),
             Arc::clone(&self.max_parallel_calls),
             Arc::clone(&self.bgtask_timing),
+            Arc::clone(&self.edit_mode_default),
             Arc::clone(&subagent_limits),
         ));
 
@@ -344,18 +379,25 @@ impl Extension for ToolRuntimeExtension {
         shell_configuration
             .validate()
             .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
-        // The edit grammar is fixed at startup (`edit_mode` is restart-required), so the shared
-        // state is attached once here and never replaced on reload.
-        let edit_state = Arc::new(tools::EditState::new(configuration.edit_mode));
+        self.edit_mode_default.apply(&configuration);
+        // Session defaults and rules are captured per session; the shared per-agent edit state
+        // remains attached once here and keeps its snapshots across contextual mode changes.
+        let edit_state = Arc::new(tools::EditState::new(Arc::clone(&self.edit_mode_default)));
         bindings
             .executor
             .set_edit_state(Arc::clone(&edit_state));
-        let read_tool: Arc<dyn Tool> = Arc::new(tools::ReadFileTool::new(Arc::clone(&edit_state)));
         let write_tool: Arc<dyn Tool> = Arc::new(tools::WriteFileTool);
-        let edit_tool: Arc<dyn Tool> = Arc::new(tools::EditTool::new(Arc::clone(&edit_state)));
-        bindings
-            .executor
-            .set_bound_fs_tools(Arc::clone(&read_tool), Arc::clone(&write_tool), Arc::clone(&edit_tool));
+        let read_impl = Arc::new(tools::ReadFileTool::new(Arc::clone(&edit_state)));
+        let edit_impl = Arc::new(tools::EditTool::new(Arc::clone(&edit_state)));
+        let read_tool: Arc<dyn Tool> = read_impl.clone();
+        let edit_tool: Arc<dyn Tool> = edit_impl.clone();
+        bindings.executor.set_bound_fs_tools(
+            Arc::clone(&read_tool),
+            Arc::clone(&write_tool),
+            Arc::clone(&edit_tool),
+            read_impl,
+            edit_impl,
+        );
         bindings.registry.register_reserved(
             &bindings.read_file,
             read_tool,
@@ -571,6 +613,7 @@ impl ToolRuntimeExtension {
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
         self.bgtask_timing.apply(&configuration);
+        self.edit_mode_default.apply(&configuration);
     }
 }
 
@@ -616,7 +659,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_core::{ConfigDocument, ConfigPath};
+    use rcode_core::ConfigDocument;
     use rcode_protocol::{
         keys, ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule, WorkspacePolicy,
     };
@@ -1051,7 +1094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_edit_mode_reload_is_pending_while_hot_file_policy_applies() {
+    async fn committed_edit_mode_reload_updates_owner_default_while_file_policy_applies_hot() {
         use rcode_protocol::{FileAction, FileRule};
 
         let (scope, authority) = Scope::new_root_with_config_source(document(json!(".")));
@@ -1065,6 +1108,7 @@ mod tests {
             .post_init(&scope)
             .await
             .expect("startup configuration applies");
+        assert_eq!(extension.edit_mode_default.sample(), EditMode::Sloppy);
 
         let mut changed = document(json!("."));
         let section = changed
@@ -1079,21 +1123,17 @@ mod tests {
         let outcome = authority
             .propose_reload(&scope, changed)
             .await
-            .expect("candidate with a restart-required field commits as partial");
-        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
-        assert_eq!(
-            outcome.pending_paths,
-            vec![ConfigPath::new([config::NAMESPACE, "edit_mode"]).expect("edit_mode path")]
-        );
+            .expect("candidate with NewSession edit_mode commits as applied");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        assert!(outcome.pending_paths.is_empty());
         extension.apply_reload(&scope);
 
-        // The restart-required edit mode stays at its active value, while the hot file policy
-        // from the same committed candidate is installed in the root policy snapshot.
         let snapshot = scope.config();
         assert_eq!(
             snapshot.raw_section(config::NAMESPACE).and_then(|section| section.get("edit_mode")),
-            Some(&json!("sloppy"))
+            Some(&json!("hashline"))
         );
+        assert_eq!(extension.edit_mode_default.sample(), EditMode::Hashline);
         let policy = scope
             .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
             .expect("policy state")
@@ -1108,7 +1148,6 @@ mod tests {
             }]
         );
 
-        // A candidate that keeps edit_mode unchanged hot-reloads without pending paths.
         let mut same_mode = document(json!("."));
         let section = same_mode
             .get_mut(config::NAMESPACE)
@@ -1118,7 +1157,7 @@ mod tests {
         let outcome = authority
             .propose_reload(&scope, same_mode)
             .await
-            .expect("pending edit_mode re-unioned with configured value clears");
+            .expect("candidate keeping edit_mode unchanged hot-reloads");
         assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
         assert!(outcome.pending_paths.is_empty());
     }

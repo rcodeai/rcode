@@ -21,10 +21,30 @@ pub(crate) use subagent::{
     ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
 };
 
+use crate::config::EditMode;
 use crate::policy;
 use rcode_core::CoreResult;
 use rcode_protocol::{ParamType, ParameterSpec};
 use serde_json::{json, Map, Value};
+
+/// Internal-only invocation argument carrying the edit mode pinned at tool resolution for bound
+/// `read`/`edit` calls. It never appears in provider schemas, hooks, or model-facing calls.
+pub(crate) const EDIT_MODE_ARGUMENT: &str = "__rcode_edit_mode";
+
+/// Removes and parses the internal invocation-pinned edit mode argument when present.
+pub(crate) fn take_edit_mode_argument(
+    arguments: &mut Map<String, Value>,
+) -> CoreResult<Option<EditMode>> {
+    match arguments.remove(EDIT_MODE_ARGUMENT) {
+        None => Ok(None),
+        Some(Value::String(text)) => EditMode::parse(&text)
+            .map(Some)
+            .ok_or_else(|| policy::tool_error("invalid internal edit mode argument")),
+        Some(_) => Err(policy::tool_error(
+            "internal edit mode argument must be a string",
+        )),
+    }
+}
 
 pub(crate) fn parameter(
     name: &str,
