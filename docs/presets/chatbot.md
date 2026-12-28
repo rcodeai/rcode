@@ -19,10 +19,15 @@ The shared `/provider` command manages account handlers registered in the compos
 /provider login <account> [method]
 /provider cancel <family>
 /provider logout <account>
+/provider rm <account>
 /provider reconcile <family>
 ```
 
-Login with a family creates or authorizes an account; login with an account reauthorizes that exact account. Cancel addresses the family's pending attempt, logout targets one account, and reconcile is available when the handler supports registration recovery. Listing reports methods, accounts, status, and any outstanding instructions; use it to recover state if a notification is missed.
+Login with a family creates or authorizes an account; login with an account reauthorizes that exact account. Cancel addresses the family's pending attempt. Logout signs out one account while retaining its registration for reauthorization. Reconcile is available when the handler supports registration recovery.
+
+Where supported, `/provider rm` removes one active or signed-out local registration, signing it out as part of the same action. It does not delete the upstream account. Remote revocation may be unconfirmed even when local removal succeeds.
+
+Listing distinguishes active, signed-out, and pending recovery states and shows outstanding instructions. Active entries may include optional profile details. Completion descriptions use concise identifying labels and insert only the account ID; logout completion offers active accounts, while removal offers supported unambiguous active or signed-out targets.
 
 Authorization instructions may contain a URL and user code. Do not share them with untrusted observers. Global operation messages are best-effort; daemon connections must explicitly subscribe before publication (`PAU-API-03`, `PROTO-API-12`).
 

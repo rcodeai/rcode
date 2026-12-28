@@ -75,7 +75,7 @@ Chatbot and daemon also support physical provider quota reports and virtual prov
 
 Daemon clients can use [`provider.usage`, `balance.show`, and `balance.rebalance`](docs/presets/daemon.md) directly.
 
-Chatbot and daemon include `/provider` for independently registered account handlers; the command itself adds no handler. List families, methods, and accounts with `/provider ls`, then use the [provider account commands](docs/presets/chatbot.md#provider-accounts) for login, reauthorization, cancellation, logout, and reconciliation.
+Chatbot and daemon include `/provider` for independently registered account handlers; the command itself adds no handler. List families, methods, and accounts with `/provider ls`, then use the [provider account commands](docs/presets/chatbot.md#provider-accounts) for login, reauthorization, cancellation, logout, supported removal, and reconciliation.
 
 
 ## Configuration Editor

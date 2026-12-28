@@ -11,21 +11,27 @@ struct Fixture {
     reject_cancel: AtomicBool,
     fail_list: AtomicBool,
     finish_inline: AtomicBool,
+    removable: bool,
 }
 impl Fixture {
     fn new(id: &str, account: &str, method: &str, reconcile: bool) -> Self {
         Self { family: Mutex::new(Family { id: id.into(), description: format!("{id} family"),
             methods: vec![Method { id: method.into(), description: format!("{method} method") }],
-            accounts: vec![Account { id: account.into(), description: format!("{account} account"), active: true }],
+            accounts: vec![Account { id: account.into(), description: "Personal profile".into(), active: true, pending_recovery: false, details: vec![] }],
             status: "ready".into(), challenge: Some("Visit the authorization page".into()), can_reconcile: reconcile }),
             calls: Mutex::new(vec![]), reporter: Mutex::new(None), reject_cancel: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false), finish_inline: AtomicBool::new(false) }
+            fail_list: AtomicBool::new(false), finish_inline: AtomicBool::new(false), removable: reconcile }
     }
 }
 impl ProviderAuth for Fixture {
     fn snapshot(&self) -> Family { self.family.lock().unwrap().clone() }
     fn list(&self) -> AuthFuture<'_, Family> { Box::pin(async move {
-        if self.fail_list.load(Ordering::Relaxed) { Err("Private refresh diagnostic".into()) } else { Ok(self.snapshot()) }
+        if self.fail_list.load(Ordering::Relaxed) { return Err("Private refresh diagnostic".into()); }
+        let mut family = self.snapshot();
+        for account in &mut family.accounts {
+            account.details = vec![("Workspace {name}".into(), format!("Detail for {}", account.id))];
+        }
+        Ok(family)
     }) }
     fn login(&self, account: Option<String>, method: Option<String>, reporter: Arc<dyn AuthReporter>) -> AuthFuture<'_, ()> {
         Box::pin(async move {
@@ -43,6 +49,11 @@ impl ProviderAuth for Fixture {
         if self.reject_cancel.load(Ordering::Relaxed) { Err("No login is pending.".into()) } else { Ok(()) }
     }) }
     fn logout(&self, account: String) -> AuthFuture<'_, String> { Box::pin(async move { self.calls.lock().unwrap().push(format!("logout:{account}")); Ok("Account logged out.".into()) }) }
+    fn can_remove(&self) -> bool { self.removable }
+    fn remove(&self, account: String) -> AuthFuture<'_, String> { Box::pin(async move {
+        self.calls.lock().unwrap().push(format!("remove:{account}"));
+        Ok("Registration removed; remote revocation is unconfirmed.".into())
+    }) }
     fn reconcile(&self) -> AuthFuture<'_, ()> { Box::pin(async move { self.calls.lock().unwrap().push("reconcile".into()); Ok(()) }) }
 }
 async fn setup() -> (Scope, Arc<CommandRegistry>, Arc<Fixture>, Arc<Fixture>, ProviderCommandExtension) {
@@ -71,7 +82,7 @@ async fn listing_completion_and_dispatch() {
     let (scope, registry, first, second, _extension) = setup().await;
     let list = run(&scope, &registry, "/provider ls family").await;
     assert!(list.operation_id.is_none());
-    assert!(list.output.content.contains("account account"));
+    assert!(list.output.content.contains("Personal profile"));
     assert!(list.output.content.contains("(active)"));
     assert!(list.output.content.contains("Visit the authorization page"));
     for synchronous in [false, true] {
@@ -176,4 +187,73 @@ async fn failed_family_refresh_does_not_hide_healthy_families() {
     assert!(result.output.content.contains("other-account"));
     let result = run(&scope, &registry, "/provider ls family").await;
     assert!(result.output.is_error); assert!(result.output.content.contains("Private refresh diagnostic"));
+}
+
+#[tokio::test]
+async fn account_removal_completions_and_list_details() {
+    let (scope, registry, first, second, _extension) = setup().await;
+    first.family.lock().unwrap().accounts.push(Account {
+        id: "signed-out".into(), description: "Work profile".into(), active: false,
+        pending_recovery: true, details: vec![],
+    });
+    first.family.lock().unwrap().accounts.push(Account {
+        id: "idle".into(), description: "Idle profile".into(), active: false,
+        pending_recovery: false, details: vec![],
+    });
+    let list = run(&scope, &registry, "/provider ls family").await.output;
+    assert!(list.content.contains("account — Personal profile (active)"));
+    assert!(list.content.contains("signed-out — Work profile (signed out) (pending recovery)"));
+    assert!(list.content.contains("idle — Idle profile (signed out)"));
+    assert!(list.content.contains("Workspace {name}: Detail for account"));
+    assert!(!list.content.contains("Detail for signed-out"));
+    let presentation = list.presentation.unwrap();
+    assert!(presentation.template.contains("{#808080}signed-out{reset}"));
+    assert!(presentation.template.contains("{#C8A96A}(pending recovery){reset}"));
+    assert!(presentation.template.contains("Workspace {{name}}"));
+    assert_eq!(presentation.plain_text(), list.content);
+    for synchronous in [false, true] {
+        let login = complete(&scope, &registry, "/provider login ", synchronous).await;
+        let signed_out = login.iter().find(|candidate| candidate.label == "signed-out").unwrap();
+        assert_eq!(signed_out.insert_text, "signed-out");
+        assert_eq!(signed_out.description, "Work profile");
+        assert!(!signed_out.description.contains("Detail"));
+        let logout = complete(&scope, &registry, "/provider logout ", synchronous).await;
+        assert!(logout.iter().any(|candidate| candidate.label == "account"));
+        assert!(!logout.iter().any(|candidate| candidate.label == "signed-out"));
+        let remove = complete(&scope, &registry, "/provider rm ", synchronous).await;
+        assert!(remove.iter().any(|candidate| candidate.label == "account"));
+        assert!(remove.iter().any(|candidate| candidate.label == "signed-out"));
+        assert!(!remove.iter().any(|candidate| candidate.label == "other-account"));
+    }
+    let unsupported = run(&scope, &registry, "/provider rm other-account").await;
+    assert!(unsupported.output.is_error); assert!(unsupported.operation_id.is_none());
+    let family = run(&scope, &registry, "/provider rm family").await;
+    assert!(family.output.is_error); assert!(family.operation_id.is_none());
+    assert!(!run(&scope, &registry, "/provider login signed-out device").await.output.is_error);
+    let mut messages = scope.event_bus().subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
+    let mut activities = scope.event_bus().subscribe_observer(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
+    for account in ["account", "signed-out"] {
+        let result = run(&scope, &registry, &format!("/provider rm {account}")).await;
+        assert!(!result.output.is_error);
+        assert!(result.output.content.contains("remote revocation is unconfirmed"));
+        let id = result.operation_id.unwrap();
+        let message = messages.recv().await.unwrap();
+        assert_eq!(message.payload.operation_id.as_ref(), Some(&id));
+        assert_eq!(message.payload.kind, kinds::PROVIDER_AUTH_ACTION);
+        assert!(message.payload.content.contains("removed locally"));
+        assert!(!message.payload.content.contains("Work profile"));
+        let activity = activities.recv().await.unwrap();
+        assert_eq!(activity.payload.operation_id, id);
+        assert_eq!(activity.payload.status, ActivityStatus::Succeeded);
+    }
+    assert!(messages.drain_observer_snapshot().unwrap().is_empty());
+    assert!(activities.drain_observer_snapshot().unwrap().is_empty());
+    assert_eq!(*first.calls.lock().unwrap(), vec![
+        "login:Some(\"signed-out\"):Some(\"device\")", "remove:account", "remove:signed-out"
+    ]);
+    second.family.lock().unwrap().accounts[0].id = "account".into();
+    let remove = complete(&scope, &registry, "/provider rm ", false).await;
+    assert!(!remove.iter().any(|candidate| candidate.label == "account"));
+    let ambiguous = run(&scope, &registry, "/provider rm account").await;
+    assert!(ambiguous.output.is_error); assert!(ambiguous.operation_id.is_none());
 }

@@ -11,7 +11,7 @@ The daemon binary has no command-line flags or subcommands; it reads the selecte
 
 ## Provider accounts
 
-Chatbot and daemon include the shared `/provider` command, but the command itself supplies no account handler (`PCM-EXC-01`). Use `command.list`, `command.complete`, and `command.execute`; the [chatbot examples](/presets/chatbot#provider-accounts) cover listing, method selection, account-bound reauthorization, cancellation, logout, and reconciliation.
+Chatbot and daemon include the shared `/provider` command, but the command itself supplies no account handler (`PCM-EXC-01`). Use `command.list`, `command.complete`, and `command.execute`; the [chatbot examples](/presets/chatbot#provider-accounts) cover account operations, including supported removal.
 
 ```json
 {"jsonrpc":"2.0","id":70,"method":"events.subscribe","params":{"global":true,"events":["operation.message"]}}

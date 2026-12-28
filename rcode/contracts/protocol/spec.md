@@ -1427,7 +1427,7 @@ Provider management follows `CTR-EVT-03` and `PCM-API-01`: one correlated action
 | `SUBAGENT_MAX_ITERATIONS` | `subagent.max_iterations` | `agent_runtime` execution owner |
 | `MODEL_CATALOG_REFRESH` | `model.catalog.refresh` | Actual outer refresh-action owner; `llm_providers` for autonomous loads |
 | `BALANCE_REBALANCE` | `balance.rebalance` | One outer admitted command or RPC action owner, including no-op and failure; never repeated on pending cutover. |
-| `PROVIDER_AUTH_ACTION` | `provider.auth.action` | Management action owner (admission, cancellation, logout or reconciliation) |
+| `PROVIDER_AUTH_ACTION` | `provider.auth.action` | Management action owner (admission, cancellation, logout, registration removal or reconciliation) |
 | `PROVIDER_AUTH_CHALLENGE` | `provider.auth.challenge` | Authorization reporter, once on challenge readiness |
 | `PROVIDER_AUTH_RESULT` | `provider.auth.result` | Authorization reporter, once on termination |
 | `VAULT_KEY_FILE_FALLBACK` | `vault.key_file_fallback` | Vault extension (`VEX-API-03`) |

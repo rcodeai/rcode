@@ -29,8 +29,14 @@ pub struct Method {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Account {
     pub id: String,
+    /// A concise distinguishing label suitable for completion descriptions.
     pub description: String,
     pub active: bool,
+    /// Whether the account has pending registration recovery.
+    pub pending_recovery: bool,
+    /// Labeled details for active accounts in direct list results only.
+    /// Completion snapshots must leave this empty.
+    pub details: Vec<(String, String)>,
 }
 
 pub type AuthFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
@@ -47,9 +53,10 @@ pub trait AuthReporter: Send + Sync {
 /// An account family independent of physical provider activation.
 pub trait ProviderAuth: Send + Sync {
     /// Returns the current nonblocking snapshot, including state loaded at startup.
+    /// Account details are omitted from snapshots used for completion.
     fn snapshot(&self) -> Family;
 
-    /// Refreshes the family state on demand.
+    /// Refreshes family state on demand; only active accounts may contain details.
     fn list(&self) -> AuthFuture<'_, Family> {
         Box::pin(async move { Ok(self.snapshot()) })
     }
@@ -63,6 +70,15 @@ pub trait ProviderAuth: Send + Sync {
     ) -> AuthFuture<'_, ()>;
     fn cancel(&self) -> AuthFuture<'_, ()>;
     fn logout(&self, account: String) -> AuthFuture<'_, String>;
+    /// Returns whether this handler supports removing account registrations.
+    fn can_remove(&self) -> bool { false }
+
+    /// Removes exactly one registration, signing it out if active. Implementations
+    /// revalidate the target and prevent delayed writers from restoring it. Outcomes
+    /// distinguish unconfirmed remote revocation from local persistence failure.
+    fn remove(&self, _account: String) -> AuthFuture<'_, String> {
+        Box::pin(async { Err("Account removal is not supported".into()) })
+    }
     fn reconcile(&self) -> AuthFuture<'_, ()>;
 }
 
@@ -207,7 +223,7 @@ mod tests {
         Family {
             id: id.into(), description: format!("{id} family"),
             methods: vec![Method { id: "device".into(), description: "Device login".into() }],
-            accounts: accounts.iter().map(|id| Account { id: (*id).into(), description: format!("{id} account"), active: false }).collect(),
+            accounts: accounts.iter().map(|id| Account { id: (*id).into(), description: format!("{id} account"), ..Account::default() }).collect(),
             ..Family::default()
         }
     }
@@ -256,12 +272,12 @@ mod tests {
         registry.register(handler(family("alpha", &["a", "shared"]))).unwrap();
         assert!(registry.register(handler(family("gamma", &["shared"]))).is_err());
         registry.register(beta.clone()).unwrap();
-        beta.0.write().unwrap().accounts.push(Account { id: "shared".into(), description: "Shared account".into(), active: false });
+        beta.0.write().unwrap().accounts.push(Account { id: "shared".into(), description: "Shared account".into(), ..Account::default() });
         assert_eq!(registry.resolve("alpha").unwrap().1, None);
         assert_eq!(registry.resolve("b").unwrap().1.as_deref(), Some("b"));
         assert!(registry.resolve("shared").is_err());
         assert!(registry.resolve("missing").is_err());
-        beta.0.write().unwrap().accounts.push(Account { id: "alpha".into(), description: "Conflicting account".into(), active: false });
+        beta.0.write().unwrap().accounts.push(Account { id: "alpha".into(), description: "Conflicting account".into(), ..Account::default() });
         assert!(registry.resolve("alpha").is_err());
     }
 }

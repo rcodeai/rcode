@@ -20,6 +20,7 @@ const FAMILIES: &str = "provider_families";
 const RECONCILABLE: &str = "provider_reconcilable";
 const TARGETS: &str = "provider_targets";
 const ACCOUNTS: &str = "provider_accounts";
+const REMOVABLE_ACCOUNTS: &str = "provider_removable_accounts";
 const METHODS: &str = "provider_methods";
 
 #[derive(Default)]
@@ -67,6 +68,7 @@ fn command_spec() -> CommandSpec {
         vec![literal("login", "Log in or reauthorize an account"), token("target", TARGETS, false), token("method", METHODS, true)],
         vec![literal("cancel", "Cancel a pending login"), token("family", FAMILIES, false)],
         vec![literal("logout", "Log out one account"), token("account", ACCOUNTS, false)],
+        vec![literal("rm", "Remove one account registration"), token("account", REMOVABLE_ACCOUNTS, false)],
         vec![literal("reconcile", "Recover provider registration"), token("family", RECONCILABLE, false)]];
     CommandSpec { name: "/provider".into(), aliases: vec![], summary: "Manage provider accounts".into(),
         grammar: CommandGrammar { alternatives: alternatives.into_iter().map(|arguments| CommandAlternative { arguments, options: vec![], input_policy: None }).collect() },
@@ -89,7 +91,7 @@ fn candidate(value: String, description: String) -> SegmentedCandidate {
     SegmentedCandidate { label: value.clone(), value, description, boundaries: vec![] }
 }
 fn inputs(scope: &Scope, preceding: &[String]) -> Vec<CommandInputSource> {
-    let mut families = vec![]; let mut reconciliable = vec![]; let mut targets = vec![]; let mut accounts = vec![]; let mut methods = vec![];
+    let mut families = vec![]; let mut reconciliable = vec![]; let mut targets = vec![]; let mut accounts = vec![]; let mut removable = vec![]; let mut methods = vec![];
     if let Some(registry) = scope.service::<ProviderAuthRegistry>() {
         for handler in registry.handlers() {
             let family = handler.snapshot();
@@ -101,7 +103,9 @@ fn inputs(scope: &Scope, preceding: &[String]) -> Vec<CommandInputSource> {
             for account in family.accounts {
                 if matches!(registry.resolve(&account.id), Ok((_, Some(_)))) {
                     let item = candidate(account.id, account.description);
-                    targets.push(item.clone()); accounts.push(item);
+                    targets.push(item.clone());
+                    if account.active { accounts.push(item.clone()); }
+                    if handler.can_remove() { removable.push(item); }
                 }
             }
         }
@@ -113,7 +117,7 @@ fn inputs(scope: &Scope, preceding: &[String]) -> Vec<CommandInputSource> {
             }
         }
     }
-    [(FAMILIES, families), (RECONCILABLE, reconciliable), (TARGETS, targets), (ACCOUNTS, accounts), (METHODS, methods)]
+    [(FAMILIES, families), (RECONCILABLE, reconciliable), (TARGETS, targets), (ACCOUNTS, accounts), (REMOVABLE_ACCOUNTS, removable), (METHODS, methods)]
         .into_iter().map(|(key, candidates)| CommandInputSource { key, candidates, list_separator: None }).collect()
 }
 fn display_family(p: &mut Presentation, family: &Family) {
@@ -129,8 +133,17 @@ fn display_family(p: &mut Presentation, family: &Family) {
     }
     p.template.push_str("\n  "); styled(p, "{#58A6FF}{bold}", "Accounts:");
     for account in &family.accounts {
-        p.template.push_str("\n    "); styled(p, "{#C4A7FF}", &account.id); p.template.push_str(" — "); p.push_literal(&account.description);
-        if account.active { p.template.push(' '); styled(p, "{#6FCF97}", "(active)"); }
+        let color = if account.active { "{#C4A7FF}" } else { "{#808080}" };
+        p.template.push_str("\n    "); styled(p, color, &account.id); p.template.push_str(" — ");
+        if account.active { p.push_literal(&account.description); } else { styled(p, "{#808080}", &account.description); }
+        p.template.push(' ');
+        if account.active { styled(p, "{#6FCF97}", "(active)"); } else { styled(p, "{#808080}", "(signed out)"); }
+        if account.pending_recovery { p.template.push(' '); styled(p, "{#C8A96A}", "(pending recovery)"); }
+        if account.active {
+            for (label, value) in &account.details {
+                p.template.push_str("\n      "); styled(p, "{#8A9BA8}", label); p.template.push_str(": "); styled(p, "{#A0A9B2}", value);
+            }
+        }
     }
     p.template.push('\n');
 }
@@ -222,7 +235,7 @@ fn publish_notices(root: Weak<Scope>, operation: &OperationContext, mut relay: N
 }
 
 struct PreparedAction { handler: Arc<dyn ProviderAuth>, action: Action }
-enum Action { Login(Option<String>, Option<String>), Cancel, Logout(String), Reconcile }
+enum Action { Login(Option<String>, Option<String>), Cancel, Logout(String), Remove(String), Reconcile }
 impl Action {
     fn summary(&self, success: bool) -> &'static str {
         match (self, success) {
@@ -232,6 +245,8 @@ impl Action {
             (Self::Cancel, false) => "Provider login could not be cancelled. Use /provider ls for status.",
             (Self::Logout(_), true) => "Provider account logged out.",
             (Self::Logout(_), false) => "Provider account logout failed. Use /provider ls for status.",
+            (Self::Remove(_), true) => "Provider account removed locally; remote revocation may be unconfirmed.",
+            (Self::Remove(_), false) => "Provider account removal failed. Use /provider ls for status.",
             (Self::Reconcile, true) => "Provider registration reconciled.",
             (Self::Reconcile, false) => "Provider registration reconciliation failed. Use /provider ls for status.",
         }
@@ -246,6 +261,11 @@ fn prepare_action(registry: &ProviderAuthRegistry, invocation: &CommandInvocatio
         "login" => { let method = argument(invocation, "method"); validate_method(&family, method).map_err(|error| format!("{error}. Use /provider ls to list methods."))?; Action::Login(account, method.map(str::to_owned)) }
         "cancel" if account.is_none() => Action::Cancel,
         "logout" => Action::Logout(account.ok_or("Select an account to log out; use /provider ls to list accounts.")?),
+        "rm" => {
+            let account = account.ok_or("Select an account to remove; use /provider ls to list accounts.")?;
+            if !handler.can_remove() { return Err("This provider does not support account removal.".into()); }
+            Action::Remove(account)
+        }
         "reconcile" if account.is_none() && family.can_reconcile => Action::Reconcile,
         "cancel" | "reconcile" if account.is_some() => return Err("Select a provider family; use /provider ls to list families.".into()),
         "reconcile" => return Err("This provider does not support reconciliation.".into()),
@@ -292,6 +312,7 @@ impl CallerCommand for ProviderCommand {
             }
             Action::Cancel => prepared.handler.cancel().await.map(|()| prepared.action.summary(true).to_string()),
             Action::Logout(account) => prepared.handler.logout(account.clone()).await,
+            Action::Remove(account) => prepared.handler.remove(account.clone()).await,
             Action::Reconcile => prepared.handler.reconcile().await.map(|()| prepared.action.summary(true).to_string()),
         };
         // Preserve the correlation for the relay while the root permit is settled exactly once.
