@@ -38,8 +38,8 @@ presets/
 
 ### Standard Presets
 
-- **`chatbot`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-llm-balancer` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-config-command` + `rcode-frontend-cli` + `rcode-observability` for interactive multi-session terminal/TUI work with subagents and hot config reload.
-- **`daemon`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-llm-balancer` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-config-command` + `rcode-frontend-daemon` + `rcode-observability` for headless multi-session RPC/IPC/scheduled automation.
+- **`chatbot`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-llm-balancer` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-config-command` + `rcode-provider-command` + `rcode-frontend-cli` + `rcode-observability` for interactive multi-session terminal/TUI work with subagents and hot config reload.
+- **`daemon`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-llm-balancer` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-config-command` + `rcode-provider-command` + `rcode-frontend-daemon` + `rcode-observability` for headless multi-session RPC/IPC/scheduled automation.
 - **`minimal`**: Composes `rcode-core` + `rcode-checkpoint-support` only (zero auto-discovered extensions) as a clean starting template for custom static binaries.
 
 All three presets compose exactly one `CheckpointSupport` (`extensions/checkpoint_support/spec.md`, `CSP-API-01`). `chatbot` and `daemon` use discovery and inject the matching `CheckpointNamespace` on their built root before `init`; `minimal` excludes the package from discovery and explicitly registers the extension with its namespace.

@@ -7,6 +7,25 @@ description: Build and use rcode-chatbot in line-oriented CLI or full-screen TUI
 
 `rcode-chatbot` is the interactive preset for working with multiple sessions from a terminal. It starts in a plain, line-oriented CLI by default. The full-screen terminal UI (TUI) is opt-in at build time.
 
+## Provider accounts
+
+The shared `/provider` command manages account handlers registered in the composition, even before an inference provider is active (`PCM-API-01`, `PAU-API-01`). The stock command does not itself supply an account handler. Use IDs and methods shown by the listing; the first listed method is the default.
+
+```text
+/provider
+/provider ls
+/provider ls <family>
+/provider login <family> [method]
+/provider login <account> [method]
+/provider cancel <family>
+/provider logout <account>
+/provider reconcile <family>
+```
+
+Login with a family creates or authorizes an account; login with an account reauthorizes that exact account. Cancel addresses the family's pending attempt, logout targets one account, and reconcile is available when the handler supports registration recovery. Listing reports methods, accounts, status, and any outstanding instructions; use it to recover state if a notification is missed.
+
+Authorization instructions may contain a URL and user code. Do not share them with untrusted observers. Global operation messages are best-effort; daemon connections must explicitly subscribe before publication (`PAU-API-03`, `PROTO-API-12`).
+
 ## Build and run
 
 Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant, forwards the invocation working directory and arguments, and uses an independent local lockfile.

@@ -13,6 +13,7 @@ Defines the grouping, naming, and child-entry rules for shared contract crates u
 ```text
 contracts/
 ├── spec.md                         # This Tier 2 container specification
+├── provider_auth/                  # Package: rcode-provider-auth-contract
 ├── vault/                          # Package: rcode-vault-contract
 │   ├── Cargo.toml
 │   ├── spec.md
@@ -56,5 +57,5 @@ contracts/
 
 - `rcode/core.spec.md` is Tier 0 and has absolute precedence (`DIR-INV-05`).
 - `rcode/architecture.spec.md` and `rcode/contracts.spec.md` remain Tier 1. In particular, `rcode/contracts.spec.md` is distinct from this file: it continues to own cross-cutting contracts and policies under `CTR-API-04`, `CTR-INV-05`, and `CTR-INV-06`; this Tier 2 file does not replace or supersede it.
-- `rcode/contracts/spec.md` governs only container layout and child-entry rules. The Tier 3 specifications in `protocol/`, `config/`, `command/` and `vault/` own their respective component contracts and details.
+- `rcode/contracts/spec.md` governs only container layout and child-entry rules. The Tier 3 specifications in `protocol/`, `config/`, `command/`, `provider_auth/` and `vault/` own their respective component contracts and details.
 - All specs MUST align with higher-level direction. Any conflict MUST follow repository-root `AGENTS.md` §2: the core direction prevails, and any other spec-to-spec conflict MUST be reported and resolved rather than silently choosing a conflicting rule.

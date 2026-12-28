@@ -1,12 +1,14 @@
 # rcode-daemon
 
-`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `vault`, `llm_providers`, `llm_balancer`, `tool_runtime`, `config_loader`, `config_command`, `frontend_daemon`, `observability`, and `checkpoint_support`. It has no CLI or TUI dependency.
+`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `vault`, `llm_providers`, `llm_balancer`, `tool_runtime`, `config_loader`, `config_command`, `provider_command`, `frontend_daemon`, `observability`, and `checkpoint_support`. It has no CLI or TUI dependency.
 
 `/config` is registered by the separately discovered `rcode-config-command` extension and is the same shared caller-bound command used by the chatbot. It is exposed through `command.list`, `command.complete`, and `command.execute` on every accepted daemon stream, whether configured or injected; it is not a separate configuration-editor RPC.
 
 The shared command includes `/config reload`; `/reload` is not an alias or command, while the direct `config.reload` JSON-RPC method remains unchanged.
 
 The daemon does not authenticate peers or grant access by connection origin. Every accepted caller can edit the process-wide overlay and save the complete accepted batch, including other callers' changes, so expose configured endpoints and injected streams only to processes you trust.
+
+The shared `/provider` command manages accounts from registered handlers through `command.list`, `command.complete`, and `command.execute` (`PCM-API-01`). The command itself does not add a handler. Authorization instructions may contain a URL and user code; expose endpoints and global notifications only to trusted clients. See the [daemon guide](../../../docs/presets/daemon.md#provider-accounts).
 
 `/config show [path]` filters verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator outside quotes for inspection only. Declared typed settings are public by default inside each owner's schema; an owner may explicitly hide a named field or an entire subtree.
 
@@ -177,6 +179,10 @@ subagent.failed
 subagent.cancelled
 subagent.max_iterations
 model.catalog.refresh
+balance.rebalance
+provider.auth.action
+provider.auth.challenge
+provider.auth.result
 vault.key_file_fallback
 vault.key_migrated
 config.extension.conflict

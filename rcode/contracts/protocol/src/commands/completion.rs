@@ -240,6 +240,28 @@ fn complete_input_with_catalog_and_raw_syntax_inner(
         include_syntax,
     )
 }
+/// Decodes completed argument words using the same lexer as completion.
+pub(super) fn preceding_words(input: &str, cursor: usize) -> Vec<String> {
+    let cursor = clamp_cursor(input, cursor);
+    let prefix = &input[..cursor];
+    let Some(start) = raw_initial_slash_start(prefix) else {
+        return Vec::new();
+    };
+    let Some(command) = next_word(prefix, start, WordMode::Tolerant).ok().flatten() else {
+        return Vec::new();
+    };
+    let mut from = command.span.end;
+    let mut words = Vec::new();
+    while let Some(word) = next_word(prefix, from, WordMode::Tolerant).ok().flatten() {
+        from = word.span.end;
+        if word.span.end == cursor || word.ambiguity_start.is_some() {
+            break;
+        }
+        words.push(word.decoded.into_owned());
+    }
+    words
+}
+
 
 fn complete_input_inner(
     input: &str,
@@ -2808,7 +2830,7 @@ fn has_following_whitespace(input: &str, end: usize) -> bool {
         .is_some_and(char::is_whitespace)
 }
 
-fn clamp_cursor(input: &str, cursor: usize) -> usize {
+pub(super) fn clamp_cursor(input: &str, cursor: usize) -> usize {
     let mut cursor = cursor.min(input.len());
     while !input.is_char_boundary(cursor) {
         cursor -= 1;

@@ -4701,6 +4701,63 @@ fn input_source_spec(name: &str, aliases: &[&str], history: CommandHistory) -> C
     spec
 }
 
+struct TargetAwareCaller {
+    spec: CommandSpec,
+}
+
+#[async_trait]
+impl CallerCommand for TargetAwareCaller {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn checkpoint_sources_for_input(
+        &self,
+        _scope: &Scope,
+        preceding: &[String],
+    ) -> Vec<CommandInputSource> {
+        vec![input_source(&preceding.join("|"))]
+    }
+
+    async fn input_sources_for_input(
+        &self,
+        scope: &Scope,
+        preceding: &[String],
+    ) -> Vec<CommandInputSource> {
+        self.checkpoint_sources_for_input(scope, preceding)
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        _ctx: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        unreachable!("completion does not execute commands")
+    }
+}
+
+#[test]
+fn caller_sources_use_decoded_preceding_words_at_cursor() {
+    let registry = CommandRegistry::new();
+    registry.register_caller(Arc::new(TargetAwareCaller {
+        spec: input_source_spec("/alpha", &["/a"], CommandHistory::Process),
+    })).unwrap();
+    let scope = Scope::new_root(Map::new());
+    let input = "/a login 'family name' me ignored";
+    let cursor = input.find(" ignored").unwrap();
+    let expected = "login|family name";
+
+    let asynchronous = poll_ready(registry.command_inputs_at(&scope, input, cursor));
+    assert_eq!(asynchronous.completion_sources(input)[0].candidates[0].value, expected);
+    let checkpoint = registry.checkpoint_inputs(&scope);
+    let synchronous = checkpoint.for_completion(input, cursor);
+    assert_eq!(synchronous.completion_sources(input)[0].candidates[0].value, expected);
+    assert!(checkpoint.for_completion("/other secret ", 14).completion_sources("/other secret ").is_empty());
+}
+
 #[test]
 fn caller_input_sources_are_command_scoped_and_history_never_widens() {
     let registry = CommandRegistry::new();

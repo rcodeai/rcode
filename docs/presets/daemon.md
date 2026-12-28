@@ -9,6 +9,20 @@ description: Configure and call the rcode-daemon JSON-RPC service.
 
 The daemon binary has no command-line flags or subcommands; it reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
 
+## Provider accounts
+
+Chatbot and daemon include the shared `/provider` command, but the command itself supplies no account handler (`PCM-EXC-01`). Use `command.list`, `command.complete`, and `command.execute`; the [chatbot examples](/presets/chatbot#provider-accounts) cover listing, method selection, account-bound reauthorization, cancellation, logout, and reconciliation.
+
+```json
+{"jsonrpc":"2.0","id":70,"method":"events.subscribe","params":{"global":true,"events":["operation.message"]}}
+{"jsonrpc":"2.0","id":71,"method":"command.execute","params":{"input":"/provider ls"}}
+{"jsonrpc":"2.0","id":72,"method":"command.execute","params":{"input":"/provider login <family> <method>"}}
+```
+
+Replace placeholders with listed IDs. Subscribe before the action to receive eligible global `provider.auth.action`, `provider.auth.challenge`, and `provider.auth.result` messages; delivery is best-effort and not replayed. Query `/provider ls` for current status and outstanding instructions instead of relying on notifications (`PCM-API-02`, `PAU-API-03`).
+
+The daemon does not authenticate peers. Authorization instructions can contain a URL and user code and are visible to global subscribers, so allow only trusted clients to access endpoints, streams, and subscriptions.
+
 ## Build and run
 
 Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant and forwards the invocation working directory and arguments.

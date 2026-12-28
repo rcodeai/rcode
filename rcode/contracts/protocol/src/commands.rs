@@ -522,6 +522,24 @@ pub trait CallerCommand: Send + Sync {
         self.checkpoint_sources(scope)
     }
 
+    /// Returns synchronous sources specialized to decoded words preceding the active word.
+    fn checkpoint_sources_for_input(
+        &self,
+        scope: &Scope,
+        _preceding: &[String],
+    ) -> Vec<CommandInputSource> {
+        self.checkpoint_sources(scope)
+    }
+
+    /// Returns asynchronous sources specialized to decoded words preceding the active word.
+    async fn input_sources_for_input(
+        &self,
+        scope: &Scope,
+        _preceding: &[String],
+    ) -> Vec<CommandInputSource> {
+        self.input_sources(scope).await
+    }
+
     fn checkpoint_raw_syntax_sources(&self, _scope: &Scope) -> Vec<CommandRawSyntaxSource> {
         Vec::new()
     }
@@ -911,11 +929,13 @@ impl CommandRegistry {
     /// Acquires synchronous verified metadata sources for checkpoints.
     pub fn checkpoint_inputs(&self, scope: &Scope) -> CommandInputs {
         CommandInputs {
+            scope: Some(scope.clone()),
             commands: self
                 .caller_handlers()
                 .into_iter()
                 .map(|command| CommandInputEntry {
                     sources: command.checkpoint_sources(scope),
+                    preceding: None,
                     raw_syntax_sources: command.checkpoint_raw_syntax_sources(scope),
                     command,
                 })
@@ -925,7 +945,14 @@ impl CommandRegistry {
 
     /// Acquires dynamic sources only for the exact caller command named by this input.
     pub async fn command_inputs(&self, scope: &Scope, input: &str) -> CommandInputs {
-        let Some(classification) = parser::classify_command_name_word(input)
+        self.command_inputs_at(scope, input, input.len()).await
+    }
+
+    /// Acquires dynamic sources for the caller command and completion cursor.
+    pub async fn command_inputs_at(&self, scope: &Scope, input: &str, cursor: usize) -> CommandInputs {
+        let cursor = completion::clamp_cursor(input, cursor);
+        let prefix = &input[..cursor];
+        let Some(classification) = parser::classify_command_name_word(prefix)
             .filter(|classification| !classification.ambiguous)
         else {
             return CommandInputs::default();
@@ -935,11 +962,14 @@ impl CommandRegistry {
         else {
             return CommandInputs::default();
         };
-        let sources = command.input_sources(scope).await;
+        let preceding = completion::preceding_words(input, cursor);
+        let sources = command.input_sources_for_input(scope, &preceding).await;
         let raw_syntax_sources = command.raw_syntax_sources(scope).await;
         CommandInputs {
+            scope: Some(scope.clone()),
             commands: vec![CommandInputEntry {
                 command,
+                preceding: Some(preceding),
                 sources,
                 raw_syntax_sources,
             }],
@@ -1324,16 +1354,37 @@ pub struct CommandInputSource {
 #[derive(Clone, Default)]
 pub struct CommandInputs {
     commands: Vec<CommandInputEntry>,
+    scope: Option<Scope>,
 }
 
 #[derive(Clone)]
 struct CommandInputEntry {
     command: Arc<dyn CallerCommand>,
+    preceding: Option<Vec<String>>,
     sources: Vec<CommandInputSource>,
     raw_syntax_sources: Vec<CommandRawSyntaxSource>,
 }
 
 impl CommandInputs {
+    /// Refreshes the selected command's synchronous sources for the current cursor.
+    pub fn for_completion(&self, input: &str, cursor: usize) -> Self {
+        let Some(scope) = &self.scope else {
+            return self.clone();
+        };
+        let cursor = completion::clamp_cursor(input, cursor);
+        let prefix = &input[..cursor];
+        let Some(entry) = self.entry_for_input(prefix) else {
+            return Self::default();
+        };
+        let preceding = completion::preceding_words(input, cursor);
+        let mut entry = entry.clone();
+        if entry.preceding.as_ref() != Some(&preceding) {
+            entry.sources = entry.command.checkpoint_sources_for_input(scope, &preceding);
+            entry.preceding = Some(preceding);
+        }
+        Self { commands: vec![entry], scope: Some(scope.clone()) }
+    }
+
     /// Iterates all acquired sources. For completion, prefer `completion_sources` so keys stay
     /// scoped to the command selected by the input.
     pub fn sources(&self) -> impl Iterator<Item = &CommandInputSource> {

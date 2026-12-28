@@ -11,6 +11,8 @@ Standalone presets and user extensions remain outside the `rcode/` workspace. Bu
 
 For component boundaries, see the [architecture guide](/developer/architecture); the [configuration overview](/configuration/) covers user-facing settings, and the [minimal template](/presets/minimal) shows the smallest standalone composition to build on.
 
+The chatbot and daemon manifests include `rcode-provider-command`; minimal does not (`PCM-EXC-01`). Account handlers use the independent provider-auth contract and need not be inference providers or sibling extensions. Discovery requires a direct normal dependency; local composition may add handlers independently. See [extension authoring](/developer/extensions) and [provider accounts](/presets/chatbot#provider-accounts).
+
 ## Checkout and submodules
 
 Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so both pinned vendor forks are checked out: `rcode/vendor/rubash` (with its nested `third_party/bash` submodule) and `rcode/vendor/omp-edit`.

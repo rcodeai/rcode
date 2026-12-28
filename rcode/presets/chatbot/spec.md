@@ -32,6 +32,7 @@ Pre-composed interactive multi-session CLI/TUI agent binary (`presets/chatbot/`)
   - `rcode-tool-runtime`
   - `rcode-config-loader`
   - `rcode-config-command`
+  - `rcode-provider-command`
   - `rcode-checkpoint-support`
   - `rcode-frontend-cli` (default CLI mode; TUI gated behind `tui` feature)
   - `rcode-observability`

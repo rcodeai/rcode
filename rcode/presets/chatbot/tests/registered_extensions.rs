@@ -37,6 +37,11 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
             .count(),
         1
     );
+    // PCM-EXC-01: the stock chatbot includes the shared provider command.
+    assert_eq!(
+        generated.iter().filter(|extension| extension.name() == "provider_command").count(),
+        1
+    );
     assert_eq!(
         generated
             .iter()
@@ -49,6 +54,9 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
     isolated
         .register(generated.get("config_command").expect("discovered config command"))
         .expect("register discovered config command");
+    isolated
+        .register(generated.get("provider_command").expect("discovered provider command"))
+        .expect("register discovered provider command");
     isolated
         .register(
             generated
@@ -87,6 +95,10 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
     let specs = commands.specs();
     assert_eq!(
         specs.iter().filter(|spec| spec.name == "/config").count(),
+        1
+    );
+    assert_eq!(
+        specs.iter().filter(|spec| spec.name == "/provider").count(),
         1
     );
     let invocation = commands

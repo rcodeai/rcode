@@ -1,0 +1,18 @@
+[package]
+name = "rcode-provider-command"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Shared provider account management command"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../contracts/protocol" }
+rcode-provider-auth-contract = { path = "../../contracts/provider_auth" }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }

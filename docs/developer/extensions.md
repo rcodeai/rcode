@@ -22,6 +22,7 @@ Extensions are linked at compile time; discovery uses neither `dlopen` nor a scr
 | `rcode-agent-runtime` | [`rcode/extensions/agent_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/agent_runtime/) | Multi-session agent loop, LLM↔tool iteration, hierarchical subagents, mailboxes, and concurrency limits | — |
 | `rcode-checkpoint-support` | [`rcode/extensions/checkpoint_support/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/checkpoint_support/) | Shared file-backed checkpoint backend; namespace comes from the composition | — |
 | `rcode-config-command` | [`rcode/extensions/config_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_command/) | Optional shared caller-bound `/config` command, independent of Loader and frontend implementations | `/config` |
+| `rcode-provider-command` | [`rcode/extensions/provider_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/provider_command/) | Shared account lifecycle command for independently registered handlers | `/provider` |
 | `rcode-session-store` | [`rcode/extensions/session_store/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/session_store/) | Session and history persistence: `memory` and append-only `jsonl` with a multi-process lease | — |
 | `rcode-llm-providers` | [`rcode/extensions/llm_providers/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/llm_providers/) | Provider streaming and tool-calling adapters for OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat Completions (including opt-in DeepSeek/Kimi Chat dialects), and DeepSeek Responses | `openai`, `anthropic`, `openai_compat`, `deepseek_responses` |
 | `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace and file policy, edit modes, managed shell policy, parallel batches, and background task controls | `read`, `write`, `edit`, `shell`, `spawn_subagent`, `bgtask_list`, `bgtask_get`, `bgtask_stop`, `bgtask_wait` |
@@ -33,7 +34,7 @@ Extensions are linked at compile time; discovery uses neither `dlopen` nor a scr
 
 The named tools, commands, and adapters column lists built-ins and provider adapters from the project overview; `—` means none are named there.
 
-The table lists 11 official first-party extension crates. Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`).
+The table lists 12 official first-party extension crates. Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`).
 
 Only the selected provider may register the backend on its behalf, discovery alone is not authorization, and ordinary extensions must not install or replace it.
 
@@ -44,6 +45,10 @@ Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `B
 `rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route.
 
 Without this extension, a custom composition has no `/config` handler or frontend fallback. With the extension but no Loader, `/config show` can return only owner-attested built-in defaults; status, editing, saving, and reload are unavailable (`CCM-API-01`, `PROTO-API-08`).
+
+`rcode-provider-command` consumes the independent `rcode-provider-auth-contract`, not a sibling provider implementation. Handlers register stable family IDs, public method and account metadata, and lifecycle operations in the root registry (`PAU-API-01..03`). Chatbot and daemon include the command; minimal does not. Registration and login do not require an existing inference route.
+
+Handlers own authorization workers and cancellation. Report only public instructions and sanitized outcomes; challenges may contain a URL and user code. Notifications are best-effort, and clients can query snapshots when delivery is missed. Daemon global delivery requires explicit subscription and trusted observers (`PCM-API-02`, `PROTO-API-12`).
 
 ## Author a user extension
 

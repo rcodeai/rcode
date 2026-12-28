@@ -3025,6 +3025,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcode-provider-auth-contract"
+version = "0.1.0"
+
+[[package]]
+name = "rcode-provider-command"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rcode-core",
+ "rcode-protocol",
+ "rcode-provider-auth-contract",
+ "tokio",
+]
+
+[[package]]
 name = "rcode-session-store"
 version = "0.1.0"
 dependencies = [

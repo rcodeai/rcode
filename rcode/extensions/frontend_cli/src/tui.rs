@@ -7960,9 +7960,9 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let input_sources = self.command_inputs.completion_sources(&self.input);
-        let raw_syntax = self
-            .command_inputs
+        let command_inputs = self.command_inputs.for_completion(&self.input, cursor);
+        let input_sources = command_inputs.completion_sources(&self.input);
+        let raw_syntax = command_inputs
             .raw_syntax_sources(&self.input)
             .collect::<Vec<_>>();
         let (result, syntax) =

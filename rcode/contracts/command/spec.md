@@ -16,6 +16,7 @@ Define the canonical, pure descriptors for shared slash commands consumed by the
 
 ## Public Contract
 
+The optional account-management command owns its descriptor in `extensions/provider_command/spec.md` (`PCM-API-01`), including dynamic sources supplied by `PAU-API-01`.
 ### `CMD-API-01`: Canonical Command Descriptor Constructors
 
 ```rust

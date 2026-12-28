@@ -40,6 +40,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 
   Chatbot and daemon discover it and provide their `CheckpointNamespace` before initialization; minimal excludes package name `rcode-checkpoint-support` from discovery and explicitly registers it with `minimal` (`CSP-API-01`, `PRE-INV-02`).
 - **`rcode/extensions/config_command/` (`rcode-config-command`)**: Optional discoverable extension that registers the shared caller-bound `/config` command. It does not require the Loader or a frontend (`CCM-API-01`).
+- **`rcode/contracts/provider_auth/` (`rcode-provider-auth-contract`)**: Independent typed account lifecycle registry and handler contract, usable before inference provider activation (`PAU-API-01`).
+- **`rcode/extensions/provider_command/` (`rcode-provider-command`)**: Shared `/provider` command consuming that contract without depending on sibling extensions. Chatbot and daemon include it; minimal does not (`PCM-EXC-01`).
 
 ## Project layout
 

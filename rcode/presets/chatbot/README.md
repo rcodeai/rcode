@@ -10,6 +10,7 @@
 - `rcode-tool-runtime`
 - `rcode-config-loader`
 - `rcode-config-command`
+- `rcode-provider-command`
 - `rcode-frontend-cli`
 - `rcode-observability`
 - `rcode-checkpoint-support`
@@ -263,6 +264,10 @@ Startup conflict publication is deferred until `run`; later subscribers receive 
 
 The Loader also ignores extension contributions that attempt to change restart-required configuration: runtime batches are rejected, and repeat preparation discards only the violating owner's contribution for that pass while retaining its prior accepted contribution.
 
+## Provider accounts
+
+The shared `/provider` command manages accounts supplied by registered handlers, independently of inference routes (`PCM-API-01`, `PAU-API-01`). See the [chatbot guide](../../../docs/presets/chatbot.md#provider-accounts) for commands and examples. The stock command does not itself add a provider account handler.
+
 ## Operation message IDs
 
 The TUI's `[frontend.cli].hidden_notifications` setting filters only displayed operation messages: entries are case-sensitive exact IDs or a single terminal `*` prefix, and filtering does not affect Plain output or delivery. The stable `operation.message.kind` IDs (`PROTO-API-12`) are:
@@ -280,6 +285,10 @@ subagent.failed
 subagent.cancelled
 subagent.max_iterations
 model.catalog.refresh
+balance.rebalance
+provider.auth.action
+provider.auth.challenge
+provider.auth.result
 vault.key_file_fallback
 vault.key_migrated
 config.extension.conflict

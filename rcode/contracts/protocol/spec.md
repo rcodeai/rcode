@@ -949,6 +949,8 @@ Enables frontends and user extensions to read live observability snapshots via r
 
 Enables extensions and frontends to describe slash-command arguments once and share strict execution parsing, pre-admission query/action classification, and tolerant completion without coupling to frontends (`DIR-INV-02`, `ARCH-INV-02`). `CommandRegistry` remains the existing root `Services` service; no command-name whitelist or Core/bus dependency is added.
 
+Caller-bound completion sources may specialize their candidates using the decoded preceding arguments of the current invocation. Both immediate and asynchronous completion must use the same target, grammar and caller isolation. The default delegates to the original input-independent source. Do not expose unrelated command inputs. Global action owners must use root provenance for publication, including when execution receives a forked request scope; this does not relax the daemon subscriber filter.
+
 #### Command descriptors and grammar
 
 | Type | Fields or variants | Rules |
@@ -1383,6 +1385,7 @@ The typed `OperationSource` on contexts, caller state and submitted turns is tru
 #### Message kinds and ownership
 
 Message-worthy operations (`PROTO-API-12`, `CTR-EVT-03`) are admitted session create, close, delete, or model-mutation actions and admitted configuration reloads; each has exactly one `operation.message` attempt by its actual outer action owner, independent of the separate activity completion and actual lifecycle/config events. A caller-bound ConfigEditor action emits one per admitted mutation, including no-ops and failures; reads, previews, confirmation prompts, `NoEntries`, and other non-actions use only their private direct result. The same rule applies to CLI fallback paths. Summaries report only safe target/result facts and relevant counts, versions, or status; admitted no-op/partial/failure outcomes use safe status rather than raw errors. Configuration rejections include the actionable public owner diagnostic (`CTR-API-05`). Direct queries, previews, pre-admission errors, and parse/classification rejection never publish a message. A message is not evidence of state; consumers rely on the authoritative state/event or direct result as before.
+Provider management follows `CTR-EVT-03` and `PCM-API-01`: one correlated action summary, plus independent challenge and terminal notices for an admitted asynchronous attempt. Only the user-facing challenge is covered by the explicit authorization disclosure exception.
 
 `OperationMessage.kind` is required and uses this one canonical set of case-sensitive stable built-in IDs. `operation_message_kinds` exports the corresponding constants; producers MUST NOT substitute command text or invent an ID from user input:
 
@@ -1401,6 +1404,9 @@ Message-worthy operations (`PROTO-API-12`, `CTR-EVT-03`) are admitted session cr
 | `SUBAGENT_MAX_ITERATIONS` | `subagent.max_iterations` | `agent_runtime` execution owner |
 | `MODEL_CATALOG_REFRESH` | `model.catalog.refresh` | Actual outer refresh-action owner; `llm_providers` for autonomous loads |
 | `BALANCE_REBALANCE` | `balance.rebalance` | One outer admitted command or RPC action owner, including no-op and failure; never repeated on pending cutover. |
+| `PROVIDER_AUTH_ACTION` | `provider.auth.action` | Management action owner (admission, cancellation, logout or reconciliation) |
+| `PROVIDER_AUTH_CHALLENGE` | `provider.auth.challenge` | Authorization reporter, once on challenge readiness |
+| `PROVIDER_AUTH_RESULT` | `provider.auth.result` | Authorization reporter, once on termination |
 | `VAULT_KEY_FILE_FALLBACK` | `vault.key_file_fallback` | Vault extension (`VEX-API-03`) |
 | `VAULT_KEY_MIGRATED` | `vault.key_migrated` | Vault extension (`VEX-API-03`, `VEX-API-05`) |
 | `CONFIG_EXTENSION_CONFLICT` | `config.extension.conflict` | Loader (`CFG-API-10`); one background warning listing only admitted public conflict paths, never values |

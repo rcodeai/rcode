@@ -2070,7 +2070,7 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
     );
     let cursor = cursor.unwrap_or(input.len());
     let completion = if input_targets_caller(&registry, &input) {
-        let inputs = registry.command_inputs(scope, &input).await;
+        let inputs = registry.command_inputs_at(scope, &input, cursor).await;
         let sources = inputs.completion_sources(&input);
         let raw_syntax = inputs.raw_syntax_sources(&input).collect::<Vec<_>>();
         complete_input_with_catalog_and_raw_syntax(

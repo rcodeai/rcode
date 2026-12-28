@@ -21,6 +21,7 @@ rcode-llm-balancer = { path = "../../extensions/llm_balancer" }
 rcode-tool-runtime = { path = "../../extensions/tool_runtime" }
 rcode-config-loader = { path = "../../extensions/config_loader" }
 rcode-config-command = { path = "../../extensions/config_command" }
+rcode-provider-command = { path = "../../extensions/provider_command" }
 rcode-frontend-cli = { path = "../../extensions/frontend_cli" }
 rcode-vault = { path = "../../extensions/vault" }
 rcode-observability = { path = "../../extensions/observability" }

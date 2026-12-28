@@ -255,12 +255,17 @@ Keep literal-only items and mixed items with at least one nonempty value. Unknow
 | `subagent.max_iterations` |
 | `model.catalog.refresh` |
 | `balance.rebalance` |
+| `provider.auth.action` |
+| `provider.auth.challenge` |
+| `provider.auth.result` |
 | `vault.key_file_fallback` |
 | `vault.key_migrated` |
 | `config.extension.conflict` |
 | `config.extension.restart_rejected` |
 
 An admitted `/balance rebalance` or `balance.rebalance` action makes one `balance.rebalance` message attempt, including no-op and failure outcomes. A pending move applied later does not emit a second message (`BAL-API-05`, `PROTO-API-12`).
+
+Provider account actions attempt a `provider.auth.action` message for admission, cancellation, logout, or reconciliation. An admitted login may emit `provider.auth.challenge` when instructions are ready and attempts `provider.auth.result` on termination (`PCM-API-02`, `PAU-API-03`). Instructions may contain an authorization URL and user code; treat global subscribers as trusted.
 
 An explicit or automatic reload publishes one `operation.message` with kind `config.reload` and the terminal status; a rejection carries the same actionable owner `ConfigDiagnostic` as `config.reload.failed` and private feedback. Admitted editor mutations also report validation rejections with that same diagnostic; all subscribers receive it once, without raw values, dynamic paths, or underlying errors.
 

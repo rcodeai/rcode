@@ -61,6 +61,8 @@ The extension does not require `rcode-config-loader`; without the Loader, `/conf
 
 `/config reload` is the shared explicit reload action and `/reload` is not an alias or command; a daemon's direct `config.reload` RPC remains unchanged.
 
+Chatbot and daemon also include `rcode-provider-command` for registered account handlers; minimal does not (`PCM-EXC-01`). The command does not itself supply a handler. See [provider accounts](/presets/chatbot#provider-accounts).
+
 Compositions using the Loader explicitly select that registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`. Only that instance receives the private source authority for startup replacement and full source-mode reloads.
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions likewise cannot change restart-required configuration.

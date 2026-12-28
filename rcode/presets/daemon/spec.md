@@ -32,6 +32,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
   - `rcode-tool-runtime`
   - `rcode-config-loader`
   - `rcode-config-command`
+  - `rcode-provider-command`
   - `rcode-checkpoint-support`
   - `rcode-frontend-daemon`
   - `rcode-observability`

@@ -16,6 +16,7 @@ Checkpoint participation is part of the mandatory `rcode_core::Extension` contra
 extensions/
 ├── spec.md                   # This container specification
 ├── checkpoint_support/       # Package: rcode-checkpoint-support
+├── provider_command/         # Package: rcode-provider-command
 ├── config_command/           # Package: rcode-config-command
 ├── vault/                    # Package: rcode-vault
 │   ├── Cargo.toml
