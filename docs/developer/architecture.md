@@ -19,7 +19,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
         ├──▶ rcode/user_extensions/*     (standalone custom extensions; discovered when composed)
         │
         ▼
-   rcode/contracts/{protocol,config,command} (base protocol and feature contracts; zero-I/O shared DTOs, traits, hooks, topics)
+   rcode/contracts/{protocol,config,command,vault,provider_auth} (base protocol and feature contracts; zero-I/O shared DTOs, traits, hooks, topics)
         │
         ▼
       rcode/core                         (rcode-core microkernel; zero domain logic)
@@ -34,6 +34,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
   Discovery is registration only and does not select an extension for a role. The same package provides the repository-root `cargo rcode-preset <command> <preset>` local composition command and `cargo rcode-<command>` workspace aliases (`BLD-API-03`).
 
   User extensions and presets are standalone Cargo projects outside the root workspace. Each has its own lockfile; generated local compositions have separate lockfiles and resolve their user-extension path dependencies independently.
+- **`rcode/docs_support/` (`rcode-docs-support`)**: Offline documentation reference generator invoked via `cargo rcode-docs` (`DOC-API-01`). It emits `docs/.vitepress/data/reference.json` from an isolated ephemeral runtime and static `syn` AST inspection, keeping `rcode-build` free of runtime dependencies. Never linked into runtime binaries.
 - **`rcode/extensions/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared file-backed checkpoint extension.
 
   Every composition explicitly selects exactly one checkpoint backend independent of extension origin and checkpoint participation. Only the selected provider may register it; discovery alone is not authorization, and ordinary extensions must not install or replace it (`CTR-INV-08`, `CTR-INV-11`).
@@ -42,6 +43,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 - **`rcode/extensions/config_command/` (`rcode-config-command`)**: Optional discoverable extension that registers the shared caller-bound `/config` command. It does not require the Loader or a frontend (`CCM-API-01`).
 - **`rcode/contracts/provider_auth/` (`rcode-provider-auth-contract`)**: Independent typed account lifecycle registry and handler contract, usable before inference provider activation (`PAU-API-01`).
 - **`rcode/extensions/provider_command/` (`rcode-provider-command`)**: Shared `/provider` command consuming that contract without depending on sibling extensions. Chatbot and daemon include it; minimal does not (`PCM-EXC-01`).
+- **`rcode/contracts/vault/` (`rcode-vault-contract`) & `rcode/extensions/vault/` (`rcode-vault`)**: Typed encrypted local key-value storage capability (`VLT-API-01`) and its OS/file custody backend.
+- **`rcode/extensions/llm_balancer/` (`rcode-llm-balancer`)**: Hot-reloadable virtual provider groups, model aliasing, session affinity, bounded failover, and the shared `/balance` command (`BAL-API-01..05`).
 
 ## Project layout
 
@@ -55,7 +58,10 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 ├── AGENTS.md
 ├── README.md
 ├── docs/
-│   ├── .vitepress/config.mts
+│   ├── .vitepress/
+│   │   ├── config.mts
+│   │   ├── data/reference.json # Generated, gitignored
+│   │   └── theme/          # Reference table Vue components
 │   ├── index.md
 │   ├── guide/
 │   │   ├── getting-started.md
@@ -71,8 +77,10 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 │   │   ├── agent-runtime.md
 │   │   ├── session-store.md
 │   │   ├── tool-runtime.md
+│   │   ├── vault.md
 │   │   ├── checkpoint.md
 │   │   ├── config-loader.md
+│   │   ├── frontend.md
 │   │   ├── frontend-cli.md
 │   │   ├── frontend-daemon.md
 │   │   └── observability.md
@@ -89,12 +97,18 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
     │   ├── spec.md
     │   ├── protocol/       # Base shared protocol contract (`rcode-protocol`)
     │   ├── config/         # Feature contract crate
-    │   └── command/        # Feature contract crate
+    │   ├── command/        # Feature contract crate
+    │   ├── vault/          # Encrypted local KV contract crate
+    │   └── provider_auth/  # Provider account lifecycle contract crate
     ├── build_support/
+    ├── docs_support/       # Offline VitePress reference generator (`rcode-docs-support`)
     ├── extensions/
     │   ├── spec.md
     │   ├── checkpoint_support/
     │   ├── config_command/
+    │   ├── llm_balancer/
+    │   ├── provider_command/
+    │   ├── vault/
     │   └── … (other official extensions)
     ├── presets/
     │   └── spec.md

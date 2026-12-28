@@ -219,16 +219,22 @@ pub enum BoundEndpoint {
 /// One declarative periodic trigger owned by the daemon (`DMN-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTrigger {
+    /// Unique identifier for this scheduled trigger.
     pub id: String,
+    /// Target session ID receiving the scheduled prompt.
     pub session_id: String,
+    /// Trigger interval in seconds (`>= 1`), also accepting duration strings.
     pub interval_secs: u64,
+    /// Prompt text submitted on each trigger tick.
     pub prompt: String,
+    /// Enables or pauses this scheduled trigger.
     pub enabled: bool,
 }
 
 /// Hot-reloadable `[frontend.daemon]` configuration (`DMN-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    /// Listening or I/O transport (`tcp_loopback`, `stdio_ndjson`, or `unix_socket`). Restart-required.
     pub transport: DaemonTransport,
     /// Connection limit. Default `64`.
     pub max_connections: usize,

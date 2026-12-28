@@ -1,0 +1,35 @@
+[package]
+name = "rcode-docs-support"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Offline documentation reference generator for rcode"
+
+[[bin]]
+name = "cargo-rcode-docs"
+path = "src/main.rs"
+
+[dependencies]
+rcode-agent-runtime = { path = "../extensions/agent_runtime" }
+rcode-checkpoint-support = { path = "../extensions/checkpoint_support" }
+rcode-command-contract = { path = "../contracts/command" }
+rcode-config-command = { path = "../extensions/config_command" }
+rcode-config-contract = { path = "../contracts/config" }
+rcode-config-loader = { path = "../extensions/config_loader" }
+rcode-core = { path = "../core" }
+rcode-frontend-cli = { path = "../extensions/frontend_cli", features = ["tui"] }
+rcode-frontend-daemon = { path = "../extensions/frontend_daemon" }
+rcode-llm-balancer = { path = "../extensions/llm_balancer" }
+rcode-llm-providers = { path = "../extensions/llm_providers" }
+rcode-observability = { path = "../extensions/observability" }
+rcode-protocol = { path = "../contracts/protocol" }
+rcode-provider-command = { path = "../extensions/provider_command" }
+rcode-session-store = { path = "../extensions/session_store" }
+rcode-tool-runtime = { path = "../extensions/tool_runtime" }
+rcode-vault = { path = "../extensions/vault" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+syn = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+toml = { workspace = true }

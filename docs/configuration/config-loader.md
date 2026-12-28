@@ -29,12 +29,7 @@ Explicitly selected files are never auto-created and fail startup if missing or 
 
 The `[config_loader]` table supports partial TOML overrides. Omitted values keep their defaults.
 
-| Setting | Type and default | Behavior and constraints | Reload |
-| --- | --- | --- | --- |
-| `path` | Optional path override; unset by default (then uses the default home path) | Selects the TOML file before the loader reads it. Set it with `RCODE_CONFIG` or `RCODE__CONFIG_LOADER__PATH`, or provide it in preset-initial or `PresetDefaults` configuration. **Do not put `path` in the selected TOML file**, because the loader must know the file location before reading that file. | **Restart required.** The selected path and watcher target are fixed for the process lifetime. |
-| `watch_enabled` | Boolean; `true` | Watches the selected file for changes and reloads it automatically. Set to `false` to disable automatic watching; manual reload triggers remain available. | Hot reload. |
-| `debounce_ms` | Integer; `200` | Coalesces bursts of file-system change events. Must be at least `20` milliseconds. | Hot reload. |
-| `env_prefix` | String; `"RCODE__"` | Prefix for ordinary structured environment overrides such as `RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT`. An empty string disables those overrides. The fixed path selectors `RCODE_CONFIG` and `RCODE__CONFIG_LOADER__PATH` remain available. This bootstrap setting may come from TOML or preset layers, but not structured environment or extension overrides. | Hot reload. |
+<ConfigSectionTable section="config_loader" />
 
 For example, configure watching and debounce behavior in TOML, and choose the file separately in the shell:
 

@@ -6,6 +6,7 @@ resolver = "2"
 members = [
     "core",
     "build_support",
+    "docs_support",
     "extensions/*",
 ]
 exclude = ["presets", "user_extensions", "vendor"]
@@ -84,6 +85,8 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 
 # Test-only utility for unique per-test temporary directories (CTR-INV-07).
 tempfile = "3"
+# Rust source parsing used by offline docs_support introspection (DOC-API-01).
+syn = { version = "2", features = ["full"] }
 # Platform credential-store wrappers and generated security bindings used by rcode-vault.
 core-foundation = "0.10"
 keyring-core = "1.1.0"

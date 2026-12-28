@@ -13,11 +13,7 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 
 ## Fields
 
-| Field | Type and default | Behavior and reload |
-| --- | --- | --- |
-| `backend` | Required: `"memory"` or `"jsonl"`; chatbot/daemon preset value is `"jsonl"`. | `memory` keeps session metadata and history in process memory and does not persist them across a process restart. `jsonl` stores them in per-session files. Changing the backend requires a process restart. |
-| `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/local/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
-| `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` requires syncing file contents on every append and when replacing prompt-cache metadata, favoring durability over write speed. `false` skips those syncs and provides weaker protection against sudden system failure. See the Windows durability notes below. Hot-reloadable for later operations. It has no disk-sync effect with `memory`. |
+<ConfigSectionTable section="session_store" />
 
 For JSONL, the default session directory contains `meta.json`, `turns.jsonl`, and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
 

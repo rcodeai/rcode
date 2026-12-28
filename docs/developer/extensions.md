@@ -17,24 +17,11 @@ Extensions are linked at compile time; discovery uses neither `dlopen` nor a scr
 
 ## Official extensions
 
-| Crate | Path | Responsibility | Named tools, commands, or adapters |
-| :--- | :--- | :--- | :--- |
-| `rcode-agent-runtime` | [`rcode/extensions/agent_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/agent_runtime/) | Multi-session agent loop, LLM↔tool iteration, hierarchical subagents, mailboxes, and concurrency limits | — |
-| `rcode-checkpoint-support` | [`rcode/extensions/checkpoint_support/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/checkpoint_support/) | Shared file-backed checkpoint backend; namespace comes from the composition | — |
-| `rcode-config-command` | [`rcode/extensions/config_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_command/) | Optional shared caller-bound `/config` command, independent of Loader and frontend implementations | `/config` |
-| `rcode-provider-command` | [`rcode/extensions/provider_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/provider_command/) | Shared account lifecycle command for independently registered handlers | `/provider` |
-| `rcode-session-store` | [`rcode/extensions/session_store/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/session_store/) | Session and history persistence: `memory` and append-only `jsonl` with a multi-process lease | — |
-| `rcode-llm-providers` | [`rcode/extensions/llm_providers/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/llm_providers/) | Provider streaming and tool-calling adapters for OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat Completions (including opt-in DeepSeek/Kimi Chat dialects), and DeepSeek Responses | `openai`, `anthropic`, `openai_compat`, `deepseek_responses` |
-| `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace and file policy, edit modes, managed shell policy, parallel batches, and background task controls | `read`, `write`, `edit`, `shell`, `spawn_subagent`, `bgtask_list`, `bgtask_get`, `bgtask_stop`, `bgtask_wait` |
-| `rcode-config-loader` | [`rcode/extensions/config_loader/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_loader/) | Layered defaults, TOML, `RCODE__*`, and owner-scoped extension overrides; file watch, `SIGHUP`, and programmatic atomic reload | — |
-| `rcode-frontend-cli` | [`rcode/extensions/frontend_cli/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_cli/) | Multi-session interactive CLI with streaming output, slash commands, turn cancellation, and opt-in `tui` | — |
-| `rcode-frontend-daemon` | [`rcode/extensions/frontend_daemon/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_daemon/) | Headless JSON-RPC 2.0 / NDJSON server over loopback TCP, stdio, or Unix socket, plus scheduled triggers | — |
-| `rcode-observability` | [`rcode/extensions/observability/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/observability/) | Read-only structured tracing, token usage, tool latency, subagent execution tree, and reload auditing | — |
-| `rcode-vault` | [`rcode/extensions/vault/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/vault/) | Encrypted local key-value vault with OS credential-store custody, automatic private key-file fallback, explicit file custody, and explicit custody migration | — |
+The inventory below is generated from `rcode/extensions/*/Cargo.toml` by `cargo rcode-docs`:
 
-The named tools, commands, and adapters column lists built-ins and provider adapters from the project overview; `—` means none are named there.
+<ExtensionInventoryTable />
 
-The table lists 12 official first-party extension crates. Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`).
+Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`).
 
 Only the selected provider may register the backend on its behalf, discovery alone is not authorization, and ordinary extensions must not install or replace it.
 
@@ -502,11 +489,19 @@ Completion does not run handlers or infer candidates from hidden state. TUI-loca
 
 `Presentation` has a `target: PresentationTarget` (`Message` or `Popup`), a static `template: String`, and `quote_blocks: bool`, which defaults to false and is omitted from wire JSON when false.
 
-Use `Presentation::message(template)` or `Presentation::popup(template)` to choose the route, `.plain_text()` for an unstyled fallback, and `.push_literal(&str)` to append projected data as inert text.
+Use `Presentation::message(template)` or `Presentation::popup(template)` to choose the route, `.plain_text()` for an unstyled fallback, `.push_literal(&str)` to append projected data as inert text, and `.push_timestamp(unix_ms, pattern)` to append an inline timestamp directive.
 
 `CommandOutput.presentation` is `Option<Presentation>`; `CommandOutput::presented(presentation: Presentation, is_error: bool) -> Self` derives plain `content` from the presentation. When the field is `None`, serialization omits it and the existing output shape is unchanged.
 
-Presentation templates use the shared status-style tags and brace escapes, but have no variable environment: unknown `{names}` remain literal including braces. Inserted data must use `push_literal(&str)` rather than template interpolation.
+Presentation templates use the shared status-style tags and brace escapes, with no variable environment: ordinary `{names}` remain literal including braces, except explicit inline timestamp directives parsed by `parse_presentation_timestamp(expression) -> Option<PresentationTimestamp<'_>>` (`{ts:<unix_ms>[|<pattern>[|<zone>]]}`, `PROTO-API-09`).
+
+`<pattern>` accepts `raw`, `short`, or any timestamp pattern from [Display formats](/configuration/frontend#display-formats); `<zone>` accepts `local`, `UTC`, `±HH:mm`, or an IANA zone name. In timezone-aware clients, `short` adapts to the target zone (`HH:mm` today, `MM-dd HH:mm` within 180 days, `yyyy-MM-dd HH:mm` otherwise).
+
+`Presentation::plain_text()` stays pure without clock or system-timezone lookup: `UTC` and fixed `±HH:mm` offsets render directly (`yyyy-MM-dd HH:mm` for `short`, `yyyy-MM-dd HH:mm:ss` by default), omitted or `local` falls back to UTC with a trailing `Z`, and invalid patterns, out-of-range dates, or IANA names fall back to raw milliseconds.
+
+Inserted data must use `push_literal(&str)` so braces and controls cannot forge style tags or `{ts:...}` directives (for example, <span v-pre>`{{ts:123|short}}`</span> remains literal).
+
+Structured popups (such as `/config`, `/provider ls`, and `/usage`) MUST use the shared `PROTO-API-09` semantic foreground roles, separate peer sections with blank lines, scope styles with `{reset}`, and keep every state distinguishable by text or labeled symbols without color.
 
 With `quote_blocks = true` on a popup, a sequence of leading Markdown `> ` markers denotes nested quotes; keep the markers in plain content and RPC, and styled clients may render bars. No other Markdown interpretation is implied.
 

@@ -79,14 +79,23 @@ impl RoleScope {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentRoleConfig {
+    /// Which agent kinds may select this role (`main`, `subagent`, or `all`).
     pub scope: RoleScope,
+    /// Nonblank summary describing the role's purpose.
     pub description: String,
+    /// Optional complete `provider/model:level` override for this role.
     pub model: Option<String>,
+    /// Ordered `provider/model:level` fallback targets for this role.
     pub fallback_models: Vec<String>,
+    /// Optional system prompt override applied for this role.
     pub system_prompt: Option<String>,
+    /// Optional tool allowlist ceiling intersected with effective permissions.
     pub allowed_tools: Option<Vec<String>>,
+    /// Optional per-turn tool-loop iteration limit (`>= 1`).
     pub max_iterations: Option<u32>,
+    /// Optional sampling temperature override sent to the provider.
     pub temperature: Option<f32>,
+    /// Optional output-token limit override sent to the provider.
     pub max_tokens: Option<u32>,
 }
 
@@ -153,7 +162,9 @@ pub(crate) fn role_validation_problem(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentRuntimeConfig {
+    /// Provider ID paired with `default_model` and `default_thinking_level` at `NewSession`.
     pub default_provider: String,
+    /// Model name paired with `default_provider` and `default_thinking_level` at `NewSession`.
     pub default_model: String,
     /// Default thinking level paired with `default_provider` and `default_model`.
     ///
@@ -165,17 +176,29 @@ pub struct AgentRuntimeConfig {
     pub fallback_models: Vec<String>,
     /// Named main/subagent roles; stored sessions freeze only the selected main role.
     pub roles: BTreeMap<String, AgentRoleConfig>,
+    /// Optional agent-level system prompt sent with model requests.
     pub system_prompt: Option<String>,
+    /// Optional sampling temperature forwarded to the provider.
     pub temperature: Option<f32>,
+    /// Optional maximum output tokens forwarded to the provider.
     pub max_tokens: Option<u32>,
+    /// Per-request deadline in milliseconds (`>= 100`), also accepting duration strings.
     pub request_timeout_ms: u64,
+    /// Idle deadline between streamed body chunks in milliseconds (`>= 100`), also accepting duration strings.
     pub streaming_timeout_ms: u64,
+    /// Retry budget after the initial request attempt (`0` disables retries).
     pub max_retries: u32,
+    /// Enables incremental streaming of response text when supported by the provider.
     pub stream_responses: bool,
+    /// Maximum model/tool-loop iterations allowed within a single turn (`>= 1`).
     pub max_tool_iterations: u32,
+    /// Maximum simultaneously live sessions admitted by the runtime (`>= 1`).
     pub max_concurrent_sessions: usize,
+    /// Maximum child subagent nesting depth (`0` disables subagent creation).
     pub max_subagent_depth: u32,
+    /// Maximum simultaneously running subagents per session (`>= 1`).
     pub max_concurrent_subagents: usize,
+    /// Maximum duration for one tool batch in milliseconds (`>= 100`), also accepting duration strings.
     pub tool_batch_timeout_ms: u64,
     /// When true, `session.turn.submitted` for an unknown `SessionId` automatically creates a
     /// session instead of failing.

@@ -15,10 +15,7 @@ This keeps each preset's checkpoint generations separate. For example, the defau
 
 The `[checkpoint]` table supports partial TOML overrides. Omitted values keep their defaults:
 
-| Setting | Type and default | Behavior and constraints | Reload |
-| --- | --- | --- | --- |
-| `directory` | Optional path; `~/.rcode/local/checkpoints` | Root for checkpoint data. Use an absolute path, `~`, or `~/...`. Relative paths, any `..` component, and `~user` paths are rejected. `~` is expanded using the current user's home directory. | **Restart required.** A running process keeps using its active checkpoint directory. |
-| `retention` | Integer; `3` | Number of complete generations to keep for the preset namespace. Must be at least `1`. | Hot reload. The new value is used when a future checkpoint is written; changing it does not immediately prune existing generations. |
+<ConfigSectionTable section="checkpoint" />
 
 ```toml
 [checkpoint]

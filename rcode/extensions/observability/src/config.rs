@@ -44,11 +44,15 @@ pub enum LogFormat {
 pub struct ObservabilityConfig {
     /// Tracing `EnvFilter` directive string (e.g., `"info,rcode_core=debug"`). Hot-reloadable live.
     pub log_filter: String,
+    /// Log output format (`compact`, `pretty`, or `json`). Restart-required.
     pub format: LogFormat,
     /// Optional log file path; when `None`, writes to stderr (never stdout).
     pub log_file: Option<PathBuf>,
+    /// Enables recording of provider token-usage metrics.
     pub track_token_usage: bool,
+    /// Enables recording of tool execution latency metrics.
     pub track_tool_latency: bool,
+    /// Enables recording of subagent execution-tree metrics.
     pub track_subagent_tree: bool,
 }
 

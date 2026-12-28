@@ -31,6 +31,8 @@ Listing distinguishes active, signed-out, and pending recovery states and shows 
 
 Authorization instructions may contain a URL and user code. Do not share them with untrusted observers. Global operation messages are best-effort; daemon connections must explicitly subscribe before publication (`PAU-API-03`, `PROTO-API-12`).
 
+Because `/provider` accepts no credential arguments, it uses the default persistent input history and echo policy (`PCM-API-01`).
+
 ## Build and run
 
 Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant, forwards the invocation working directory and arguments, and uses an independent local lockfile.
@@ -143,20 +145,25 @@ File custody is permitted only when the OS credential backend is confirmed unava
 
 ## Slash commands
 
+### Shared commands
+
+The table below is generated directly from `CommandRegistry` via `cargo rcode-docs` and covers commands shared across frontends:
+
+<CommandReferenceTable />
+
+### CLI-local commands
+
+These commands are handled locally by `rcode-frontend-cli` and are not registered in the shared `CommandRegistry`:
+
 | Command | Action |
 | --- | --- |
-| `/help` | Show the command list in Plain and TUI. Multi-alternative commands group the visible name, aliases when applicable, and summary on one heading followed by indented full usage alternatives; single-form commands stay one line. |
-| `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]`<br>`/config reload` | Shared caller-bound configuration command for the chatbot and daemon; inspect, edit, save, or reload settings. |
-| `/new [--dir <directory>] [--role <role>] [title]` | Create and focus a session. `--dir` (or `-d`) selects an existing directory to record; relative paths use the process working directory, and omission defaults to it. `--role` (or `-r`) selects a configured main-eligible role; omission creates an unroled session. The stored directory is canonical and absolute. |
 | `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
 | `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
-| `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. This CLI-local read is not a daemon command. |
-| `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally; local navigation can expand or collapse tool entries and follow child references in the existing scrollable popup without submitting input. This CLI-local read is not a daemon command. |
-| `/toolresult [hidden\|brief\|full]` | TUI-only local display command. Choose a result-frame mode or cycle hidden → brief → full → hidden; invalid arguments change nothing. Temporary for this TUI instance until a newer effective configuration version, never persisted; Plain mode does not expose it. |
-| `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear\|reset>`<br>`/model reset` | Inspect focused-session model selections; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change, clear, or reset only the fallback list; or reset both selections to session reset defaults (frozen role defaults for a roled session, current global defaults for an unroled session) (`CLI-API-06`). |
-| `/inject`<br>`/inject [to <execution_id>]`<br>`/inject [to <execution_id>] list`<br>`/inject [to <execution_id>] pop {user\|system}`<br>`/inject [to <execution_id>] remove <id>`<br>`/inject [to <execution_id>] {user\|system} [--timeout <ms>] <text>` | Manage pending turn injections for the focused live session root by default or an exact live execution within it. Bare or list is a read; enqueue, pop, and remove are actions. Text is one shell-like token: quote whitespace. Timeout is unsigned milliseconds; omitted waits with no deadline and `0` interrupts immediately. |
-| `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request; never creates or attaches a session, queues behind active work, or fabricates turn events on rejection. A rejected retry reports private feedback and leaves the conversation transcript unchanged; CLI input recall is separate from conversation history. |
+| `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. |
+| `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally with expandable entries and child references. |
+| `/toolresult [hidden\|brief\|full]` | TUI-only local display command. Choose a result-frame mode or cycle hidden → brief → full → hidden; invalid arguments change nothing. Temporary for this TUI instance until a newer effective configuration version, never persisted. |
+| `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 
 `/session` is CLI-local and is not part of daemon shared command APIs; daemon clients use the separate direct session JSON-RPC methods.

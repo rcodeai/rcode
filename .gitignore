@@ -23,6 +23,7 @@ node_modules/
 *.tsbuildinfo
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+docs/.vitepress/data/reference.json
 
 # Python
 __pycache__/

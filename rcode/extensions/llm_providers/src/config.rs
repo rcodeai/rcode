@@ -93,7 +93,9 @@ impl ApiKeySource {
 /// The scope is a nonsecret label for one upstream account and route authority.
 #[derive(Clone, serde::Serialize)]
 pub struct PromptCacheConfig {
+    /// Nonsecret account and route authority scope label used for prompt caching.
     pub scope: String,
+    /// Opts into explicit cache-write markers on eligible first-party endpoints.
     pub explicit_writes: bool,
 }
 
@@ -270,6 +272,7 @@ fn redacted_url(base_url: &str) -> String {
 /// credentials are redacted from `Debug` output and diagnostics (`CTR-INV-06`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LlmProvidersConfig {
+    /// Physical provider entries keyed by routing provider ID.
     #[serde(default)]
     pub providers: HashMap<String, ProviderEntryConfig>,
     /// Shared quota observation reuse interval in seconds (`LLM-API-01`).

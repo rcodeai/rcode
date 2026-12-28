@@ -837,7 +837,7 @@ A direct command reply may contain `CommandOutput.presentation` with `{ "target"
 
 With `quote_blocks = true` on a popup, leading Markdown `> ` markers denote nested quotes, remain in plain `content` and RPC, and styled clients may render bars; no other Markdown interpretation is implied.
 
-That `content` is the plain-text fallback. The presentation remains a private response to the invoking connection and is not an event or generic output hook.
+That `content` is the plain-text fallback. `presentation.template` may include inline `{ts:<unix_ms>[|<pattern>[|<zone>]]}` timestamp directives for rich clients to format in client local time, while `content` uses pure UTC (with `Z`) or fixed-offset formatting (`PROTO-API-09`). The presentation remains a private response to the invoking connection and is not an event or generic output hook.
 
 For example, the following schematic `/config status` query response shows the shape with the default `quote_blocks` omitted; angle-bracket text is explanatory, not literal protocol content:
 
@@ -1161,7 +1161,7 @@ A direct result, command output, error, receipt, or another event never fabricat
 | `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed` | The `ToolPresentation` object itself (no wrapper) for a verified current root-agent snapshot, including a root task's `backgrounded` acknowledgement and independent terminal report; optional fields are omitted when absent; session-scoped only. |
 | `subagent.event` | `{ topic, payload }` for an actual `agent.subagent.spawned` or `agent.subagent.completed` event. |
 | `status.updated` | Actual `{ session_id: string \| null, key: string \| null }` status event; scoped and global selectors receive only their respective scope. |
-| `frontend.presentation` | Exactly `{ session_id, presentation: { target: "message" \| "popup", template, quote_blocks? }, content }`; `quote_blocks` defaults to false and is omitted when false. Session-scoped only; `content` is the plain-text fallback from the presentation. |
+| `frontend.presentation` | Exactly `{ session_id, presentation: { target: "message" \| "popup", template, quote_blocks? }, content }`; `quote_blocks` defaults to false and is omitted when false. Session-scoped only; `template` may include inline `{ts:...}` directives for client-local formatting, and `content` is the pure plain-text fallback (UTC with `Z` for local/omitted zones). |
 | `activity.completed` | `{ operation_id, kind, status }`; status is `succeeded`, `no_op`, `partial`, `failed`, or `cancelled`. `session_id` is never exposed. |
 | `config.reloaded` | The unchanged Core `ConfigReloadedEvent` payload; global selector only. |
 | `config.reload.failed` | The unchanged Core `ConfigReloadFailedEvent` payload; `reason` is the safe `Display` string of the actionable `ConfigDiagnostic`, never raw values; global selector only. |

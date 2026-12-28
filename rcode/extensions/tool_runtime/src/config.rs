@@ -162,15 +162,21 @@ fn parse_edit_mode_value(value: &Value, field: &'static str) -> Result<EditMode,
 /// matches zero or more characters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EditRule {
+    /// Edit grammar mode selected when every present selector matches.
     pub mode: EditMode,
+    /// Exact agent kind selector (`main` or `subagent`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Case-sensitive role name pattern supporting `*` wildcards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Case-sensitive provider ID pattern supporting `*` wildcards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Case-sensitive model ID pattern supporting `*` wildcards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Case-sensitive canonical thinking-level pattern supporting `*` wildcards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
 }
@@ -901,7 +907,9 @@ pub(crate) fn read_snapshot(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolRuntimeConfig {
+    /// Effective workspace boundary for file tools and shell working directories.
     pub workspace_root: PathBuf,
+    /// Maximum tool-call timeout in milliseconds (`>= 50`), also accepting duration strings.
     pub default_timeout_ms: u64,
     /// Raw integer-millisecond or strict `ms|s|m|h|d` input for moving long-running calls to
     /// background execution; this is a transfer threshold, not a hard execution deadline.
@@ -909,13 +917,21 @@ pub struct ToolRuntimeConfig {
     /// Raw integer-millisecond or strict `ms|s|m|h|d` input for the owner wake debounce delay;
     /// this is not a hard execution deadline.
     pub bgtask_wake_delay_ms: u64,
+    /// Maximum captured output size per tool call in bytes (`>= 256`), also accepting byte-size strings.
     pub max_output_bytes: usize,
+    /// Maximum number of tool calls executed concurrently within one batch (`>= 1`).
     pub max_parallel_calls: usize,
+    /// Exposes the built-in `read`, `write`, and `edit` tools when true.
     pub enable_builtin_fs: bool,
+    /// Default `edit` grammar captured at `NewSession` when no `edit_rules` entry matches.
     pub edit_mode: EditMode,
+    /// Ordered conjunctive rules overriding `edit_mode` per agent, role, or model at `NewSession`.
     pub edit_rules: Vec<EditRule>,
+    /// Ordered first-match-wins file authorization rules for `read`, `write`, and `edit`.
     pub file_policy: Vec<FileRule>,
+    /// Exposes `spawn_subagent` and enables resuming builtin-launched children.
     pub enable_builtin_subagent_tool: bool,
+    /// Exposes `spawn_custom_subagent` and enables resuming custom-launched children.
     pub enable_custom_subagent: bool,
 }
 

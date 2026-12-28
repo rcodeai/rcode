@@ -11,14 +11,7 @@ description: Configure daemon transports, request limits, and scheduled prompts.
 
 Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend). The daemon's shared-template status reads return those templates unchanged with raw unformatted projection values; display formats and timezone choices belong to the receiving client.
 
-| Setting | Type and default | Behavior and constraints | Reload |
-| --- | --- | --- | --- |
-| `transport` | Transport value; TCP loopback at `127.0.0.1:7878` | Choose `tcp_loopback`, `stdio_ndjson`, or `unix_socket` as shown below. `tcp_loopback` binds only to `127.0.0.1`; `port = 0` asks the OS for an ephemeral port. `stdio_ndjson` reads and writes newline-delimited JSON-RPC frames, and stdout is reserved exclusively for those frames. `unix_socket` is available on Unix systems. | **Restart required.** |
-| `max_connections` | Integer; `64` | Maximum number of simultaneous client connections. Must be at least `1`. | Hot reload. |
-| `max_frame_bytes` | Integer; `1048576` (1 MiB) | Maximum size of one incoming JSON-RPC frame. Must be at least `1024` bytes. | Hot reload. |
-| `max_requests_per_second` | Integer; `20` | Per-connection request-rate limit, in requests per second. Must be at least `1`. Updated for existing connections without disconnecting them. | Hot reload. |
-| `max_request_burst` | Integer; `40` | Per-connection burst capacity. Must be at least `1`. Updated for existing connections without disconnecting them. | Hot reload. |
-| `schedules` | Array of tables; empty by default | Optional repeated `[[frontend.daemon.schedules]]` entries for periodic prompts. All schedule fields are required; `interval_secs` must be at least `1`. | Hot reload; changed schedules recreate their timers. |
+<ConfigSectionTable section="frontend.daemon" />
 
 ## Transport examples
 

@@ -11,11 +11,7 @@ Its fields support partial TOML overrides: omitted fields use the defaults below
 
 The component-specific settings are documented in [CLI frontend configuration](/configuration/frontend-cli) and [daemon frontend configuration](/configuration/frontend-daemon).
 
-| Setting | Type and default | Behavior |
-| --- | --- | --- |
-| `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar template items. |
-| `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}", "cache rate {cache_rate\|percent}"]` | TUI bottom status-bar template items. The default ends with `cache rate {cache_rate\|percent}`, hidden when its only placeholder is unavailable. |
-| `turn_footer` | Array of strings; `["in {turn_uncached_input_tokens\|compact}", "out {turn_output_tokens\|compact}", "cached {turn_cache_read_input_tokens\|compact} ({turn_cache_rate\|percent})", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Per-turn footer template items shared by TUI footers and daemon turn-status reads. The default cached item appends the cache rate in parentheses; a rendering client omits those parentheses and at most one preceding ASCII space when the enclosed built-in placeholder is unavailable. |
+<ConfigSectionTable section="frontend" />
 
 The exact default arrays can also be written explicitly:
 
@@ -105,11 +101,23 @@ Examples:
 
 Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders.
 
-A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace.
+Ordinary expressions such as `{session}` or `{unknown}` remain literal, including braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace.
 
-`Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands.
+Presentations also support explicit inline timestamp directives parsed by `parse_presentation_timestamp`: `{ts:<unix_ms>}`, `{ts:<unix_ms>|<pattern>}`, and `{ts:<unix_ms>|<pattern>|<zone>}` (`Presentation::push_timestamp`, `PROTO-API-09`).
+
+`<pattern>` accepts `raw`, `short`, or any timestamp pattern from [Display formats](#display-formats). `<zone>` accepts `local`, `UTC`, a fixed `±HH:mm` offset, or an IANA zone name.
+
+Timezone-aware clients such as the TUI format inline timestamps in the target zone (client local zone by default). `short` renders `HH:mm` on the same calendar date in that zone, `MM-dd HH:mm` within 180 days, and `yyyy-MM-dd HH:mm` otherwise.
+
+`Presentation::plain_text()` remains pure with no clock or system-timezone lookup. `UTC` and valid fixed `±HH:mm` offsets render directly (`yyyy-MM-dd HH:mm` for `short`, `yyyy-MM-dd HH:mm:ss` by default), and omitted or `local` zones fall back to UTC with a trailing `Z`.
+
+Invalid patterns, out-of-range dates, or named IANA zones fall back to the raw millisecond value in `plain_text()`.
+
+Use `push_literal(&str)` when appending dynamic text so braces and controls stay literal rather than becoming style tags, terminal commands, or forged `{ts:...}` directives (for example, <span v-pre>`{{ts:123|short}}`</span> stays literal).
 
 `Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false; when true on a popup, leading Markdown `> ` markers denote nested quotes, stay in plain content and RPC, and may render as bars in styled clients. No other Markdown interpretation is implied.
+
+Structured command popups (such as `/config`, `/provider ls`, and `/usage`) apply the shared `PROTO-API-09` semantic foreground roles, separate peer sections with blank lines, and scope styles with `{reset}`. Every state remains distinguishable by text or labeled symbols without color.
 
 ## Built-in top and bottom bar placeholders
 

@@ -7,14 +7,7 @@ description: Configure log filtering, output format, log destination, and runtim
 
 Use `[observability]` to tune diagnostic logging and decide which runtime metrics to track. The section supports partial TOML overrides; omitted values keep their defaults.
 
-| Setting | Type and default | Behavior | Reload |
-| --- | --- | --- | --- |
-| `log_filter` | String; `"info"` | A tracing `EnvFilter` directive string. For example, `"info,rcode_core=debug"` keeps the general level at `info` while enabling `debug` output for the `rcode_core` target. | Hot reload. |
-| `format` | String; `"compact"` | Log output format: `"compact"`, `"pretty"`, or `"json"`. | **Restart required.** |
-| `log_file` | Optional path; unset | Destination for logs. At startup or restart, the daemon creates missing parent directories and the file, then appends to it; if the file cannot be opened, logs fall back to stderr. When omitted, logs go to stderr, never stdout. This keeps stdout available for protocol output when using the daemon's `stdio_ndjson` transport. | **Restart required.** |
-| `track_token_usage` | Boolean; `true` | Enables token-usage metrics. | Hot reload. |
-| `track_tool_latency` | Boolean; `true` | Enables tool-latency metrics. | Hot reload. |
-| `track_subagent_tree` | Boolean; `true` | Enables subagent-tree metrics. | Hot reload. |
+<ConfigSectionTable section="observability" />
 
 ## Examples
 

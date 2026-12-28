@@ -63,6 +63,8 @@ The extension does not require `rcode-config-loader`; without the Loader, `/conf
 
 Chatbot and daemon also include `rcode-provider-command` for registered account handlers; minimal does not (`PCM-EXC-01`). The command does not itself supply a handler. See [provider accounts](/presets/chatbot#provider-accounts).
 
+Chatbot and daemon also include `rcode-llm-balancer` for virtual provider groups and `/balance`, alongside `/usage` from `rcode-llm-providers`; minimal omits them. See [usage limits and virtual providers](/configuration/llm-providers#usage-limits-and-virtual-providers).
+
 Compositions using the Loader explicitly select that registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`. Only that instance receives the private source authority for startup replacement and full source-mode reloads.
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions likewise cannot change restart-required configuration.

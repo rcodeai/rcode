@@ -6,6 +6,15 @@ on:
     paths:
       - 'docs/**'
       - '.github/workflows/docs.yml'
+      - '.cargo/config.toml'
+      - '.gitmodules'
+      - 'rcode/Cargo.toml'
+      - 'rcode/Cargo.lock'
+      - 'rcode/core/**'
+      - 'rcode/contracts/**'
+      - 'rcode/extensions/**'
+      - 'rcode/docs_support/**'
+      - 'rcode/presets/*/src/main.rs'
   workflow_dispatch:
 
 permissions:
@@ -26,6 +35,48 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Cache generated reference.json
+        id: reference-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: docs/.vitepress/data/reference.json
+          key: rcode-docs-reference-v1-${{ runner.os }}-${{ hashFiles('.cargo/config.toml', '.gitmodules', 'rcode/Cargo.toml', 'rcode/Cargo.lock', 'rcode/core/**', 'rcode/contracts/**', 'rcode/extensions/**', 'rcode/docs_support/**', 'rcode/presets/*/src/main.rs') }}
+
+      - name: Checkout submodules
+        if: steps.reference-cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --recursive
+
+      - name: Set up Rust toolchain
+        if: steps.reference-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+
+      - name: Set up sccache
+        if: steps.reference-cache.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Rust cache
+        if: steps.reference-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rcode -> target
+          key: docs-support-v1
+          shared-key: docs-support-v1
+          cache-all-crates: true
+          save-if: true
+
+      - name: Generate reference.json
+        if: steps.reference-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo rcode-docs
+          sccache --show-stats
+
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -37,6 +88,14 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: docs/pnpm-lock.yaml
+
+      - name: Cache VitePress build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: docs/.vitepress/cache
+          key: vitepress-cache-v1-${{ runner.os }}-${{ hashFiles('docs/pnpm-lock.yaml', 'docs/.vitepress/config.mts', 'docs/.vitepress/theme/**') }}
+          restore-keys: |
+            vitepress-cache-v1-${{ runner.os }}-
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0

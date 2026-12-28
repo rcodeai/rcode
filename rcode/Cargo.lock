@@ -2916,6 +2916,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcode-docs-support"
+version = "0.1.0"
+dependencies = [
+ "rcode-agent-runtime",
+ "rcode-checkpoint-support",
+ "rcode-command-contract",
+ "rcode-config-command",
+ "rcode-config-contract",
+ "rcode-config-loader",
+ "rcode-core",
+ "rcode-frontend-cli",
+ "rcode-frontend-daemon",
+ "rcode-llm-balancer",
+ "rcode-llm-providers",
+ "rcode-observability",
+ "rcode-protocol",
+ "rcode-provider-command",
+ "rcode-session-store",
+ "rcode-tool-runtime",
+ "rcode-vault",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "rcode-frontend-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,33 @@
+---
+title: Vault Configuration
+description: Configure encrypted local vault storage paths and custody selection.
+---
+
+# Vault configuration
+
+`[vault]` configures the optional `rcode-vault` extension used for encrypted local key-value storage.
+
+Startup registers the typed `Vault` service without opening files, creating keys, or prompting the OS credential store. Storage opens lazily on the first vault operation.
+
+All fields are optional and require a process restart to change. Unknown keys and invalid types are rejected.
+
+<ConfigSectionTable section="vault" />
+
+## Custody modes
+
+`system_storage` controls master-key custody:
+
+- Omit `system_storage` for automatic custody: prefer the OS credential service and fall back to the private key file only when the OS backend is confirmed unavailable.
+- Set `system_storage = true` to require OS credential-store custody and fail closed if unavailable.
+- Set `system_storage = false` to select private key-file custody silently without probing the OS service.
+
+See the [chatbot vault guide](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault guide](/presets/daemon#vault-and-macos-keychain) for migration behavior, macOS Keychain authorization notes, and warning events.
+
+## Example
+
+```toml
+[vault]
+system_storage = true
+store_path = "~/.rcode/local/vault.db"
+key_path = "~/.rcode/local/vault.key"
+```

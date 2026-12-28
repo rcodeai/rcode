@@ -9,20 +9,7 @@ description: Configure workspace access, built-in tools, file policy, edit modes
 
 ## Configuration fields
 
-| Field | Default | Behavior and constraints |
-| --- | --- | --- |
-| `workspace_root` | `"."` | Effective workspace boundary for file tools and the allowed working-directory boundary for commands. Only a leading `~` or `~/` (or `~\` on Windows) expands against the injected home directory; `~user` is not expanded. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. It must be a non-empty path without an interior NUL byte. |
-| `edit_mode` | `"sloppy"` | Default `edit` grammar for new sessions: `replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`. Unknown values are rejected. Applies at `NewSession`; `edit_rules` can select another mode per agent, role, or model. Hot-reloadable for future captures; no restart is required. |
-| `edit_rules` | `[]` | Ordered role-based `edit` mode rules. Each rule requires `mode` and accepts optional `agent`, `role`, `provider`, `model`, and `thinking_level` selectors. Applies at `NewSession`; first conjunctive match wins, otherwise the captured `edit_mode` default applies. Hot-reloadable for future captures. |
-| `file_policy` | `[]` | Ordered rules for `read`, `write`, and `edit`; first match wins. Each rule has nonempty `path`, optional `operation` (`read`, `write`, or `edit`), `recursive` (default `false`), and required `action` (`allow`, `deny`, or `ask`). Hot-reloadable; see [File policy and authorization](#file-policy-and-authorization). |
-| `default_timeout_ms` | `1800000` | Maximum duration for a tool call, in milliseconds (30 minutes by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`); the resulting duration must be at least 50 ms. A call already in progress keeps its captured timeout after a reload. |
-| `bgtask_auto_after_ms` | `120000` | Threshold after which an `auto` background-capable call transfers the same running invocation, in milliseconds (120 seconds by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`). This is a transfer threshold, not a hard execution deadline; each invocation captures it at admission. |
-| `bgtask_wake_delay_ms` | `5000` | Trailing-edge quiet window for eligible background-completion wakes, in milliseconds (5 seconds by default). Accepts the same duration syntax. Each new eligible completion restarts the window; this is not a hard execution deadline. |
-| `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. Accepts an integer or a strict byte size string (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`); the resulting size must be at least 256 bytes. For `shell`, stdout and stderr share the bounded capture. |
-| `max_parallel_calls` | `8` | Maximum number of tool calls executed concurrently in a batch. Must be at least `1`. A batch already running retains the limit it captured. |
-| `enable_builtin_fs` | `true` | Makes the `read`, `write`, and `edit` tools visible. Set false to hide all three for future calls. These names remain reserved while hidden. |
-| `enable_builtin_subagent_tool` | `true` | Makes `spawn_subagent` visible and allows resuming children originally launched by `spawn_subagent` through `resume_subagent`. Subagent depth and per-session concurrency are configured separately in [Agent runtime](/configuration/agent-runtime). |
-| `enable_custom_subagent` | `false` | Makes `spawn_custom_subagent` visible (allowing ad-hoc `model`, `system_prompt`, and `max_iterations` overrides) and allows resuming children originally launched by that tool. Keep `false` to restrict the model to configured roles via `spawn_subagent` and to reject custom-launched resume targets. |
+<ConfigSectionTable section="tool_runtime" />
 
 The runtime rejects values below the numeric minimums above and rejects removed command settings such as `allowed_commands` and `enable_builtin_command`. `edit_mode` and `edit_rules` apply at `NewSession` and hot-reload for future captures only; no restart is required (`TOOL-API-02`, `CQC-INV-90`).
 
@@ -251,15 +238,7 @@ Use `PUT N.=M:` to replace inclusive lines, `PUT <N:` or `PUT >N:` to insert bef
 
 `[shell]` is a separate validated, hot-reloadable section. Its fields control the `shell` built-in and worker startup. Unknown keys, null sections, invalid actions or kinds, and malformed rules are rejected during validation.
 
-| Field | Default | Behavior and constraints |
-| --- | --- | --- |
-| `enabled` | `true` | Makes the `shell` tool visible. Setting it to `false` hides future calls and does not cancel work already in progress. |
-| `backend` | `"managed"` | Selects the execution backend. Only `"managed"` is supported. `"native"` is reserved and rejected during validation; rcode never substitutes another backend. |
-| `native_executable` | unset | Optional nonempty path reserved for the future native backend. It must be a nonempty string when set; it does not select a backend or alter managed execution. |
-| `load_profile` | `true` | Loads trusted system and user login profiles in each worker before agent input. |
-| `load_bashrc` | `true` | Loads the trusted user bashrc in each worker before agent input. |
-| `default_action` | `"ask"` | Action for an operation that matches no user rule and no built-in allow: `"allow"`, `"deny"`, or `"ask"`. |
-| `execute_policy` | `[]` | Ordered user rules evaluated before built-in allows. Each rule is a table with the fields below. |
+<ConfigSectionTable section="shell" />
 
 ### Ordered execute_policy rules
 

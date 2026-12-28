@@ -268,6 +268,12 @@ The Loader also ignores extension contributions that attempt to change restart-r
 
 The shared `/provider` command manages accounts supplied by registered handlers, independently of inference routes (`PCM-API-01`, `PAU-API-01`). See the [chatbot guide](../../../docs/presets/chatbot.md#provider-accounts) for commands and examples. The stock command does not itself add a provider account handler.
 
+## Usage and virtual providers
+
+Use `/usage [provider] [--refresh]` to inspect physical provider quota reports, with client-local reset times in TUI mode and unsupported providers grouped compactly at the bottom.
+
+Use `/balance [show [provider]]` to inspect virtual provider groups and `/balance rebalance [provider]` to plan safe redistribution. See [usage limits and virtual providers](../../../docs/configuration/llm-providers.md#usage-limits-and-virtual-providers).
+
 ## Operation message IDs
 
 The TUI's `[frontend.cli].hidden_notifications` setting filters only displayed operation messages: entries are case-sensitive exact IDs or a single terminal `*` prefix, and filtering does not affect Plain output or delivery. The stable `operation.message.kind` IDs (`PROTO-API-12`) are:

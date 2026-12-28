@@ -7,16 +7,28 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct Config { pub providers: BTreeMap<String, Group> }
+pub(crate) struct Config {
+    /// Virtual provider group definitions keyed by group provider ID.
+    pub providers: BTreeMap<String, Group>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Group {
+    /// Complete case-sensitive member provider IDs or glob patterns (`*`, `?`).
     pub members: Vec<String>,
-    #[serde(default)] pub exclude: Vec<String>,
-    #[serde(default = "strategy")] pub strategy: String,
-    #[serde(default)] pub models: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default)] pub failover: Failover,
+    /// Member IDs or glob patterns excluded from the group; exclusions take precedence.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Member selection strategy; currently only `"least_sessions"` is supported.
+    #[serde(default = "strategy")]
+    pub strategy: String,
+    /// Per-alias model mapping rules from member pattern to upstream model ID.
+    #[serde(default)]
+    pub models: BTreeMap<String, BTreeMap<String, String>>,
+    /// Failover triggers, cooldown duration, and quota-threshold rules.
+    #[serde(default)]
+    pub failover: Failover,
 }
 fn strategy() -> String { "least_sessions".into() }
 fn statuses() -> Vec<u16> { vec![429] }
@@ -25,15 +37,32 @@ fn yes() -> bool { true }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Failover {
-    pub http_status: Vec<u16>, pub network_error: bool, pub timeout: bool,
-    pub cooldown_secs: u64, pub respect_retry_after: bool, pub usage: Vec<UsageRule>,
+    /// HTTP 4xx/5xx status codes that trigger failover before visible output.
+    pub http_status: Vec<u16>,
+    /// Whether transient network errors trigger failover before visible output.
+    pub network_error: bool,
+    /// Whether request timeouts trigger failover before visible output.
+    pub timeout: bool,
+    /// Default member cooldown duration in seconds after an eligible failure.
+    pub cooldown_secs: u64,
+    /// Whether a longer valid `Retry-After` response header extends cooldown.
+    pub respect_retry_after: bool,
+    /// Quota-based failover thresholds evaluated against reported usage limits.
+    pub usage: Vec<UsageRule>,
 }
 impl Default for Failover {
     fn default() -> Self { Self { http_status: statuses(), network_error: false, timeout: false, cooldown_secs: cooldown(), respect_retry_after: yes(), usage: Vec::new() } }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct UsageRule { pub limit: String, pub remaining_ratio_below: Option<f64>, pub remaining_below: Option<f64> }
+pub(crate) struct UsageRule {
+    /// Quota limit identifier pattern (`*` and `?` wildcards).
+    pub limit: String,
+    /// Fail over when remaining ratio falls strictly below this `[0.0, 1.0]` threshold.
+    pub remaining_ratio_below: Option<f64>,
+    /// Fail over when remaining units fall strictly below this nonnegative threshold.
+    pub remaining_below: Option<f64>,
+}
 fn invalid() -> CoreError { CoreError::Config("llm_balancer: invalid group configuration".into()) }
 fn valid(s: &str) -> bool { !s.is_empty() && !s.chars().any(char::is_control) }
 

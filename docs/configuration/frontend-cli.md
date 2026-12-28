@@ -8,19 +8,7 @@ description: Configure the interactive CLI, its history, terminal output, TUI be
 Use `[frontend.cli]` to adjust the interactive chatbot prompt, local history, terminal output, and TUI behavior. The table supports partial TOML overrides, and **all settings in this section hot-reload**. Omitted values keep their defaults.
 Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend).
 
-| Setting | Type and default | Behavior |
-| --- | --- | --- |
-| `prompt` | String; `"rcode> "` | Text displayed at the input prompt and on command echoes; ordinary user messages are displayed without a prompt. |
-| `history_file` | Optional path; unset | File used for persistent CLI input history. If set, it must be non-empty; only inputs eligible for persistent history are written. A successful load after a path switch or recovery replaces the active recall and persistent histories instead of merging with prior entries, and files at different paths remain separate. |
-| `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
-| `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
-| `show_tool_output` | Boolean; `true` | Shows live provider previews and framed Markdown results for tool presentations, including a running child reference's preview and replayed results. Set it to `false` to keep concise tool headers and summaries while hiding inline previews and result frames; explicit `/tools` and `/subagent` inspection remains available. |
-| `tool_result_mode` | String; `"brief"` | TUI-only result-frame verbosity: `hidden` suppresses final result frames, `brief` keeps leading wrapped visual rows within the provider hint (default 4), and `full` shows all available rows. Hot-reloadable and reprojected across retained transcripts, parked sessions, and child inspectors. `show_tool_output` remains the master visibility switch. |
-| `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
-| `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
-| `hidden_notifications` | Array of strings; `[]` | TUI-only exact, case-sensitive `operation.message.kind` IDs or a single trailing `*` prefix; bare `*` hides all kinds. Empty entries and embedded or repeated `*` are invalid. The supported IDs, including `vault.key_file_fallback`, `vault.key_migrated`, `config.extension.conflict`, and `config.extension.restart_rejected`, are listed in [operation-message notifications](/configuration/frontend#operation-message-notifications). Hot-reloadable; retained chat rows are reprojected rather than removed, and global messages never appear inside result overlays. Plain output is unchanged. |
-| `notification_grouping` | String; `"global"` | TUI transcript spacing groups for visible notifications; hot-reloadable. See [TUI notification grouping](#tui-notification-grouping). |
-| `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
+<ConfigSectionTable section="frontend.cli" />
 
 ## TUI keybindings
 
@@ -594,6 +582,8 @@ These rows are visible only in the local TUI transcript, follow its per-session 
 They are not dialog messages or model input, are not added to CLI input history, are not persisted or replayed after restart, and are not emitted through generic output hooks, events, or logs.
 
 The CLI handles a direct command presentation only in the invoking frontend.
+
+In TUI mode, shared `Presentation` messages and popups apply the `PROTO-API-09` style grammar and format inline `{ts:...}` timestamp directives in the client's local timezone (or explicit target zone). Plain mode writes `plain_text()`, which renders UTC with a trailing `Z` or fixed offsets without a timezone database.
 
 A `frontend.presentation` event is separately targeted to its exact live session: a popup appears only while that session is focused and is cleared on a switch; a background-session message stays in that session's isolated transcript. Neither route mirrors private command output to generic hooks or other sessions.
 

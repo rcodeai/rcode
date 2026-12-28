@@ -15,7 +15,7 @@ The standard chatbot and daemon include both; without the command extension a cu
 
 `/config` supports inspection, value-free status, temporary edits, save confirmation, and `/config reload`; `/reload` is not an alias or command. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
 
-This page explains where configuration comes from and how changes take effect. Each configuration section is documented below on its own page or linked section (`vault` is documented in the chatbot and daemon preset guides).
+This page explains where configuration comes from and how changes take effect. Each configuration section is documented below on its own page or linked section.
 
 ## Config file discovery
 
@@ -58,10 +58,7 @@ See [extension override behavior](/configuration/config-loader#extension-provide
 
 The `rcode-chatbot` and `rcode-daemon` presets seed these values through `PresetDefaults`:
 
-| Setting | Preset value |
-| --- | --- |
-| `session_store.backend` | `"jsonl"` |
-| `session_store.fsync_on_append` | `true` |
+<ConfigOverviewTables kind="preset-defaults" />
 
 The TOML file or environment can replace these values. Other settings use built-in defaults unless another layer sets them.
 
@@ -100,6 +97,7 @@ To use a literal leading `!` without running a command, prefix it with `\!`: wri
 These sections support partial TOML tables: include only the values you want to change.
 
 - `[llm_providers]`
+- `[llm_balancer]`
 - `[agent_runtime]`
 - `[tool_runtime]`
 - `[shell]`
@@ -140,18 +138,7 @@ A reload candidate that fails to parse or validate is rejected, leaving the last
 
 These settings require a process restart to take effect:
 
-| Setting | Why a restart is needed |
-| --- | --- |
-| `config_loader.path` | The process already selected which file to load and watch. |
-| `checkpoint.directory` | The checkpoint storage location is fixed for the running process. |
-| `session_store.backend` | Changing the persistence implementation cannot replace the active store safely. |
-| `session_store.data_dir` | Existing sessions and the active store keep using the current storage location. |
-| `frontend.daemon.transport` | The daemon's listening or input/output transport is already configured. |
-| `vault.system_storage` | The active vault captures its custody mode at startup and cannot switch at runtime. |
-| `vault.store_path` | Existing storage keeps using the selected database location. |
-| `vault.key_path` | File custody keeps using the selected private key location. |
-| `observability.format` | The logging output format is initialized for the process. |
-| `observability.log_file` | The active log destination is already open/configured. |
+<ConfigOverviewTables kind="restart" />
 
 `[vault]` settings are captured at startup without storage I/O; the vault opens lazily on its first operation after startup validation, so no database is created and no credential prompt occurs while nothing uses it.
 
@@ -163,19 +150,6 @@ Other settings documented on the configuration pages are hot-reloadable. Some ha
 
 ## Configuration sections
 
-The pages below document the shared frontend templates and each configuration component's settings, including defaults, constraints, examples, and reload behavior.
+The table below is generated from runtime introspection via `cargo rcode-docs` and links to each configuration section's page:
 
-| Section | Page | What it controls |
-| --- | --- | --- |
-| `llm_providers` | [LLM providers](/configuration/llm-providers) | Provider IDs, API endpoints, credentials, and provider-level request fallbacks. |
-| `agent_runtime` | [Agent runtime](/configuration/agent-runtime) | Default model behavior, turn/tool-loop limits, sessions, and subagents. |
-| `session_store` | [Session store](/configuration/session-store) | In-memory or JSONL conversation persistence. |
-| `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, file policy, edit modes, background task controls, and execution limits. |
-| `shell` | [Tool runtime](/configuration/tool-runtime#shell-configuration) | Managed `shell` policy, ordered operation rules, and worker startup scripts. |
-| `checkpoint` | [Checkpoint](/configuration/checkpoint) | Graceful checkpoint storage and restore behavior. |
-| `vault` | [Chatbot vault](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [Daemon vault](/presets/daemon#vault-and-macos-keychain) | Encrypted local storage paths, tri-state custody selection, and migration behavior. |
-| `config_loader` | [Config loader](/configuration/config-loader) | Config file watching, reload timing, and environment prefix. |
-| `frontend` | [Frontend](/configuration/frontend) | Shared status-bar and per-turn footer templates. |
-| `frontend.cli` | [CLI frontend](/configuration/frontend-cli) | Interactive terminal behavior. |
-| `frontend.daemon` | [Daemon frontend](/configuration/frontend-daemon) | Daemon transport, request limits, and server behavior. |
-| `observability` | [Observability](/configuration/observability) | Log verbosity, output format, and log destination. |
+<ConfigOverviewTables kind="sections" />

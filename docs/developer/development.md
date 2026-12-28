@@ -38,6 +38,8 @@ cargo rcode-test --workspace --lib --tests
 cargo rcode-fmt --check
 cargo rcode-clippy --workspace --all-targets
 cargo rcode-doc
+cargo rcode-docs
+cargo rcode-docs --check
 cargo rcode-tree
 cargo rcode-clean
 ```
@@ -136,6 +138,19 @@ Custom presets used with `cargo rcode-preset` must follow the compatible standal
 Cargo evaluates the build script working directory and `CARGO_MANIFEST_DIR` against the generated project; source-relative Rust paths remain relative to the original source files, and the command does not mirror package assets.
 
 ## Run the documentation site
+
+`docs/.vitepress/data/reference.json` is gitignored and generated from `rcode/docs_support/` (`DOC-API-01`). `pnpm -C docs dev` and `build` generate it automatically when missing, and GitHub Actions caches both `reference.json` and the Rust/VitePress build layers.
+
+```sh
+# Force-refresh docs/.vitepress/data/reference.json after editing code or doc comments
+cargo rcode-docs
+pnpm -C docs refresh-data
+
+# Verify an existing local reference.json matches current sources
+cargo rcode-docs --check
+```
+
+`cargo rcode-doc` remains reserved for Rustdoc (`BLD-API-03`).
 
 From the repository root, use the `docs/` package scripts:
 

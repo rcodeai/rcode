@@ -21,6 +21,8 @@
 
 Read the [rcode documentation site](https://rcodeai.github.io/rcode/) for configuration, chatbot and daemon usage, extension authoring, and development/testing. The VitePress source is available locally in [`docs/`](docs/index.md).
 
+Reference tables for configuration sections, official extensions, and shared slash commands are generated on demand (gitignored) from code and doc comments via `cargo rcode-docs`; `cargo rcode-doc` remains Rustdoc.
+
 ## Get the Source
 
 Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so both pinned vendor forks are checked out: `rcode/vendor/rubash` (with its nested `third_party/bash` submodule) and `rcode/vendor/omp-edit`.
