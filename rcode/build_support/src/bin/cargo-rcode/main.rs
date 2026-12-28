@@ -866,7 +866,7 @@ edition = "2021"
                 "pub fn value() -> &'static str {\n    \"base\"\n}\n",
             );
             fixture.write_extension("local_ext", "local-ext", true);
-            fixture.write_extension("starter_template", "starter-template", true);
+            fixture.write_extension("starter-template", "starter-template", true);
             fixture.write_extension("plain_dep", "plain-dep", false);
             fixture
         }

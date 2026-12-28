@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use toml_edit::{value, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
 const USER_EXTENSIONS_DIR: &str = "user_extensions";
-const STARTER_TEMPLATE: &str = "starter_template";
+const STARTER_TEMPLATE: &str = "starter-template";
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 /// Renders the generated manifest for `preset` under `root/presets/.local/<preset>/`.
@@ -1437,13 +1437,34 @@ tempfile = "3"
     }
 
     #[test]
+    fn excludes_only_the_exact_starter_template_directory() {
+        let (tree, preset) =
+            TempTree::preset_fixture("starter-directory", "minimal", minimal_manifest());
+        tree.write_extension("starter-template", "excluded-template");
+        tree.write_extension("starter_template", "starter-template");
+
+        let rendered = render(tree.path(), &preset).expect("render");
+        let doc = rendered.parse::<DocumentMut>().expect("parse rendered");
+        let dependencies = root_table(&doc)
+            .expect("root")
+            .get("dependencies")
+            .and_then(table_item)
+            .expect("dependencies");
+        assert!(dependencies.get("excluded-template").is_none());
+        assert_eq!(
+            dep_path(&doc, "dependencies", "starter-template"),
+            "../../../user_extensions/starter_template"
+        );
+    }
+
+    #[test]
     fn rescans_add_and_remove_user_extensions_while_skipping_template_and_non_extensions() {
         let manifest = minimal_manifest();
         let (tree, preset) = TempTree::preset_fixture("rescan", "minimal", manifest);
         tree.write_extension("zeta", "zeta-ext");
         tree.write_extension("alpha", "alpha-ext");
         tree.write(
-            "user_extensions/starter_template/Cargo.toml",
+            "user_extensions/starter-template/Cargo.toml",
             "[package]\nname = \"starter-pkg\"\nversion = \"0.1.0\"\n\n[package.metadata.rcode]\nentry = \"create_extension\"\n",
         );
         tree.write(

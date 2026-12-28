@@ -48,10 +48,10 @@ Without this extension, a custom composition has no `/config` handler or fronten
 ## Author a user extension
 
 1. Read the [User Extension Authoring Guide](https://github.com/rcodeai/rcode/blob/main/rcode/user_extensions/README.md), including its `UEXT-INV-01..06` invariants.
-2. Copy [`rcode/user_extensions/starter_template/`](https://github.com/rcodeai/rcode/tree/main/rcode/user_extensions/starter_template/) (see its [README](https://github.com/rcodeai/rcode/blob/main/rcode/user_extensions/starter_template/README.md)):
+2. Copy [`rcode/user_extensions/starter-template/`](https://github.com/rcodeai/rcode/tree/main/rcode/user_extensions/starter-template/) (see its [README](https://github.com/rcodeai/rcode/blob/main/rcode/user_extensions/starter-template/README.md)):
 
    ```sh
-   cp -R rcode/user_extensions/starter_template rcode/user_extensions/my_extension
+   cp -R rcode/user_extensions/starter-template rcode/user_extensions/my_extension
    ```
 
 3. In `rcode/user_extensions/my_extension/Cargo.toml`, keep `[package.metadata.rcode] entry = "create_extension"` and export:
@@ -76,7 +76,7 @@ Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rco
 
 Repository-root `cargo rcode-<command>` aliases target the source workspace (`rcode/Cargo.toml`) instead of generating a composition: `build`, `check`, `test`, `fmt`, `clippy`, `doc`, `tree`, and `clean`. They preserve Cargo options.
 
-Each `cargo rcode-preset` invocation deterministically enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding the copyable `starter_template`, and adds them as normal direct path dependencies by package name (`BLD-INV-05`).
+Each `cargo rcode-preset` invocation deterministically enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding the copyable `starter-template`, and adds them as normal direct path dependencies by package name (`BLD-INV-05`).
 
 Existing equivalent dependencies and options are preserved; ambiguous names, collisions, malformed metadata, and unsupported layouts produce actionable diagnostics and never silently replace a provider. A removed local extension disappears on the next invocation.
 

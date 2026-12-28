@@ -9,7 +9,7 @@ See the parent [user extension authoring guide](../README.md) for the full `UEXT
 From the workspace root (`rcode/`), copy the directory into a new extension crate:
 
 ```sh
-cp -R user_extensions/starter_template user_extensions/my_guard
+cp -R user_extensions/starter-template user_extensions/my_guard
 ```
 
 Update `Cargo.toml`'s package name and description. Keep the static factory metadata, changing `entry` only if the factory function is renamed:
@@ -34,7 +34,7 @@ From the workspace root (`rcode/`), include the original template without editin
 Add a path dependency under `[dependencies]` in the copied preset's or custom composition's `Cargo.toml`. The examples below assume a preset at `presets/my_preset/`; adjust relative paths for other locations, including the preset's existing dependencies if needed:
 
 ```toml
-rcode-user-starter-template = { path = "../../user_extensions/starter_template" }
+rcode-user-starter-template = { path = "../../user_extensions/starter-template" }
 ```
 
 For a renamed copy, use its package name and path, for example:

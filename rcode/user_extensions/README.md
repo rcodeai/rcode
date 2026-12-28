@@ -4,7 +4,7 @@
 
 The intended boundary is zero modification to `core/`, `contracts/protocol/`, and unrelated official extensions: follow the core North Star's `DIR-INV-04` guarantee (the directory invariant is stated in [`core.spec.md`](../core.spec.md); core APIs are described in [`core/spec.md`](../core/spec.md)).
 
-The normative directory contract is [`spec.md`](spec.md): `UEXT-INV-01..06` and `UEXT-EXC-01..03`. The starter crate at [`starter_template/`](starter_template/README.md) demonstrates a tool, a reloadable config namespace, hooks, and isolated tests.
+The normative directory contract is [`spec.md`](spec.md): `UEXT-INV-01..06` and `UEXT-EXC-01..03`. The starter crate at [`starter-template/`](starter-template/README.md) demonstrates a tool, a reloadable config namespace, hooks, and isolated tests.
 
 ## Choose a Crate Shape
 
@@ -192,7 +192,7 @@ Virtual providers use `ProviderDeclaration::virtual_groups(callback, validator)`
    For the unrenamed starter crate, the path dependency is:
 
    ```toml
-   rcode-user-starter-template = { path = "../../user_extensions/starter_template" }
+   rcode-user-starter-template = { path = "../../user_extensions/starter-template" }
    ```
 
 5. Let `rcode-build` discover the dependency's `[package.metadata.rcode]` factory during the normal preset build. Do not add a manual factory call or source registration to `core/`, `contracts/protocol/`, or official extension crates.
@@ -205,7 +205,7 @@ Adding the dependency to your own composition is the integration boundary descri
 
 Alternatively, from the repository root, `cargo rcode-preset build <preset>`, `cargo rcode-preset run <preset>`, and `cargo rcode-preset test <preset>` compose an immediate authored preset without editing the preset manifest (`BLD-API-03`, `BLD-INV-05`).
 
-The composition includes every direct `user_extensions/` child crate declaring `[package.metadata.rcode]`, excluding `starter_template`. The aliases are root-only and must be invoked from the repository root; the command forwards the working directory, arguments, diagnostics, and child exit status.
+The composition includes every direct `user_extensions/` child crate declaring `[package.metadata.rcode]`, excluding `starter-template`. The aliases are root-only and must be invoked from the repository root; the command forwards the working directory, arguments, diagnostics, and child exit status.
 
 Supported commands are `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`. `build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
 

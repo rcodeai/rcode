@@ -17,7 +17,7 @@ Before building, initialize both vendored forks with `git submodule update --ini
 
 - **Local composition:** `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`.
 
-  It selects an immediate authored preset by name and composes direct `user_extensions/*` crates that declare `[package.metadata.rcode]` (excluding `starter_template`) into a generated variant under `rcode/presets/.local/<preset>/`.
+  It selects an immediate authored preset by name and composes direct `user_extensions/*` crates that declare `[package.metadata.rcode]` (excluding `starter-template`) into a generated variant under `rcode/presets/.local/<preset>/`.
 
   The generated manifest is fixed, and the command forwards the working directory, arguments, diagnostics, and child exit status.
 

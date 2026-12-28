@@ -6,7 +6,7 @@
 
 ## Purpose
 
-Reference, copy-ready user extension crate under `user_extensions/starter_template/` that demonstrates the complete zero-modification integration surface of `user_extensions/` (`UEXT-INV-01..06`): `[package.metadata.rcode]` discovery with a `rcode-build` factory (`BLD-API-01`), a hot-reloadable configuration namespace validated through `HOOK_CONFIG_VALIDATE` (`UEXT-INV-04`), a `session.before_turn` guard hook honoring `HookOutcome` without sibling mutation, a custom `Tool` registered into `ToolRegistry` during `post_init`, explicit `CheckpointParticipation::Stateless`, and fully isolated unit tests including one `Engine` lifecycle with the core-owned in-memory backend (`CTR-INV-07`).
+Reference, copy-ready user extension crate under `user_extensions/starter-template/` that demonstrates the complete zero-modification integration surface of `user_extensions/` (`UEXT-INV-01..06`): `[package.metadata.rcode]` discovery with a `rcode-build` factory (`BLD-API-01`), a hot-reloadable configuration namespace validated through `HOOK_CONFIG_VALIDATE` (`UEXT-INV-04`), a `session.before_turn` guard hook honoring `HookOutcome` without sibling mutation, a custom `Tool` registered into `ToolRegistry` during `post_init`, explicit `CheckpointParticipation::Stateless`, and fully isolated unit tests including one `Engine` lifecycle with the core-owned in-memory backend (`CTR-INV-07`).
 
 The crate is a template: copying its layout, renaming the crate/extension/namespace, and adding it as a dependency of a preset or standalone binary integrates it with zero edits to `core/`, `contracts/protocol/`, `extensions/*`, or any upstream preset (`DIR-INV-04`, `UEXT-EXC-02`).
 

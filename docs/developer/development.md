@@ -107,13 +107,13 @@ The aliases are root-only: invoke them from the repository root, where `.cargo/c
 
 `<preset>` is the immediate name of an authored preset under `rcode/presets/`, including a compatible custom standalone preset (`PRE-INV-01`).
 
-Each invocation enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding `starter_template`, adds them as normal direct path dependencies by package name, and generates the local project under `rcode/presets/.local/<preset>/` (`BLD-INV-05`).
+Each invocation enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding `starter-template`, adds them as normal direct path dependencies by package name, and generates the local project under `rcode/presets/.local/<preset>/` (`BLD-INV-05`).
 
 The generated manifest is fixed; `--manifest-path` overrides before the `--` program separator are rejected.
 
 Ambiguous names, colliding or conflicting dependencies, malformed metadata, and unsupported layouts are rejected with diagnostics rather than silently replacing a provider.
 
-Removing a local extension removes it from the next generated manifest. Local extensions are trusted Rust code compiled into the binary, while `starter_template` remains a copyable template.
+Removing a local extension removes it from the next generated manifest. Local extensions are trusted Rust code compiled into the binary, while `starter-template` remains a copyable template.
 
 Each generated variant has its own Cargo lockfile. On first use, a missing local lock is initialized from the source preset lockfile if present; an existing local lock is never refreshed from the source preset lock.
 
