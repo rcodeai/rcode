@@ -524,9 +524,14 @@ fn parse_presentation(template: &str) -> StyledText {
                 rendered.push(brace.encode_utf8(&mut encoded), style);
             }
             rcode_protocol::StatusTemplateToken::Placeholder(key) => {
-                rendered.push("{", style);
-                push_safe_presentation_text(&mut rendered, key, style);
-                rendered.push("}", style);
+                if let Some(ts) = rcode_protocol::parse_presentation_timestamp(key) {
+                    let rendered_ts = status_format::format_presentation_timestamp(ts);
+                    push_safe_presentation_text(&mut rendered, &rendered_ts, style);
+                } else {
+                    rendered.push("{", style);
+                    push_safe_presentation_text(&mut rendered, key, style);
+                    rendered.push("}", style);
+                }
             }
             rcode_protocol::StatusTemplateToken::Style(style_tag) => {
                 apply_status_template_style(style_tag, &mut style);
@@ -19577,6 +19582,17 @@ mod tests {
         assert_eq!(prompt.text, "run ({turn_cache_rate|percent})");
         let presentation = parse_presentation("run ({turn_cache_rate|percent})");
         assert_eq!(presentation.text, "run ({turn_cache_rate|percent})");
+        let timestamp = parse_presentation(
+            "{#7DC4FF}{ts:1798435941000|HH:mm|+08:00}{reset} {{ts:1798435941000|short}} {unknown}",
+        );
+        assert_eq!(
+            timestamp.text,
+            "13:32 {ts:1798435941000|short} {unknown}"
+        );
+        assert_eq!(
+            timestamp.spans[0].style.fg,
+            Some(Color::Rgb(0x7D, 0xC4, 0xFF))
+        );
         let styled = parse_styled_text(
             "{bold}({turn_cache_rate|percent}){reset} tail {{brace}}",
             Some(&BTreeMap::new()),

@@ -490,6 +490,10 @@ fn format_timestamp<'a>(raw: &'a str, pattern: Option<&str>, zone: Option<&str>)
         return Cow::Borrowed(raw);
     };
     let zoned = timestamp.to_zoned(zone);
+    Cow::Owned(render_zoned_tokens(&zoned, &tokens))
+}
+
+fn render_zoned_tokens(zoned: &jiff::Zoned, tokens: &[TimestampToken<'_>]) -> String {
     let mut rendered = String::new();
     for token in tokens {
         match token {
@@ -522,7 +526,72 @@ fn format_timestamp<'a>(raw: &'a str, pattern: Option<&str>, zone: Option<&str>)
             }
         }
     }
-    Cow::Owned(rendered)
+    rendered
+}
+
+/// Formats an inline presentation timestamp directive using the client's local timezone.
+///
+/// Spec: PROTO-API-09, CLI-API-07
+pub(super) fn format_presentation_timestamp(
+    ts: rcode_protocol::PresentationTimestamp<'_>,
+) -> String {
+    format_presentation_timestamp_at(ts, Timestamp::now())
+}
+
+/// Formats an inline presentation timestamp directive relative to `now`.
+///
+/// Spec: PROTO-API-09, CLI-API-07
+pub(super) fn format_presentation_timestamp_at(
+    ts: rcode_protocol::PresentationTimestamp<'_>,
+    now: Timestamp,
+) -> String {
+    if ts.pattern == Some("raw") {
+        return ts.unix_ms.to_string();
+    }
+    let Ok(ms) = i64::try_from(ts.unix_ms) else {
+        return ts.unix_ms.to_string();
+    };
+    let Ok(timestamp) = Timestamp::from_millisecond(ms) else {
+        return ts.unix_ms.to_string();
+    };
+    let (zone, append_z) = match ts.zone {
+        None | Some("local") => match TimeZone::try_system() {
+            Ok(zone) => (zone, false),
+            Err(_) => (TimeZone::UTC, true),
+        },
+        other => match resolve_zone(other) {
+            Some(zone) => (zone, false),
+            None => return ts.unix_ms.to_string(),
+        },
+    };
+    let zoned = timestamp.to_zoned(zone.clone());
+    let pattern = match ts.pattern {
+        None => DEFAULT_TIMESTAMP_PATTERN,
+        Some("short") => {
+            let now_zoned = now.to_zoned(zone);
+            if zoned.year() == now_zoned.year()
+                && zoned.month() == now_zoned.month()
+                && zoned.day() == now_zoned.day()
+            {
+                "HH:mm"
+            } else if timestamp.as_millisecond().abs_diff(now.as_millisecond())
+                < 180 * 86_400_000
+            {
+                "MM-dd HH:mm"
+            } else {
+                "yyyy-MM-dd HH:mm"
+            }
+        }
+        Some(custom) => custom,
+    };
+    let Some(tokens) = tokenize_timestamp_pattern(pattern) else {
+        return ts.unix_ms.to_string();
+    };
+    let mut rendered = render_zoned_tokens(&zoned, &tokens);
+    if append_z {
+        rendered.push('Z');
+    }
+    rendered
 }
 
 fn resolve_zone(zone: Option<&str>) -> Option<TimeZone> {
@@ -1076,6 +1145,81 @@ mod tests {
         assert_eq!(
             format("turn_duration_ms", "turn_duration_ms|bogus", "not-ms"),
             "not-ms"
+        );
+    }
+
+    #[test]
+    fn presentation_timestamps_format_short_and_explicit_zones_deterministically() {
+        let now = Timestamp::from_millisecond(1798433773000).expect("now");
+        let ts = |unix_ms, pattern, zone| rcode_protocol::PresentationTimestamp {
+            unix_ms,
+            pattern,
+            zone,
+        };
+
+        // Same local day in +08:00: 2026-12-28 13:32:21+08:00 vs 2026-12-28 12:56:13+08:00.
+        assert_eq!(
+            format_presentation_timestamp_at(ts(1798435941000, Some("short"), Some("+08:00")), now),
+            "13:32"
+        );
+        // Same UTC day (2026-12-28 17:00Z vs 04:56Z), but next local day in +08:00 (2026-12-29 01:00).
+        let same_utc_next_local =
+            Timestamp::from_millisecond(1798433773000 + 12 * 3_600_000 + 4 * 60_000).unwrap();
+        assert_eq!(
+            format_presentation_timestamp_at(
+                ts(same_utc_next_local.as_millisecond() as u64, Some("short"), Some("+08:00")),
+                now
+            ),
+            "12-29 01:00"
+        );
+        assert_eq!(
+            format_presentation_timestamp_at(
+                ts(same_utc_next_local.as_millisecond() as u64, Some("short"), Some("UTC")),
+                now
+            ),
+            "17:00"
+        );
+        // Cross year within 180 days: 2027-01-04 08:32:21+08:00.
+        assert_eq!(
+            format_presentation_timestamp_at(ts(1799022741000, Some("short"), Some("+08:00")), now),
+            "01-04 08:32"
+        );
+        // Over 180 days includes year.
+        let far_future = (now.as_millisecond() + 200 * 86_400_000) as u64;
+        assert_eq!(
+            format_presentation_timestamp_at(ts(far_future, Some("short"), Some("UTC")), now),
+            "2027-07-16 04:56"
+        );
+        // IANA zones, raw, invalid pattern/zone, and overflow.
+        assert_eq!(
+            format_presentation_timestamp_at(
+                ts(1798435941000, Some("HH:mm"), Some("Asia/Shanghai")),
+                now
+            ),
+            "13:32"
+        );
+        assert_eq!(
+            format_presentation_timestamp_at(
+                ts(1798435941000, Some("HH:mm"), Some("America/New_York")),
+                now
+            ),
+            "00:32"
+        );
+        assert_eq!(
+            format_presentation_timestamp_at(ts(1798435941000, Some("raw"), Some("+08:00")), now),
+            "1798435941000"
+        );
+        assert_eq!(
+            format_presentation_timestamp_at(ts(1798435941000, Some("bogus"), Some("UTC")), now),
+            "1798435941000"
+        );
+        assert_eq!(
+            format_presentation_timestamp_at(ts(1798435941000, Some("short"), Some("Bad/Zone")), now),
+            "1798435941000"
+        );
+        assert_eq!(
+            format_presentation_timestamp_at(ts(u64::MAX, Some("short"), Some("UTC")), now),
+            u64::MAX.to_string()
         );
     }
 }

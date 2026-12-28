@@ -27,6 +27,42 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Parsed inline `{ts:<unix_ms>[|<pattern>[|<zone>]]}` presentation timestamp directive.
+///
+/// Spec: PROTO-API-09
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentationTimestamp<'a> {
+    pub unix_ms: u64,
+    pub pattern: Option<&'a str>,
+    pub zone: Option<&'a str>,
+}
+
+/// Parses an inline presentation timestamp directive from a scanned placeholder body.
+///
+/// Spec: PROTO-API-09
+pub fn parse_presentation_timestamp(expression: &str) -> Option<PresentationTimestamp<'_>> {
+    let body = expression.strip_prefix("ts:")?;
+    let mut parts = body.split('|');
+    let ms_str = parts.next()?;
+    if ms_str.is_empty() || !ms_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let unix_ms = ms_str.parse::<u64>().ok()?;
+    let pattern = parts.next();
+    if pattern.is_some_and(str::is_empty) {
+        return None;
+    }
+    let zone = parts.next();
+    if zone.is_some_and(str::is_empty) || parts.next().is_some() {
+        return None;
+    }
+    Some(PresentationTimestamp {
+        unix_ms,
+        pattern,
+        zone,
+    })
+}
+
 impl Presentation {
     /// Creates a presentation in the main message stream.
     pub fn message(template: impl Into<String>) -> Self {
@@ -64,6 +100,28 @@ impl Presentation {
         }
     }
 
+    /// Appends an inline timestamp directive formatted in the client's timezone.
+    ///
+    /// Spec: PROTO-API-08, PROTO-API-09
+    pub fn push_timestamp(&mut self, unix_ms: u64, pattern: Option<&str>) {
+        self.close_unmatched_open_braces();
+        let valid_pattern = pattern.filter(|pat| {
+            !pat.is_empty()
+                && !pat.chars().any(|character| {
+                    matches!(character, '{' | '}' | '|' | '\u{2028}' | '\u{2029}')
+                        || character.is_control()
+                })
+        });
+        match valid_pattern {
+            Some(pat) => {
+                let _ = write!(self.template, "{{ts:{unix_ms}|{pat}}}");
+            }
+            None => {
+                let _ = write!(self.template, "{{ts:{unix_ms}}}");
+            }
+        }
+    }
+
     /// Returns the presentation with styling removed and unsafe controls made visible.
     pub fn plain_text(&self) -> String {
         let mut text = String::with_capacity(self.template.len());
@@ -74,9 +132,14 @@ impl Presentation {
                 }
                 StatusTemplateToken::EscapedBrace(brace) => text.push(brace),
                 StatusTemplateToken::Placeholder(name) => {
-                    text.push('{');
-                    push_safe_text(&mut text, name, true);
-                    text.push('}');
+                    if let Some(timestamp) = parse_presentation_timestamp(name) {
+                        let formatted = format_plain_timestamp(timestamp);
+                        push_safe_text(&mut text, &formatted, false);
+                    } else {
+                        text.push('{');
+                        push_safe_text(&mut text, name, true);
+                        text.push('}');
+                    }
                 }
                 StatusTemplateToken::Style(_) => {}
             }
@@ -135,6 +198,165 @@ impl Presentation {
         }
         self.template.replace_range(offset.., &escaped);
     }
+}
+
+enum TimestampToken<'a> {
+    Literal(&'a str),
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+}
+
+fn tokenize_timestamp_pattern(pattern: &str) -> Option<Vec<TimestampToken<'_>>> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut literal_start = 0usize;
+    let mut index = 0usize;
+    let mut has_field = false;
+    while index < pattern.len() {
+        let remaining = &pattern[index..];
+        let (token, length) = if remaining.starts_with("yyyy") {
+            (Some(TimestampToken::Year), 4)
+        } else if remaining.starts_with("SSS") {
+            (Some(TimestampToken::Millisecond), 3)
+        } else if remaining.starts_with("MM") {
+            (Some(TimestampToken::Month), 2)
+        } else if remaining.starts_with("dd") {
+            (Some(TimestampToken::Day), 2)
+        } else if remaining.starts_with("HH") {
+            (Some(TimestampToken::Hour), 2)
+        } else if remaining.starts_with("mm") {
+            (Some(TimestampToken::Minute), 2)
+        } else if remaining.starts_with("ss") {
+            (Some(TimestampToken::Second), 2)
+        } else {
+            (None, 0)
+        };
+        if let Some(token) = token {
+            if literal_start < index {
+                tokens.push(TimestampToken::Literal(&pattern[literal_start..index]));
+            }
+            tokens.push(token);
+            has_field = true;
+            index += length;
+            literal_start = index;
+            continue;
+        }
+        let character = remaining.chars().next()?;
+        if character.is_ascii_alphabetic() && character != 'T' {
+            return None;
+        }
+        index += character.len_utf8();
+    }
+    if !has_field {
+        return None;
+    }
+    if literal_start < pattern.len() {
+        tokens.push(TimestampToken::Literal(&pattern[literal_start..]));
+    }
+    Some(tokens)
+}
+
+fn parse_fixed_offset_seconds(zone: &str) -> Option<i64> {
+    let bytes = zone.as_bytes();
+    if bytes.len() != 6
+        || !matches!(bytes[0], b'+' | b'-')
+        || bytes[3] != b':'
+        || !bytes[1..3].iter().all(u8::is_ascii_digit)
+        || !bytes[4..6].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let hours = i64::from(bytes[1] - b'0') * 10 + i64::from(bytes[2] - b'0');
+    let minutes = i64::from(bytes[4] - b'0') * 10 + i64::from(bytes[5] - b'0');
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let seconds = hours * 3_600 + minutes * 60;
+    Some(if bytes[0] == b'-' { -seconds } else { seconds })
+}
+
+fn format_plain_timestamp(ts: PresentationTimestamp<'_>) -> String {
+    if ts.pattern == Some("raw") {
+        return ts.unix_ms.to_string();
+    }
+    let (offset_secs, append_z) = match ts.zone {
+        None | Some("local") => (0, true),
+        Some("UTC") => (0, false),
+        Some(zone) => match parse_fixed_offset_seconds(zone) {
+            Some(secs) => (secs, false),
+            None => return ts.unix_ms.to_string(),
+        },
+    };
+    let pattern = match ts.pattern {
+        None => "yyyy-MM-dd HH:mm:ss",
+        Some("short") => "yyyy-MM-dd HH:mm",
+        Some(custom) => custom,
+    };
+    let Some(tokens) = tokenize_timestamp_pattern(pattern) else {
+        return ts.unix_ms.to_string();
+    };
+    let total_ms = i128::from(ts.unix_ms) + i128::from(offset_secs) * 1_000;
+    let total_secs = total_ms.div_euclid(1_000);
+    let millis = total_ms.rem_euclid(1_000) as u32;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i128::from(month <= 2);
+    if !(0..=9_999).contains(&year) {
+        return ts.unix_ms.to_string();
+    }
+
+    let mut rendered = String::with_capacity(pattern.len() + 1);
+    for token in tokens {
+        match token {
+            TimestampToken::Literal(text) => rendered.push_str(text),
+            TimestampToken::Year => {
+                let _ = write!(rendered, "{year:04}");
+            }
+            TimestampToken::Month => {
+                let _ = write!(rendered, "{month:02}");
+            }
+            TimestampToken::Day => {
+                let _ = write!(rendered, "{day:02}");
+            }
+            TimestampToken::Hour => {
+                let _ = write!(rendered, "{hour:02}");
+            }
+            TimestampToken::Minute => {
+                let _ = write!(rendered, "{minute:02}");
+            }
+            TimestampToken::Second => {
+                let _ = write!(rendered, "{second:02}");
+            }
+            TimestampToken::Millisecond => {
+                let _ = write!(rendered, "{millis:03}");
+            }
+        }
+    }
+    if append_z {
+        rendered.push('Z');
+    }
+    rendered
 }
 
 fn push_escaped_control(output: &mut String, character: char) {
@@ -231,5 +453,98 @@ mod tests {
                 .expect("decode legacy popup");
         assert!(!decoded.quote_blocks);
         assert_eq!(decoded.plain_text(), "> quoted");
+    }
+
+    #[test]
+    fn parse_presentation_timestamp_handles_valid_and_invalid_forms() {
+        assert_eq!(
+            parse_presentation_timestamp("ts:1798435941000"),
+            Some(PresentationTimestamp {
+                unix_ms: 1798435941000,
+                pattern: None,
+                zone: None,
+            })
+        );
+        assert_eq!(
+            parse_presentation_timestamp("ts:1798435941000|short"),
+            Some(PresentationTimestamp {
+                unix_ms: 1798435941000,
+                pattern: Some("short"),
+                zone: None,
+            })
+        );
+        assert_eq!(
+            parse_presentation_timestamp("ts:1798435941000|HH:mm|+08:00"),
+            Some(PresentationTimestamp {
+                unix_ms: 1798435941000,
+                pattern: Some("HH:mm"),
+                zone: Some("+08:00"),
+            })
+        );
+        for invalid in [
+            "1798435941000",
+            "ts:",
+            "ts:-1",
+            "ts:+1",
+            "ts:12a",
+            "ts:99999999999999999999999999",
+            "ts:100|",
+            "ts:100|short|",
+            "ts:100|short|UTC|extra",
+        ] {
+            assert_eq!(parse_presentation_timestamp(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn plain_text_formats_inline_timestamps_purely_and_blocks_injection() {
+        let mut presentation = Presentation::popup("");
+        presentation.push_timestamp(1798435941000, None);
+        assert_eq!(presentation.plain_text(), "2026-12-28 05:32:21Z");
+
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|short}").plain_text(),
+            "2026-12-28 05:32Z"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1799022741000|short}").plain_text(),
+            "2027-01-04 00:32Z"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|short|UTC}").plain_text(),
+            "2026-12-28 05:32"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|HH:mm|+08:00}").plain_text(),
+            "13:32"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|HH:mm|-05:00}").plain_text(),
+            "00:32"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|raw}").plain_text(),
+            "1798435941000"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|short|Asia/Shanghai}").plain_text(),
+            "1798435941000"
+        );
+        assert_eq!(
+            Presentation::popup("{ts:1798435941000|bogus}").plain_text(),
+            "1798435941000"
+        );
+        assert_eq!(
+            Presentation::popup(&format!("{{ts:{}|short}}", u64::MAX)).plain_text(),
+            u64::MAX.to_string()
+        );
+
+        let mut closed = Presentation::popup("{");
+        closed.push_timestamp(1798435941000, Some("short"));
+        assert_eq!(closed.plain_text(), "{2026-12-28 05:32Z");
+
+        let mut literal = Presentation::popup("");
+        literal.push_literal("{ts:1798435941000|short}");
+        assert_eq!(literal.plain_text(), "{ts:1798435941000|short}");
     }
 }
