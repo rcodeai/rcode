@@ -342,6 +342,51 @@ mod tests {
             preferences: Vec::new(), excluded_members: Vec::new(), physical_candidates: vec!["a".into(), "b".into()],
         }
     }
+    struct TestPreferences(Vec<rcode_protocol::RoutePreferenceSnapshot>);
+    #[async_trait::async_trait]
+    impl rcode_protocol::RoutePreferenceRuntime for TestPreferences {
+        async fn snapshots(&self, _: &Scope) -> CoreResult<Vec<rcode_protocol::RoutePreferenceSnapshot>> { Ok(self.0.clone()) }
+        async fn apply_move(&self, _: &Scope, _: RoutePreferenceMove) -> CoreResult<rcode_protocol::RouteMoveResult> { panic!("unexpected move") }
+    }
+
+    #[tokio::test]
+    async fn show_hides_removed_member_until_reresolution_and_keeps_valid_binding() {
+        use rcode_protocol::{BalanceService, RoutePreferenceRuntime, RoutePreferenceSnapshot};
+        let mut document = ConfigDocument::new();
+        document.insert("llm_balancer".into(), serde_json::json!({ "providers": { "group": { "members": ["a", "b"] } } }));
+        let root = Scope::new_root(document);
+        let registry = Arc::new(ProviderRegistry::new(&root));
+        let owner = registry.claim_owner("test", ProviderDeclaration::fixed(vec!["a".into(), "b".into()])).unwrap();
+        registry.publish_initial().unwrap();
+        let a = Arc::new(TestProvider { id: "a", identity: Mutex::new("a".into()) });
+        let b = Arc::new(TestProvider { id: "b", identity: Mutex::new("b".into()) });
+        owner.replace_all(registry.generation(), vec![a, b.clone()]).unwrap();
+        let balancer = Balancer::new(root.config_store().clone(), Arc::downgrade(&registry));
+        let mut removed_request = request("removed", "regular");
+        removed_request.physical_candidates = vec!["a".into()];
+        let removed = balancer.resolve(&root, &removed_request).await.unwrap();
+        balancer.settle(&removed, Some(1));
+        let mut retained_request = request("retained", "regular");
+        retained_request.physical_candidates = vec!["b".into()];
+        let retained = balancer.resolve(&root, &retained_request).await.unwrap();
+        balancer.settle(&retained, Some(1));
+        let snapshots = vec![
+            RoutePreferenceSnapshot { session_id: removed_request.session_id.clone(), incarnation: root.id(), revision: 1, busy: false, preferences: vec![removed.preference.clone()] },
+            RoutePreferenceSnapshot { session_id: retained_request.session_id.clone(), incarnation: root.id(), revision: 1, busy: false, preferences: vec![retained.preference.clone()] },
+        ];
+        root.register_service::<dyn RoutePreferenceRuntime>(Arc::new(TestPreferences(snapshots))).unwrap();
+        let before = balancer.show(&root, Some("group"), Some(&removed_request.session_id)).await.unwrap();
+        assert_eq!(before[0].focused_binding.as_ref().unwrap().physical_provider, "a");
+        owner.replace_all(registry.generation(), vec![b]).unwrap();
+        let after = balancer.show(&root, Some("group"), Some(&removed_request.session_id)).await.unwrap();
+        assert!(after[0].focused_binding.is_none());
+        assert!(after[0].members.iter().all(|member| member.id != "a"));
+        assert!(balancer.has_allocation(&removed_request.session_id, &removed.preference));
+        let valid = balancer.show(&root, Some("group"), Some(&retained_request.session_id)).await.unwrap();
+        assert_eq!(valid[0].focused_binding.as_ref().unwrap().physical_provider, "b");
+        assert!(balancer.has_allocation(&retained_request.session_id, &retained.preference));
+    }
+
 
     #[tokio::test]
     async fn reservations_balance_rollback_and_sticky_reuse() {

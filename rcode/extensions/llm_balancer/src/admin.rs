@@ -185,13 +185,15 @@ impl BalanceService for Balancer {
         for (id, group) in groups {
             if group_id.is_some_and(|wanted| wanted != id) { continue; }
             let session_count = allocations.iter().filter(|(_, group, _, _, _)| group == &id).map(|(session, _, _, _, _)| &session.0).collect::<BTreeSet<_>>().len() as u64;
+            let members = self.member_snapshot(&id);
             let focused_binding = focused_session.and_then(|session| snapshots.iter().find(|s| &s.session_id == session)).and_then(|s| {
                 let p = s.preferences.iter().find(|p| p.group == id && p.model.is_none() && self.has_allocation(&s.session_id, p))?;
+                if !members.iter().any(|member| member.id == p.member) { return None; }
                 let model = self.primary_model(&s.session_id, &id)?;
                 let physical_model = config::model(&group, &model, &p.member).ok().flatten()?;
                 Some(BalanceBinding { logical: ModelSpec { provider: id.clone(), model: model.clone(), thinking_level: None }, physical_provider: p.member.clone(), physical_model: physical_model.to_owned() })
             });
-            result.push(BalanceGroup { members: self.member_snapshot(&id), id, strategy: group.strategy, session_count, focused_binding });
+            result.push(BalanceGroup { members, id, strategy: group.strategy, session_count, focused_binding });
         }
         Ok(result)
     }
