@@ -5,29 +5,117 @@
 
 mod common;
 
+use async_trait::async_trait;
 use common::{
     call, caller, caller_with_policy, execute, initialized, policy, register_tool, section,
     section_with, EchoTool,
 };
 use rcode_core::{
-    BoxFuture, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter, StateKey,
+    BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
     hooks, topics, AgentId, ApprovalBroker, ApprovalOperation, ApprovalOwner, ApprovalRequest,
     DialogMessage, FileAction, FileOperation, FilePolicy, FileRule, ParamType, SessionId,
     ToolCallRequest, ToolCallResult, ToolErrorHookPayload, ToolExecuteHookPayload,
     ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, ToolRegistry,
-    ToolResultDisplay, TurnId, WorkspacePolicy,
+    ToolResultDisplay, TurnId, VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult,
+    VirtualFileExpected, VirtualFileProvider, VirtualFileRegistry, VirtualFileRequest,
+    VirtualFileSnapshot, VirtualFileVersion, WorkspacePolicy,
 };
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 const POLICY_ERRORS: StateKey<Vec<String>> = StateKey::new("test.policy.errors");
+
+#[derive(Default)]
+struct TitleFileProvider(Mutex<HashMap<String, (String, u64)>>);
+
+fn title_provider_conflict() -> CoreError {
+    CoreError::External {
+        extension: "title_test".to_string(),
+        message: "version conflict".to_string(),
+    }
+}
+
+#[async_trait]
+impl VirtualFileProvider for TitleFileProvider {
+    async fn read(&self, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+        let files = self.0.lock().expect("title provider lock");
+        Ok(files.get(&request.path).map(|(text, version)| VirtualFileSnapshot {
+            text: text.clone(),
+            version: VirtualFileVersion(version.to_string()),
+            feedback: None,
+        }))
+    }
+
+    async fn commit(
+        &self,
+        request: &VirtualFileRequest,
+        commit: VirtualFileCommit,
+    ) -> CoreResult<VirtualFileCommitResult> {
+        let mut files = self.0.lock().expect("title provider lock");
+        match &commit.expected {
+            VirtualFileExpected::Missing => {
+                if files.contains_key(&request.path) {
+                    return Err(title_provider_conflict());
+                }
+            }
+            VirtualFileExpected::Version(version) => {
+                if files
+                    .get(&request.path)
+                    .map(|(_, current)| current.to_string())
+                    != Some(version.0.clone())
+                {
+                    return Err(title_provider_conflict());
+                }
+            }
+        }
+        if let VirtualFileChange::Move { destination, destination_expected, .. } = &commit.change {
+            match destination_expected {
+                VirtualFileExpected::Missing => {
+                    if files.contains_key(destination) {
+                        return Err(title_provider_conflict());
+                    }
+                }
+                VirtualFileExpected::Version(version) => {
+                    if files
+                        .get(destination)
+                        .map(|(_, current)| current.to_string())
+                        != Some(version.0.clone())
+                    {
+                        return Err(title_provider_conflict());
+                    }
+                }
+            }
+        }
+        let next = files.get(&request.path).map_or(1, |(_, version)| version + 1);
+        let version = match commit.change {
+            VirtualFileChange::Put { text } => {
+                files.insert(request.path.clone(), (text, next));
+                Some(VirtualFileVersion(next.to_string()))
+            }
+            VirtualFileChange::Delete => {
+                files.remove(&request.path);
+                None
+            }
+            VirtualFileChange::Move { destination, text, .. } => {
+                files.remove(&request.path);
+                files.insert(destination, (text, next));
+                Some(VirtualFileVersion(next.to_string()))
+            }
+        };
+        Ok(VirtualFileCommitResult {
+            version,
+            actual_text: None,
+            feedback: None,
+        })
+    }
+}
 
 fn record_policy_error<'a>(
     scope: &'a Scope,
@@ -2287,6 +2375,77 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
         .as_deref()
         .unwrap_or_default()
         .contains(content));
+
+    let uri_targets = [
+        (
+            "mem://project/docs/archive/notes/today.md",
+            "mem://project/…/today.md",
+        ),
+        (
+            "https://example.com/docs/archive/notes/today.md",
+            "https://example.com/…/today.md",
+        ),
+        (
+            "Mem+Store://Root/Docs/Archive/Notes/Today.md",
+            "Mem+Store://Root/…/Today.md",
+        ),
+        ("mem://project/today.md", "mem://project/today.md"),
+        ("mem://today.md", "mem://today.md"),
+    ];
+    for (target, expected) in uri_targets {
+        let read_hints = read.presentation(&call("uri-read", "read", json!({ "path": target })));
+        assert_eq!(
+            read_hints.title.as_deref(),
+            Some(expected),
+            "read URI target {target}"
+        );
+        let write_uri_hints = write.presentation(&call(
+            "uri-write",
+            "write",
+            json!({ "path": target, "content": content }),
+        ));
+        assert_eq!(
+            write_uri_hints.title.as_deref(),
+            Some(expected),
+            "write URI target {target}"
+        );
+        assert!(!write_uri_hints
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .contains(content));
+    }
+
+    let controlled_uri = "mem://root/docs/line\nbreak\t.txt";
+    let controlled_uri_hints = read.presentation(&call(
+        "controlled-uri",
+        "read",
+        json!({ "path": controlled_uri }),
+    ));
+    assert_eq!(
+        controlled_uri_hints.title.as_deref(),
+        Some("mem://root/…/line\\nbreak\\t.txt")
+    );
+    assert!(
+        !controlled_uri_hints
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .any(char::is_control)
+    );
+
+    // Windows drive precedence: `C://...` is an OS path, not a virtual URI.
+    let drive_hints = read.presentation(&call(
+        "drive-precedence",
+        "read",
+        json!({ "path": "C://project/docs/archive/notes/today.md" }),
+    ));
+    let expected_drive = elided_display(&["notes", "today.md"]);
+    assert_eq!(
+        drive_hints.title.as_deref(),
+        Some(expected_drive.as_str())
+    );
 }
 
 #[tokio::test]
@@ -2299,7 +2458,30 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
     write(&workspace.join("main.rs"), "root\n");
     write(&workspace.join("目录/入口文件.rs"), "入口\n");
 
-    let (root, _extension) = initialized(section(&workspace)).await;
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({
+            "virtual_files": [
+                {"path": "mem://project/docs/archive/notes/today.md", "action": "allow"},
+                {"path": "mem://project/docs/archive/notes/draft.md", "action": "allow"}
+            ]
+        }),
+    ))
+    .await;
+    let virtual_registry = root
+        .get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
+    let provider = Arc::new(TitleFileProvider::default());
+    provider
+        .0
+        .lock()
+        .expect("title provider lock")
+        .insert(
+            "project/docs/archive/notes/today.md".to_string(),
+            ("virtual entry\n".to_string(), 1),
+        );
+    virtual_registry
+        .register("mem", provider.clone())
+        .expect("register title provider");
     let caller = caller(&root);
     let mut completed = caller
         .event_bus()
@@ -2343,6 +2525,31 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
                 "read",
                 json!({ "path": "目录/入口文件.rs" }),
             ),
+            call(
+                "described-uri-read",
+                "read",
+                json!({
+                    "path": "mem://project/docs/archive/notes/today.md",
+                    "description": "Inspect entry"
+                }),
+            ),
+            call(
+                "described-uri-write",
+                "write",
+                json!({
+                    "path": "mem://project/docs/archive/notes/draft.md",
+                    "content": "virtual draft",
+                    "description": "Record draft"
+                }),
+            ),
+            call(
+                "equivalent-description-uri-read",
+                "read",
+                json!({
+                    "path": "mem://project/docs/archive/notes/today.md",
+                    "description": "mem://project/…/today.md"
+                }),
+            ),
         ],
     )
     .await;
@@ -2357,6 +2564,15 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
         std::fs::read_to_string(workspace.join("src/main.rs")).expect("relative write"),
         "relative"
     );
+    {
+        let files = provider.0.lock().expect("title provider lock");
+        assert_eq!(
+            files
+                .get("project/docs/archive/notes/draft.md")
+                .map(|(text, _)| text.as_str()),
+            Some("virtual draft")
+        );
+    }
 
     let presentations = drain(&mut completed);
     let title_for = |call_id: &str| {
@@ -2382,6 +2598,18 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
     assert_eq!(
         title_for("multibyte-read"),
         path_display(&["目录", "入口文件.rs"])
+    );
+    assert_eq!(
+        title_for("described-uri-read"),
+        "Inspect entry · mem://project/…/today.md"
+    );
+    assert_eq!(
+        title_for("described-uri-write"),
+        "Record draft · mem://project/…/draft.md"
+    );
+    assert_eq!(
+        title_for("equivalent-description-uri-read"),
+        "mem://project/…/today.md"
     );
 
     // Replay reconstructs the same title from persisted presentation metadata.
@@ -2413,6 +2641,36 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
     assert_eq!(
         replay.get(&1).expect("replayed presentation").title,
         expected_replay_title
+    );
+
+    let replay_uri_request = call(
+        "replayed-uri-read",
+        "read",
+        json!({
+            "path": "mem://project/docs/archive/notes/today.md",
+            "description": "Inspect entry"
+        }),
+    );
+    let replay_uri_results = execute(&caller, vec![replay_uri_request.clone()]).await;
+    assert!(
+        !replay_uri_results[0].is_error,
+        "{}",
+        replay_uri_results[0].output
+    );
+    let replay_uri_snapshot = drain(&mut completed).pop().expect("uri replay source snapshot");
+    let expected_uri_replay_title = "Inspect entry · mem://project/…/today.md";
+    assert_eq!(replay_uri_snapshot.title, expected_uri_replay_title);
+    let mut uri_tool_message = DialogMessage::tool_result(&replay_uri_results[0], 2);
+    replay_uri_snapshot.write_metadata(&mut uri_tool_message);
+    let uri_messages = vec![
+        DialogMessage::assistant("replay", vec![replay_uri_request], 1),
+        uri_tool_message,
+    ];
+    let uri_replay =
+        ToolPresentation::history_indexed(&SessionId::new("session-1"), &uri_messages);
+    assert_eq!(
+        uri_replay.get(&1).expect("replayed uri presentation").title,
+        expected_uri_replay_title
     );
 
     // A pre-normalization rejection keeps the normal tool-name fallback title.

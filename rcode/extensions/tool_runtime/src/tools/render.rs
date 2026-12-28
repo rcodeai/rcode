@@ -8,7 +8,12 @@ const DIFF_LANGUAGE: &str = "diff";
 
 /// Projects one parsed path field into a compact display title.
 ///
-/// The full basename is always preserved. At most one parent component is kept, with a leading
+/// Syntactic URI targets (`prefix://suffix` under Protocol URI-candidate and scheme syntax,
+/// honoring Windows drive precedence and including reserved or unregistered prefixes) retain the
+/// original prefix and the first and last slash-separated suffix segments, with `…` replacing
+/// omitted middle segments; URIs with at most two suffix segments are unchanged.
+///
+/// Disk targets preserve the full basename. At most one parent component is kept, with a leading
 /// `…` when earlier directories are omitted, and components are joined with the native path
 /// separator. Leading `.` components are ignored; control characters are escaped so the result
 /// is safe for single-line display. No filesystem access or path resolution is performed.
@@ -17,6 +22,9 @@ const DIFF_LANGUAGE: &str = "diff";
 pub(crate) fn compact_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
+    }
+    if let Some((prefix, suffix)) = syntactic_uri_parts(path) {
+        return compact_uri(path, prefix, suffix);
     }
     let mut prefix: Option<String> = None;
     let mut has_root = false;
@@ -78,6 +86,52 @@ pub(crate) fn compact_path(path: &str) -> String {
         }
         output.push_str(&basename);
     }
+    output
+}
+
+fn syntactic_uri_parts(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    // Windows drive paths take precedence over URI candidates, so `C://x` stays a disk path.
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        return None;
+    }
+    let colon = path.find(':')?;
+    let prefix = &path[..colon];
+    if !valid_uri_scheme(prefix) {
+        return None;
+    }
+    let suffix = path[colon + 1..].strip_prefix("//")?;
+    Some((prefix, suffix))
+}
+
+fn valid_uri_scheme(prefix: &str) -> bool {
+    let mut bytes = prefix.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+fn compact_uri(path: &str, prefix: &str, suffix: &str) -> String {
+    let mut segments = suffix.split('/');
+    let first = segments.next().unwrap_or_default();
+    let Some(_) = segments.next() else {
+        return escape_controls(path);
+    };
+    let Some(mut last) = segments.next() else {
+        return escape_controls(path);
+    };
+    for segment in segments {
+        last = segment;
+    }
+    let mut output = String::with_capacity(prefix.len() + first.len() + last.len() + 8);
+    output.push_str(prefix);
+    output.push_str("://");
+    output.push_str(&escape_controls(first));
+    output.push_str("/…/");
+    output.push_str(&escape_controls(last));
     output
 }
 
@@ -267,6 +321,61 @@ mod tests {
         assert!(!safe.chars().any(char::is_control));
     }
 
+    #[test]
+    fn compact_path_projects_syntactic_uri_titles() {
+        assert_eq!(
+            compact_path("mem://project/docs/archive/notes/today.md"),
+            "mem://project/…/today.md"
+        );
+        assert_eq!(
+            compact_path("mem://project/today.md"),
+            "mem://project/today.md"
+        );
+        assert_eq!(compact_path("mem://today.md"), "mem://today.md");
+        assert_eq!(compact_path("mem://"), "mem://");
+        assert_eq!(
+            compact_path("HTTPS://example.com/a/b/c"),
+            "HTTPS://example.com/…/c"
+        );
+        assert_eq!(
+            compact_path("file:///home/user/docs/notes.txt"),
+            "file:///…/notes.txt"
+        );
+        assert_eq!(
+            compact_path("x-custom+1.0://a/b/c/d"),
+            "x-custom+1.0://a/…/d"
+        );
+        assert_eq!(compact_path("mem://project/docs/"), "mem://project/…/");
+    }
+
+    #[test]
+    fn compact_path_honors_windows_drive_precedence_before_uri_projection() {
+        assert_eq!(
+            compact_path("C://project/docs/archive/notes/today.md"),
+            elided_path(&["notes", "today.md"])
+        );
+        assert_eq!(
+            compact_path("c://one/two/three/four"),
+            elided_path(&["three", "four"])
+        );
+    }
+
+    #[test]
+    fn compact_path_escapes_controls_in_uri_titles() {
+        assert_eq!(
+            compact_path("mem://pro\nject/docs/archive/end\u{1b}[2J.txt"),
+            "mem://pro\\nject/…/end\\u{1b}[2J.txt"
+        );
+        assert_eq!(
+            compact_path("mem://a/line\nbreak.txt"),
+            "mem://a/line\\nbreak.txt"
+        );
+        let rendered = compact_path("mem://pro\u{2028}ject/docs/end\t.txt");
+        assert!(!rendered.chars().any(char::is_control));
+        assert!(!rendered.contains('\u{2028}'));
+        assert_eq!(rendered, "mem://pro\\u{2028}ject/…/end\\t.txt");
+    }
+
     #[cfg(windows)]
     #[test]
     fn compact_path_uses_windows_native_separators_and_drive_roots() {
@@ -278,6 +387,8 @@ mod tests {
         assert_eq!(compact_path(r"C:\src\main.rs"), r"C:\src\main.rs");
         assert_eq!(compact_path(r"C:\main.rs"), r"C:\main.rs");
         assert_eq!(compact_path(r"C:/Users/me/src/main.rs"), r"…\src\main.rs");
+        assert_eq!(compact_path(r"C://Users/me/src/main.rs"), r"…\src\main.rs");
+        assert_eq!(compact_path(r"C://src/main.rs"), r"C:\src\main.rs");
         assert_eq!(compact_path(r"src/main.rs"), r"src\main.rs");
         assert_eq!(compact_path(r"src\main.rs"), r"src\main.rs");
     }

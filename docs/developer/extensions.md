@@ -343,7 +343,7 @@ Tools control only display hints and display projections for their invocations; 
 
 When a tool declares no distinct provider title, the original invocation `description` becomes the presentation title. Meaningful provider titles such as subagent names are retained. Provider mode and summary hints keep their declared values and defaults, and failure reasons remain independent of the title.
 
-For `read`, `write`, and `edit`, the presentation title combines a distinct invocation description with a compact path title (full basename, shortened parents, for example `…/src/main.rs`), separated by ` · `; moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only, never file contents.
+For `read`, `write`, and `edit`, the title appends the compact path after a distinct description (` · `), using parsed path fields only, never file contents. Disk paths keep the full basename with shortened parents (`…/src/main.rs`). Syntactic `prefix://` targets (including reserved/unregistered, Windows drive precedence) retain the original `prefix://`, first segment, and filename after `…`: `mem://project/docs/archive/notes/today.md` → `mem://project/…/today.md`; one or two suffix segments remain unchanged; escape control characters. Moves compact each endpoint (`source → destination`); multiple targets show first plus `+N`.
 
 A tool that needs live updates overrides `Tool::execute_presented` and uses the supplied `ToolPresentationHandle`; the default delegates unchanged to `Tool::execute`. `ToolPresentationHandle::set_preview(Option<ToolPreview>)` replaces or clears a transient preview with a revisioned snapshot, never a synthetic raw chunk.
 

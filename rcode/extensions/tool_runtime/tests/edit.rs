@@ -389,6 +389,54 @@ async fn replace_mode_edits_projects_a_bounded_result_and_hint() {
         }),
     ));
     assert_eq!(hints.title.as_deref(), Some("…/nested/main.rs"));
+    let uri_hints = tool.presentation(&call(
+        "edit-uri-title",
+        "edit",
+        json!({
+            "path": "mem://project/docs/archive/notes/today.md",
+            "old_string": "beta",
+            "new_string": "BETA"
+        }),
+    ));
+    assert_eq!(uri_hints.title.as_deref(), Some("mem://project/…/today.md"));
+    let controlled_uri_hints = tool.presentation(&call(
+        "edit-controlled-uri-title",
+        "edit",
+        json!({
+            "path": "mem://root/docs/line\nbreak\t.md",
+            "old_string": "beta",
+            "new_string": "BETA"
+        }),
+    ));
+    assert_eq!(
+        controlled_uri_hints.title.as_deref(),
+        Some("mem://root/…/line\\nbreak\\t.md")
+    );
+    assert!(
+        !controlled_uri_hints
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .any(char::is_control)
+    );
+    let drive_hints = tool.presentation(&call(
+        "edit-drive-title",
+        "edit",
+        json!({
+            "path": "C://project/docs/archive/notes/today.md",
+            "old_string": "beta",
+            "new_string": "BETA"
+        }),
+    ));
+    let expected_drive = format!(
+        "…{}{}{}{}",
+        std::path::MAIN_SEPARATOR,
+        "notes",
+        std::path::MAIN_SEPARATOR,
+        "today.md"
+    );
+    assert_eq!(drive_hints.title.as_deref(), Some(expected_drive.as_str()));
     let definition = tool.definition();
     assert_eq!(definition.name, "edit");
     assert!(!definition.description.is_empty());
@@ -1995,6 +2043,30 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
     ));
     assert_eq!(single.title.as_deref(), Some("…/src/main.rs"));
 
+    let single_uri = tool.presentation(&call(
+        "title-single-uri",
+        "edit",
+        json!({
+            "input": "*** Begin Patch\n*** Update File: mem://project/docs/archive/notes/today.md\n@@\n-old\n+new\n*** End Patch\n"
+        }),
+    ));
+    assert_eq!(
+        single_uri.title.as_deref(),
+        Some("mem://project/…/today.md")
+    );
+
+    let short_uri = tool.presentation(&call(
+        "title-short-uri",
+        "edit",
+        json!({
+            "input": "*** Begin Patch\n*** Update File: https://example.com/today.md\n@@\n-old\n+new\n*** End Patch\n"
+        }),
+    ));
+    assert_eq!(
+        short_uri.title.as_deref(),
+        Some("https://example.com/today.md")
+    );
+
     let moved = tool.presentation(&call(
         "title-move",
         "edit",
@@ -2004,6 +2076,30 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
     ));
     assert_eq!(moved.title.as_deref(), Some("a.txt → moved.txt"));
 
+    let moved_uri = tool.presentation(&call(
+        "title-move-uri",
+        "edit",
+        json!({
+            "input": "*** Begin Patch\n*** Update File: mem://project/docs/archive/notes/old.md\n*** Move to: mem://project/docs/archive/notes/new.md\n@@\n-old\n+new\n*** End Patch\n"
+        }),
+    ));
+    assert_eq!(
+        moved_uri.title.as_deref(),
+        Some("mem://project/…/old.md → mem://project/…/new.md")
+    );
+
+    let moved_mixed = tool.presentation(&call(
+        "title-move-mixed",
+        "edit",
+        json!({
+            "input": "*** Begin Patch\n*** Update File: deep/nested/src/old.md\n*** Move to: https://example.com/docs/archive/new.md\n@@\n-old\n+new\n*** End Patch\n"
+        }),
+    ));
+    assert_eq!(
+        moved_mixed.title.as_deref(),
+        Some("…/src/old.md → https://example.com/…/new.md")
+    );
+
     let multi = tool.presentation(&call(
         "title-multi",
         "edit",
@@ -2012,6 +2108,18 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
         }),
     ));
     assert_eq!(multi.title.as_deref(), Some("nested/new.txt +2"));
+
+    let multi_uri = tool.presentation(&call(
+        "title-multi-uri",
+        "edit",
+        json!({
+            "input": "*** Begin Patch\n*** Add File: mem://project/docs/archive/notes/new.md\n+hello\n*** Update File: mem://project/docs/archive/notes/old.md\n*** Move to: mem://project/docs/archive/notes/moved.md\n@@\n-old\n+new\n*** Delete File: mem://project/docs/archive/notes/gone.md\n*** End Patch\n"
+        }),
+    ));
+    assert_eq!(
+        multi_uri.title.as_deref(),
+        Some("mem://project/…/new.md +2")
+    );
 
     let duplicate = tool.presentation(&call(
         "title-duplicate",
