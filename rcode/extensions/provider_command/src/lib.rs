@@ -9,7 +9,7 @@ use rcode_core::{CheckpointParticipation, CoreError, CoreResult, Extension, Scop
 use rcode_protocol::{operation_message_kinds as kinds, topics, ActivityStatus, CallerCommand,
     CallerCommandResult, CommandAlternative, CommandArgCardinality as Cardinality, CommandArgKind,
     CommandArgSpec, CommandCaller, CommandCandidateSource, CommandContext, CommandGrammar,
-    CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation, CommandOutput,
+    CommandInputSource, CommandInvocation, CommandOutput,
     CommandRegistry, CommandSpec, OperationContext, OperationIdIssuer, OperationMessage,
     Presentation, SegmentedCandidate};
 use rcode_provider_auth_contract::{validate_method, AuthReporter, Family, ProviderAuth, ProviderAuthRegistry};
@@ -70,14 +70,19 @@ fn command_spec() -> CommandSpec {
         vec![literal("reconcile", "Recover provider registration"), token("family", RECONCILABLE, false)]];
     CommandSpec { name: "/provider".into(), aliases: vec![], summary: "Manage provider accounts".into(),
         grammar: CommandGrammar { alternatives: alternatives.into_iter().map(|arguments| CommandAlternative { arguments, options: vec![], input_policy: None }).collect() },
-        input_policy: CommandInputPolicy { history: CommandHistory::None, echo: false } }
+        input_policy: Default::default() }
 }
 fn argument<'a>(invocation: &'a CommandInvocation, name: &str) -> Option<&'a str> {
     invocation.arguments.iter().find(|arg| arg.name == name).map(|arg| arg.value.as_str())
 }
+fn styled(presentation: &mut Presentation, style: &str, text: &str) {
+    presentation.template.push_str(style);
+    presentation.push_literal(text);
+    presentation.template.push_str("{reset}");
+}
 fn output(text: &str, error: bool) -> CommandOutput {
     let mut presentation = Presentation::popup("");
-    presentation.push_literal(text);
+    styled(&mut presentation, if error { "{#CF8E8E}{bold}" } else { "{#6FCF97}" }, text);
     CommandOutput::presented(presentation, error)
 }
 fn candidate(value: String, description: String) -> SegmentedCandidate {
@@ -112,13 +117,21 @@ fn inputs(scope: &Scope, preceding: &[String]) -> Vec<CommandInputSource> {
         .into_iter().map(|(key, candidates)| CommandInputSource { key, candidates, list_separator: None }).collect()
 }
 fn display_family(p: &mut Presentation, family: &Family) {
-    p.push_literal(&family.id); p.template.push_str(" — "); p.push_literal(&family.description);
-    p.template.push_str("\n  Status: "); p.push_literal(&family.status);
-    if let Some(challenge) = &family.challenge { p.template.push_str("\n  Instructions: "); p.push_literal(challenge); }
-    p.template.push_str("\n  Methods:");
-    for method in &family.methods { p.template.push_str("\n    "); p.push_literal(&method.id); p.template.push_str(" — "); p.push_literal(&method.description); }
-    p.template.push_str("\n  Accounts:");
-    for account in &family.accounts { p.template.push_str("\n    "); p.push_literal(&account.id); p.template.push_str(" — "); p.push_literal(&account.description); if account.active { p.template.push_str(" (active)"); } }
+    styled(p, "{#C4A7FF}{bold}", &family.id); p.template.push_str(" — "); p.push_literal(&family.description);
+    p.template.push_str("\n  "); styled(p, "{#8A9BA8}", "Status:"); p.template.push(' '); styled(p, "{#6FCF97}", &family.status);
+    if let Some(challenge) = &family.challenge {
+        p.template.push_str("\n  "); styled(p, "{#8A9BA8}", "Instructions:"); p.template.push(' ');
+        styled(p, "{#7DC4FF}", challenge);
+    }
+    p.template.push_str("\n  "); styled(p, "{#58A6FF}{bold}", "Methods:");
+    for method in &family.methods {
+        p.template.push_str("\n    "); styled(p, "{#C4A7FF}", &method.id); p.template.push_str(" — "); p.push_literal(&method.description);
+    }
+    p.template.push_str("\n  "); styled(p, "{#58A6FF}{bold}", "Accounts:");
+    for account in &family.accounts {
+        p.template.push_str("\n    "); styled(p, "{#C4A7FF}", &account.id); p.template.push_str(" — "); p.push_literal(&account.description);
+        if account.active { p.template.push(' '); styled(p, "{#6FCF97}", "(active)"); }
+    }
     p.template.push('\n');
 }
 async fn listing(registry: &ProviderAuthRegistry, target: Option<&str>) -> Result<CommandOutput, String> {
@@ -127,13 +140,19 @@ async fn listing(registry: &ProviderAuthRegistry, target: Option<&str>) -> Resul
         if account.is_some() { return Err("Select a provider family; use /provider ls to list families.".into()); }
         vec![handler]
     } else { registry.handlers() };
-    let mut p = Presentation::popup("Provider accounts\n");
-    if handlers.is_empty() { p.template.push_str("No provider account handlers are available."); }
+    let mut p = Presentation::popup("{#58A6FF}{bold}Provider accounts{reset}\n");
+    if handlers.is_empty() { styled(&mut p, "{#8A9BA8}", "No provider account handlers are available."); }
     for handler in handlers {
         match handler.list().await {
             Ok(family) => display_family(&mut p, &family),
             Err(error) if target.is_some() => return Err(error),
-            Err(_) => { let family = handler.snapshot(); p.push_literal(&family.id); p.template.push_str(" — refresh failed; try /provider ls for this family.\n"); }
+            Err(_) => {
+                let family = handler.snapshot();
+                styled(&mut p, "{#C4A7FF}{bold}", &family.id);
+                p.template.push_str(" — ");
+                styled(&mut p, "{#C8A96A}", "refresh failed; try /provider ls for this family.");
+                p.template.push('\n');
+            }
         }
     }
     Ok(CommandOutput::presented(p, false))
