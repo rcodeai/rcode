@@ -800,6 +800,7 @@ mod tests {
             hydration: Mutex::new(SessionHydration::default()),
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
+            routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
         });
         WakeFixture {
             runtime,

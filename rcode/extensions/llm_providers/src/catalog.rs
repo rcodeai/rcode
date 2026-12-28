@@ -7,7 +7,7 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, LlmProvider, ModelCatalogProducer,
     ModelCatalogSnapshot, ModelCatalogStatus, ModelCatalogUpdatedEvent, OperationMessage,
-    OperationSource, ProviderModelCatalog, ProviderModelInfo, ProviderRegistry,
+    OperationSource, ProviderAdmission, ProviderModelCatalog, ProviderModelInfo, ProviderRegistry,
 };
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use secrecy::ExposeSecret;
@@ -75,6 +75,7 @@ struct CatalogState {
 
 struct ProviderState {
     provider: Arc<dyn LlmProvider>,
+    configured: bool,
     discovery: Option<BuiltinDiscoveryHandle>,
     identity_generation: u128,
     credential_identity: Option<CredentialIdentity>,
@@ -194,6 +195,17 @@ impl CatalogProducer {
             }),
         }
     }
+    pub(crate) fn discovery_for(
+        &self,
+        id: &str,
+        provider: &Arc<dyn LlmProvider>,
+    ) -> Option<BuiltinDiscoveryHandle> {
+        let state = Self::lock(&self.inner.state);
+        state.providers.get(id)
+            .filter(|current| Arc::ptr_eq(&current.provider, provider))
+            .and_then(|current| current.discovery.clone())
+    }
+
 
     /// Binds policy and manual rows only to the exact instances installed in the registry.
     pub(crate) fn bind(&self, bindings: Vec<CatalogProviderBinding>) {
@@ -213,11 +225,20 @@ impl CatalogProducer {
                 &provider,
                 move || {
                     let mut state = Self::lock(&self.inner.state);
+                    if state.providers.get(&state_id).is_some_and(|current| {
+                        current.configured
+                            && Arc::ptr_eq(&current.provider, &state_provider)
+                            && current.manual_models == manual_models
+                            && current.auto_discover == auto_discover
+                    }) {
+                        return false;
+                    }
                     let identity_generation = Self::next_identity_generation(&mut state);
                     state.providers.insert(
                         state_id,
                         ProviderState {
                             provider: state_provider,
+                            configured: true,
                             discovery,
                             identity_generation,
                             credential_identity: None,
@@ -231,9 +252,10 @@ impl CatalogProducer {
                             last_attempt_at: None,
                         },
                     );
+                    true
                 },
             );
-            changed |= bound.is_some();
+            changed |= bound.unwrap_or(false);
         }
         if changed {
             self.registry.notify_model_catalog_changed();
@@ -266,7 +288,7 @@ impl CatalogProducer {
             let Some(permit) = self.admit_work(true) else {
                 break;
             };
-            let started = self.start_flight(&provider_id, Arc::clone(&provider), true);
+            let started = self.start_flight(&provider_id, Arc::clone(&provider), true, None);
             let StartFlight::Current(prepared) = started else {
                 drop(permit);
                 continue;
@@ -364,9 +386,10 @@ impl CatalogProducer {
         provider_id: &str,
         provider: Arc<dyn LlmProvider>,
         automatic: bool,
+        admission: Option<&ProviderAdmission>,
     ) -> StartFlight {
         let mut visible_changed = false;
-        let started = self.registry.with_current_provider(provider_id, &provider, || {
+        let action = || {
             {
                 let mut state = Self::lock(&self.inner.state);
                 let is_current = state
@@ -499,7 +522,12 @@ impl CatalogProducer {
                 credential,
                 credential_error,
             })
-        });
+        };
+        let started = if let Some(admission) = admission {
+            self.registry.with_current_admission(admission, action)
+        } else {
+            self.registry.with_current_provider(provider_id, &provider, action)
+        };
         if visible_changed {
             self.registry.notify_model_catalog_changed();
         }
@@ -973,7 +1001,7 @@ impl ModelCatalogProducer for CatalogProducer {
         }
 
         let completions = futures_util::future::join_all(selected.iter().map(|(id, provider)| async {
-            match self.start_flight(id, Arc::clone(provider), false) {
+            match self.start_flight(id, Arc::clone(provider), false, None) {
                 StartFlight::Current(prepared) => {
                     self.run_flight(scope, id, Arc::clone(provider), prepared).await
                 }
@@ -1018,6 +1046,42 @@ impl ModelCatalogProducer for CatalogProducer {
         }
         providers.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
         Ok(ModelCatalogSnapshot { providers })
+    }
+
+    async fn refresh_current(
+        &self,
+        scope: &Scope,
+        provider_id: &str,
+        admission: &ProviderAdmission,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        let _permit = self.admit_work(false).ok_or(CoreError::Cancelled)?;
+        if admission.physical_id() != provider_id {
+            return Err(CoreError::Config("catalog refresh admission does not match provider".into()));
+        }
+        let Some(provider) = self.registry.admit(admission) else {
+            return Ok(ModelCatalogSnapshot::default());
+        };
+        let completion = match self.start_flight(provider_id, Arc::clone(&provider), false, Some(admission)) {
+            StartFlight::Current(prepared) => self.run_flight(scope, provider_id, Arc::clone(&provider), prepared).await,
+            StartFlight::Superseded => FlightCompletion::new(RefreshOutcome::Superseded),
+            StartFlight::Skipped => FlightCompletion::new(RefreshOutcome::Skipped),
+        };
+        if completion.outcome == RefreshOutcome::Cancelled { return Err(CoreError::Cancelled); }
+        if self.registry.admit(admission).is_none() { return Ok(ModelCatalogSnapshot::default()); }
+        let projection_generation = completion.projection.as_ref().map(|p| p.identity_generation);
+        let Some((snapshot, changed, identity_generation)) =
+            self.snapshot_provider(provider_id, &provider, projection_generation)
+        else { return Ok(ModelCatalogSnapshot::default()); };
+        if changed {
+            self.registry.notify_model_catalog_changed();
+            self.inner.schedule_changed.notify_one();
+        }
+        let catalog = match completion.projection {
+            Some(projection) if projection.identity_generation == identity_generation => projection.catalog,
+            _ => snapshot.expect("current snapshot is needed for a new identity"),
+        };
+        if self.registry.admit(admission).is_none() { return Ok(ModelCatalogSnapshot::default()); }
+        Ok(ModelCatalogSnapshot { providers: vec![catalog] })
     }
 }
 
@@ -1181,6 +1245,7 @@ fn unsupported_state(
 ) -> ProviderState {
     ProviderState {
         provider,
+        configured: false,
         discovery: None,
         identity_generation,
         credential_identity: None,
@@ -1386,7 +1451,7 @@ mod tests {
     struct Fixture {
         root: Scope,
         registry: Arc<ProviderRegistry>,
-        configured_owner: rcode_protocol::ConfiguredProviderOwner,
+        configured_owner: rcode_protocol::ProviderOwner,
         catalog: Arc<CatalogProducer>,
     }
 
@@ -1423,11 +1488,22 @@ mod tests {
     fn fixture(provider: Arc<FakeProvider>, entry: ProviderEntryConfig) -> Fixture {
         let root = Scope::new_root(ConfigDocument::new());
         let registry = Arc::new(ProviderRegistry::new(&root));
-        let configured_owner = registry.claim_configured_owner().expect("owner claimed");
+        let mut ids = vec![
+            provider.id.clone(),
+            "catalog-other".to_string(),
+            "catalog-race-b".to_string(),
+            "a-provider".to_string(),
+        ];
+        ids.sort();
+        ids.dedup();
+        let configured_owner = registry
+            .claim_owner("catalog-test", rcode_protocol::ProviderDeclaration::fixed(ids))
+            .expect("owner claimed");
+        registry.publish_initial().expect("declarations published");
         let discovery = discovery_handle(&provider);
         let provider: Arc<dyn LlmProvider> = provider;
         configured_owner
-            .replace_all(vec![Arc::clone(&provider)])
+            .replace_all(registry.generation(), vec![Arc::clone(&provider)])
             .expect("provider installed");
 
         let catalog = Arc::new(CatalogProducer::new(root.clone(), Arc::clone(&registry)));
@@ -1451,6 +1527,58 @@ mod tests {
 
     fn plain_fixture(provider: Arc<FakeProvider>, entry: ProviderEntryConfig) -> Fixture {
         fixture(provider, entry)
+    }
+
+    #[tokio::test]
+    async fn guarded_refresh_rejects_a_replaced_activation() {
+        let original = FakeProvider::new("guarded-catalog", []);
+        let fixture = plain_fixture(original.clone(), entry(Some(true)));
+        let admission = fixture.registry.capture_owners("guarded-catalog", "guarded-catalog").unwrap();
+        let replacement = FakeProvider::new("guarded-catalog", []);
+        let provider: Arc<dyn LlmProvider> = replacement.clone();
+        fixture.configured_owner.replace_all(fixture.registry.generation(), vec![provider]).unwrap();
+        let snapshot = fixture.catalog.refresh_current(&fixture.root, "guarded-catalog", &admission).await.unwrap();
+        assert!(snapshot.providers.is_empty());
+        assert_eq!(original.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(replacement.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_before_binding_does_not_hide_configured_models_or_discovery() {
+        let original = FakeProvider::new("catalog-bind-race", []);
+        let fixture = plain_fixture(original, entry(Some(false)));
+        let replacement = FakeProvider::new(
+            "catalog-bind-race",
+            [FakeReply::Models(vec![model("remote", None, None)])],
+        );
+        let provider: Arc<dyn LlmProvider> = replacement.clone();
+        fixture.configured_owner
+            .replace_all(fixture.registry.generation(), vec![Arc::clone(&provider)])
+            .expect("replacement installed");
+
+        let placeholder = fixture.registry.model_catalog_snapshot();
+        assert_eq!(placeholder.providers[0].status, ModelCatalogStatus::Unsupported);
+        assert!(placeholder.providers[0].models.is_empty());
+
+        let mut config = entry(Some(true));
+        config.models.push(model("manual", Some("Configured"), None));
+        fixture.catalog.bind(vec![CatalogProviderBinding::new(
+            provider,
+            discovery_handle(&replacement),
+            &config,
+        )]);
+
+        let bound = fixture.registry.model_catalog_snapshot();
+        assert_eq!(bound.providers[0].status, ModelCatalogStatus::ManualOnly);
+        assert_eq!(bound.providers[0].models[0].id, "manual");
+        fixture.catalog.schedule_automatic(&fixture.root);
+        fixture.catalog.wait_until_idle().await;
+        let refreshed = fixture.registry.model_catalog_snapshot();
+        assert_eq!(replacement.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            refreshed.providers[0].models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            vec!["manual", "remote"]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1495,7 +1623,7 @@ mod tests {
         let replacement: Arc<dyn rcode_protocol::LlmProvider> = replacement;
         fixture
             .configured_owner
-            .replace_all(vec![replacement])
+            .replace_all(fixture.registry.generation(), vec![replacement])
             .expect("provider replaced");
         let snapshot = fixture.registry.model_catalog_snapshot();
         assert_eq!(snapshot.providers[0].status, ModelCatalogStatus::Unsupported);
@@ -1544,7 +1672,7 @@ mod tests {
         let other_provider: Arc<dyn LlmProvider> = other.clone();
         fixture
             .configured_owner
-            .replace_all(vec![selected_provider, other_provider])
+            .replace_all(fixture.registry.generation(), vec![selected_provider, other_provider])
             .expect("providers installed");
 
         let selected_snapshot = fixture
@@ -1728,7 +1856,7 @@ mod tests {
         let waiting_instance: Arc<dyn LlmProvider> = waiting.clone();
         fixture
             .configured_owner
-            .replace_all(vec![
+            .replace_all(fixture.registry.generation(), vec![
                 Arc::clone(&selected_instance),
                 Arc::clone(&waiting_instance),
             ])
@@ -1880,7 +2008,7 @@ mod tests {
             FakeProvider::new("a-provider", []);
         fixture
             .configured_owner
-            .replace_all(vec![manual_provider, extra_provider])
+            .replace_all(fixture.registry.generation(), vec![manual_provider, extra_provider])
             .expect("providers replaced");
         fixture.catalog.schedule_automatic(&fixture.root);
         fixture.catalog.wait_until_idle().await;

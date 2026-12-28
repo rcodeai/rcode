@@ -923,6 +923,7 @@ impl RuntimeCore {
             }),
             settings_initialized: std::sync::atomic::AtomicBool::new(false),
             injections: SessionInjections::new(),
+            routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
         });
         (handle, queue_rx)
     }

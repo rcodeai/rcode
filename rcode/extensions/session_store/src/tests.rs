@@ -8744,6 +8744,45 @@ async fn exercise_session_model_patch_contract(
     expected_meta
 }
 
+// Spec: PROTO-API-05, STR-API-03
+async fn exercise_route_preference_cas(store: &dyn SessionStore, id: SessionId) {
+    let original = rich_meta(&id, 123);
+    store.create_session(original.clone()).await.unwrap();
+    let lease = store.lease_session(&id).await.unwrap();
+    let first = rcode_protocol::RoutePreference { group: "pool".into(), model: None, member: "one".into() };
+    let second = rcode_protocol::RoutePreference { member: "two".into(), ..first.clone() };
+    let exception = rcode_protocol::RoutePreference { group: "pool".into(), model: Some("model".into()), member: "three".into() };
+    let (_, matched) = lease.patch_route_preference(None, first.clone()).await.unwrap();
+    assert!(matched);
+    let (_, matched) = lease.patch_route_preference(None, second.clone()).await.unwrap();
+    assert!(!matched);
+    let (_, matched) = lease.patch_route_preference(None, exception.clone()).await.unwrap();
+    assert!(matched);
+    let (meta, matched) = lease.patch_route_preference(Some(first), second.clone()).await.unwrap();
+    assert!(matched);
+    assert_eq!(rcode_protocol::route_preferences(&meta).unwrap(), vec![second.clone(), exception.clone()]);
+    assert_eq!(meta.metadata, original.metadata);
+    let (meta, restored) = lease.restore_route_preference(second, None).await.unwrap();
+    assert!(restored);
+    assert_eq!(rcode_protocol::route_preferences(&meta).unwrap(), vec![exception]);
+    lease.release().await.unwrap();
+    assert!(lease.route_metadata().await.is_err());
+    assert_eq!(store.load_session(&id).await.unwrap(), meta);
+}
+
+#[tokio::test]
+async fn memory_route_preference_cas_preserves_metadata() {
+    let harness = setup(memory_config()).await;
+    exercise_route_preference_cas(&*harness.store, SessionId::new("memory-route-cas")).await;
+}
+
+#[tokio::test]
+async fn jsonl_route_preference_cas_preserves_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = setup(jsonl_config(temp.path())).await;
+    exercise_route_preference_cas(&*harness.store, SessionId::new("jsonl-route-cas")).await;
+}
+
 #[tokio::test]
 async fn memory_session_model_patches_preserve_disjoint_fields_and_noops() {
     let harness = setup(memory_config()).await;

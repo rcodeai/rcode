@@ -162,6 +162,9 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
 | `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the session reset default: frozen role-adjusted defaults for a roled session, or the current global `agent_runtime` value for an unroled session. `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
 | `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
+| `provider.usage` | Optional `provider` (physical provider ID) and `refresh` (boolean, default `false`); omission selects all physical providers. | Quota reports with status, observation time, available limits and safe diagnostics; virtual groups are not quota sources. |
+| `balance.show` | Optional `provider` (virtual group ID); omission selects all groups. | Group and member health, cooldown, known quota and live load. |
+| `balance.rebalance` | Optional `provider` (virtual group ID); omission selects all groups. | `OperationResult` containing `moved`, `pending` and `unchanged` counts. Busy moves wait for a safe boundary. |
 | `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
 | `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
 | `turn.submit` | Required `session_id` and `input` (strings). | `OperationResult<TurnCompletedEvent>` from the actual terminal execution, including its terminal status, content/error, usage, optional metrics, and matching operation correlation. |
@@ -197,6 +200,9 @@ Ordinary `command.execute` actions without a JSON-RPC `id` still run as notifica
 
 
 For covered admitted actions (session create/close/delete/model mutation and config reload/editor mutation), the outer owner also makes one safe global `operation.message` attempt, independent of `activity.completed`, the direct result, and business/state events. A failed config reload or editor validation carries the same actionable owner `ConfigDiagnostic` once to all subscribers.
+
+An admitted `balance.rebalance` action likewise makes one global `balance.rebalance` message attempt, including no-op and failure outcomes. Later pending cutover does not produce another message. Usage and balance reads have no operation ID (`BAL-API-05`, `PROTO-API-12`).
+
 
 The summary reports an outcome, not state; only actual owner-published events such as `session.created` or Core `config.*` events establish those facts.
 

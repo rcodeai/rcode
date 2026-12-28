@@ -6,6 +6,7 @@
 - `rcode-session-store`
 - `rcode-vault`
 - `rcode-llm-providers`
+- `rcode-llm-balancer`
 - `rcode-tool-runtime`
 - `rcode-config-loader`
 - `rcode-config-command`

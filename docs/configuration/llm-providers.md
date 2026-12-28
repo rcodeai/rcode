@@ -24,6 +24,7 @@ If home lookup or creation fails, startup warns and continues without a config f
 | Field | Type and default | Behavior and constraints |
 | --- | --- | --- |
 | `providers` | Map of provider ID to entry; defaults to `{}`. | Each key is the ID used by `agent_runtime.default_provider`. IDs must not be blank. Only entries in this map are registered by this extension. |
+| `usage_cache_secs` | Unsigned integer; `60`. | Maximum reuse age for provider quota observations; `0` disables reuse. A known reset may expire an observation earlier. |
 | `kind` | Required string in each entry; no default. | Selects the adapter: `"openai"` (OpenAI Responses), `"anthropic"` (Anthropic Messages), `"openai_compat"` (OpenAI-compatible Chat Completions), or `"deepseek_responses"` (DeepSeek Responses). The kind must be enabled in the build. |
 | `base_url` | Optional string. | Defaults to `https://api.openai.com/v1` for `openai`, `https://api.anthropic.com/v1` for `anthropic`, and `https://api.deepseek.com` for `deepseek_responses`. `openai_compat` has no built-in URL, so it must be set explicitly. The URL must be absolute, use `http` or `https`, and include a host. The adapter appends its API endpoint to this base URL. |
 | `auto_discover` | Optional Boolean; omitted by default. | Controls automatic startup and periodic discovery. Omission uses the safe built-in endpoint rule described below; `true` opts in on a discovery-capable provider, and `false` disables automatic discovery without disabling an explicit refresh. |
@@ -50,6 +51,50 @@ Configuration is rejected for any of the following:
 - an invalid header
 
 `kind = "openai"` selects OpenAI Responses, not Chat Completions. If an existing `openai` entry targeted a Chat Completions endpoint, change its kind to `openai_compat`, set that endpoint's `base_url`, and set `chat_protocol` only when selecting a DeepSeek or Kimi Chat dialect. Omitting `chat_protocol` selects generic Chat Completions.
+
+## Usage limits and virtual providers
+
+`/usage` shows physical provider quota reports, including known limits, remaining capacity, reset times and freshness. Supported inference response headers can supply limits even when the provider has no quota-query endpoint. Unsupported, failed and stale reports are not zero balances. Token consumption is not a quota estimate; availability depends on what the provider actually reports (`LLM-API-01`, `PROTO-API-05`).
+
+The `llm_providers.usage_cache_secs` setting defaults to 60 seconds; setting it to `0` disables reuse. Observations are tied to the physical activation and account identity and expire no later than a known reset. Changing credentials invalidates old evidence. Reports never count virtual groups as additional upstream quota sources.
+
+Chatbot and daemon include `llm_balancer`; minimal does not. A group is selected like a provider using `provider/model:level`. For example, configure physical providers separately, then add:
+
+```toml
+[llm_balancer.providers.pool]
+members = ["region-*"]
+exclude = ["region-test"]
+strategy = "least_sessions"
+
+[llm_balancer.providers.pool.models.assistant]
+"region-east" = "model-east"
+"region-*" = "model-west"
+
+[llm_balancer.providers.pool.failover]
+http_status = [429]
+cooldown_secs = 60
+respect_retry_after = true
+network_error = false
+timeout = false
+
+[[llm_balancer.providers.pool.failover.usage]]
+limit = "requests*"
+remaining_ratio_below = 0.1
+```
+
+Select `pool/assistant:default` to use the alias. Patterns match complete case-sensitive IDs: `*` matches any sequence and `?` one character. Exclusions win. For an alias, exact IDs win over patterns, then more literal characters and fewer wildcards; conflicting equal-ranked mappings are rejected. Unmapped model names pass through. Virtual providers cannot be members.
+
+Usage rules require a limit ID pattern and exactly one of `remaining_ratio_below` (0–1) or `remaining_below` (nonnegative, in the limit's unit). Thresholds are strict. Missing, unsupported, expired or failed observations do not imply exhaustion; model-scoped limits affect only applicable models (`BAL-API-04`).
+
+The group prefers each session's existing eligible member, shared by its child conversations, otherwise chooses a least-loaded member. Direct physical selections bypass the group. Empty groups are unavailable. Committed reloads reconcile membership and retain valid assignments; rejected reloads leave the previous group active.
+
+By default, HTTP 429 before progress triggers failover and a 60-second cooldown; network and timeout failover are opt-in. A valid longer `Retry-After` is honored by default. The request does not wait for cooldowns; exhaustion follows the ordered model fallback path. Cancellation is not failover.
+
+Failover never moves an active stream after visible answer or thinking output, reruns tools, or redirects a native continuation. The physical route stays pinned through the active suffix; if required availability is lost, the request fails instead. A later safe dispatch rebuilds from authoritative history without carrying foreign native state (`BAL-API-04`).
+
+Use `/balance` or `/balance show [provider]` to inspect groups, member health, cooldowns, known quota and live load. `/balance rebalance [provider]` redistributes open assignments, maximizing safe moves before minimizing imbalance. Busy moves wait for a safe boundary and are revalidated; the result reports moved, pending and unchanged counts once. Closed sessions and direct provider selections are not changed (`BAL-API-05`).
+
+Routing preferences are nonsecret. With a session store they persist with the session and are revalidated on reopen; without a store they remain in memory and are never checkpointed. Cooldowns, eligibility and live load are not restored from preferences.
 
 ## Private configuration inspection
 

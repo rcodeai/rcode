@@ -268,10 +268,23 @@ fn redacted_url(base_url: &str) -> String {
 ///
 /// Provider configuration, including inline credentials, is retained in snapshots; inline
 /// credentials are redacted from `Debug` output and diagnostics (`CTR-INV-06`).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LlmProvidersConfig {
     #[serde(default)]
     pub providers: HashMap<String, ProviderEntryConfig>,
+    /// Shared quota observation reuse interval in seconds (`LLM-API-01`).
+    #[serde(default = "default_usage_cache_secs")]
+    pub usage_cache_secs: u64,
+}
+
+pub(crate) fn default_usage_cache_secs() -> u64 {
+    60
+}
+
+impl Default for LlmProvidersConfig {
+    fn default() -> Self {
+        Self { providers: HashMap::new(), usage_cache_secs: default_usage_cache_secs() }
+    }
 }
 
 /// Construction settings shared by the concrete provider adapters.

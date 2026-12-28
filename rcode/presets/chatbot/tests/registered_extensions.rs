@@ -28,6 +28,8 @@ fn checkpoint_config(directory: &Path) -> ConfigDocument {
 #[tokio::test]
 async fn generated_registry_discovers_config_and_checkpoint_with_generic_command_inputs() {
     let generated = build_generated_registry().expect("build chatbot generated registry");
+    // BAL-API-01: the stock chatbot includes the virtual-provider owner.
+    assert_eq!(generated.iter().filter(|extension| extension.name() == "llm_balancer").count(), 1);
     assert_eq!(
         generated
             .iter()

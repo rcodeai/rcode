@@ -140,6 +140,7 @@ struct WireFailure {
     retryable: bool,
     error: CoreError,
     diagnostic_response: Option<DiagnosticResponse>,
+    kind: rcode_protocol::ProviderFailure,
 }
 
 struct DiagnosticResponse {
@@ -175,10 +176,16 @@ struct ErrorBodyDiagnostics {
 
 impl WireFailure {
     fn fatal(error: CoreError) -> Self {
+        let kind = match &error {
+            CoreError::Cancelled => rcode_protocol::ProviderFailure::Cancelled,
+            CoreError::Timeout { .. } => rcode_protocol::ProviderFailure::Timeout,
+            _ => rcode_protocol::ProviderFailure::Other,
+        };
         Self {
             retryable: false,
             error,
             diagnostic_response: None,
+            kind,
         }
     }
 
@@ -187,8 +194,28 @@ impl WireFailure {
             retryable: true,
             error,
             diagnostic_response: None,
+            kind: rcode_protocol::ProviderFailure::Network,
         }
     }
+}
+
+fn route_matches(scope: &Scope, failure: &rcode_protocol::ProviderFailure) -> bool {
+    scope.service::<rcode_protocol::InvocationRetryPolicy>().is_some_and(|policy| policy.matches(failure))
+}
+
+fn record_failure(scope: &Scope, failure: rcode_protocol::ProviderFailure) {
+    if let Some(feedback) = scope.service::<rcode_protocol::InvocationFailureFeedback>() {
+        feedback.record(failure);
+    }
+}
+
+fn record_core_failure(scope: &Scope, error: &CoreError) {
+    let failure = match error {
+        CoreError::Timeout { .. } => rcode_protocol::ProviderFailure::Timeout,
+        CoreError::Cancelled => rcode_protocol::ProviderFailure::Cancelled,
+        _ => rcode_protocol::ProviderFailure::Other,
+    };
+    record_failure(scope, failure);
 }
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
@@ -243,6 +270,7 @@ pub(crate) struct WireClient {
     default_timeout_ms: Option<u64>,
     default_max_retries: Option<u32>,
     env: Arc<dyn EnvSource>,
+    usage_key: Arc<NativeKey>,
     prompt_cache: Option<PromptCacheConfig>,
 }
 
@@ -327,6 +355,7 @@ impl WireClient {
             default_timeout_ms: settings.default_timeout_ms,
             default_max_retries: settings.default_max_retries,
             env,
+            usage_key: NativeKey::ephemeral()?,
             prompt_cache: None,
         })
     }
@@ -334,6 +363,15 @@ impl WireClient {
     pub(crate) fn provider_id(&self) -> &str {
         &self.provider_id
     }
+    pub(crate) fn usage_identity(&self) -> Option<String> {
+        let credential = self.resolve_dispatch().ok()?;
+        Some(self.usage_identity_for(&credential))
+    }
+
+    fn usage_identity_for(&self, credential: &DispatchCredential) -> String {
+        self.native_scope(&self.usage_key, NativeContinuationDialect::OpenaiResponses, credential)
+    }
+
     /// Resolves one effective credential for a complete or streaming dispatch.
     pub(crate) fn resolve_dispatch(&self) -> CoreResult<DispatchCredential> {
         let credential = self.resolve_credential()?;
@@ -657,7 +695,7 @@ impl WireClient {
                         .await
                     {
                         Ok(value) => return Ok(Ok(value)),
-                        Err(failure) if failure.retryable && retries < max_retries => {
+                        Err(failure) if failure.retryable && retries < max_retries && !route_matches(scope, &failure.kind) => {
                             retries += 1;
                             self.log_retry(retries, max_retries);
                             self.backoff(scope, retries - 1).await?;
@@ -666,7 +704,7 @@ impl WireClient {
                     }
                 }
             })
-            .await?;
+            .await.map_err(|error| { record_core_failure(scope, &error); error })?;
         match result {
             Ok(value) => Ok(value),
             Err(failure) => Err(
@@ -728,7 +766,7 @@ impl WireClient {
                         Ok((_, None)) => {
                             unreachable!("stream attempt captures its dispatch timestamp")
                         }
-                        Err(failure) if failure.retryable && retries < max_retries => {
+                        Err(failure) if failure.retryable && retries < max_retries && !route_matches(scope, &failure.kind) => {
                             retries += 1;
                             self.log_retry(retries, max_retries);
                             self.backoff(scope, retries - 1).await?;
@@ -737,7 +775,7 @@ impl WireClient {
                     }
                 }
             })
-            .await?;
+            .await.map_err(|error| { record_core_failure(scope, &error); error })?;
         match result {
             Ok((response, dispatched_at)) => Ok((response, dispatched_at, request_deadline)),
             Err(failure) => Err(
@@ -899,6 +937,14 @@ impl WireClient {
         capture_dispatch_at: bool,
         allow_diagnostics: bool,
     ) -> Result<(Response, Option<Instant>), WireFailure> {
+        let feedback = scope.service::<rcode_protocol::InvocationFailureFeedback>();
+        let usage_service = scope.service::<rcode_protocol::ProviderRegistry>().and_then(|registry| registry.usage());
+        let dispatch_identity = credential.filter(|_| feedback.is_some() || usage_service.is_some())
+            .map(|credential| self.usage_identity_for(credential));
+        let usage_observation = usage_service.zip(dispatch_identity.as_ref()).and_then(|(service, identity)| {
+            let epoch = service.begin_observation(&self.provider_id, identity)?;
+            Some((service, identity.clone(), epoch))
+        });
         let redirect_epoch_before = if automatic {
             None
         } else {
@@ -907,10 +953,22 @@ impl WireClient {
                 RedirectMode::Disabled => None,
             }
         };
+        if let Some(feedback) = &feedback {
+            feedback.record_dispatch_identity(dispatch_identity);
+        }
         let dispatched_at = capture_dispatch_at.then(Instant::now);
         let mut response = cancel_or(scope, request.send())
             .await?
-            .map_err(|error| self.network_failure(error))?;
+            .map_err(|error| {
+                if error.is_redirect() || redirect_epoch_before.is_some_and(|before| {
+                    before == u64::MAX || self.client.redirect_epoch.load(Ordering::SeqCst) != before
+                }) {
+                    if let Some(feedback) = &feedback { feedback.record_dispatch_identity(None); }
+                }
+                self.network_failure(error)
+            })?;
+        let observed_at = Instant::now();
+        let observed_at_ms = now_ms();
         let redirect_free = match redirect_epoch_before {
             Some(before) => {
                 before < u64::MAX
@@ -918,9 +976,20 @@ impl WireClient {
             }
             None => true,
         };
+        if !redirect_free || response.url() != &self.endpoint {
+            if let Some(feedback) = &feedback { feedback.record_dispatch_identity(None); }
+        }
         response
             .extensions_mut()
             .insert(ResponseRedirectProvenance { redirect_free });
+        if let Some((service, identity, epoch)) = usage_observation {
+            if response.url() == &self.endpoint && redirect_free && self.usage_identity().as_ref() == Some(&identity) {
+                let limits = crate::usage::observe_headers(response.headers());
+                if !limits.is_empty() {
+                    service.observe(&self.provider_id, &identity, epoch, observed_at_ms, observed_at, limits);
+                }
+            }
+        }
         let status = response.status();
         if !status.is_success() {
             return Err(self.status_failure(
@@ -1064,6 +1133,9 @@ impl WireClient {
             || status == StatusCode::REQUEST_TIMEOUT
             || status.is_server_error();
         let error = self.status_error(status, operation, None, None);
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value, SystemTime::now()));
         let diagnostic_response = if allow_diagnostics
             && (status.is_client_error() || status.is_server_error())
         {
@@ -1080,6 +1152,7 @@ impl WireClient {
             retryable,
             error,
             diagnostic_response,
+            kind: rcode_protocol::ProviderFailure::Http { status: status.as_u16(), retry_after },
         }
     }
 
@@ -1129,6 +1202,8 @@ impl WireClient {
         timeout_ms: Option<u64>,
         operation_started: tokio::time::Instant,
     ) -> CoreError {
+        let kind = failure.kind.clone();
+        let result = async {
         let WireFailure {
             error,
             diagnostic_response,
@@ -1199,6 +1274,13 @@ impl WireClient {
             }
             Err(error) => error,
         }
+        }.await;
+        if matches!(&result, CoreError::Cancelled | CoreError::Timeout { .. }) {
+            record_core_failure(scope, &result);
+        } else {
+            record_failure(scope, kind);
+        }
+        result
     }
 
     async fn error_body_diagnostics(
@@ -1303,12 +1385,23 @@ impl WireClient {
     }
 
     fn network_failure(&self, error: reqwest::Error) -> WireFailure {
-        // `without_url` keeps potentially sensitive base URLs out of diagnostics.
-        WireFailure::retryable(external(format!(
-            "{} request failed: {}",
-            self.provider_id,
-            error.without_url()
-        )))
+        let kind = if error.is_redirect() {
+            rcode_protocol::ProviderFailure::Other
+        } else if error.is_timeout() {
+            rcode_protocol::ProviderFailure::Timeout
+        } else if error.is_connect() || error.is_body() {
+            rcode_protocol::ProviderFailure::Network
+        } else {
+            rcode_protocol::ProviderFailure::Other
+        };
+        let diagnostic = external(format!("{} request failed: {}", self.provider_id, error.without_url()));
+        if matches!(&kind, rcode_protocol::ProviderFailure::Other) {
+            WireFailure::fatal(diagnostic)
+        } else {
+            let mut failure = WireFailure::retryable(diagnostic);
+            failure.kind = kind;
+            failure
+        }
     }
 }
 
@@ -2740,6 +2833,78 @@ mod prompt_cache_tests {
     }
 
     #[tokio::test]
+    async fn feedback_binds_the_dispatched_credential_not_the_later_environment() {
+        struct MutableEnv(std::sync::Mutex<String>);
+        impl EnvSource for MutableEnv {
+            fn get(&self, name: &str) -> Option<String> {
+                (name == "TEST_DISPATCH_KEY").then(|| self.0.lock().unwrap().clone())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut authorization = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" { break; }
+                if line.to_ascii_lowercase().starts_with("authorization:") {
+                    authorization = line;
+                }
+            }
+            let mut stream = reader.into_inner();
+            stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            authorization
+        });
+        let env = Arc::new(MutableEnv(std::sync::Mutex::new("account-a-key".into())));
+        let wire = WireClient::new(
+            ObservedHttpClient::build(crate::USER_AGENT).unwrap(),
+            "provider".into(),
+            ProviderSettings {
+                base_url: format!("http://{address}/v1"),
+                api_key: Some(ApiKeySource::Env("TEST_DISPATCH_KEY".into())),
+                ..ProviderSettings::default()
+            },
+            &["responses"], &[], AuthStyle::Bearer, env.clone(),
+        ).unwrap();
+        let identity_a = wire.usage_identity().unwrap();
+        *env.0.lock().unwrap() = "account-b-key".into();
+        let dispatch = wire.resolve_dispatch().unwrap();
+        let identity_b = wire.usage_identity_for(&dispatch);
+        *env.0.lock().unwrap() = "account-a-key".into();
+        assert_eq!(wire.usage_identity().as_deref(), Some(identity_a.as_str()));
+        assert_ne!(identity_a, identity_b);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(rcode_protocol::InvocationFailureFeedback::default());
+        scope.register_service(feedback.clone()).unwrap();
+        let result = wire.send_json_with_redirect_mode(
+            &dispatch, false, &scope, &request(), &json!({}), "test", RedirectMode::Normal, |_| Ok(()),
+        ).await;
+        assert!(result.is_err());
+        assert!(server.await.unwrap().contains("account-b-key"));
+        assert_eq!(feedback.dispatch_identity().as_deref(), Some(identity_b.as_str()));
+        assert!(matches!(feedback.take(), Some(rcode_protocol::ProviderFailure::Http { status: 429, .. })));
+        assert!(!format!("{feedback:?}").contains(&identity_b));
+    }
+
+    #[tokio::test]
+    async fn redirected_attempt_does_not_claim_an_account_identity() {
+        let (base_url, server) = redirect_server(2, true).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(rcode_protocol::InvocationFailureFeedback::default());
+        scope.register_service(feedback.clone()).unwrap();
+        wire.send_json_with_redirect_mode(
+            &dispatch(&wire), false, &scope, &request(), &json!({}), "test", RedirectMode::Normal, |_| Ok(()),
+        ).await.unwrap();
+        assert_eq!(server.await.unwrap(), vec!["/v1", "/next"]);
+        assert!(feedback.dispatch_identity().is_none());
+    }
+
+    #[tokio::test]
     async fn automatic_dispatch_disables_redirects_without_cache_controls() {
         let (base_url, server) = redirect_server(1, true).await;
         let wire = loopback_wire(&base_url);
@@ -2763,6 +2928,9 @@ mod prompt_cache_tests {
         let (base_url, server) = redirect_server(1, true).await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(rcode_protocol::InvocationFailureFeedback::default());
+        scope.register_service(feedback.clone()).unwrap();
+        let expected_identity = wire.usage_identity().unwrap();
         let error = wire
             .send_stream_with_redirect_mode(
                 &dispatch(&wire),
@@ -2776,6 +2944,8 @@ mod prompt_cache_tests {
             .await
             .expect_err("automatic native streams must not follow redirects");
         assert!(error.to_string().contains("HTTP 307"));
+        assert_eq!(feedback.dispatch_identity().as_deref(), Some(expected_identity.as_str()));
+        assert!(matches!(feedback.take(), Some(rcode_protocol::ProviderFailure::Http { status: 307, .. })));
         assert_eq!(server.await.unwrap(), vec!["/v1"]);
     }
 
@@ -3502,4 +3672,130 @@ mod model_listing_tests {
         server.await.expect("join error response server");
     }
 
+}
+
+// Spec: LLM-API-03. Retry-After accepts delta-seconds and all HTTP-date forms.
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
+        return value.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    if value.bytes().any(|byte| byte.is_ascii_whitespace() && byte != b' ') { return None; }
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let current_year = civil_year(i64::try_from(now_secs / 86400).ok()?);
+    let mut fields = value.split_ascii_whitespace();
+    let parts = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next());
+    let (day, month, year, clock, weekday) = match parts {
+        (Some(weekday), Some(day), Some(month), Some(year), Some(clock), Some("GMT"), None)
+            if value.len() == 29 && day.len() == 2 && year.len() == 4 => {
+            (parse_decimal(day)?, month_number(month)?, parse_decimal(year)?, clock, weekday_number(weekday.strip_suffix(',')?, false)?)
+        }
+        (Some(weekday), Some(date), Some(clock), Some("GMT"), None, None, None)
+            if value.len() == weekday.len() + 23 => {
+            let mut date = date.split('-');
+            let day_text = date.next()?;
+            if day_text.len() != 2 { return None; }
+            let day = parse_decimal(day_text)?;
+            let month = month_number(date.next()?)?;
+            let year_text = date.next()?;
+            if date.next().is_some() || year_text.len() != 2 { return None; }
+            let short_year = parse_decimal(year_text)?;
+            let mut year = current_year.div_euclid(100) * 100 + short_year;
+            if year > current_year + 50 { year -= 100; }
+            (day, month, year, clock, weekday_number(weekday.strip_suffix(',')?, true)?)
+        }
+        (Some(weekday), Some(month), Some(day), Some(clock), Some(year), None, None)
+            if value.len() == 24 && (day.len() == 1 || day.len() == 2) && year.len() == 4 => {
+            (parse_decimal(day)?, month_number(month)?, parse_decimal(year)?, clock, weekday_number(weekday, false)?)
+        }
+        _ => return None,
+    };
+    if clock.len() != 8 || clock.as_bytes()[2] != b':' || clock.as_bytes()[5] != b':' { return None; }
+    let mut time = clock.split(':');
+    let hour = parse_decimal(time.next()?)?;
+    let minute = parse_decimal(time.next()?)?;
+    let second = parse_decimal(time.next()?)?;
+    if time.next().is_some() || hour > 23 || minute > 59 || second > 59 || !(0..=9999).contains(&year) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day < 1 || day > max_day { return None; }
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let yoe = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100
+        + (153 * adjusted_month + 2) / 5 + day - 1 - 719468;
+    if (days + 4).rem_euclid(7) != weekday { return None; }
+    let target = days.checked_mul(86400)?.checked_add(hour * 3600 + minute * 60 + second)?;
+    let now_duration = now.duration_since(UNIX_EPOCH).ok()?;
+    if target < 0 { return Some(Duration::ZERO); }
+    Some(Duration::from_secs(target as u64).saturating_sub(now_duration))
+}
+
+fn parse_decimal(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    value.parse().ok()
+}
+
+fn month_number(value: &str) -> Option<i64> {
+    Some(match value {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    })
+}
+
+fn weekday_number(value: &str, long: bool) -> Option<i64> {
+    Some(match (value, long) {
+        ("Sun", false) | ("Sunday", true) => 0,
+        ("Mon", false) | ("Monday", true) => 1,
+        ("Tue", false) | ("Tuesday", true) => 2,
+        ("Wed", false) | ("Wednesday", true) => 3,
+        ("Thu", false) | ("Thursday", true) => 4,
+        ("Fri", false) | ("Friday", true) => 5,
+        ("Sat", false) | ("Saturday", true) => 6,
+        _ => return None,
+    })
+}
+
+fn civil_year(days_since_epoch: i64) -> i64 {
+    let days = days_since_epoch + 719468;
+    let era = days.div_euclid(146097);
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    year + i64::from(mp >= 10)
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_seconds_and_http_dates_and_clamps_past_dates() {
+        let now = UNIX_EPOCH + Duration::from_secs(784_111_770);
+        assert_eq!(parse_retry_after("30", now), Some(Duration::from_secs(30)));
+        for value in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(parse_retry_after(value, now), Some(Duration::from_secs(7)));
+        }
+        assert_eq!(parse_retry_after("Sun, 06 Nov 1994 08:49:00 GMT", now), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("Sun, 31 Feb 1994 08:49:37 GMT", now), None);
+        assert_eq!(parse_retry_after("Bogus, 06 Nov 1994 08:49:37 GMT", now), None);
+        assert_eq!(parse_retry_after("Mon, 06 Nov 1994 08:49:37 GMT", now), None);
+        assert_eq!(parse_retry_after("Sun, 6 Nov 1994 08:49:37 GMT", now), None);
+        assert_eq!(parse_retry_after("Sun, 06 Nov 1994 8:49:37 GMT", now), None);
+        assert_eq!(parse_retry_after("-1", now), None);
+    }
 }

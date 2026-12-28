@@ -9,6 +9,15 @@ use serde_json::json;
 use std::collections::HashMap;
 
 #[test]
+fn usage_cache_interval_defaults_and_accepts_zero() {
+    let default: LlmProvidersConfig = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(default.usage_cache_secs, 60);
+    let disabled: LlmProvidersConfig =
+        serde_json::from_value(json!({ "usage_cache_secs": 0 })).unwrap();
+    assert_eq!(disabled.usage_cache_secs, 0);
+}
+
+#[test]
 fn api_key_source_debug_redacts_secret_material() {
     let secret = ApiKeySource::Secret(SecretString::from("sk-live-very-secret".to_string()));
     let rendered = format!("{secret:?}");
@@ -132,6 +141,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                 },
             ),
         ]),
+        ..Default::default()
     };
     let serialized = serde_json::to_value(&config).expect("serialize provider config");
     assert_eq!(

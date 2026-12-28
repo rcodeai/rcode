@@ -21,12 +21,16 @@ const OWNER: &str = "llm_providers";
 const VALIDATOR: &str = "llm_providers.validate";
 const SECTION_FIELD: FieldKey = FieldKey::new("section");
 const PROVIDERS_FIELD: FieldKey = FieldKey::new("providers");
+const USAGE_FIELD: FieldKey = FieldKey::new("usage_cache_secs");
 const SECTION_PATH: FieldPath = FieldPath::new(&["llm_providers"]);
 const PROVIDERS_PATH: FieldPath = FieldPath::new(&["llm_providers", "providers"]);
+const USAGE_PATH: FieldPath = FieldPath::new(&["llm_providers", "usage_cache_secs"]);
 const APPLY_TIMING: ApplyTiming = ApplyTiming::NextUse;
 const DEFAULT_TIMEOUT_FIELD: &str = "default_timeout_ms";
 pub(crate) const CONFIG_FACT: FactKey<LlmProvidersConfig> = FactKey::new("llm_providers.config");
 const EMPTY_CONFIG_FACT: FactKey<LlmProvidersConfig> = FactKey::new("llm_providers.empty_config");
+const USAGE_PRESENTATION: PresentationKey =
+    PresentationKey::new("llm_providers.usage_cache_secs", USAGE_PATH);
 const PRESENTATION_KEY: PresentationKey =
     PresentationKey::new("llm_providers.providers", PROVIDERS_PATH);
 const PRESENTATION_DESCRIPTION: &str =
@@ -106,6 +110,11 @@ pub(crate) fn register(
                 DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Credential,
             ),
+            FieldDeclaration::new(
+                USAGE_FIELD, USAGE_PATH, CONFIG_FACT.id(), Some(EMPTY_CONFIG_FACT.id()),
+                FieldAbsent::DefaultFact, FieldNull::Reject, ApplyTiming::Immediate, None,
+                DisclosurePolicy::OwnerSafeProjection, PersistenceSensitivity::Ordinary,
+            ),
         ],
     ));
     owner.register_fact(FactDeclaration::new(
@@ -122,6 +131,11 @@ pub(crate) fn register(
         [InputDeclaration::required(EMPTY_CONFIG_FACT)],
         resolve_config,
     ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            USAGE_PRESENTATION, "set quota observation cache duration in seconds", [], [],
+        ).with_member_selection(MemberSelection::Scalar),
+    )?;
     owner.register_presentation(
         PresentationDeclaration::new(PRESENTATION_KEY, PRESENTATION_DESCRIPTION, [], [])
             .with_member_selection(PROVIDERS_SELECTION),
@@ -204,6 +218,31 @@ fn project_presentation(
     owner: &OwnerRegistration,
 ) -> CoreResult<()> {
     let key = *payload.request().metadata.key();
+    if key == USAGE_PRESENTATION {
+        let default = crate::config::default_usage_cache_secs();
+        if payload.is_default_only() {
+            return payload.push(owner, PresentationRow::default_only(
+                key, Some(SafeDisplayValue::integer(default)),
+            ));
+        }
+        let Some(value) = payload.selected_members(owner, &key)? else {
+            return Ok(());
+        };
+        let effective = match value {
+            MemberValue::Absent => default,
+            MemberValue::Scalar(MemberScalar::Unsigned(value)) => value,
+            MemberValue::Scalar(MemberScalar::Integer(value)) if value >= 0 => value as u64,
+            _ => return Ok(()),
+        };
+        let Disclosure::Known(source) = complete_source_flags(payload) else {
+            return Ok(());
+        };
+        return payload.push(owner, PresentationRow::new(
+            key, Disclosure::Known(Some(SafeDisplayValue::integer(default))),
+            Disclosure::Known(SafeDisplayValue::integer(effective)),
+            Disclosure::Known(ApplyTiming::Immediate), Disclosure::Known(source),
+        ));
+    }
     if key != PRESENTATION_KEY {
         return Ok(());
     }

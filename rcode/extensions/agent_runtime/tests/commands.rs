@@ -744,7 +744,7 @@ async fn model_catalog_refresh_cancellation_reports_cancelled_at_root() {
                     Arc::new(rcode_protocol::ProviderRegistry::new(root))
                 });
                 let owner = registry
-                    .claim_configured_owner()
+                    .claim_owner("cancelled_catalog_test", rcode_protocol::ProviderDeclaration::physical(|_| Ok(Vec::new())))
                     .expect("configured catalog producer owner");
                 let producer: Arc<dyn rcode_protocol::ModelCatalogProducer> = producer_for_setup;
                 owner

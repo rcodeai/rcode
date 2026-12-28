@@ -3232,6 +3232,8 @@ impl Ui {
         #[cfg(feature = "tui")]
         let empty_status_items = BTreeMap::new();
         let view = UiView {
+            #[cfg(feature = "tui")]
+            provider_registry: self.scope.service::<rcode_protocol::ProviderRegistry>(),
             config: &state.config,
             command_specs: self.command_view.specs(),
             #[cfg(feature = "tui")]
@@ -3315,6 +3317,8 @@ impl Ui {
             project_tui_status(&mut status_items, &state, summary, live_session_count);
         }
         let view = UiView {
+            #[cfg(feature = "tui")]
+            provider_registry: self.scope.service::<rcode_protocol::ProviderRegistry>(),
             config: &state.config,
             command_specs: self.command_view.specs(),
             #[cfg(feature = "tui")]

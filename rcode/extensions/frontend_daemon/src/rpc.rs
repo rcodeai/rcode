@@ -22,7 +22,7 @@ use rcode_protocol::{
     topics, ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
     CommandCandidateValue, CommandCompletionContext, CommandConfirmation, CommandContext,
     CommandCandidateSource, CommandKind, CommandOptionArity, CommandRegistry, CommandTerminal,
-    FrontendPresentationEvent, InjectionRequest,
+    BalanceService, FrontendPresentationEvent, InjectionRequest,
     InjectionRole, InjectionTarget, LlmResponseChunkEvent, LlmResponseCompletedEvent,
     MetricsReader, ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec,
     OperationContext, OperationId, OperationIdIssuer, OperationMessage, OperationReloader,
@@ -1193,6 +1193,59 @@ async fn publish_model_catalog_refresh_completion(
     }
 }
 
+// Spec: DMN-API-03 / PROTO-API-05 / BAL-API-05. The daemon owns the outer action;
+// the administration service never receives its completion authority.
+async fn balance_rebalance(
+    root: &Scope,
+    source: OperationSource,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let ModelProviderParams { provider } = fixed_params(params)?;
+    let service = root.service::<dyn BalanceService>().ok_or_else(fixed_value_error)?;
+    if provider.is_some() {
+        service.show(root, provider.as_deref(), None).await.map_err(|_| fixed_value_error())?;
+    }
+    let (operation_id, operation) = operation_context(root, source)?;
+    let completion = operation.take_completion();
+    let result = service.rebalance(root, provider.as_deref()).await;
+    let (status, content) = match &result {
+        Ok(outcome) => (
+            if outcome.pending > 0 { ActivityStatus::Partial } else if outcome.moved == 0 { ActivityStatus::NoOp } else { ActivityStatus::Succeeded },
+            format!("Balance rebalance: {} moved, {} pending, {} unchanged.", outcome.moved, outcome.pending, outcome.unchanged),
+        ),
+        Err(CoreError::Cancelled) => (ActivityStatus::Cancelled, "Balance rebalance cancelled.".to_string()),
+        Err(_) => (ActivityStatus::Failed, "Balance rebalance failed.".to_string()),
+    };
+    if let Some(completion) = completion {
+        let (message, event) = completion.into_message_and_event(
+            operation_message_kinds::BALANCE_REBALANCE.to_string(), status, None,
+            operation_message_kinds::BALANCE_REBALANCE, content,
+        );
+        if let Err(error) = root.event_bus().publish(
+            &topics::ACTIVITY_COMPLETED, root, source.to_string(),
+            Some(operation_id.as_str().to_owned()), event,
+        ).await {
+            tracing::warn!(error = %error.diagnostic(), "daemon rebalance activity publication failed");
+        }
+        if let Err(error) = message.publish(root).await {
+            tracing::warn!(error = %error.diagnostic(), "daemon rebalance message publication failed");
+        }
+    }
+    match result {
+        Ok(outcome) => operation_result_value(&OperationResult { operation_id, outcome }),
+        Err(error) => Err(action_error(&operation_id, error)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageParams {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
 fn action_error(operation_id: &OperationId, _error: CoreError) -> RpcError { RpcError::operation_failed(Some(operation_id)) }
 
 #[derive(Deserialize)]
@@ -1683,6 +1736,22 @@ async fn dispatch(
     let snapshot = model_catalog_snapshot(scope);
     serde_json::to_value(provider_catalog_summary(&snapshot)).map_err(|_| RpcError::internal())
 }
+        "provider.usage" => {
+            let UsageParams { provider, refresh } = fixed_params(params)?;
+            let usage = root_scope.service::<ProviderRegistry>()
+                .and_then(|registry| registry.usage()).ok_or_else(fixed_value_error)?;
+            let snapshot = usage.query(root_scope, provider.as_deref(), refresh).await
+                .map_err(|_| fixed_value_error())?;
+            serde_json::to_value(snapshot).map_err(|_| RpcError::internal())
+        }
+        "balance.show" => {
+            let ModelProviderParams { provider } = fixed_params(params)?;
+            let service = root_scope.service::<dyn BalanceService>().ok_or_else(fixed_value_error)?;
+            let groups = service.show(root_scope, provider.as_deref(), None).await
+                .map_err(|_| fixed_value_error())?;
+            serde_json::to_value(groups).map_err(|_| RpcError::internal())
+        }
+        "balance.rebalance" => balance_rebalance(root_scope, state.source, params).await,
 "model.list" => {
     let ModelProviderParams { provider } = fixed_params(params)?;
     let snapshot = model_catalog_snapshot(scope);
@@ -1978,6 +2047,18 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
                 context
                     .contextual_candidates
                     .insert("injection.targets".to_string(), candidates);
+            }
+        }
+    }
+    if let Some(providers) = scope.service::<ProviderRegistry>() {
+        for (key, description, ids) in [
+            ("usage.providers", "Physical provider", providers.enabled_providers().into_iter().map(|(id, _)| id).collect::<Vec<_>>()),
+            ("balance.providers", "Virtual provider group", providers.virtual_ids()),
+        ] {
+            if command_uses_context_key(&registry, &input, key) {
+                context.contextual_candidates.insert(key.to_string(), ids.into_iter().map(|id| CommandCandidateValue {
+                    value: id.clone(), label: id, description: description.to_string(),
+                }).collect());
             }
         }
     }
@@ -3263,6 +3344,97 @@ pub(crate) async fn drain_observers(connections: Vec<Arc<ConnectionState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestBalance;
+
+    #[async_trait::async_trait]
+    impl BalanceService for TestBalance {
+        async fn show(&self, _scope: &Scope, group: Option<&str>, focused: Option<&SessionId>) -> CoreResult<Vec<rcode_protocol::BalanceGroup>> {
+            assert!(focused.is_none());
+            if group == Some("missing") {
+                return Err(CoreError::Config("unknown group".to_string()));
+            }
+            Ok(Vec::new())
+        }
+
+        async fn rebalance(&self, _scope: &Scope, group: Option<&str>) -> CoreResult<rcode_protocol::RebalanceOutcome> {
+            if group == Some("fail") {
+                return Err(CoreError::Config("private failure".to_string()));
+            }
+            Ok(rcode_protocol::RebalanceOutcome { moved: 1, pending: 2, unchanged: 3 })
+        }
+
+        fn validate_move(&self, _proposed: &rcode_protocol::RoutePreferenceMove) -> bool {
+            true
+        }
+
+        fn move_applied(&self, _proposed: &rcode_protocol::RoutePreferenceMove, _revision: u64) -> bool { true }
+
+        fn session_closed(&self, _session_id: &SessionId, _incarnation: ScopeId) {}
+    }
+
+    #[tokio::test]
+    async fn balance_show_rpc_is_strict_and_never_exposes_focused_binding() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn BalanceService>(Arc::new(TestBalance)).unwrap();
+        let (controls, _rx) = mpsc::channel(1);
+        let state = ConnectionState::new(OutboundQueue::new(), controls, OperationSource::rpc(), IngressGate::new());
+        let request = |params| RpcRequest { id: Some(json!(1)), method: "balance.show".to_string(), params };
+        let delivery = RequestDelivery::default();
+        let result = dispatch(request(json!({})), &state, &root, &root, &delivery, None).await.unwrap();
+        assert_eq!(result, json!([]));
+        let error = dispatch(request(json!({"session_id": "private"})), &state, &root, &root, &delivery, None).await.unwrap_err();
+        assert_eq!(serde_json::to_value(error).unwrap()["code"], -32602);
+        let error = dispatch(request(json!({"provider": "missing"})), &state, &root, &root, &delivery, None).await.unwrap_err();
+        assert_eq!(serde_json::to_value(error).unwrap()["code"], -32000);
+    }
+
+    #[tokio::test]
+    async fn rebalance_action_emits_one_correlated_root_completion_and_message() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn BalanceService>(Arc::new(TestBalance)).unwrap();
+        root.register_service::<OperationIdIssuer>(Arc::new(OperationIdIssuer::new())).unwrap();
+        let mut activity = root.event_bus().subscribe_observer(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
+        let mut messages = root.event_bus().subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
+        let source = OperationSource::rpc();
+        let result = balance_rebalance(&root, source, json!({})).await.unwrap();
+        assert_eq!(result["outcome"], json!({"moved": 1, "pending": 2, "unchanged": 3}));
+        let events = activity.drain_observer_snapshot().unwrap();
+        let notices = messages.drain_observer_snapshot().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(events[0].scope_id, root.id());
+        assert_eq!(notices[0].scope_id, root.id());
+        assert_eq!(events[0].payload.operation_id.as_str(), result["operation_id"].as_str().unwrap());
+        assert_eq!(events[0].payload.status, ActivityStatus::Partial);
+        assert_eq!(notices[0].payload.operation_id.as_ref().unwrap(), &events[0].payload.operation_id);
+        assert_eq!(notices[0].payload.kind, operation_message_kinds::BALANCE_REBALANCE);
+        assert_eq!(notices[0].payload.source, source);
+    }
+
+    #[tokio::test]
+    async fn rebalance_rejects_bad_targets_before_admission_and_correlates_failures() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn BalanceService>(Arc::new(TestBalance)).unwrap();
+        root.register_service::<OperationIdIssuer>(Arc::new(OperationIdIssuer::new())).unwrap();
+        let mut activity = root.event_bus().subscribe_observer(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
+        let mut messages = root.event_bus().subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
+        let source = OperationSource::rpc();
+        assert!(balance_rebalance(&root, source, json!({"provider": "missing"})).await.is_err());
+        assert!(balance_rebalance(&root, source, json!({"operation_id": "forged"})).await.is_err());
+        assert!(activity.drain_observer_snapshot().unwrap().is_empty());
+        assert!(messages.drain_observer_snapshot().unwrap().is_empty());
+        let error = balance_rebalance(&root, source, json!({"provider": "fail"})).await.unwrap_err();
+        let events = activity.drain_observer_snapshot().unwrap();
+        let notices = messages.drain_observer_snapshot().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(events[0].payload.status, ActivityStatus::Failed);
+        let wire = serde_json::to_value(error).unwrap();
+        assert_eq!(wire["data"]["operation_id"], events[0].payload.operation_id.as_str());
+        assert_eq!(notices[0].payload.operation_id.as_ref().unwrap(), &events[0].payload.operation_id);
+        assert!(!notices[0].payload.content.contains("private failure"));
+    }
 
     #[test]
     fn session_event_routes_require_post_fence_exact_scope_lineage() {

@@ -20,8 +20,8 @@ use rcode_protocol::{
     CommandContext, CommandKind, CommandOutput, CommandRegistry, ContextMode, DialogMessage,
     FinishReason, LlmEventStream, LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider,
     LlmRequest, LlmResponse, LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext,
-    OperationId, OperationIdIssuer, OperationSource, PluginProviderOwner, PromptCacheCandidate,
-    PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
+    OperationId, OperationIdIssuer, OperationSource, ProviderDeclaration, ProviderOwner,
+    PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
     SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache,
     SessionSettingsInitializer, SessionStore, StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentResume, SubagentSpawner, Tool, ToolCallRequest, ToolCallResult,
@@ -1579,6 +1579,36 @@ impl rcode_protocol::SessionLease for MemoryLease {
         &self.session_id
     }
 
+    async fn route_metadata(&self) -> CoreResult<SessionMeta> {
+        self.ensure_active()?;
+        self.inner.sessions.lock().unwrap().get(&self.session_id).cloned()
+            .ok_or_else(|| missing_session(&self.session_id))
+    }
+
+    async fn patch_route_preference(
+        &self,
+        expected: Option<rcode_protocol::RoutePreference>,
+        replacement: rcode_protocol::RoutePreference,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        self.ensure_active()?;
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        let meta = sessions.get_mut(&self.session_id).ok_or_else(|| missing_session(&self.session_id))?;
+        let matched = rcode_protocol::patch_route_preference(meta, expected.as_ref(), &replacement)?;
+        Ok((meta.clone(), matched))
+    }
+
+    async fn restore_route_preference(
+        &self,
+        expected: rcode_protocol::RoutePreference,
+        replacement: Option<rcode_protocol::RoutePreference>,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        self.ensure_active()?;
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        let meta = sessions.get_mut(&self.session_id).ok_or_else(|| missing_session(&self.session_id))?;
+        let matched = rcode_protocol::restore_route_preference(meta, &expected, replacement.as_ref())?;
+        Ok((meta.clone(), matched))
+    }
+
     async fn append_message(
         &self,
         agent_id: &AgentId,
@@ -2041,7 +2071,8 @@ impl rcode_protocol::SessionLease for MemoryLease {
 #[derive(Default)]
 pub struct TestProviderPlugin {
     pending: Mutex<Vec<Arc<dyn LlmProvider>>>,
-    owners: Mutex<HashMap<String, PluginProviderOwner>>,
+    owners: Mutex<HashMap<String, ProviderOwner>>,
+    registry: Mutex<Option<Arc<ProviderRegistry>>>,
 }
 
 impl TestProviderPlugin {
@@ -2056,7 +2087,8 @@ impl TestProviderPlugin {
             extension: "agent_runtime_test_provider".to_string(),
             message: format!("provider owner was not declared: {id}"),
         })?;
-        owner.replace(provider)
+        let registry = self.registry.lock().unwrap();
+        owner.replace_all(registry.as_ref().unwrap().generation(), vec![provider])
     }
 
     pub fn disable_provider(&self, id: &str) -> CoreResult<()> {
@@ -2065,7 +2097,8 @@ impl TestProviderPlugin {
             extension: "agent_runtime_test_provider".to_string(),
             message: format!("provider owner was not declared: {id}"),
         })?;
-        owner.disable()
+        let registry = self.registry.lock().unwrap();
+        owner.replace_all(registry.as_ref().unwrap().generation(), Vec::new())
     }
 }
 
@@ -2083,13 +2116,30 @@ impl Extension for TestProviderPlugin {
         let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
             Arc::new(ProviderRegistry::new(scope))
         });
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let pending = self.pending.lock().unwrap();
         let mut owners = self.owners.lock().unwrap();
-        for provider in pending {
+        for provider in pending.iter() {
             let id = provider.id().to_string();
-            let owner = registry.declare_plugin(&id)?;
-            owner.enable(provider)?;
+            let declared_id = id.clone();
+            let owner = registry.claim_owner(
+                &format!("agent_runtime_test_provider_{id}"),
+                ProviderDeclaration::physical(move |_| {
+                    Ok(vec![(declared_id.clone(), declared_id.clone())])
+                }),
+            )?;
             owners.insert(id, owner);
+        }
+        *self.registry.lock().unwrap() = Some(registry);
+        Ok(())
+    }
+
+    async fn post_init(&self, _scope: &Scope) -> CoreResult<()> {
+        let owners = self.owners.lock().unwrap();
+        let registry = self.registry.lock().unwrap();
+        let registry = registry.as_ref().unwrap();
+        registry.publish_initial()?;
+        for provider in self.pending.lock().unwrap().drain(..) {
+            owners.get(provider.id()).unwrap().replace_all(registry.generation(), vec![provider])?;
         }
         Ok(())
     }

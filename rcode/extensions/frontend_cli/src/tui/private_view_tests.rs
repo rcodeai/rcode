@@ -62,6 +62,7 @@ fn apply_tui_test_view_with_roles(
     let busy = std::collections::HashSet::new();
     let status_items = std::collections::BTreeMap::new();
     let view = crate::surface::UiView {
+        provider_registry: None,
         config: &resolved,
         command_specs: &command_specs,
         command_inputs: Arc::clone(&command_inputs),
@@ -1772,6 +1773,35 @@ fn cell_with_symbol<'a>(buffer: &'a Buffer, symbol: &str) -> &'a Cell {
         }
     }
     panic!("missing rendered cell {symbol:?}");
+}
+
+#[tokio::test]
+async fn quota_and_balance_popups_stay_private_and_preserve_plain_fallback() {
+    let (mut surface, _) = test_surface(&CliConfig::default(), 88, 14);
+    let mut usage = Presentation::popup("Provider usage\n");
+    usage.push_literal("physical{unsafe}");
+    usage.template.push_str(" — ready\n  Requests {#DD3333}[#########-]{reset} used: 90.0%");
+    let usage = CommandOutput::presented(usage, false);
+    assert!(usage.content.contains("physical{unsafe}"));
+    assert!(usage.content.contains("[#########-]"));
+    assert!(!usage.content.contains("#DD3333"));
+    surface.write_presentation(None, &usage).await.expect("opens quota popup");
+    let screen = rendered(&draw_rows(&mut surface));
+    assert!(screen.contains("physical{unsafe}"));
+    assert!(screen.contains("Requests"));
+    assert_eq!(cell_with_symbol(surface.terminal.backend().buffer(), "#").fg, Color::Rgb(0xDD, 0x33, 0x33));
+    assert!(surface.model.private_feedback.is_some());
+    assert!(!surface.model.lines.iter().any(|line| line.text.contains("physical{unsafe}")));
+
+    process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await;
+    let balance = CommandOutput::presented(Presentation::popup(
+        "Provider balance\ngroup — strategy: least_sessions, sessions: 2\n  member — Cooldown, sessions: 2",
+    ), false);
+    assert!(balance.content.contains("Cooldown"));
+    surface.write_presentation(None, &balance).await.expect("opens balance popup");
+    assert!(rendered(&draw_rows(&mut surface)).contains("Cooldown"));
+    assert!(surface.model.private_feedback.is_some());
+    assert!(!surface.model.lines.iter().any(|line| line.text.contains("Cooldown")));
 }
 
 #[tokio::test]

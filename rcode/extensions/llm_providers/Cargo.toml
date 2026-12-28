@@ -15,6 +15,7 @@ anthropic = ["dep:getrandom", "dep:hmac", "dep:rcode-vault-contract", "dep:zeroi
 openai-compat = ["dep:getrandom", "dep:hmac", "dep:rcode-vault-contract", "dep:zeroize"]
 
 [dependencies]
+rcode-command-contract = { path = "../../contracts/command" }
 rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }

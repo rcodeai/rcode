@@ -7,6 +7,8 @@
 //! Spec: AGT-API-04, AGT-ACC-01, AGT-ACC-02, AGT-DEC-01, CTR-DEC-07
 //! Session metadata selects main-agent models; candidates fall back only before streamed output.
 
+mod dispatch;
+
 use crate::config::AgentRuntimeConfig;
 use crate::config_bindings::selected_role;
 use crate::execution_metrics::ExecutionMetrics;
@@ -33,6 +35,8 @@ use rcode_protocol::{
     LlmStreamEvent, LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability,
     NativeContinuationDialect, OperationId, OperationSource, ProviderContinuation,
     ProviderRegistry, Role, SessionLease, SessionModelConfig, ThinkingDisplay,
+    InvocationFailureFeedback, InvocationRetryPolicy, ProviderAdmission, ProviderFailure,
+    RouteFeedback,
     TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext, TokenUsage, ToolCallRequest,
     ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentationHandle, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
@@ -203,6 +207,8 @@ struct LlmSuccess {
     response: LlmResponse,
     request: LlmRequest,
     provider: Arc<dyn LlmProvider>,
+    logical: ModelSpec,
+    admission: Arc<ProviderAdmission>,
     capability: Option<NativeContinuationCapability>,
     llm_call_id: u64,
     thinking_streamed: bool,
@@ -224,6 +230,8 @@ struct NativeHistoryEntry {
 struct ProviderAttempt {
     request: LlmRequest,
     provider: Arc<dyn LlmProvider>,
+    logical: ModelSpec,
+    admission: Arc<ProviderAdmission>,
     capability: Option<NativeContinuationCapability>,
     llm_call_id: u64,
     request_output_duration_ns: Option<NonZeroU64>,
@@ -235,6 +243,17 @@ struct PinnedNativeProvider {
     provider_id: String,
     model: String,
     capability: NativeContinuationCapability,
+    logical: ModelSpec,
+    admission: Option<Arc<ProviderAdmission>>,
+}
+
+struct ResumedNativeDispatch {
+    provider: Arc<dyn LlmProvider>,
+    capability: Option<NativeContinuationCapability>,
+    admission: Arc<ProviderAdmission>,
+    physical_provider: String,
+    physical_model: String,
+    routed: Option<(Arc<dyn rcode_protocol::ProviderRouter>, rcode_protocol::RouteSelection)>,
 }
 
 struct NativeResponseState {
@@ -851,6 +870,12 @@ fn pin_active_native_provider(
         provider_id: request.provider.clone(),
         model: request.model.clone(),
         capability,
+        logical: ModelSpec {
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            thinking_level: request.thinking_level.clone(),
+        },
+        admission: None,
     })
 }
 
@@ -2523,8 +2548,9 @@ impl RuntimeCore {
                         let mut new_pin = None;
                         let mut native_error = None;
                         if let Some(pinned) = pinned_provider.as_ref() {
-                            if request_payload.request.provider != pinned.provider_id
-                                || request_payload.request.model != pinned.model
+                            if request_payload.request.provider != pinned.logical.provider
+                                || request_payload.request.model != pinned.logical.model
+                                || request_payload.request.thinking_level != pinned.logical.thinking_level
                                 || pinned.provider.id() != pinned.provider_id
                             {
                                 native_error = Some(continuation_error(format!(
@@ -2534,9 +2560,22 @@ impl RuntimeCore {
                                     pinned.provider_id,
                                     pinned.model
                                 )));
+                            } else if let Err(error) = turn_scope.require_service::<ProviderRegistry>()
+                                .and_then(|registry| {
+                                    let admission = pinned.admission.as_ref().ok_or_else(|| continuation_error("native provider admission is missing"))?;
+                                    let provider = registry.admit_pinned(admission).ok_or_else(|| continuation_error("native provider is no longer available"))?;
+                                    if !Arc::ptr_eq(&provider, &pinned.provider) || provider.native_continuation().as_ref() != Some(&pinned.capability) {
+                                        return Err(continuation_error("native provider changed before synthetic response"));
+                                    }
+                                    Ok(())
+                                }) {
+                                return TurnOutcome::failed(error);
                             } else if active_native_history {
+                                let mut physical_request = request_payload.request.clone();
+                                physical_request.provider = pinned.provider_id.clone();
+                                physical_request.model = pinned.model.clone();
                                 match pin_active_native_provider(
-                                    &request_payload.request,
+                                    &physical_request,
                                     &authoritative_messages,
                                     &native_history,
                                     active_history_start,
@@ -2553,14 +2592,37 @@ impl RuntimeCore {
                                 }
                             }
                         } else if active_native_history {
-                            match self.pin_active_native_history(
-                                turn_scope,
-                                &request_payload.request,
-                                &authoritative_messages,
-                                &native_history,
-                                active_history_start,
-                            ) {
-                                Ok(pinned) => new_pin = Some(pinned),
+                            let registry = match turn_scope.require_service::<ProviderRegistry>() {
+                                Ok(registry) => registry,
+                                Err(error) => return TurnOutcome::failed(error),
+                            };
+                            let logical = ModelSpec {
+                                provider: request_payload.request.provider.clone(),
+                                model: request_payload.request.model.clone(),
+                                thinking_level: request_payload.request.thinking_level.clone(),
+                            };
+                            let native_target = native_history.iter().find(|entry| entry.index >= active_history_start)
+                                .map(|entry| (entry.continuation.provider.as_str(), entry.continuation.model.as_str()));
+                            let resolved = tokio::select! {
+                                biased;
+                                _ = turn_scope.cancellation().cancelled() => return TurnOutcome::cancelled(total_usage),
+                                result = dispatch::resolve(turn_scope, &registry, session, lease, &logical, &[], native_target) => result,
+                            };
+                            match resolved {
+                                Ok(resolved) => {
+                                    let mut physical_request = request_payload.request.clone();
+                                    physical_request.provider = resolved.physical_provider;
+                                    physical_request.model = resolved.physical_model;
+                                    match registry.admit(&resolved.admission).ok_or_else(|| continuation_error("provider ownership changed before native pin"))
+                                        .and_then(|provider| pin_active_native_provider(&physical_request, &authoritative_messages, &native_history, active_history_start, provider)) {
+                                        Ok(mut pinned) => {
+                                            pinned.logical = logical;
+                                            pinned.admission = Some(Arc::new(resolved.admission));
+                                            new_pin = Some(pinned);
+                                        }
+                                        Err(error) => native_error = Some(error),
+                                    }
+                                }
                                 Err(error) => native_error = Some(error),
                             }
                         }
@@ -2614,8 +2676,9 @@ impl RuntimeCore {
                 mask_request_message_keys(&mut request);
 
                 if let Some(pinned) = pinned_provider.as_ref() {
-                    if request.provider != pinned.provider_id
-                        || request.model != pinned.model
+                    if request.provider != pinned.logical.provider
+                        || request.model != pinned.logical.model
+                        || request.thinking_level != pinned.logical.thinking_level
                         || pinned.provider.id() != pinned.provider_id
                     {
                         let error = continuation_error(format!(
@@ -2660,6 +2723,7 @@ impl RuntimeCore {
                             session,
                             agent,
                             turn_id,
+                            lease,
                             pinned_provider.as_ref(),
                             &request,
                             &authoritative_messages,
@@ -2770,6 +2834,8 @@ impl RuntimeCore {
                             request,
                             provider,
                             capability,
+                            logical,
+                            admission,
                             llm_call_id,
                             thinking_streamed: success_thinking_streamed,
                             request_output_duration_ns,
@@ -2781,6 +2847,8 @@ impl RuntimeCore {
                             request,
                             provider,
                             capability,
+                            logical,
+                            admission,
                             llm_call_id,
                             request_output_duration_ns,
                             cache_candidate,
@@ -2792,6 +2860,10 @@ impl RuntimeCore {
                             if let Err(barrier) = recovery.abandon_model_dispatch().await {
                                 return TurnOutcome::failed(barrier);
                             }
+                        }
+                        if pinned_provider.is_some() || native_history.iter().any(|entry| entry.index >= active_history_start) {
+                            self.report_llm_error(turn_scope, session, agent, turn_id, &request.provider, error.to_string(), false).await;
+                            return TurnOutcome::failed(error);
                         }
                         last_candidate_error = Some(error.to_string());
                         last_candidate_provider = request.provider.clone();
@@ -2811,7 +2883,7 @@ impl RuntimeCore {
                                 return TurnOutcome::failed(barrier);
                             }
                         }
-                        if pinned_provider.is_some() {
+                        if pinned_provider.is_some() || native_history.iter().any(|entry| entry.index >= active_history_start) {
                             self.report_llm_error(
                                 turn_scope,
                                 session,
@@ -2865,7 +2937,9 @@ impl RuntimeCore {
                         error,
                         emitted_progress,
                     }) => {
-                        if !emitted_progress && candidate_index + 1 < candidates.len() {
+                        if !emitted_progress && pinned_provider.is_none()
+                            && !native_history.iter().any(|entry| entry.index >= active_history_start)
+                            && candidate_index + 1 < candidates.len() {
                             tracing::warn!(
                                 provider = %request.provider,
                                 model = %request.model,
@@ -3276,6 +3350,8 @@ impl RuntimeCore {
                         provider: Arc::clone(&attempt.provider),
                         provider_id: attempt.request.provider.clone(),
                         model: attempt.request.model.clone(),
+                        logical: attempt.logical.clone(),
+                        admission: Some(Arc::clone(&attempt.admission)),
                         capability: capability.clone(),
                     });
                 }
@@ -3735,37 +3811,6 @@ impl RuntimeCore {
     }
 
 
-    fn resolve_provider(
-        &self,
-        turn_scope: &Scope,
-        provider_id: &str,
-    ) -> CoreResult<Arc<dyn LlmProvider>> {
-        let registry = turn_scope
-            .service::<ProviderRegistry>()
-            .ok_or(CoreError::ServiceMissing("rcode_protocol::ProviderRegistry"))?;
-        registry.get(provider_id).ok_or_else(|| CoreError::External {
-            extension: "rcode-agent-runtime".to_string(),
-            message: format!("LLM provider '{provider_id}' is not registered"),
-        })
-    }
-
-    fn pin_active_native_history(
-        &self,
-        turn_scope: &Scope,
-        request: &LlmRequest,
-        authoritative_messages: &[DialogMessage],
-        native_history: &[NativeHistoryEntry],
-        active_history_start: usize,
-    ) -> CoreResult<PinnedNativeProvider> {
-        let provider = self.resolve_provider(turn_scope, &request.provider)?;
-        pin_active_native_provider(
-            request,
-            authoritative_messages,
-            native_history,
-            active_history_start,
-            provider,
-        )
-    }
 
     fn ensure_provider_available(&self, turn_scope: &Scope, provider_id: &str) -> CoreResult<()> {
         let registry = turn_scope
@@ -3784,11 +3829,16 @@ impl RuntimeCore {
     fn ensure_provider_dispatch(
         &self,
         turn_scope: &Scope,
-        provider: &dyn LlmProvider,
+        provider: &Arc<dyn LlmProvider>,
         capability: Option<&NativeContinuationCapability>,
+        admission: &ProviderAdmission,
+        pinned: bool,
     ) -> Result<(), LlmFailure> {
-        self.ensure_provider_available(turn_scope, provider.id())
-            .map_err(LlmFailure::Unavailable)?;
+        let registry = turn_scope.require_service::<ProviderRegistry>().map_err(LlmFailure::Unavailable)?;
+        let admitted = if pinned { registry.admit_pinned(admission) } else { registry.admit(admission) };
+        if !admitted.as_ref().is_some_and(|current| Arc::ptr_eq(current, provider)) {
+            return Err(LlmFailure::Unavailable(continuation_error("provider ownership changed before dispatch")));
+        }
         if provider.native_continuation().as_ref() != capability {
             return Err(LlmFailure::PreDispatch(continuation_error(
                 "provider native-continuation capability changed before dispatch",
@@ -3854,6 +3904,7 @@ impl RuntimeCore {
         session: &Arc<SessionHandle>,
         agent: &AgentContextState,
         turn_id: &TurnId,
+        lease: &Arc<dyn SessionLease>,
         pinned_provider: Option<&PinnedNativeProvider>,
         request: &LlmRequest,
         authoritative_messages: &[DialogMessage],
@@ -3867,33 +3918,55 @@ impl RuntimeCore {
         let timeout_ms = limits.request_timeout_ms;
         let mut attempt = 0u32;
         let mut emitted_progress = false;
+        let mut excluded = Vec::new();
+        let mut last_failure = None;
+        let mut resumed_provider: Option<ResumedNativeDispatch> = None;
+        let registry = turn_scope.require_service::<ProviderRegistry>().map_err(LlmFailure::Unavailable)?;
+        let logical = ModelSpec {
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            thinking_level: request.thinking_level.clone(),
+        };
         loop {
             if dispatch_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
             }
-
-            let (provider, capability) = match pinned_provider {
-                Some(pinned) => (
-                    Arc::clone(&pinned.provider),
-                    Some(pinned.capability.clone()),
-                ),
-                None => {
-                    let provider = self
-                        .resolve_provider(turn_scope, &request.provider)
-                        .map_err(LlmFailure::Unavailable)?;
-                    let capability = provider.native_continuation();
-                    (provider, capability)
-                }
+            let resumed = resumed_provider.is_some();
+            let (provider, capability, admission, routed, mut attempt_request) = if let Some(pinned) = pinned_provider {
+                let admission = pinned.admission.as_ref().ok_or_else(|| LlmFailure::Unavailable(continuation_error("native provider admission is missing")))?;
+                let mut physical = request.clone();
+                physical.provider = pinned.provider_id.clone();
+                physical.model = pinned.model.clone();
+                (Arc::clone(&pinned.provider), Some(pinned.capability.clone()), Arc::clone(admission), None, physical)
+            } else if let Some(pinned) = resumed_provider.as_ref() {
+                let mut physical = request.clone();
+                physical.provider = pinned.physical_provider.clone();
+                physical.model = pinned.physical_model.clone();
+                (Arc::clone(&pinned.provider), pinned.capability.clone(), Arc::clone(&pinned.admission), pinned.routed.clone(), physical)
+            } else {
+                let native_target = native_history.iter().find(|entry| entry.index >= active_history_start)
+                    .map(|entry| (entry.continuation.provider.as_str(), entry.continuation.model.as_str()));
+                let resolved = match dispatch::resolve(dispatch_scope, &registry, session, lease, &logical, &excluded, native_target).await {
+                    Ok(resolved) => resolved,
+                    Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
+                    Err(error) => return Err(last_failure.unwrap_or(LlmFailure::Unavailable(error))),
+                };
+                let provider = registry.admit(&resolved.admission).ok_or_else(|| LlmFailure::Unavailable(continuation_error("provider ownership changed during resolution")))?;
+                let capability = provider.native_continuation();
+                let mut physical = request.clone();
+                physical.provider = resolved.physical_provider;
+                physical.model = resolved.physical_model;
+                physical.thinking_level = resolved.thinking_level;
+                (provider, capability, Arc::new(resolved.admission), resolved.routed, physical)
             };
-            if provider.id() != request.provider {
-                return Err(LlmFailure::PreDispatch(continuation_error(format!(
-                    "resolved provider source '{}' does not match final target '{}'",
-                    provider.id(),
-                    request.provider
-                ))));
+            let invocation_scope = dispatch_scope.fork();
+            let feedback = Arc::new(InvocationFailureFeedback::default());
+            invocation_scope.register_service(Arc::clone(&feedback)).map_err(LlmFailure::PreDispatch)?;
+            if let Some((_, selection)) = routed.as_ref() {
+                invocation_scope.register_service(Arc::new(selection.retry_policy.clone())).map_err(LlmFailure::PreDispatch)?;
+            } else {
+                invocation_scope.register_service(Arc::new(InvocationRetryPolicy::default())).map_err(LlmFailure::PreDispatch)?;
             }
-
-            let mut attempt_request = request.clone();
             let continuation_validation = validate_tool_history(&attempt_request.messages)
                 .map_err(continuation_error)
                 .and_then(|()| {
@@ -3923,11 +3996,21 @@ impl RuntimeCore {
             if let Err(error) = continuation_validation {
                 return Err(LlmFailure::PreDispatch(error));
             }
+            if pinned_provider.is_none() && !resumed && native_history.iter().any(|entry| entry.index >= active_history_start) {
+                resumed_provider = Some(ResumedNativeDispatch {
+                    provider: Arc::clone(&provider),
+                    capability: capability.clone(),
+                    admission: Arc::clone(&admission),
+                    physical_provider: attempt_request.provider.clone(),
+                    physical_model: attempt_request.model.clone(),
+                    routed: routed.clone(),
+                });
+            }
 
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,
-                    dispatch_scope,
+                    &invocation_scope,
                     session,
                     agent,
                     turn_id,
@@ -3935,13 +4018,16 @@ impl RuntimeCore {
                     attempt_request,
                     authoritative_messages,
                     capability,
+                    Arc::clone(&admission),
+                    pinned_provider.is_some() || resumed,
+                    logical.clone(),
                     cache_context,
                     timeout_ms,
                     next_llm_call_id,
                 )
                 .await
             } else {
-                self.ensure_provider_available(turn_scope, &request.provider)
+                self.ensure_provider_available(turn_scope, &attempt_request.provider)
                     .map_err(LlmFailure::Unavailable)?;
                 Self::ensure_llm_call_id_available(next_llm_call_id).map_err(|error| {
                     LlmFailure::Error {
@@ -3962,8 +4048,10 @@ impl RuntimeCore {
                 }
                 self.ensure_provider_dispatch(
                     turn_scope,
-                    provider.as_ref(),
+                    &provider,
                     capability.as_ref(),
+                    &admission,
+                    pinned_provider.is_some() || resumed,
                 )?;
                 let llm_call_id = match Self::allocate_llm_call_id(next_llm_call_id) {
                     Ok(id) => id,
@@ -3986,7 +4074,7 @@ impl RuntimeCore {
                         &attempt_request.messages,
                     );
                     provider
-                        .complete_with_cache(dispatch_scope, provider_request, cache_context)
+                        .complete_with_cache(&invocation_scope, provider_request, cache_context)
                         .await
                 };
                 let result = tokio::select! {
@@ -4017,6 +4105,8 @@ impl RuntimeCore {
                         response: cached.response,
                         request: attempt_request,
                         provider,
+                        logical: logical.clone(),
+                        admission: Arc::clone(&admission),
                         capability,
                         llm_call_id,
                         thinking_streamed: false,
@@ -4042,6 +4132,26 @@ impl RuntimeCore {
                     error,
                     emitted_progress: attempt_emitted_progress,
                 }) => {
+                    let failure = feedback.take().or_else(|| match &error {
+                        CoreError::Timeout { .. } => Some(ProviderFailure::Timeout),
+                        CoreError::Cancelled => Some(ProviderFailure::Cancelled),
+                        _ => None,
+                    });
+                    if matches!(failure.as_ref(), Some(ProviderFailure::Cancelled)) {
+                        return Err(LlmFailure::Cancelled);
+                    }
+                    let can_switch = pinned_provider.is_none()
+                        && !native_history.iter().any(|entry| entry.index >= active_history_start)
+                        && !attempt_emitted_progress
+                        && !matches!(failure.as_ref(), Some(ProviderFailure::Cancelled));
+                    if let (Some((router, selection)), Some(failure)) = (routed.as_ref(), failure.as_ref()) {
+                        let decision = router.feedback(selection, failure, feedback.dispatch_identity().as_deref());
+                        if can_switch && decision == RouteFeedback::Failover {
+                            excluded.push(selection.physical_provider.clone());
+                            last_failure = Some(LlmFailure::Error { error, emitted_progress: false });
+                            continue;
+                        }
+                    }
                     emitted_progress |= attempt_emitted_progress;
                     if emitted_progress || attempt >= limits.max_retries {
                         return Err(LlmFailure::Error {
@@ -4068,6 +4178,9 @@ impl RuntimeCore {
         request: LlmRequest,
         authoritative_messages: &[DialogMessage],
         capability: Option<NativeContinuationCapability>,
+        admission: Arc<ProviderAdmission>,
+        pinned: bool,
+        logical: ModelSpec,
         cache_context: &PromptCacheContext,
         timeout_ms: u64,
         next_llm_call_id: &mut Option<u64>,
@@ -4085,7 +4198,7 @@ impl RuntimeCore {
         if dispatch_scope.cancellation().is_cancelled() {
             return Err(LlmFailure::Cancelled);
         }
-        self.ensure_provider_dispatch(turn_scope, provider.as_ref(), capability.as_ref())?;
+        self.ensure_provider_dispatch(turn_scope, &provider, capability.as_ref(), &admission, pinned)?;
         let llm_call_id = match Self::allocate_llm_call_id(next_llm_call_id) {
             Ok(id) => id,
             Err(error) => {
@@ -4221,6 +4334,8 @@ impl RuntimeCore {
                     response,
                     request,
                     provider,
+                    logical,
+                    admission,
                     capability,
                     llm_call_id,
                     thinking_streamed,

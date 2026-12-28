@@ -28,6 +28,7 @@ Pre-composed interactive multi-session CLI/TUI agent binary (`presets/chatbot/`)
   - `rcode-agent-runtime`
   - `rcode-session-store`
   - `rcode-llm-providers` (default providers: `openai`, `anthropic`, `openai-compat`)
+  - `rcode-llm-balancer`
   - `rcode-tool-runtime`
   - `rcode-config-loader`
   - `rcode-config-command`

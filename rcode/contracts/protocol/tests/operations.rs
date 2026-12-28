@@ -94,6 +94,7 @@ fn operation_message_kind_ids_are_stable() {
             operation_message_kinds::SUBAGENT_CANCELLED,
             operation_message_kinds::SUBAGENT_MAX_ITERATIONS,
             operation_message_kinds::MODEL_CATALOG_REFRESH,
+            operation_message_kinds::BALANCE_REBALANCE,
             operation_message_kinds::VAULT_KEY_FILE_FALLBACK,
             operation_message_kinds::VAULT_KEY_MIGRATED,
         ],
@@ -112,6 +113,7 @@ fn operation_message_kind_ids_are_stable() {
             "subagent.cancelled",
             "subagent.max_iterations",
             "model.catalog.refresh",
+            "balance.rebalance",
             "vault.key_file_fallback",
             "vault.key_migrated",
         ]

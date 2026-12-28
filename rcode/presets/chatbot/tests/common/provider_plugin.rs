@@ -1,13 +1,14 @@
 //! Shared provider-registration extension for chatbot preset integration tests.
 
 use rcode_core::{BoxFuture, CheckpointParticipation, CoreResult, Extension, Scope};
-use rcode_protocol::{LlmProvider, ProviderRegistry};
-use std::sync::Arc;
+use rcode_protocol::{LlmProvider, ProviderDeclaration, ProviderOwner, ProviderRegistry};
+use std::sync::{Arc, Mutex};
 
 pub struct ProviderPlugin {
     name: String,
     provider_id: String,
     provider: Arc<dyn LlmProvider>,
+    owner: Mutex<Option<ProviderOwner>>,
 }
 
 impl ProviderPlugin {
@@ -17,6 +18,7 @@ impl ProviderPlugin {
             name: format!("chatbot_test_provider_{provider_id}"),
             provider_id,
             provider,
+            owner: Mutex::new(None),
         }
     }
 }
@@ -42,10 +44,29 @@ impl Extension for ProviderPlugin {
         Box::pin(async move {
             let registry =
                 scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
-            registry
-                .declare_plugin(&self.provider_id)?
-                .enable(Arc::clone(&self.provider))?;
+            let id = self.provider_id.clone();
+            let owner = registry.claim_owner(&self.name, ProviderDeclaration::physical(move |_| {
+                Ok(vec![(id.clone(), id.clone())])
+            }))?;
+            *self.owner.lock().unwrap() = Some(owner);
             Ok(())
+        })
+    }
+
+    fn post_init<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        scope: &'life1 Scope,
+    ) -> BoxFuture<'async_trait, CoreResult<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let registry = scope.require_service::<ProviderRegistry>()?;
+            registry.publish_initial()?;
+            self.owner.lock().unwrap().as_ref().unwrap()
+                .replace_all(registry.generation(), vec![Arc::clone(&self.provider)])
         })
     }
 }

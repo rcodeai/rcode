@@ -222,6 +222,34 @@ pub fn model_command_spec() -> CommandSpec {
 }
 
 
+/// Canonical quota query grammar (`CMD-API-01`).
+pub fn usage_command_spec() -> CommandSpec {
+    let mut spec = command_spec(
+        "/usage",
+        "inspect provider quotas",
+        vec![vec![context_argument("provider", CommandArgKind::Token, CommandArgCardinality::Optional, "usage.providers")]],
+    );
+    spec.grammar.alternatives[0].options.push(CommandOptionSpec {
+        name: "refresh".into(),
+        long: "refresh".into(),
+        short: None,
+        description: "Refresh provider quota information".into(),
+        arity: CommandOptionArity::Flag,
+        repeatable: false,
+    });
+    spec
+}
+
+/// Canonical balancing administration grammar (`CMD-API-01`).
+pub fn balance_command_spec() -> CommandSpec {
+    let provider = || context_argument("provider", CommandArgKind::Token, CommandArgCardinality::Optional, "balance.providers");
+    command_spec("/balance", "inspect or redistribute balanced sessions", vec![
+        vec![],
+        vec![literal_argument("action", "show", "Show group balance", CommandArgCardinality::Required), provider()],
+        vec![literal_argument("action", "rebalance", "Redistribute open assignments", CommandArgCardinality::Required), provider()],
+    ])
+}
+
 /// Builds a safe catalog listing popup with its plain-text fallback.
 ///
 /// Spec: CMD-API-01
@@ -658,6 +686,46 @@ mod tests {
         parse_command, CommandCandidateValue, CommandCompletionContext, ProviderModelInfo,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn quota_and_balance_grammar_rejects_excess_and_preserves_actions() {
+        let usage = usage_command_spec();
+        for input in ["/usage", "/usage --refresh", "/usage alpha --refresh", "/usage --refresh alpha"] {
+            assert!(parse_command(input, std::slice::from_ref(&usage)).is_ok(), "{input}");
+        }
+        for input in ["/usage alpha beta", "/usage --refresh --refresh"] {
+            assert!(parse_command(input, std::slice::from_ref(&usage)).is_err(), "{input}");
+        }
+        let balance = balance_command_spec();
+        let invocation = parse_command("/balance rebalance group", std::slice::from_ref(&balance)).unwrap();
+        assert_eq!(invocation.arguments[0].value, "rebalance");
+        assert_eq!(invocation.arguments[1].value, "group");
+        assert!(parse_command("/balance show group extra", &[balance]).is_err());
+    }
+
+    #[test]
+    fn usage_and_balance_completion_sources_remain_separate() {
+        let commands = [usage_command_spec(), balance_command_spec()];
+        let candidate = |value: &str, description: &str| CommandCandidateValue {
+            value: value.into(), label: value.into(), description: description.into(),
+        };
+        let context = CommandCompletionContext {
+            contextual_candidates: BTreeMap::from([
+                ("usage.providers".into(), vec![candidate("physical", "Physical provider")]),
+                ("balance.providers".into(), vec![candidate("virtual", "Balanced provider")]),
+            ]),
+            ..CommandCompletionContext::default()
+        };
+        for (input, expected, excluded) in [
+            ("/usage ", "physical", "virtual"),
+            ("/balance show ", "virtual", "physical"),
+            ("/balance rebalance ", "virtual", "physical"),
+        ] {
+            let result = rcode_protocol::complete_input(input, input.len(), &commands, &context).unwrap();
+            assert!(result.candidates.iter().any(|item| item.insert_text == expected), "{input}");
+            assert!(!result.candidates.iter().any(|item| item.insert_text == excluded), "{input}");
+        }
+    }
 
     fn expected_argument(
         name: &str,

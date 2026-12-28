@@ -157,7 +157,7 @@ impl Extension for FrontendCliExtension {
     }
 
     fn after(&self) -> &[&str] {
-        &["config_loader", "agent_runtime"]
+        &["config_loader", "agent_runtime", "llm_balancer"]
     }
 
     // Spec: CLI-API-05, CORE-API-09

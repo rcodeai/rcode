@@ -1,0 +1,24 @@
+[package]
+name = "rcode-llm-balancer"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Session-affine virtual LLM providers"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-command-contract = { path = "../../contracts/command" }
+rcode-config-contract = { path = "../../contracts/config" }
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../contracts/protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -261,6 +261,7 @@ impl LlmProvider for AnthropicProvider {
     fn id(&self) -> &str {
         self.wire.provider_id()
     }
+    fn usage_identity(&self) -> Option<String> { self.wire.usage_identity() }
     // Spec: PROTO-API-05, LLM-API-05.
     async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
         let credential = <Self as BuiltinModelDiscovery>::resolve_credential(self)?;

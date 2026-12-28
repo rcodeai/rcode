@@ -1,6 +1,6 @@
 # rcode-daemon
 
-`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `vault`, `llm_providers`, `tool_runtime`, `config_loader`, `config_command`, `frontend_daemon`, `observability`, and `checkpoint_support`. It has no CLI or TUI dependency.
+`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `vault`, `llm_providers`, `llm_balancer`, `tool_runtime`, `config_loader`, `config_command`, `frontend_daemon`, `observability`, and `checkpoint_support`. It has no CLI or TUI dependency.
 
 `/config` is registered by the separately discovered `rcode-config-command` extension and is the same shared caller-bound command used by the chatbot. It is exposed through `command.list`, `command.complete`, and `command.execute` on every accepted daemon stream, whether configured or injected; it is not a separate configuration-editor RPC.
 

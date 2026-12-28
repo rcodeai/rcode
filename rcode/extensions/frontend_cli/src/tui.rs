@@ -6393,6 +6393,18 @@ impl TuiModel {
             self.focused_busy = focused_busy;
             changed = true;
         }
+        // Completion uses only the current local provider registry snapshot (CLI-API-10).
+        let physical = view.provider_registry.as_ref().map(|registry| registry.enabled_providers().into_iter().map(|(id, _)| id).collect::<Vec<_>>()).unwrap_or_default();
+        let virtual_ids = view.provider_registry.as_ref().map(|registry| registry.virtual_ids()).unwrap_or_default();
+        for (key, description, ids) in [("usage.providers", "Physical provider", physical), ("balance.providers", "Balanced provider", virtual_ids)] {
+            let candidates = ids.into_iter().map(|id| rcode_protocol::CommandCandidateValue {
+                value: id.clone(), label: id, description: description.to_string(),
+            }).collect::<Vec<_>>();
+            if self.completion_context.contextual_candidates.get(key) != Some(&candidates) {
+                self.completion_context.contextual_candidates.insert(key.to_string(), candidates);
+                changed = true;
+            }
+        }
         let model_provider_key = "model.providers";
         let provider_candidates = &view.model_catalog.providers;
         if !provider_candidates.is_empty() {
@@ -12206,6 +12218,7 @@ mod tests {
         let command_specs = shared_test_command_specs();
         let sessions: &[SessionMeta] = &[];
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
@@ -12243,6 +12256,7 @@ mod tests {
         let status_items = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
@@ -12301,6 +12315,7 @@ mod tests {
         let busy = HashSet::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
@@ -12356,6 +12371,7 @@ mod tests {
             shared: shared.clone(),
         };
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
@@ -15770,6 +15786,7 @@ mod tests {
         let status_items = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
@@ -20396,6 +20413,7 @@ mod tests {
             ("session".to_string(), "alpha".to_string()),
         ]);
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
@@ -20471,6 +20489,7 @@ mod tests {
         let busy = HashSet::new();
         let status_items = BTreeMap::from([("config_version".to_string(), "7".to_string())]);
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
@@ -21151,6 +21170,7 @@ mod tests {
             ("config_version".to_string(), "1".to_string()),
         ]);
         let view = UiView {
+            provider_registry: None,
             config: &resolved,
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
@@ -21286,6 +21306,7 @@ mod tests {
         active_turns.insert(session_a.clone(), rcode_protocol::TurnId::new("turn-a"));
         {
             let view = UiView {
+                provider_registry: None,
                 config: &resolved,
                 command_specs: &[],
                 command_inputs: Arc::new(Default::default()),
@@ -21348,6 +21369,7 @@ mod tests {
         model.focus_session(Some(&session_a));
         {
             let view = UiView {
+                provider_registry: None,
                 config: &resolved,
                 command_specs: &[],
                 command_inputs: Arc::new(Default::default()),

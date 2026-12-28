@@ -95,7 +95,7 @@ fn config(entries: &[(&str, ProviderEntryConfig)]) -> ConfigDocument {
     for (id, provider) in entries {
         providers.insert((*id).to_string(), provider.clone());
     }
-    let section = LlmProvidersConfig { providers };
+    let section = LlmProvidersConfig { providers, ..Default::default() };
     let mut document = ConfigDocument::new();
     document.insert(
         "llm_providers".to_string(),
@@ -161,6 +161,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
     initialize_llm_providers(&extension, &scope)
         .await
         .expect("initialize configured providers");
+    plugins.post_init(&scope).await.expect("activate plugin providers");
     let registry = scope
         .service::<ProviderRegistry>()
         .expect("provider registry service");
@@ -299,7 +300,13 @@ async fn disabled_plugin_reservation_rejects_configured_provider_hot_reload() {
         .propose_reload(&scope, candidate)
         .await
         .expect_err("disabled plugin IDs remain reserved during hot reload");
-    assert_rejected(error, "providers", "reserved_provider_id");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "rcode-protocol");
+            assert_eq!(reason.code(), "invalid_declarations");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
     assert!(registry.get("disabled-owner").is_none());
     assert!(registry.list().is_empty());
 }
@@ -882,6 +889,12 @@ async fn provider_section_keeps_credential_classification_and_projects_safe_prov
             .expect("providers map sensitivity"),
         Some(PersistenceSensitivity::Credential),
     );
+    let usage_path = ConfigPath::new(["llm_providers", "usage_cache_secs"])
+        .expect("exact usage cache path");
+    assert_eq!(
+        bindings.persistence_sensitivity(&usage_path).expect("usage cache sensitivity"),
+        Some(PersistenceSensitivity::Ordinary),
+    );
     assert!(graph
         .select_protected_entries(&["llm_providers".to_string()])
         .is_empty());
@@ -895,11 +908,11 @@ async fn provider_section_keeps_credential_classification_and_projects_safe_prov
                 metadata.key().path().segments(),
             ))
             .collect::<Vec<_>>(),
-        vec![(
-            "llm_providers.providers",
-            &["llm_providers", "providers"][..],
-        )],
-        "completion exposes only the static providers key"
+        vec![
+            ("llm_providers.providers", &["llm_providers", "providers"][..]),
+            ("llm_providers.usage_cache_secs", &["llm_providers", "usage_cache_secs"][..]),
+        ],
+        "completion exposes the providers map and usage cache setting"
     );
     assert!(graph
         .select_presentation_metadata(&[

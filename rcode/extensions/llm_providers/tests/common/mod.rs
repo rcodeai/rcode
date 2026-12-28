@@ -8,7 +8,7 @@ use rcode_core::{
     HOOK_CONFIG_VALIDATE,
 };
 use rcode_llm_providers::{EnvSource, LlmProvidersExtension};
-use rcode_protocol::{LlmProvider, PluginProviderOwner, ProviderRegistry};
+use rcode_protocol::{LlmProvider, ProviderDeclaration, ProviderOwner, ProviderRegistry};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -132,7 +132,7 @@ impl Extension for ConfigSourceFixture {
 
 pub struct TestProviderPlugins {
     providers: Vec<(Arc<dyn LlmProvider>, bool)>,
-    owners: Mutex<HashMap<String, PluginProviderOwner>>,
+    owners: Mutex<HashMap<String, (ProviderOwner, Arc<ProviderRegistry>)>>,
 }
 
 impl TestProviderPlugins {
@@ -154,10 +154,10 @@ impl TestProviderPlugins {
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let owner = owners
+        let (owner, registry) = owners
             .get(id)
             .ok_or_else(|| CoreError::Config("test plugin owner is not initialized".to_string()))?;
-        owner.enable(provider)
+        owner.replace_all(registry.generation(), vec![provider])
     }
 }
 
@@ -177,13 +177,25 @@ impl Extension for TestProviderPlugins {
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (provider, _) in &self.providers {
+            let id = provider.id().to_string();
+            let declared_id = id.clone();
+            let owner = registry.claim_owner(
+                &format!("test_provider_{id}"),
+                ProviderDeclaration::physical(move |_| Ok(vec![(declared_id.clone(), "test".to_string())])),
+            )?;
+            owners.insert(id, (owner, Arc::clone(&registry)));
+        }
+        Ok(())
+    }
+
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.service::<ProviderRegistry>().expect("provider registry");
+        registry.publish_initial()?;
         for (provider, enabled) in &self.providers {
-            let id = provider.id();
-            let owner = registry.declare_plugin(id)?;
             if *enabled {
-                owner.enable(Arc::clone(provider))?;
+                self.enable(provider.id())?;
             }
-            owners.insert(id.to_string(), owner);
         }
         Ok(())
     }

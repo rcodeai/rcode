@@ -37,6 +37,11 @@ extensions/
 │   ├── spec.md
 │   ├── tasks.md
 │   └── src/lib.rs
+├── llm_balancer/             # Package: rcode-llm-balancer
+│   ├── Cargo.toml
+│   ├── spec.md
+│   ├── tasks.md
+│   └── src/lib.rs
 ├── tool_runtime/             # Package: rcode-tool-runtime
 │   ├── Cargo.toml
 │   ├── spec.md

@@ -553,6 +553,7 @@ pub(crate) struct SessionHandle {
     pub(crate) settings_initialized: AtomicBool,
     /// Weak live execution injection queues for this exact session incarnation.
     pub(crate) injections: SessionInjections,
+    pub(crate) routes: tokio::sync::Mutex<crate::route_state::RouteState>,
 }
 
 impl SessionHandle {
@@ -575,6 +576,19 @@ impl SessionHandle {
     /// Whether the worker still accepts new turns or autonomous wake dispatches.
     fn is_accepting_turns(&self) -> bool {
         lock_or_recover(&self.activity).accepting_turns
+    }
+
+    pub(crate) fn publish_route_move(&self, proposed: &rcode_protocol::RoutePreferenceMove, revision: u64) -> bool {
+        let activity = lock_or_recover(&self.activity);
+        activity.accepting_turns && !self.scope.cancellation().is_cancelled()
+            && self.scope.service::<dyn rcode_protocol::BalanceService>().is_some_and(|service| service.move_applied(proposed, revision))
+    }
+
+    pub(crate) fn settle_route(&self, router: &dyn rcode_protocol::ProviderRouter, selection: &rcode_protocol::RouteSelection, revision: Option<u64>) -> bool {
+        let activity = lock_or_recover(&self.activity);
+        let admitted = activity.accepting_turns && !self.scope.cancellation().is_cancelled();
+        router.settle(selection, if admitted { revision } else { None });
+        admitted
     }
 
     fn lease_access_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
@@ -1891,6 +1905,8 @@ impl RuntimeCore {
         scope.register_service::<RuntimeServiceBinding>(Arc::clone(&service))?;
         let controller: Arc<dyn SessionController> = service.clone();
         scope.register_service::<dyn SessionController>(controller)?;
+        let routes: Arc<dyn rcode_protocol::RoutePreferenceRuntime> = service.clone();
+        scope.register_service::<dyn rcode_protocol::RoutePreferenceRuntime>(routes)?;
         let spawner: Arc<dyn SubagentSpawner> = service;
         scope.register_service::<dyn SubagentSpawner>(spawner)
     }
@@ -2913,6 +2929,9 @@ impl RuntimeCore {
         self.active_turn_intervals.retire_session(session_id);
         lock_or_recover(&handle.activity).accepting_turns = false;
         handle.scope.cancel();
+        if let Some(balance) = self.root.service::<dyn rcode_protocol::BalanceService>() {
+            balance.session_closed(session_id, handle.scope.id());
+        }
         self.close_session_approvals(session_id);
         lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
         Some(handle)
@@ -3713,6 +3732,7 @@ impl RuntimeCore {
             hydration: Mutex::new(SessionHydration::default()),
             settings_initialized: AtomicBool::new(true),
             injections: SessionInjections::new(),
+            routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
         });
 
         (handle, queue_rx)
@@ -3806,6 +3826,9 @@ impl RuntimeCore {
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
                 handle.scope.cancel();
                 if removed {
+                    if let Some(balance) = self.root.service::<dyn rcode_protocol::BalanceService>() {
+                        balance.session_closed(&session_id, handle.scope.id());
+                    }
                     self.close_session_approvals(&session_id);
                     self.publish_live_session_count_updated().await;
                 }
@@ -6997,6 +7020,200 @@ fn base_test_recovery_record(
 mod tests {
     use super::*;
 
+    struct RouteTestRouter {
+        settlements: Mutex<Vec<(u64, Option<u64>)>>,
+        notified: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl rcode_protocol::ProviderRouter for RouteTestRouter {
+        async fn resolve(&self, _: &Scope, _: &rcode_protocol::RouteRequest) -> CoreResult<rcode_protocol::RouteSelection> { Err(CoreError::Cancelled) }
+        fn feedback(&self, _: &rcode_protocol::RouteSelection, _: &rcode_protocol::ProviderFailure, _: Option<&str>) -> rcode_protocol::RouteFeedback { rcode_protocol::RouteFeedback::OrdinaryRetry }
+        fn settle(&self, selection: &rcode_protocol::RouteSelection, revision: Option<u64>) {
+            lock_or_recover(&self.settlements).push((selection.reservation, revision));
+            self.notified.notify_one();
+        }
+        fn project_catalog(&self, _: &str, _: &rcode_protocol::ModelCatalogSnapshot) -> Option<rcode_protocol::ProviderModelCatalog> { None }
+        fn catalog_members(&self, _: &str) -> Vec<String> { Vec::new() }
+    }
+
+    fn route_selection(member: &str, token: u64) -> rcode_protocol::RouteSelection {
+        rcode_protocol::RouteSelection {
+            physical_provider: member.into(), physical_model: "model".into(), thinking_level: None,
+            outcome: rcode_protocol::RouteOutcome { group_id: "pool".into(), member_id: member.into(), model: "model".into(), generation: 0, activation_identity: "id".into(), account_identity: None, revision: 0 },
+            retry_policy: Default::default(), cooldown_secs: 0, respect_retry_after: false,
+            preference: rcode_protocol::RoutePreference { group: "pool".into(), model: None, member: member.into() },
+            reservation: token,
+        }
+    }
+
+    struct PausedRouteLease {
+        inner: Arc<dyn SessionLease>,
+        meta: Mutex<SessionMeta>,
+        entered: tokio::sync::Notify,
+        proceed: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl SessionLease for PausedRouteLease {
+        fn session_id(&self) -> &SessionId { self.inner.session_id() }
+        async fn route_metadata(&self) -> CoreResult<SessionMeta> { Ok(lock_or_recover(&self.meta).clone()) }
+        async fn patch_route_preference(&self, expected: Option<rcode_protocol::RoutePreference>, replacement: rcode_protocol::RoutePreference) -> CoreResult<(SessionMeta, bool)> {
+            self.entered.notify_one();
+            self.proceed.notified().await;
+            let mut meta = lock_or_recover(&self.meta);
+            let matched = rcode_protocol::patch_route_preference(&mut meta, expected.as_ref(), &replacement)?;
+            Ok((meta.clone(), matched))
+        }
+        async fn restore_route_preference(&self, expected: rcode_protocol::RoutePreference, replacement: Option<rcode_protocol::RoutePreference>) -> CoreResult<(SessionMeta, bool)> {
+            let mut meta = lock_or_recover(&self.meta);
+            let matched = rcode_protocol::restore_route_preference(&mut meta, &expected, replacement.as_ref())?;
+            Ok((meta.clone(), matched))
+        }
+        async fn append_message(&self, agent: &AgentId, message: DialogMessage) -> CoreResult<()> { self.inner.append_message(agent, message).await }
+        async fn load_messages(&self, agent: &AgentId) -> CoreResult<Vec<DialogMessage>> { self.inner.load_messages(agent).await }
+        async fn fork_messages(&self, source: &AgentId, target: &AgentId) -> CoreResult<()> { self.inner.fork_messages(source, target).await }
+        async fn release(&self) -> CoreResult<()> { self.inner.release().await }
+    }
+
+    // Spec: AGT-API-04, PROTO-API-05
+    #[tokio::test]
+    async fn dropped_route_cas_retains_lease_until_commit_and_settlement() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        root.register_service::<dyn SessionStore>(store.clone()).unwrap();
+        let id = SessionId::new("paused-route-cas");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        store.create_session(meta.clone()).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta.clone(), store.clone(), &AgentRuntimeConfig::default(), None);
+        let wrapped = Arc::new(PausedRouteLease { inner: store.lease_session(&id).await.unwrap(), meta: Mutex::new(meta), entered: tokio::sync::Notify::new(), proceed: tokio::sync::Notify::new() });
+        let lease: Arc<dyn SessionLease> = wrapped.clone();
+        let turn = TurnId::new("turn");
+        runtime.prepare_worker_turn(&handle, &turn);
+        runtime.set_worker_turn_lease(&handle, &turn, Some(lease.clone()));
+        let router = Arc::new(RouteTestRouter { settlements: Mutex::new(Vec::new()), notified: tokio::sync::Notify::new() });
+        let future = handle.commit_route_preference(lease, None, route_selection("one", 1), router.clone());
+        wrapped.entered.notified().await;
+        drop(future);
+        runtime.set_worker_turn_lease(&handle, &turn, None);
+        assert!(handle.has_active_worker_lease());
+        assert!(lock_or_recover(&router.settlements).is_empty());
+        let mut wakeup = runtime.producer_wakeup.subscribe();
+        wrapped.proceed.notify_one();
+        router.notified.notified().await;
+        assert_eq!(*lock_or_recover(&router.settlements), vec![(1, Some(1))]);
+        assert_eq!(rcode_protocol::route_preferences(&lock_or_recover(&wrapped.meta)).unwrap()[0].member, "one");
+        while handle.has_active_worker_lease() { wakeup.changed().await.unwrap(); }
+    }
+
+    // Spec: AGT-API-04, BAL-API-05
+    #[tokio::test]
+    async fn cancelled_pending_read_finishes_started_move_and_preserves_unstarted() {
+        struct Balance;
+        #[async_trait]
+        impl rcode_protocol::BalanceService for Balance {
+            async fn show(&self, _: &Scope, _: Option<&str>, _: Option<&SessionId>) -> CoreResult<Vec<rcode_protocol::BalanceGroup>> { Ok(Vec::new()) }
+            async fn rebalance(&self, _: &Scope, _: Option<&str>) -> CoreResult<rcode_protocol::RebalanceOutcome> { Ok(Default::default()) }
+            fn validate_move(&self, _: &rcode_protocol::RoutePreferenceMove) -> bool { true }
+            fn move_applied(&self, _: &rcode_protocol::RoutePreferenceMove, _: u64) -> bool { true }
+            fn session_closed(&self, _: &SessionId, _: rcode_core::ScopeId) {}
+        }
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn rcode_protocol::BalanceService>(Arc::new(Balance)).unwrap();
+        let runtime = activated_test_runtime(root.clone());
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        root.register_service::<dyn SessionStore>(store.clone()).unwrap();
+        let id = SessionId::new("cancel-pending-routes");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        store.create_session(meta.clone()).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta.clone(), store.clone(), &AgentRuntimeConfig::default(), None);
+        let wrapped = Arc::new(PausedRouteLease { inner: store.lease_session(&id).await.unwrap(), meta: Mutex::new(meta), entered: tokio::sync::Notify::new(), proceed: tokio::sync::Notify::new() });
+        let lease: Arc<dyn SessionLease> = wrapped.clone();
+        let turn = TurnId::new("turn");
+        runtime.prepare_worker_turn(&handle, &turn);
+        runtime.set_worker_turn_lease(&handle, &turn, Some(lease.clone()));
+        {
+            let mut state = handle.routes.lock().await;
+            for model in [None, Some("model".to_string())] {
+                state.pending.push((rcode_protocol::RoutePreferenceMove {
+                    session_id: id.clone(), incarnation: handle.scope.id(), revision: 0, generation: 0,
+                    expected: None, replacement: rcode_protocol::RoutePreference { group: "pool".into(), model, member: "one".into() },
+                }, 0));
+            }
+        }
+        let task_handle = handle.clone();
+        let task = tokio::spawn(async move { task_handle.route_preferences(lease).await });
+        wrapped.entered.notified().await;
+        task.abort();
+        let _ = task.await;
+        runtime.set_worker_turn_lease(&handle, &turn, None);
+        let mut wakeup = runtime.producer_wakeup.subscribe();
+        wrapped.proceed.notify_one();
+        while handle.has_active_worker_lease() { wakeup.changed().await.unwrap(); }
+        let state = handle.routes.lock().await;
+        assert_eq!(state.preferences.len(), 1);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].1, state.revision);
+    }
+
+    // Spec: AGT-API-04, BAL-API-05
+    #[tokio::test]
+    async fn stale_admin_move_restores_metadata_after_paused_write() {
+        struct ReloadBalance(AtomicBool);
+        #[async_trait]
+        impl rcode_protocol::BalanceService for ReloadBalance {
+            async fn show(&self, _: &Scope, _: Option<&str>, _: Option<&SessionId>) -> CoreResult<Vec<rcode_protocol::BalanceGroup>> { Ok(Vec::new()) }
+            async fn rebalance(&self, _: &Scope, _: Option<&str>) -> CoreResult<rcode_protocol::RebalanceOutcome> { Ok(Default::default()) }
+            fn validate_move(&self, _: &rcode_protocol::RoutePreferenceMove) -> bool { self.0.load(Ordering::Acquire) }
+            fn move_applied(&self, _: &rcode_protocol::RoutePreferenceMove, _: u64) -> bool { self.0.load(Ordering::Acquire) }
+            fn session_closed(&self, _: &SessionId, _: rcode_core::ScopeId) {}
+        }
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let balance = Arc::new(ReloadBalance(AtomicBool::new(true)));
+        root.register_service::<dyn rcode_protocol::BalanceService>(balance.clone()).unwrap();
+        let runtime = activated_test_runtime(root.clone());
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        root.register_service::<dyn SessionStore>(store.clone()).unwrap();
+        let id = SessionId::new("stale-admin-route");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        store.create_session(meta.clone()).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta.clone(), store.clone(), &AgentRuntimeConfig::default(), None);
+        let lease = Arc::new(PausedRouteLease { inner: store.lease_session(&id).await.unwrap(), meta: Mutex::new(meta), entered: tokio::sync::Notify::new(), proceed: tokio::sync::Notify::new() });
+        let proposed = rcode_protocol::RoutePreferenceMove { session_id: id, incarnation: handle.scope.id(), revision: 0, generation: 0, expected: None, replacement: route_selection("one", 1).preference };
+        let task_handle = handle.clone();
+        let task_lease = lease.clone();
+        let task = tokio::spawn(async move { task_handle.apply_route_move_inner(task_lease.as_ref(), &proposed).await });
+        lease.entered.notified().await;
+        balance.0.store(false, Ordering::Release);
+        lease.proceed.notify_one();
+        assert!(!task.await.unwrap().unwrap());
+        assert!(rcode_protocol::route_preferences(&lock_or_recover(&lease.meta)).unwrap().is_empty());
+        lease.release().await.unwrap();
+    }
+
+    // Spec: AGT-API-04, PROTO-API-05
+    #[tokio::test]
+    async fn route_noop_cas_advances_commit_revision_before_older_reservation() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let id = SessionId::new("route-revision-order");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        store.create_session(meta.clone()).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default(), None);
+        let lease = store.lease_session(&id).await.unwrap();
+        let turn = TurnId::new("turn");
+        runtime.prepare_worker_turn(&handle, &turn);
+        runtime.set_worker_turn_lease(&handle, &turn, Some(lease.clone()));
+        let router = Arc::new(RouteTestRouter { settlements: Mutex::new(Vec::new()), notified: tokio::sync::Notify::new() });
+        let a = route_selection("a", 1).preference;
+        assert!(handle.test_patch_route(lease.as_ref(), None, a.clone()).await.unwrap());
+        assert!(handle.commit_route_preference(lease.clone(), Some(a.clone()), route_selection("a", 3), router.clone()).await.unwrap());
+        assert!(handle.commit_route_preference(lease.clone(), Some(a), route_selection("b", 2), router.clone()).await.unwrap());
+        assert_eq!(*lock_or_recover(&router.settlements), vec![(3, Some(2)), (2, Some(3))]);
+        runtime.set_worker_turn_lease(&handle, &turn, None);
+        lease.release().await.unwrap();
+    }
+
     fn queued_test_job(
         session_id: &SessionId,
         turn: &str,
@@ -7042,6 +7259,70 @@ mod tests {
             wake_reservation: None,
         };
         (job, receiver, operation_id)
+    }
+
+    // Spec: AGT-API-04, PROTO-API-05
+    #[tokio::test]
+    async fn no_store_route_preferences_are_shared_but_never_checkpointed() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let id = SessionId::new("ephemeral-routes");
+        let meta = SessionMeta {
+            session_id: id.clone(), directory: None, title: None, created_at_ms: 0,
+            tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store.create_session(meta.clone()).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta.clone(), store.clone(), &AgentRuntimeConfig::default(), None);
+        let lease = store.lease_session(&id).await.unwrap();
+        let first = rcode_protocol::RoutePreference { group: "pool".into(), model: None, member: "one".into() };
+        let next = rcode_protocol::RoutePreference { member: "two".into(), ..first.clone() };
+        assert!(handle.test_patch_route(lease.as_ref(), None, first.clone()).await.unwrap());
+        assert!(!handle.test_patch_route(lease.as_ref(), None, next).await.unwrap());
+        assert_eq!(handle.read_route_preferences_inner(lease.as_ref(), false).await.unwrap(), vec![first]);
+        lease.release().await.unwrap();
+        assert!(!store.load_session(&id).await.unwrap().extra.contains_key(rcode_protocol::PROVIDER_ROUTES_KEY));
+        let (reopened, _) = runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default(), None);
+        let lease = store.lease_session(&id).await.unwrap();
+        assert!(reopened.read_route_preferences_inner(lease.as_ref(), true).await.unwrap().is_empty());
+        lease.release().await.unwrap();
+    }
+
+    // Spec: AGT-API-04, BAL-API-05
+    #[tokio::test]
+    async fn pending_route_moves_wait_for_safe_boundary_and_keep_distinct_bindings() {
+        use rcode_protocol::{BalanceService, RouteMoveResult, RoutePreference, RoutePreferenceMove, RoutePreferenceRuntime};
+        struct Balance;
+        #[async_trait]
+        impl BalanceService for Balance {
+            async fn show(&self, _: &Scope, _: Option<&str>, _: Option<&SessionId>) -> CoreResult<Vec<rcode_protocol::BalanceGroup>> { Ok(Vec::new()) }
+            async fn rebalance(&self, _: &Scope, _: Option<&str>) -> CoreResult<rcode_protocol::RebalanceOutcome> { Ok(Default::default()) }
+            fn validate_move(&self, _: &RoutePreferenceMove) -> bool { true }
+            fn move_applied(&self, _: &RoutePreferenceMove, _: u64) -> bool { true }
+            fn session_closed(&self, _: &SessionId, _: rcode_core::ScopeId) {}
+        }
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn BalanceService>(Arc::new(Balance)).unwrap();
+        let runtime = activated_test_runtime(root.clone());
+        let id = SessionId::new("pending-routes");
+        let meta = SessionMeta { session_id: id.clone(), directory: None, title: None, created_at_ms: 0, tags: Vec::new(), metadata: BTreeMap::new(), extra: serde_json::Map::new() };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store.create_session(meta.clone()).await.unwrap();
+        let (handle, _) = runtime.build_live_handle(meta, store.clone(), &AgentRuntimeConfig::default(), None);
+        lock_or_recover(&runtime.sessions).insert(id.clone(), handle.clone());
+        lock_or_recover(&handle.activity).queued = 1;
+        let service = root.service::<dyn RoutePreferenceRuntime>().unwrap();
+        for model in [None, Some("model".to_string())] {
+            let proposed = RoutePreferenceMove {
+                session_id: id.clone(), incarnation: handle.scope.id(), revision: 0, generation: 0,
+                expected: None, replacement: RoutePreference { group: "pool".into(), model, member: "member".into() },
+            };
+            assert_eq!(service.apply_move(&root, proposed).await.unwrap(), RouteMoveResult::Pending);
+        }
+        let lease = store.lease_session(&id).await.unwrap();
+        assert!(handle.read_route_preferences_inner(lease.as_ref(), false).await.unwrap().is_empty());
+        assert_eq!(handle.read_route_preferences_inner(lease.as_ref(), true).await.unwrap().len(), 2);
+        lease.release().await.unwrap();
     }
 
     #[tokio::test]
@@ -11268,6 +11549,87 @@ impl RuntimeServiceBinding {
         self.upgrade_for_roles()
             .ok()?
             .injection_completion_scope(target)
+    }
+}
+
+#[async_trait]
+impl rcode_protocol::RoutePreferenceRuntime for RuntimeServiceBinding {
+    async fn snapshots(&self, _scope: &Scope) -> CoreResult<Vec<rcode_protocol::RoutePreferenceSnapshot>> {
+        let runtime = self.upgrade_runtime()?;
+        let handles: Vec<_> = lock_or_recover(&runtime.sessions).values().cloned().collect();
+        let mut snapshots = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let mut state = handle.routes.lock().await;
+            if !state.initialized {
+                if runtime.root.service::<dyn SessionStore>().is_some() {
+                    state.preferences = rcode_protocol::route_preferences(&handle.meta())?;
+                }
+                state.initialized = true;
+            }
+            snapshots.push(rcode_protocol::RoutePreferenceSnapshot {
+                session_id: handle.session_id.clone(),
+                incarnation: handle.scope.id(),
+                revision: state.revision,
+                busy: handle.worker_is_busy() || handle.has_active_worker_lease(),
+                preferences: state.preferences.clone(),
+            });
+        }
+        snapshots.sort_by(|a, b| a.session_id.0.cmp(&b.session_id.0));
+        Ok(snapshots)
+    }
+
+    async fn apply_move(&self, scope: &Scope, proposed: rcode_protocol::RoutePreferenceMove) -> CoreResult<rcode_protocol::RouteMoveResult> {
+        use rcode_protocol::RouteMoveResult;
+        let runtime = self.upgrade_runtime()?;
+        let scope = scope.clone();
+        tokio::spawn(async move {
+        let _admission = Arc::clone(&runtime.admission).try_admit()?;
+        let _session_gate = runtime.lock_available_session(&proposed.session_id).await?;
+        let Some(handle) = live_session(&runtime, &proposed.session_id) else { return Ok(RouteMoveResult::Stale); };
+        if handle.scope.id() != proposed.incarnation || handle.scope.cancellation().is_cancelled() {
+            return Ok(RouteMoveResult::Stale);
+        }
+        let access = handle.lease_access_gate();
+        let _access = tokio::select! {
+            _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            guard = access.lock_owned() => guard,
+        };
+        {
+            let mut state = handle.routes.lock().await;
+            if !state.initialized {
+                if runtime.root.service::<dyn SessionStore>().is_some() {
+                    state.preferences = rcode_protocol::route_preferences(&handle.meta())?;
+                }
+                state.initialized = true;
+            }
+            let current = state.preferences.iter().find(|p| p.group == proposed.replacement.group && p.model == proposed.replacement.model);
+            if state.revision != proposed.revision || current != proposed.expected.as_ref()
+                || !runtime.root.service::<dyn rcode_protocol::BalanceService>().is_some_and(|service| service.validate_move(&proposed)) {
+                return Ok(RouteMoveResult::Stale);
+            }
+            if handle.worker_is_busy() || handle.has_active_worker_lease() {
+                state.pending.retain(|(old, _)| old.replacement.group != proposed.replacement.group || old.replacement.model != proposed.replacement.model);
+                let revision = state.revision;
+                state.pending.push((proposed, revision));
+                return Ok(RouteMoveResult::Pending);
+            }
+        }
+        let lease = tokio::select! {
+            _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = handle.store.lease_session(&handle.session_id) => result?,
+        };
+        let result = async {
+            let _ = handle.read_route_preferences_inner(lease.as_ref(), true).await?;
+            if handle.apply_route_move_inner(lease.as_ref(), &proposed).await? {
+                Ok(RouteMoveResult::Moved)
+            } else { Ok(RouteMoveResult::Stale) }
+        }.await;
+        let released = lease.release().await;
+        match (result, released) {
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            (Ok(value), Ok(())) => Ok(value),
+        }
+        }).await.map_err(|_| CoreError::Cancelled)?
     }
 }
 #[async_trait]

@@ -6544,14 +6544,17 @@ fn install_focus_catalog(scope: &Scope) -> Arc<FocusCatalogProducer> {
         Arc::new(ProviderRegistry::new(scope))
     });
     let owner = registry
-        .claim_configured_owner()
+        .claim_owner("focus_catalog_test", rcode_protocol::ProviderDeclaration::physical(|_| {
+            Ok(["focus-provider", "second-provider"].into_iter().map(|id| (id.to_string(), id.to_string())).collect())
+        }))
         .expect("claim focus catalog provider owner");
     let providers: Vec<Arc<dyn LlmProvider>> = ["focus-provider", "second-provider"]
         .into_iter()
         .map(|id| Arc::new(FocusCatalogProvider { id }) as Arc<dyn LlmProvider>)
         .collect();
+    registry.publish_initial().expect("publish provider declarations");
     owner
-        .replace_all(providers)
+        .replace_all(registry.generation(), providers)
         .expect("install focus catalog providers");
     let producer = Arc::new(FocusCatalogProducer {
         snapshot: Mutex::new(focus_catalog_snapshot(

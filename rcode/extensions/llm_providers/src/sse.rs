@@ -322,6 +322,14 @@ impl<A: SseAssembler> StreamDriver<A> {
                 return Some(Ok(LlmStreamEvent::Completed(response)));
             }
             if let Some(error) = self.pending_error.take() {
+                if let Some(feedback) = self.scope.service::<rcode_protocol::InvocationFailureFeedback>() {
+                    let failure = feedback.take().unwrap_or_else(|| match &error {
+                        CoreError::Timeout { .. } => rcode_protocol::ProviderFailure::Timeout,
+                        CoreError::Cancelled => rcode_protocol::ProviderFailure::Cancelled,
+                        _ => rcode_protocol::ProviderFailure::Other,
+                    });
+                    feedback.record(failure);
+                }
                 self.response = None;
                 self.finished = true;
                 return Some(Err(error));
@@ -378,6 +386,9 @@ impl<A: SseAssembler> StreamDriver<A> {
                 }
             };
             if let Some(ms) = timed_out_ms {
+                if let Some(feedback) = self.scope.service::<rcode_protocol::InvocationFailureFeedback>() {
+                    feedback.record(rcode_protocol::ProviderFailure::Timeout);
+                }
                 self.response = None;
                 self.pending_error = Some(CoreError::Timeout {
                     operation: format!("{} {deadline_operation}", self.provider_id),
@@ -386,6 +397,9 @@ impl<A: SseAssembler> StreamDriver<A> {
                 continue;
             }
             if cancelled {
+                if let Some(feedback) = self.scope.service::<rcode_protocol::InvocationFailureFeedback>() {
+                    feedback.record(rcode_protocol::ProviderFailure::Cancelled);
+                }
                 self.response = None;
                 self.pending_error = Some(CoreError::Cancelled);
                 continue;
@@ -396,6 +410,9 @@ impl<A: SseAssembler> StreamDriver<A> {
                     self.pending_error = Some(CoreError::Cancelled);
                 }
                 Some(Err(error)) => {
+                    if let Some(feedback) = self.scope.service::<rcode_protocol::InvocationFailureFeedback>() {
+                        feedback.record(rcode_protocol::ProviderFailure::Network);
+                    }
                     self.response = None;
                     self.pending_error = Some(external(format!(
                         "{} stream failed: {}",

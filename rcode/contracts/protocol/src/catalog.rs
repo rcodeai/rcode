@@ -145,4 +145,14 @@ pub trait ModelCatalogProducer: Send + Sync {
         scope: &rcode_core::Scope,
         provider_id: Option<&str>,
     ) -> rcode_core::CoreResult<ModelCatalogSnapshot>;
+
+    /// Refresh only the activation and logical route captured by the registry.
+    async fn refresh_current(
+        &self,
+        _scope: &rcode_core::Scope,
+        _provider_id: &str,
+        _admission: &crate::ProviderAdmission,
+    ) -> rcode_core::CoreResult<ModelCatalogSnapshot> {
+        Err(rcode_core::CoreError::Config("guarded catalog refresh is unsupported".to_string()))
+    }
 }

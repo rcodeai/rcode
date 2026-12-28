@@ -119,6 +119,7 @@ pub mod operation_message_kinds {
     pub const SUBAGENT_CANCELLED: &'static str = "subagent.cancelled";
     pub const SUBAGENT_MAX_ITERATIONS: &'static str = "subagent.max_iterations";
     pub const MODEL_CATALOG_REFRESH: &'static str = "model.catalog.refresh";
+    pub const BALANCE_REBALANCE: &'static str = "balance.rebalance";
     pub const VAULT_KEY_FILE_FALLBACK: &'static str = "vault.key_file_fallback";
     pub const VAULT_KEY_MIGRATED: &'static str = "vault.key_migrated";
 }

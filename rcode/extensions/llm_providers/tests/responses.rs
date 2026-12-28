@@ -3696,7 +3696,7 @@ fn deepseek_cache_config(
     let mut document = ConfigDocument::new();
     document.insert(
         "llm_providers".to_string(),
-        serde_json::to_value(LlmProvidersConfig { providers }).expect("serialize provider config"),
+        serde_json::to_value(LlmProvidersConfig { providers, ..Default::default() }).expect("serialize provider config"),
     );
     document
 }

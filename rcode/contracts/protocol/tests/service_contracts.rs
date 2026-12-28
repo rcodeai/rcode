@@ -532,7 +532,8 @@ impl ModelCatalogProducer for StaticModelCatalogProducer {
 }
 
 struct ReplacingModelCatalogProducer {
-    owner: PluginProviderOwner,
+    owner: ProviderOwner,
+    registry: Arc<ProviderRegistry>,
     snapshot: ModelCatalogSnapshot,
 }
 
@@ -547,9 +548,9 @@ impl ModelCatalogProducer for ReplacingModelCatalogProducer {
         _scope: &Scope,
         _provider_id: Option<&str>,
     ) -> CoreResult<ModelCatalogSnapshot> {
-        self.owner.replace(Arc::new(NamedProvider {
-            id: self.owner.id().to_string(),
-        }))?;
+        self.owner.replace_all(self.registry.generation(), vec![Arc::new(NamedProvider {
+            id: "replaceable".to_string(),
+        })])?;
         Ok(self.snapshot())
     }
 }
@@ -558,11 +559,15 @@ impl ModelCatalogProducer for ReplacingModelCatalogProducer {
 fn provider_registry_catalog_without_producer_reports_enabled_plugins_as_unsupported() {
     let root = new_scope();
     let registry = ProviderRegistry::new(&root);
+    let owners: Vec<_> = ["z-plugin", "a-plugin"].into_iter().map(|id| {
+        registry.claim_owner(id, ProviderDeclaration::fixed(vec![id.to_string()]))
+            .expect("provider owner claims")
+    }).collect();
+    registry.publish_initial().expect("declarations publish");
     let mut enabled = Vec::new();
-    for id in ["z-plugin", "a-plugin"] {
-        let owner = registry.declare_plugin(id).expect("plugin ID reserves");
+    for (id, owner) in ["z-plugin", "a-plugin"].into_iter().zip(&owners) {
         let provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider { id: id.to_string() });
-        owner.enable(Arc::clone(&provider)).expect("reserved provider enables");
+        owner.replace_all(registry.generation(), vec![Arc::clone(&provider)]).expect("provider enables");
         enabled.push((id.to_string(), provider));
     }
 
@@ -601,13 +606,14 @@ fn provider_registry_with_current_provider_guards_exact_instance() {
     let root = new_scope();
     let registry = ProviderRegistry::new(&root);
     let owner = registry
-        .declare_plugin("guarded")
-        .expect("plugin ID reserves");
+        .claim_owner("guarded", ProviderDeclaration::fixed(vec!["guarded".to_string()]))
+        .expect("provider owner claims");
+    registry.publish_initial().expect("declarations publish");
     let provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "guarded".to_string(),
     });
     owner
-        .enable(Arc::clone(&provider))
+        .replace_all(registry.generation(), vec![Arc::clone(&provider)])
         .expect("reserved provider enables");
     let replacement: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "guarded".to_string(),
@@ -630,11 +636,33 @@ fn provider_registry_with_current_provider_guards_exact_instance() {
         None
     );
     assert!(!called);
-    owner.disable().expect("reserved provider disables");
+    owner.replace_all(registry.generation(), Vec::new()).expect("provider disables");
     assert_eq!(
         registry.with_current_provider("guarded", &provider, || 9),
         None
     );
+}
+
+#[test]
+fn provider_owner_rejects_invalid_replacements_without_mutation() {
+    let root = new_scope();
+    let registry = ProviderRegistry::new(&root);
+    let owner = registry
+        .claim_owner("owner", ProviderDeclaration::fixed(vec!["owned".to_string()]))
+        .expect("owner claims");
+    let _other_owner = registry
+        .claim_owner("other", ProviderDeclaration::fixed(vec!["foreign".to_string()]))
+        .expect("other owner claims");
+    registry.publish_initial().expect("declarations publish");
+    let generation = registry.generation();
+    let original: Arc<dyn LlmProvider> = Arc::new(NamedProvider { id: "owned".to_string() });
+    let foreign: Arc<dyn LlmProvider> = Arc::new(NamedProvider { id: "foreign".to_string() });
+    owner.replace_all(generation, vec![Arc::clone(&original)]).expect("provider enables");
+
+    assert!(owner.replace_all(generation.wrapping_add(1), Vec::new()).is_err());
+    assert!(owner.replace_all(generation, vec![foreign]).is_err());
+    assert!(owner.replace_all(generation, vec![Arc::clone(&original), Arc::clone(&original)]).is_err());
+    assert!(Arc::ptr_eq(&registry.get("owned").expect("original remains enabled"), &original));
 }
 
 
@@ -653,17 +681,21 @@ fn provider_registry_catalog_watch_signals_changes_after_unlocking() {
         let _ = callback_registry.list();
         callback_reads.fetch_add(1, Ordering::SeqCst);
     });
-    registry.watch_model_catalog(&wake);
 
     let plugin_owner = registry
-        .declare_plugin("watched")
-        .expect("plugin ID reserves");
+        .claim_owner("watched", ProviderDeclaration::fixed(vec!["watched".to_string()]))
+        .expect("provider owner claims");
+    let configured_owner = registry
+        .claim_owner("configured", ProviderDeclaration::fixed(vec!["configured".to_string()]))
+        .expect("configured provider owner is claimed");
+    registry.publish_initial().expect("declarations publish");
+    registry.watch_model_catalog(&wake);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let original: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "watched".to_string(),
     });
     plugin_owner
-        .enable(Arc::clone(&original))
+        .replace_all(registry.generation(), vec![Arc::clone(&original)])
         .expect("reserved provider enables");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -672,40 +704,37 @@ fn provider_registry_catalog_watch_signals_changes_after_unlocking() {
     let _ = registry.model_catalog_snapshot();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     plugin_owner
-        .replace(Arc::clone(&original))
+        .replace_all(registry.generation(), vec![Arc::clone(&original)])
         .expect("same provider instance remains enabled");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     plugin_owner
-        .replace(Arc::new(NamedProvider {
+        .replace_all(registry.generation(), vec![Arc::new(NamedProvider {
             id: "watched".to_string(),
-        }))
+        })])
         .expect("provider instance replaces");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    plugin_owner.disable().expect("provider disables");
+    plugin_owner.replace_all(registry.generation(), Vec::new()).expect("provider disables");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    plugin_owner.disable().expect("disabled provider remains disabled");
+    plugin_owner.replace_all(registry.generation(), Vec::new()).expect("disabled provider remains disabled");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-    let configured_owner = registry
-        .claim_configured_owner()
-        .expect("configured provider owner is claimed");
     let configured: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "configured".to_string(),
     });
     configured_owner
-        .replace_all(vec![Arc::clone(&configured)])
+        .replace_all(registry.generation(), vec![Arc::clone(&configured)])
         .expect("configured provider set changes");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     configured_owner
-        .replace_all(vec![Arc::clone(&configured)])
+        .replace_all(registry.generation(), vec![Arc::clone(&configured)])
         .expect("same configured instance remains installed");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     configured_owner
-        .replace_all(Vec::new())
+        .replace_all(registry.generation(), Vec::new())
         .expect("configured provider set clears");
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     configured_owner
-        .replace_all(Vec::new())
+        .replace_all(registry.generation(), Vec::new())
         .expect("empty configured provider set remains empty");
     assert_eq!(calls.load(Ordering::SeqCst), 5);
 
@@ -744,27 +773,28 @@ fn provider_registry_catalog_delegates_and_filters_disabled_plugins() {
     let root = new_scope();
     let registry = ProviderRegistry::new(&root);
     let visible_owner = registry
-        .declare_plugin("visible")
-        .expect("visible plugin reserves");
+        .claim_owner("visible", ProviderDeclaration::fixed(vec!["visible".to_string()]))
+        .expect("visible owner claims");
+    let other_owner = registry
+        .claim_owner("other", ProviderDeclaration::fixed(vec!["other".to_string()]))
+        .expect("other owner claims");
+    let configured_owner = registry
+        .claim_owner("catalog", ProviderDeclaration::fixed(Vec::new()))
+        .expect("catalog owner claims");
+    registry.publish_initial().expect("declarations publish");
     let visible_provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "visible".to_string(),
     });
     visible_owner
-        .enable(Arc::clone(&visible_provider))
+        .replace_all(registry.generation(), vec![Arc::clone(&visible_provider)])
         .expect("visible provider enables");
-    let other_owner = registry
-        .declare_plugin("other")
-        .expect("other plugin reserves");
     let other_provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "other".to_string(),
     });
     other_owner
-        .enable(Arc::clone(&other_provider))
+        .replace_all(registry.generation(), vec![Arc::clone(&other_provider)])
         .expect("other provider enables");
 
-    let configured_owner = registry
-        .claim_configured_owner()
-        .expect("configured provider owner is claimed");
     let implementation = Arc::new(StaticModelCatalogProducer {
         snapshot: ModelCatalogSnapshot {
             providers: vec![
@@ -804,30 +834,32 @@ fn provider_registry_catalog_delegates_and_filters_disabled_plugins() {
 #[test]
 fn provider_registry_discards_refresh_results_for_replaced_instances() {
     let root = new_scope();
-    let registry = ProviderRegistry::new(&root);
+    let registry = Arc::new(ProviderRegistry::new(&root));
     let plugin_owner = registry
-        .declare_plugin("replaceable")
-        .expect("plugin ID reserves");
+        .claim_owner("replaceable", ProviderDeclaration::fixed(vec!["replaceable".to_string()]))
+        .expect("provider owner claims");
+    let other_owner = registry
+        .claim_owner("other", ProviderDeclaration::fixed(vec!["other".to_string()]))
+        .expect("other owner claims");
+    let configured_owner = registry
+        .claim_owner("catalog", ProviderDeclaration::fixed(Vec::new()))
+        .expect("catalog owner claims");
+    registry.publish_initial().expect("declarations publish");
     let original: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
         id: "replaceable".to_string(),
     });
     plugin_owner
-        .enable(Arc::clone(&original))
+        .replace_all(registry.generation(), vec![Arc::clone(&original)])
         .expect("reserved provider enables");
-    let other_owner = registry
-        .declare_plugin("other")
-        .expect("other plugin reserves");
     other_owner
-        .enable(Arc::new(NamedProvider {
+        .replace_all(registry.generation(), vec![Arc::new(NamedProvider {
             id: "other".to_string(),
-        }))
+        })])
         .expect("other provider enables");
 
-    let configured_owner = registry
-        .claim_configured_owner()
-        .expect("configured provider owner is claimed");
     let producer: Arc<dyn ModelCatalogProducer> = Arc::new(ReplacingModelCatalogProducer {
         owner: plugin_owner,
+        registry: Arc::clone(&registry),
         snapshot: ModelCatalogSnapshot {
             providers: vec![catalog_row("replaceable"), catalog_row("other")],
         },

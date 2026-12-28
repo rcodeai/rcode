@@ -254,10 +254,13 @@ Keep literal-only items and mixed items with at least one nonempty value. Unknow
 | `subagent.cancelled` |
 | `subagent.max_iterations` |
 | `model.catalog.refresh` |
+| `balance.rebalance` |
 | `vault.key_file_fallback` |
 | `vault.key_migrated` |
 | `config.extension.conflict` |
 | `config.extension.restart_rejected` |
+
+An admitted `/balance rebalance` or `balance.rebalance` action makes one `balance.rebalance` message attempt, including no-op and failure outcomes. A pending move applied later does not emit a second message (`BAL-API-05`, `PROTO-API-12`).
 
 An explicit or automatic reload publishes one `operation.message` with kind `config.reload` and the terminal status; a rejection carries the same actionable owner `ConfigDiagnostic` as `config.reload.failed` and private feedback. Admitted editor mutations also report validation rejections with that same diagnostic; all subscribers receive it once, without raw values, dynamic paths, or underlying errors.
 

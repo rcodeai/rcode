@@ -22,6 +22,64 @@ pub const TURN_METRICS_PAGE_DEFAULT_LIMIT: usize = 32;
 /// Maximum number of records returned by a turn-metrics page.
 pub const TURN_METRICS_PAGE_MAX_LIMIT: usize = 64;
 
+/// Reserved session metadata for durable virtual-provider affinity (`PROTO-API-05`).
+pub const PROVIDER_ROUTES_KEY: &str = "provider_routes_v1";
+
+/// Decode the complete authoritative route preference set.
+pub fn route_preferences(meta: &SessionMeta) -> CoreResult<Vec<crate::RoutePreference>> {
+    let preferences: Vec<crate::RoutePreference> = match meta.extra.get(PROVIDER_ROUTES_KEY) {
+        None => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| CoreError::Config("invalid stored route preferences".to_string()))?,
+    };
+    let mut keys = std::collections::HashSet::new();
+    if preferences.iter().any(|p| !keys.insert((&p.group, &p.model))) {
+        return Err(CoreError::Config("duplicate stored route preference".to_string()));
+    }
+    Ok(preferences)
+}
+
+/// Apply one key-scoped compare-and-patch to a private metadata candidate.
+pub fn patch_route_preference(
+    meta: &mut SessionMeta,
+    expected: Option<&crate::RoutePreference>,
+    replacement: &crate::RoutePreference,
+) -> CoreResult<bool> {
+    let mut preferences = route_preferences(meta)?;
+    let index = preferences.iter().position(|p| p.group == replacement.group && p.model == replacement.model);
+    if index.map(|i| &preferences[i]) != expected {
+        return Ok(false);
+    }
+    if expected == Some(replacement) {
+        return Ok(true);
+    }
+    if let Some(index) = index {
+        preferences[index] = replacement.clone();
+    } else {
+        preferences.push(replacement.clone());
+    }
+    meta.extra.insert(PROVIDER_ROUTES_KEY.to_string(), serde_json::to_value(preferences)
+        .map_err(|_| CoreError::Config("invalid route preferences".to_string()))?);
+    Ok(true)
+}
+
+/// Restore a just-written binding after a cutover became stale under the same lease.
+pub fn restore_route_preference(meta: &mut SessionMeta, expected: &crate::RoutePreference, replacement: Option<&crate::RoutePreference>) -> CoreResult<bool> {
+    if let Some(replacement) = replacement {
+        return patch_route_preference(meta, Some(expected), replacement);
+    }
+    let mut preferences = route_preferences(meta)?;
+    let Some(index) = preferences.iter().position(|p| p.group == expected.group && p.model == expected.model) else { return Ok(false); };
+    if &preferences[index] != expected { return Ok(false); }
+    preferences.remove(index);
+    if preferences.is_empty() { meta.extra.remove(PROVIDER_ROUTES_KEY); }
+    else {
+        meta.extra.insert(PROVIDER_ROUTES_KEY.to_string(), serde_json::to_value(preferences)
+            .map_err(|_| CoreError::Config("invalid route preferences".to_string()))?);
+    }
+    Ok(true)
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -785,6 +843,26 @@ pub struct MessageAppendReceipt {
 pub trait SessionLease: Send + Sync {
     /// The single session bound to this lease.
     fn session_id(&self) -> &SessionId;
+    /// Read current metadata without acquiring another session lease (`PROTO-API-05`).
+    async fn route_metadata(&self) -> CoreResult<SessionMeta> {
+        Err(CoreError::Config("route metadata is unsupported by this session lease".to_string()))
+    }
+    /// Atomically compare and patch one route binding under this existing lease.
+    async fn patch_route_preference(
+        &self,
+        _expected: Option<crate::RoutePreference>,
+        _replacement: crate::RoutePreference,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        Err(CoreError::Config("route preferences are unsupported by this session lease".to_string()))
+    }
+    /// Reconcile an invalidated cutover under the same held lease.
+    async fn restore_route_preference(
+        &self,
+        _expected: crate::RoutePreference,
+        _replacement: Option<crate::RoutePreference>,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        Err(CoreError::Config("route preference restoration is unsupported by this session lease".to_string()))
+    }
     async fn append_message(
         &self,
         agent_id: &AgentId,

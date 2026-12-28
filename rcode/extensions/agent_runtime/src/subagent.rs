@@ -3453,6 +3453,7 @@ mod report_continuation_quota_tests {
             hydration: StdMutex::new(SessionHydration::default()),
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
+            routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
         });
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
 

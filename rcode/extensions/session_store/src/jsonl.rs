@@ -834,6 +834,7 @@ pub(crate) struct JsonlSessionLease {
     state: RwLock<JsonlLeaseState>,
     journal_lock: Arc<tokio::sync::Mutex<()>>,
     cache_update_lock: Arc<tokio::sync::Mutex<()>>,
+    route_metadata_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     cache_lock_waiting: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 
@@ -857,6 +858,7 @@ impl JsonlSessionLease {
             state: RwLock::new(JsonlLeaseState { released: false, hold: Some(hold) }),
             journal_lock: Arc::new(tokio::sync::Mutex::new(())),
             cache_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            route_metadata_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             cache_lock_waiting: std::sync::Mutex::new(None),
         }
@@ -1110,6 +1112,85 @@ impl JsonlSessionLease {
 impl SessionLease for JsonlSessionLease {
     fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    async fn route_metadata(&self) -> CoreResult<SessionMeta> {
+        let lock = Arc::clone(&self.route_metadata_lock).lock_owned().await;
+        let operation = self.begin_operation().await?;
+        let path = self.store.meta_path(&self.session_id);
+        let session_id = self.session_id.clone();
+        run_blocking(operation, move || {
+            let _lock = lock;
+            let bytes = std::fs::read(path)?;
+            let meta: SessionMeta = serde_json::from_slice(&bytes)
+                .map_err(|_| data_error("invalid session metadata"))?;
+            if meta.session_id != session_id { return Err(unknown_session(&session_id)); }
+            Ok(meta)
+        }).await
+    }
+
+    async fn patch_route_preference(
+        &self,
+        expected: Option<rcode_protocol::RoutePreference>,
+        replacement: rcode_protocol::RoutePreference,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        let lock = Arc::clone(&self.route_metadata_lock).lock_owned().await;
+        let operation = self.begin_operation().await?;
+        let path = self.store.meta_path(&self.session_id);
+        let session_id = self.session_id.clone();
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = self.store.test_pause();
+        run_blocking(operation, move || {
+            let _lock = lock;
+            let bytes = std::fs::read(&path)?;
+            let mut meta: SessionMeta = serde_json::from_slice(&bytes)
+                .map_err(|_| data_error("invalid session metadata"))?;
+            if meta.session_id != session_id { return Err(unknown_session(&session_id)); }
+            let original = meta.clone();
+            let matched = rcode_protocol::patch_route_preference(&mut meta, expected.as_ref(), &replacement)?;
+            if matched {
+                let encoded = serde_json::to_vec_pretty(&meta)
+                    .map_err(|_| data_error("failed to encode session metadata"))?;
+                if meta != original {
+                    #[cfg(test)]
+                    write_atomic_sync(&path, &encoded, fsync, &pause)?;
+                    #[cfg(not(test))]
+                    write_atomic_sync(&path, &encoded, fsync)?;
+                }
+            }
+            Ok((meta, matched))
+        }).await
+    }
+
+    async fn restore_route_preference(
+        &self,
+        expected: rcode_protocol::RoutePreference,
+        replacement: Option<rcode_protocol::RoutePreference>,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        let lock = Arc::clone(&self.route_metadata_lock).lock_owned().await;
+        let operation = self.begin_operation().await?;
+        let path = self.store.meta_path(&self.session_id);
+        let session_id = self.session_id.clone();
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = self.store.test_pause();
+        run_blocking(operation, move || {
+            let _lock = lock;
+            let bytes = std::fs::read(&path)?;
+            let mut meta: SessionMeta = serde_json::from_slice(&bytes).map_err(|_| data_error("invalid session metadata"))?;
+            if meta.session_id != session_id { return Err(unknown_session(&session_id)); }
+            let original = meta.clone();
+            let matched = rcode_protocol::restore_route_preference(&mut meta, &expected, replacement.as_ref())?;
+            if matched && meta != original {
+                let encoded = serde_json::to_vec_pretty(&meta).map_err(|_| data_error("failed to encode session metadata"))?;
+                #[cfg(test)]
+                write_atomic_sync(&path, &encoded, fsync, &pause)?;
+                #[cfg(not(test))]
+                write_atomic_sync(&path, &encoded, fsync)?;
+            }
+            Ok((meta, matched))
+        }).await
     }
 
     async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {

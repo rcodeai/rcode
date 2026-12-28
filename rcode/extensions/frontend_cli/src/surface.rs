@@ -194,6 +194,8 @@ pub(crate) struct UiView<'a> {
     #[cfg(feature = "tui")]
     pub(crate) registered_caller_spellings: &'a HashSet<String>,
     #[cfg(feature = "tui")]
+    pub(crate) provider_registry: Option<Arc<rcode_protocol::ProviderRegistry>>,
+    #[cfg(feature = "tui")]
     pub(crate) command_inputs: Arc<CommandInputs>,
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) preferred_session_directory: Option<&'a Path>,

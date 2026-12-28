@@ -28,7 +28,7 @@ use rcode_protocol::{
     LiveSessionStatus, MetricsReader, ModelCatalogUpdatedEvent, ModelCatalogProducer,
     ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, ProviderModelInfo,
     ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
-    OperationReloader, OperationResult, PluginProviderOwner, Presentation, ProviderRegistry,
+    OperationReloader, OperationResult, ProviderDeclaration, ProviderOwner, Presentation, ProviderRegistry,
     RawSyntax, RawSyntaxEntry,
     SessionCloseOutcome,
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
@@ -15238,14 +15238,17 @@ fn install_rpc_catalog_fixture(scope: &Scope) -> Arc<RpcCatalogProducer> {
         Arc::new(ProviderRegistry::new(scope))
     });
     let owner = registry
-        .claim_configured_owner()
+        .claim_owner("daemon_catalog_test", ProviderDeclaration::physical(|_| {
+            Ok(["provider-a", "provider-b"].into_iter().map(|id| (id.to_string(), id.to_string())).collect())
+        }))
         .expect("claim catalog fixture provider owner");
     let providers: Vec<Arc<dyn LlmProvider>> = ["provider-a", "provider-b"]
         .into_iter()
         .map(|id| Arc::new(RpcCatalogProvider { id: id.to_string() }) as Arc<dyn LlmProvider>)
         .collect();
+    registry.publish_initial().expect("publish provider declarations");
     owner
-        .replace_all(providers)
+        .replace_all(registry.generation(), providers)
         .expect("install catalog fixture providers");
     let producer = Arc::new(RpcCatalogProducer::new());
     let producer_handle: Arc<dyn ModelCatalogProducer> = producer.clone();
@@ -17551,7 +17554,7 @@ impl LlmProvider for MockTextProvider {
 
 struct MockTextProviderExtension {
     provider: Arc<MockTextProvider>,
-    _owner: Mutex<Option<PluginProviderOwner>>,
+    _owner: Mutex<Option<ProviderOwner>>,
 }
 
 impl MockTextProviderExtension {
@@ -17577,11 +17580,18 @@ impl Extension for MockTextProviderExtension {
         let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
             Arc::new(ProviderRegistry::new(scope))
         });
-        let owner = registry.declare_plugin("mock")?;
-        let provider: Arc<dyn LlmProvider> = self.provider.clone();
-        owner.enable(provider)?;
+        let owner = registry.claim_owner("dmn_acc_12_mock_provider", ProviderDeclaration::physical(|_| {
+            Ok(vec![("mock".to_string(), "mock".to_string())])
+        }))?;
         *lock_or_recover(&self._owner) = Some(owner);
         Ok(())
+    }
+
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.require_service::<ProviderRegistry>()?;
+        registry.publish_initial()?;
+        let provider: Arc<dyn LlmProvider> = self.provider.clone();
+        lock_or_recover(&self._owner).as_ref().unwrap().replace_all(registry.generation(), vec![provider])
     }
 }
 

@@ -437,6 +437,37 @@ impl SessionLease for MemorySessionLease {
         &self.session_id
     }
 
+    async fn route_metadata(&self) -> CoreResult<SessionMeta> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let meta = crate::locks::lock_or_recover(&session.meta).clone();
+        Ok(meta)
+    }
+
+    async fn patch_route_preference(
+        &self,
+        expected: Option<rcode_protocol::RoutePreference>,
+        replacement: rcode_protocol::RoutePreference,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let mut meta = crate::locks::lock_or_recover(&session.meta);
+        let changed = rcode_protocol::patch_route_preference(&mut meta, expected.as_ref(), &replacement)?;
+        Ok((meta.clone(), changed))
+    }
+
+    async fn restore_route_preference(
+        &self,
+        expected: rcode_protocol::RoutePreference,
+        replacement: Option<rcode_protocol::RoutePreference>,
+    ) -> CoreResult<(SessionMeta, bool)> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let mut meta = crate::locks::lock_or_recover(&session.meta);
+        let matched = rcode_protocol::restore_route_preference(&mut meta, &expected, replacement.as_ref())?;
+        Ok((meta.clone(), matched))
+    }
+
     async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {
         self.append_message_impl(agent_id, message).await
     }

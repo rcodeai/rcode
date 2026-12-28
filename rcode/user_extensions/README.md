@@ -155,26 +155,27 @@ Background task report results use the same display callback rules as ordinary r
 
 ### Provider Ownership
 
-`ProviderRegistry` is one root-scoped service; extensions must reuse it and child scopes must not create or shadow it. Declare each plugin ID exactly once during `init`, before the root config store freezes. The declaration returns a `PluginProviderOwner` limited to that exact ID:
+`ProviderRegistry` is one root-scoped service. Reuse it rather than creating or shadowing it in a child scope. During `init`, claim a unique owner with a pure declaration before the root config store freezes (`PROTO-API-05`):
 
 ```rust
-use rcode_protocol::ProviderRegistry;
+use rcode_protocol::{ProviderDeclaration, ProviderRegistry};
 use std::sync::Arc;
 
 let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
-let owner = registry.declare_plugin("local_provider")?;
-// Retain owner; activate a config-dependent provider in post_init.
+let owner = registry.claim_owner(
+    "my_extension",
+    ProviderDeclaration::fixed(vec!["local_provider".to_owned()]),
+)?;
+// Retain owner for activation after startup validation.
 ```
 
-Each declaration permanently reserves its exact ID in the disabled state. Duplicate plugin IDs and collisions with configured provider IDs are rejected even when the plugin reservation is disabled.
+After the initial declaration map is published and validation succeeds, activate the extension's complete physical provider set with `owner.replace_all(registry.generation(), providers)`, where `providers` contains `Arc<dyn LlmProvider>` values. An empty set disables its providers. Retain the owner and apply committed changes using the current generation; stale generations are rejected.
 
-Use only the returned owner's `enable`, `replace`, and `disable` methods; disabling or dropping the handle never releases its reservation.
+For configuration-dependent IDs, use `ProviderDeclaration::physical` with a pure callback returning the complete `(ID, identity)` set for the supplied snapshot. Declare disabled IDs too. Duplicate IDs and cross-owner conflicts reject the candidate without partial publication. Committed reloads can add, transfer, or remove IDs; removed or reassigned activations retire before new work is admitted.
 
-`get` and `list` expose enabled providers only, and requests that already captured a provider may finish after it is disabled or replaced. New native-continuation dispatches recheck that the provider is enabled.
+Migrate old `declare_plugin`, `PluginProviderOwner`, and `ConfiguredProviderOwner` integrations to `claim_owner` and `ProviderOwner::replace_all`. There are no `enable`, `replace`, `disable`, unrestricted `register`, `upsert`, or `remove` compatibility methods. Already admitted calls may finish with their captured provider; new dispatches recheck ownership and availability.
 
-For a configuration-owned provider set, the sole owner claims `ConfiguredProviderOwner` once during `init`. Its existing `HOOK_CONFIG_VALIDATE` callback uses `validate_ids` for the candidate; `post_init` installs the complete validated set with `replace_all`.
-
-The same owner applies committed reloads atomically through `replace_all`; plugin reservations remain separate. The registry exposes no unrestricted `register`, `upsert`, or `remove`.
+Virtual providers use `ProviderDeclaration::virtual_groups(callback, validator)` and an owner-installed router. Its pure validator sees the complete declaration graph, including disabled IDs. Resolve quota through `registry.usage()` and shared protocol services, not sibling extension internals.
 
 
 ## Integrate a Runnable Extension

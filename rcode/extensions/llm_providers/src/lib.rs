@@ -13,6 +13,8 @@
 mod anthropic;
 mod config;
 mod catalog;
+mod commands;
+mod usage;
 mod config_bindings;
 #[cfg(feature = "openai-compat")]
 mod openai;
@@ -52,10 +54,11 @@ use rcode_core::{
     ConfigValidationPayload, CoreError, CoreResult, EventReceiver, Extension, HookOutcome,
     QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
-use rcode_protocol::{ConfiguredProviderOwner, LlmProvider, ModelCatalogProducer, ProviderRegistry};
+use rcode_protocol::{ProviderDeclaration, ProviderOwner, LlmProvider, ModelCatalogProducer, ProviderRegistry};
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use rcode_protocol::NativeContinuationDialect;
 use secrecy::SecretString;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,7 +263,8 @@ pub struct LlmProvidersExtension {
 struct ProviderRuntime {
     client: Mutex<Option<ProviderHttpClient>>,
     bindings: Mutex<Option<(Arc<BindingRegistry>, OwnerRegistration)>>,
-    configured_owner: Mutex<Option<ConfiguredProviderOwner>>,
+    configured_owner: Mutex<Option<ProviderOwner>>,
+    registry: Mutex<Option<Arc<ProviderRegistry>>>,
     catalog: Mutex<Option<Arc<CatalogProducer>>>,
     applied_config_version: Mutex<Option<u64>>,
     config_publication_lock: Mutex<()>,
@@ -430,7 +434,13 @@ impl LlmProvidersExtension {
         let client = self.client(runtime)?;
         let mut planned = Vec::with_capacity(entries.len());
         for (provider_id, entry) in entries {
-            planned.push(self.build_provider(&client, provider_id, entry, native_key.clone())?);
+            let registry = Self::lock(&runtime.registry).as_ref().cloned().ok_or_else(configured_owner_missing)?;
+            if let Some(provider) = registry.get(provider_id) {
+                let discovery = Self::catalog(runtime)?.discovery_for(provider_id, &provider);
+                planned.push(BuiltProvider { provider, discovery });
+            } else {
+                planned.push(self.build_provider(&client, provider_id, entry, native_key.clone())?);
+            }
         }
         Ok(planned)
     }
@@ -469,6 +479,7 @@ impl LlmProvidersExtension {
         &self,
         runtime: &ProviderRuntime,
         config: &LlmProvidersConfig,
+        generation: u64,
         native_key: NativeSeed,
         skip_automatic_native: bool,
     ) -> CoreResult<()> {
@@ -494,7 +505,7 @@ impl LlmProvidersExtension {
         {
             let owner = Self::lock(&runtime.configured_owner);
             let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
-            owner.replace_all(providers)?;
+            owner.replace_all(generation, providers)?;
         }
         Self::catalog(runtime)?.bind(catalog_bindings);
         Ok(())
@@ -513,7 +524,14 @@ impl LlmProvidersExtension {
         if scope.config().version() != version {
             return Ok(());
         }
-        self.install_config(runtime, config, native_key, skip_automatic_native)
+        let registry = Self::lock(&runtime.registry).as_ref().cloned().ok_or_else(configured_owner_missing)?;
+        if registry.generation() != version {
+            return Ok(());
+        }
+        match self.install_config(runtime, config, version, native_key, skip_automatic_native) {
+            Err(_) if registry.generation() != version => Ok(()),
+            result => result,
+        }
     }
 
     async fn apply_config(
@@ -525,18 +543,6 @@ impl LlmProvidersExtension {
         _retry_pending: bool,
         _manual_retry: bool,
     ) -> CoreResult<()> {
-        let mut ids: Vec<String> = config.providers.keys().cloned().collect();
-        ids.sort();
-        {
-            let owner = Self::lock(&runtime.configured_owner);
-            let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
-            owner.validate_ids(&ids).map_err(|_| {
-                CoreError::Config(
-                    "llm_providers: configured provider ID conflicts with a reserved plugin ID"
-                        .to_string(),
-                )
-            })?;
-        }
 
         #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
         if config_requires_native_key(config) {
@@ -998,6 +1004,7 @@ impl Extension for LlmProvidersExtension {
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        commands::register(scope)?;
         let runtime = scope.get_or_init_service(|| Arc::new(ProviderRuntime::default()));
         *Self::lock(&runtime.env) = Some(Arc::clone(&self.env));
         *Self::lock(&runtime.pre_run_config_reloads) = Some(
@@ -1007,7 +1014,23 @@ impl Extension for LlmProvidersExtension {
         );
         let (bindings, binding_owner) = config_bindings::register(scope)?;
         let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
-        let configured_owner = registry.claim_configured_owner()?;
+        let identities = std::collections::hash_map::RandomState::new();
+        let declaration = ProviderDeclaration::physical(move |snapshot| {
+            let config = config::resolve_section_value(snapshot.raw_section(CONFIG_NAMESPACE))?;
+            let mut result = Vec::with_capacity(config.providers.len());
+            for (id, entry) in config.providers {
+                let value = serde_json::to_value(entry).map_err(|_| CoreError::Config(
+                    "llm_providers: unable to evaluate provider identity".to_string(),
+                ))?;
+                let mut hasher = identities.build_hasher();
+                value.to_string().hash(&mut hasher);
+                result.push((id, format!("{:016x}", hasher.finish())));
+            }
+            Ok(result)
+        });
+        let configured_owner = registry.claim_owner(CONFIG_NAMESPACE, declaration)?;
+        usage::install(scope, &registry)?;
+        *Self::lock(&runtime.registry) = Some(Arc::clone(&registry));
         let catalog = Arc::new(CatalogProducer::new(
             scope.clone(),
             Arc::clone(&registry),
@@ -1021,19 +1044,16 @@ impl Extension for LlmProvidersExtension {
 
         config_bindings::register_presentation_hook(scope, binding_owner.clone())?;
 
-        let validation_runtime = Arc::clone(&runtime);
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
-            validate_hook(
-                payload,
-                Arc::clone(&bindings),
-                binding_owner.clone(),
-                Arc::clone(&validation_runtime),
-            )
+            validate_hook(payload, Arc::clone(&bindings), binding_owner.clone())
         })?;
         Ok(())
     }
 
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        let runtime = Self::runtime(scope)?;
+        let registry = Self::lock(&runtime.registry).as_ref().cloned().ok_or_else(configured_owner_missing)?;
+        registry.publish_initial()?;
         self.refresh(scope).await
     }
 
@@ -1120,7 +1140,10 @@ impl Extension for LlmProvidersExtension {
         let result = {
             let owner = Self::lock(&runtime.configured_owner);
             match owner.as_ref() {
-                Some(owner) => owner.replace_all(Vec::new()),
+                Some(owner) => {
+                    let registry = Self::lock(&runtime.registry);
+                    owner.replace_all(registry.as_ref().ok_or_else(configured_owner_missing)?.generation(), Vec::new())
+                },
                 None => Ok(()),
             }
         };
@@ -1134,7 +1157,6 @@ fn validate_hook<'a>(
     payload: &'a mut ConfigValidationPayload,
     registry: Arc<BindingRegistry>,
     owner: OwnerRegistration,
-    runtime: Arc<ProviderRuntime>,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
         let graph = match registry.verify() {
@@ -1168,27 +1190,6 @@ fn validate_hook<'a>(
         };
         if let Err(diagnostic) = validate_config(&config) {
             payload.rejection_reason = Some(diagnostic);
-            return Ok(HookOutcome::ShortCircuit);
-        }
-        let mut ids: Vec<String> = config.providers.keys().cloned().collect();
-        ids.sort();
-        let configured_owner = LlmProvidersExtension::lock(&runtime.configured_owner);
-        let Some(configured_owner) = configured_owner.as_ref() else {
-            payload.rejection_reason = Some(ConfigDiagnostic::new(
-                CONFIG_NAMESPACE,
-                "providers",
-                "owner_unavailable",
-                "check extension initialization order for the configured provider owner",
-            ));
-            return Ok(HookOutcome::ShortCircuit);
-        };
-        if configured_owner.validate_ids(&ids).is_err() {
-            payload.rejection_reason = Some(ConfigDiagnostic::new(
-                CONFIG_NAMESPACE,
-                "providers",
-                "reserved_provider_id",
-                "use a provider ID that is not reserved by a plugin",
-            ));
             return Ok(HookOutcome::ShortCircuit);
         }
         Ok(HookOutcome::Continue)

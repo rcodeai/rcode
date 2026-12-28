@@ -253,7 +253,7 @@ fn config(entries: &[(&str, rcode_llm_providers::ProviderEntryConfig)]) -> Confi
     let mut document = ConfigDocument::new();
     document.insert(
         "llm_providers".to_string(),
-        serde_json::to_value(rcode_llm_providers::LlmProvidersConfig { providers })
+        serde_json::to_value(rcode_llm_providers::LlmProvidersConfig { providers, ..Default::default() })
             .expect("serialize provider config"),
     );
     document

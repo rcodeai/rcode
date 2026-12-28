@@ -2551,11 +2551,14 @@ fn install_cli_catalog_fixture(scope: &Scope, cancel_refresh: bool) -> Arc<CliCa
         Arc::new(ProviderRegistry::new(scope))
     });
     let owner = registry
-        .claim_configured_owner()
+        .claim_owner("cli_catalog_test", rcode_protocol::ProviderDeclaration::physical(|_| {
+            Ok(vec![("test-provider".to_string(), "test-provider".to_string())])
+        }))
         .expect("claim catalog fixture provider owner");
     let provider: Arc<dyn LlmProvider> = Arc::new(CliCatalogProvider);
+    registry.publish_initial().expect("publish provider declarations");
     owner
-        .replace_all(vec![provider])
+        .replace_all(registry.generation(), vec![provider])
         .expect("install catalog fixture provider");
     let producer = Arc::new(CliCatalogProducer {
         snapshot: Mutex::new(cli_catalog_snapshot("listed-model", 1)),

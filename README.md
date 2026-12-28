@@ -69,6 +69,11 @@ Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not 
 
 Repository-root workspace aliases such as `cargo rcode-test` and `cargo rcode-build` target `rcode/Cargo.toml` and preserve Cargo options. See the [development guide](docs/developer/development.md) for commands and stock versus local test semantics.
 
+Chatbot and daemon also support physical provider quota reports and virtual provider groups. Use `/usage` to inspect reported limits, `/balance` to inspect groups, and `/balance rebalance` to plan safe redistribution. See [usage and virtual providers](docs/configuration/llm-providers.md#usage-limits-and-virtual-providers) for configuration and failover.
+
+Daemon clients can use [`provider.usage`, `balance.show`, and `balance.rebalance`](docs/presets/daemon.md) directly.
+
+
 ## Configuration Editor
 
 The `rcode-config-command` extension registers the shared caller-bound `/config` command. In `rcode-chatbot` it is available in Plain and optional TUI mode; daemon clients use `command.list`, `command.complete`, and `command.execute` rather than a separate editor RPC.
