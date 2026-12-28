@@ -95,14 +95,11 @@ export const reference = rawReference as ReferenceDoc
 
 export const SECTION_LINKS: Record<string, { label: string; link: string }> = {
   llm_providers: { label: 'LLM providers', link: '/configuration/llm-providers' },
-  llm_balancer: {
-    label: 'Virtual providers',
-    link: '/configuration/llm-providers#usage-limits-and-virtual-providers',
-  },
+  llm_balancer: { label: 'LLM balancer', link: '/configuration/llm-balancer' },
   vault: { label: 'Vault', link: '/configuration/vault' },
   agent_runtime: { label: 'Agent runtime', link: '/configuration/agent-runtime' },
   tool_runtime: { label: 'Tool runtime', link: '/configuration/tool-runtime' },
-  shell: { label: 'Shell policy', link: '/configuration/tool-runtime#shell-configuration' },
+  shell: { label: 'Shell', link: '/configuration/shell' },
   session_store: { label: 'Session store', link: '/configuration/session-store' },
   checkpoint: { label: 'Checkpoint', link: '/configuration/checkpoint' },
   config_loader: { label: 'Config loader', link: '/configuration/config-loader' },

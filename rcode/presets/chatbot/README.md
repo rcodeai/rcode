@@ -272,7 +272,7 @@ The shared `/provider` command manages accounts supplied by registered handlers,
 
 Use `/usage [provider] [--refresh]` to inspect physical provider quota reports, with client-local reset times in TUI mode and unsupported providers grouped compactly at the bottom.
 
-Use `/balance [show [provider]]` to inspect virtual provider groups and `/balance rebalance [provider]` to plan safe redistribution. See [usage limits and virtual providers](../../../docs/configuration/llm-providers.md#usage-limits-and-virtual-providers).
+Use `/balance [show [provider]]` to inspect virtual provider groups and `/balance rebalance [provider]` to plan safe redistribution. See [LLM balancer](../../../docs/configuration/llm-balancer.md).
 
 ## Operation message IDs
 

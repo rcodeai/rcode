@@ -47,10 +47,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: '[llm_providers]', link: '/configuration/llm-providers' },
-            {
-              text: '[llm_balancer]',
-              link: '/configuration/llm-providers#usage-limits-and-virtual-providers',
-            },
+            { text: '[llm_balancer]', link: '/configuration/llm-balancer' },
             { text: '[vault]', link: '/configuration/vault' },
           ],
         },
@@ -60,7 +57,7 @@ export default defineConfig({
           items: [
             { text: '[agent_runtime]', link: '/configuration/agent-runtime' },
             { text: '[tool_runtime]', link: '/configuration/tool-runtime' },
-            { text: '[shell]', link: '/configuration/tool-runtime#shell-configuration' },
+            { text: '[shell]', link: '/configuration/shell' },
             { text: '[session_store]', link: '/configuration/session-store' },
             { text: '[checkpoint]', link: '/configuration/checkpoint' },
           ],

@@ -74,9 +74,11 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 │   ├── configuration/
 │   │   ├── index.md
 │   │   ├── llm-providers.md
+│   │   ├── llm-balancer.md
 │   │   ├── agent-runtime.md
 │   │   ├── session-store.md
 │   │   ├── tool-runtime.md
+│   │   ├── shell.md
 │   │   ├── vault.md
 │   │   ├── checkpoint.md
 │   │   ├── config-loader.md

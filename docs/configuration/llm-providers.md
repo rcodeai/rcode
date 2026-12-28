@@ -38,7 +38,7 @@ Configuration is rejected for any of the following:
 
 `kind = "openai"` selects OpenAI Responses, not Chat Completions. If an existing `openai` entry targeted a Chat Completions endpoint, change its kind to `openai_compat`, set that endpoint's `base_url`, and set `chat_protocol` only when selecting a DeepSeek or Kimi Chat dialect. Omitting `chat_protocol` selects generic Chat Completions.
 
-## Usage limits and virtual providers
+## Usage limits
 
 ```text
 /usage
@@ -61,49 +61,7 @@ Unsupported providers are grouped into a compact bottom `Unsupported` line rathe
 
 The `llm_providers.usage_cache_secs` setting defaults to 60 seconds; setting it to `0` disables reuse. Observations are tied to the physical activation and account identity and expire no later than a known reset. Changing credentials invalidates old evidence. Reports never count virtual groups as additional upstream quota sources.
 
-Chatbot and daemon include `llm_balancer`; minimal does not. A group is selected like a provider using `provider/model:level`.
-
-<ConfigSectionTable section="llm_balancer" />
-
-For example, configure physical providers separately, then add:
-
-```toml
-[llm_balancer.providers.pool]
-members = ["region-*"]
-exclude = ["region-test"]
-strategy = "least_sessions"
-
-[llm_balancer.providers.pool.models.assistant]
-"region-east" = "model-east"
-"region-*" = "model-west"
-
-[llm_balancer.providers.pool.failover]
-http_status = [429]
-cooldown_secs = 60
-respect_retry_after = true
-network_error = false
-timeout = false
-
-[[llm_balancer.providers.pool.failover.usage]]
-limit = "requests*"
-remaining_ratio_below = 0.1
-```
-
-Select `pool/assistant:default` to use the alias. Patterns match complete case-sensitive IDs: `*` matches any sequence and `?` one character. Exclusions win. For an alias, exact IDs win over patterns, then more literal characters and fewer wildcards; conflicting equal-ranked mappings are rejected. Unmapped model names pass through. Virtual providers cannot be members.
-
-Usage rules require a limit ID pattern and exactly one of `remaining_ratio_below` (0–1) or `remaining_below` (nonnegative, in the limit's unit). Thresholds are strict. Missing, unsupported, expired or failed observations do not imply exhaustion; model-scoped limits affect only applicable models (`BAL-API-04`).
-
-The group prefers each session's existing eligible member, shared by its child conversations, otherwise chooses a least-loaded member. Direct physical selections bypass the group. Empty groups are unavailable. Committed reloads reconcile membership and retain valid assignments; rejected reloads leave the previous group active.
-
-By default, HTTP 429 before progress triggers failover and a 60-second cooldown; network and timeout failover are opt-in. A valid longer `Retry-After` is honored by default. The request does not wait for cooldowns; exhaustion follows the ordered model fallback path. Cancellation is not failover.
-
-Failover never moves an active stream after visible answer or thinking output, reruns tools, or redirects a native continuation. The physical route stays pinned through the active suffix; if required availability is lost, the request fails instead. A later safe dispatch rebuilds from authoritative history without carrying foreign native state (`BAL-API-04`).
-
-Use `/balance` or `/balance show [provider]` to inspect groups, member health, cooldowns, known quota and live load. Focused session bindings shown by `/balance` omit members that have been removed from the group's current active membership.
-
-`/balance rebalance [provider]` redistributes open assignments, maximizing safe moves before minimizing imbalance. Busy moves wait for a safe boundary and are revalidated; the result reports moved, pending and unchanged counts once. Closed sessions and direct provider selections are not changed (`BAL-API-05`).
-
-Routing preferences are nonsecret. With a session store they persist with the session and are revalidated on reopen; without a store they remain in memory and are never checkpointed. Cooldowns, eligibility and live load are not restored from preferences.
+For virtual provider groups, model aliasing, failover rules, and `/balance`, see [LLM balancer configuration](/configuration/llm-balancer).
 
 ## Private configuration inspection
 

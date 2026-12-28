@@ -123,7 +123,7 @@ Selecting `Reject & Send what to do instead` immediately focuses an independent 
 
 With multiple pending TUI approvals, the upper right shows the active position and count, and `Ctrl+Left` and `Ctrl+Right` cycle between them, including while editing feedback or viewing details; each request keeps its own draft and scroll state. Plain handles approvals sequentially. Only explicit rejection counts as manual denial; interruption or missing responders refuse automatically as unavailable.
 
-Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Add `[[tool_runtime.file_policy]]` rules and choose `tool_runtime.edit_mode` (`replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`) and optional `[[tool_runtime.edit_rules]]`; edit selection applies at `NewSession` without a restart. Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `approval.*` for each live session.
+Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/shell). Add `[[tool_runtime.file_policy]]` rules and choose `tool_runtime.edit_mode` (`replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`) and optional `[[tool_runtime.edit_rules]]`; edit selection applies at `NewSession` without a restart. Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `approval.*` for each live session.
 
 ## Default data locations
 

@@ -10,7 +10,7 @@ The daemon does not authenticate peers or grant access by connection origin. Eve
 
 The shared `/provider` command manages accounts from registered handlers through `command.list`, `command.complete`, and `command.execute` (`PCM-API-01`). The command itself does not add a handler. Authorization instructions may contain a URL and user code; expose endpoints and global notifications only to trusted clients. See the [daemon guide](../../../docs/presets/daemon.md#provider-accounts).
 
-Daemon clients can call `provider.usage`, `balance.show`, and `balance.rebalance` directly; see the [daemon methods reference](../../../docs/presets/daemon.md#methods) and [usage limits and virtual providers](../../../docs/configuration/llm-providers.md#usage-limits-and-virtual-providers).
+Daemon clients can call `provider.usage`, `balance.show`, and `balance.rebalance` directly; see the [daemon methods reference](../../../docs/presets/daemon.md#methods), [usage limits](../../../docs/configuration/llm-providers.md#usage-limits), and [LLM balancer](../../../docs/configuration/llm-balancer.md).
 
 `Presentation` templates returned by `command.execute` or `frontend.presentation` may contain inline `{ts:<unix_ms>[|<pattern>[|<zone>]]}` directives for client-local formatting, while `content` provides the plain UTC (with `Z`) or fixed-offset fallback (`PROTO-API-09`).
 
