@@ -165,6 +165,7 @@ fn policy(ancestor: &str, root: &str, shell: ShellPolicy) -> WorkspacePolicy {
         max_output_bytes: 4_096,
         shell,
         files: FilePolicy::default(),
+        virtual_files: Default::default(),
     }
 }
 
@@ -1047,6 +1048,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             max_output_bytes: 4_096,
             shell: shell_policy("ls"),
             files: files_policy.clone(),
+            virtual_files: Default::default(),
         };
         let policy_for_setup = base_policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {
@@ -1366,6 +1368,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             max_output_bytes: 8_192,
             shell: shell_policy("cat"),
             files: FilePolicy::default(),
+            virtual_files: Default::default(),
         };
         // A current-directory snapshot is an equal lexical root: it must be narrowed in place
         // (normalizing the root) and installed explicitly, overriding the different live policy.
@@ -1384,6 +1387,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
                     action: FileAction::Deny,
                 }],
             },
+            virtual_files: Default::default(),
         };
         let live_for_setup = live_policy.clone();
         let captured_for_executor = captured_dot.clone();
@@ -1507,6 +1511,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
                     action: FileAction::Ask,
                 }],
             },
+            virtual_files: Default::default(),
         };
         let inherited_for_setup = inherited_dot.clone();
         let executor = FakeExecutor::new(Arc::new(
@@ -1574,6 +1579,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             max_output_bytes: 16_384,
             shell: shell_policy("rm"),
             files: FilePolicy::default(),
+            virtual_files: Default::default(),
         };
         harness
             .root
@@ -1734,6 +1740,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
                     action: FileAction::Deny,
                 }],
             },
+            virtual_files: Default::default(),
         };
         let current_policy = WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
@@ -1750,6 +1757,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
                     action: FileAction::Ask,
                 }],
             },
+            virtual_files: Default::default(),
         };
         assert_ne!(current_policy.shell, original_policy.shell);
         assert_ne!(current_policy.files, original_policy.files);

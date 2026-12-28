@@ -7,7 +7,7 @@ use rcode_config_contract::{
     PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
     SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
-use rcode_protocol::FileRule;
+use rcode_protocol::{FileRule, VirtualFileRule};
 use rcode_core::{
     ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError,
     CoreResult, HookOutcome, Scope,
@@ -26,11 +26,12 @@ const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
 const EDIT_MODE_FIELD: FieldKey = FieldKey::new("edit_mode");
 const EDIT_RULES_FIELD: FieldKey = FieldKey::new("edit_rules");
 const FILE_POLICY_FIELD: FieldKey = FieldKey::new("file_policy");
+const VIRTUAL_FILES_FIELD: FieldKey = FieldKey::new("virtual_files");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 12] = [
+const DECLARED_FIELDS: [FieldKey; 13] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
@@ -41,6 +42,7 @@ const DECLARED_FIELDS: [FieldKey; 12] = [
     EDIT_MODE_FIELD,
     EDIT_RULES_FIELD,
     FILE_POLICY_FIELD,
+    VIRTUAL_FILES_FIELD,
     ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
     ENABLE_CUSTOM_SUBAGENT_FIELD,
 ];
@@ -62,6 +64,7 @@ const ENABLE_BUILTIN_FS_PATH: FieldPath =
 const EDIT_MODE_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_mode"]);
 const EDIT_RULES_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_rules"]);
 const FILE_POLICY_PATH: FieldPath = FieldPath::new(&["tool_runtime", "file_policy"]);
+const VIRTUAL_FILES_PATH: FieldPath = FieldPath::new(&["tool_runtime", "virtual_files"]);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_subagent_tool"]);
 const ENABLE_CUSTOM_SUBAGENT_PATH: FieldPath =
@@ -87,6 +90,8 @@ const EDIT_RULES_DEFAULT: FactKey<Vec<EditRule>> =
     FactKey::new("tool_runtime.owner_default.edit_rules");
 const FILE_POLICY_DEFAULT: FactKey<Vec<FileRule>> =
     FactKey::new("tool_runtime.owner_default.file_policy");
+const VIRTUAL_FILES_DEFAULT: FactKey<Vec<VirtualFileRule>> =
+    FactKey::new("tool_runtime.owner_default.virtual_files");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_DEFAULT: FactKey<bool> =
@@ -112,6 +117,8 @@ const EDIT_RULES_FINAL: FactKey<Vec<EditRule>> =
     FactKey::new("tool_runtime.owner_value.edit_rules");
 const FILE_POLICY_FINAL: FactKey<Vec<FileRule>> =
     FactKey::new("tool_runtime.owner_value.file_policy");
+const VIRTUAL_FILES_FINAL: FactKey<Vec<VirtualFileRule>> =
+    FactKey::new("tool_runtime.owner_value.virtual_files");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FINAL: FactKey<bool> =
@@ -141,6 +148,8 @@ const EDIT_RULES_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.edit_rules", EDIT_RULES_PATH);
 const FILE_POLICY_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.file_policy", FILE_POLICY_PATH);
+const VIRTUAL_FILES_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.virtual_files", VIRTUAL_FILES_PATH);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION: PresentationKey = PresentationKey::new(
     "tool_runtime.enable_builtin_subagent_tool",
     ENABLE_BUILTIN_SUBAGENT_TOOL_PATH,
@@ -180,6 +189,7 @@ impl OwnerBindings {
             edit_mode: *evaluation.get(&EDIT_MODE_FINAL)?,
             edit_rules: (*evaluation.get(&EDIT_RULES_FINAL)?).clone(),
             file_policy: (*evaluation.get(&FILE_POLICY_FINAL)?).clone(),
+            virtual_files: (*evaluation.get(&VIRTUAL_FILES_FINAL)?).clone(),
             enable_builtin_subagent_tool: *evaluation.get(&ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL)?,
             enable_custom_subagent: *evaluation.get(&ENABLE_CUSTOM_SUBAGENT_FINAL)?,
         })
@@ -239,6 +249,10 @@ impl OwnerBindings {
         if let Some(value) = object.get(FILE_POLICY_FIELD.name()) {
             configuration.file_policy =
                 config::parse_file_policy(value, context, FILE_POLICY_FIELD.name())?;
+        }
+        if let Some(value) = object.get(VIRTUAL_FILES_FIELD.name()) {
+            configuration.virtual_files =
+                config::parse_virtual_files(value, context, VIRTUAL_FILES_FIELD.name())?;
         }
         if let Some(value) = object.get(ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD.name()) {
             configuration.enable_builtin_subagent_tool = parse_bool(
@@ -375,6 +389,10 @@ pub(crate) fn register(
         file_policy,
     )?;
     register_field(
+        &registration, context, VIRTUAL_FILES_FIELD, VIRTUAL_FILES_DEFAULT,
+        VIRTUAL_FILES_FINAL, default_virtual_files, virtual_files,
+    )?;
+    register_field(
         &registration,
         context,
         ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
@@ -496,6 +514,10 @@ fn declaration() -> OwnerDeclaration {
                 FILE_POLICY_FINAL,
                 FILE_POLICY_DEFAULT,
                 FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                VIRTUAL_FILES_FIELD, VIRTUAL_FILES_PATH, VIRTUAL_FILES_FINAL,
+                VIRTUAL_FILES_DEFAULT, FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
@@ -655,6 +677,11 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         FILE_POLICY_FIELD,
         FILE_POLICY_DEFAULT,
         FILE_POLICY_FINAL,
+    )?;
+    register_presentation(
+        registration, VIRTUAL_FILES_PRESENTATION,
+        "allow, deny, or ask virtual file operations by ordered rule", None,
+        VIRTUAL_FILES_FIELD, VIRTUAL_FILES_DEFAULT, VIRTUAL_FILES_FINAL,
     )?;
     register_presentation(
         registration,
@@ -839,6 +866,12 @@ fn present(
             project_file_rules,
         );
     }
+    if selected == VIRTUAL_FILES_PRESENTATION {
+        return project_field(
+            payload, owner, VIRTUAL_FILES_PRESENTATION, VIRTUAL_FILES_FIELD,
+            VIRTUAL_FILES_DEFAULT, VIRTUAL_FILES_FINAL, project_virtual_rules,
+        );
+    }
     if selected == ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION {
         return project_field(
             payload,
@@ -1003,6 +1036,20 @@ fn project_file_rule(rule: &FileRule) -> SafeDisplayValue {
     ])
 }
 
+fn project_virtual_rules(value: &Vec<VirtualFileRule>) -> SafeDisplayValue {
+    SafeDisplayValue::array(value.iter().map(|rule| {
+        let operation = match &rule.operation {
+            Some(operation) => SafeDisplayValue::string(config::file_operation_name(operation)),
+            None => SafeDisplayValue::absent(),
+        };
+        SafeDisplayValue::inline_table(vec![
+            ("path".to_string(), SafeDisplayValue::string(rule.path.clone())),
+            ("operation".to_string(), operation),
+            ("action".to_string(), SafeDisplayValue::string(config::file_action_name(&rule.action))),
+        ])
+    }).collect())
+}
+
 fn default_workspace_root(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<PathBuf> {
     Ok(ToolRuntimeConfig::default().workspace_root)
 }
@@ -1048,6 +1095,10 @@ fn default_edit_rules(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<V
 
 fn default_file_policy(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<FileRule>> {
     Ok(ToolRuntimeConfig::default().file_policy)
+}
+
+fn default_virtual_files(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<VirtualFileRule>> {
+    Ok(ToolRuntimeConfig::default().virtual_files)
 }
 
 fn default_enable_builtin_subagent_tool(
@@ -1186,6 +1237,10 @@ fn file_policy(
         &FILE_POLICY_DEFAULT,
         config::parse_file_policy,
     )
+}
+
+fn virtual_files(candidate: &Candidate<'_>, inputs: &DeclaredInputs<'_>) -> CoreResult<Vec<VirtualFileRule>> {
+    resolve_field(candidate, inputs, &VIRTUAL_FILES_FIELD, &VIRTUAL_FILES_DEFAULT, config::parse_virtual_files)
 }
 
 fn enable_builtin_subagent_tool(

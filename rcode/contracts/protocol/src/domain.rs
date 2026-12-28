@@ -916,6 +916,8 @@ pub struct WorkspacePolicy {
     /// Immutable file policy snapshot; children inherit the captured parent policy unchanged.
     #[serde(default)]
     pub files: FilePolicy,
+    #[serde(default)]
+    pub virtual_files: crate::VirtualFilePolicy,
 }
 
 impl WorkspacePolicy {
@@ -971,6 +973,7 @@ impl WorkspacePolicy {
             max_output_bytes: self.max_output_bytes.min(requested.max_output_bytes),
             shell: self.shell.clone(),
             files: self.files.clone(),
+            virtual_files: self.virtual_files.clone(),
         })
     }
 }

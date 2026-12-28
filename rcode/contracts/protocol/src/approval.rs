@@ -50,6 +50,12 @@ pub enum ApprovalOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_destination: Option<PathBuf>,
     },
+    VirtualFile {
+        action: FileOperation,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+    },
 }
 
 impl ApprovalOperation {
@@ -62,6 +68,7 @@ impl ApprovalOperation {
     fn is_deliverable(&self) -> bool {
         match self {
             Self::Shell { .. } => true,
+            Self::VirtualFile { .. } => true,
             Self::File {
                 workspace_root,
                 path,

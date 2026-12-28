@@ -86,6 +86,23 @@ pub(crate) fn describe(request: &ApprovalRequest) -> String {
             destination.as_deref(),
             resolved_destination.as_deref(),
         ),
+        ApprovalOperation::VirtualFile { action, path, destination } => {
+            let mut text = format!(
+                "Virtual file approval\nSession: {}\nAgent: {}\nTurn: {}\nCall: {}\nDescription: {}\nOperation: {}\nVirtual path: {}",
+                quoted(&request.session_id.0),
+                quoted(&request.agent_id.0),
+                quoted(&request.turn_id.0),
+                quoted(&request.call_id),
+                quoted(&request.description),
+                file_operation_label(*action),
+                quoted(path),
+            );
+            if let Some(destination) = destination {
+                text.push_str("\nVirtual destination: ");
+                text.push_str(&quoted(destination));
+            }
+            text
+        }
     }
 }
 
@@ -152,4 +169,33 @@ fn describe_file(
         text.push_str(&quoted_path(resolved_destination));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_protocol::{AgentId, SessionId, TurnId};
+
+    #[test]
+    fn virtual_approval_is_inert_and_never_describes_disk_paths() {
+        let request = ApprovalRequest {
+            request_id: "request".into(),
+            session_id: SessionId::new("session"),
+            agent_id: AgentId::new("agent"),
+            turn_id: TurnId::new("turn"),
+            call_id: "call".into(),
+            description: "move".into(),
+            operation: ApprovalOperation::VirtualFile {
+                action: FileOperation::Edit,
+                path: "notes://source\u{1b}[2J".into(),
+                destination: Some("notes://destination".into()),
+            },
+        };
+        let rendered = describe(&request);
+        assert!(rendered.contains("Virtual path: \"notes://source\\u{1b}[2J\""));
+        assert!(rendered.contains("Virtual destination: \"notes://destination\""));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains("Workspace:"));
+        assert!(!rendered.contains("Resolved"));
+    }
 }

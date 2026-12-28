@@ -34,6 +34,7 @@ mod shell_policy;
 mod status;
 mod tool_presentation;
 mod tools;
+mod virtual_files;
 
 pub mod keys;
 
@@ -61,3 +62,4 @@ pub use shell_policy::*;
 pub use status::*;
 pub use tool_presentation::*;
 pub use tools::*;
+pub use virtual_files::*;

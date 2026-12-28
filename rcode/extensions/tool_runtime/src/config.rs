@@ -14,7 +14,7 @@ use rcode_core::{
 use rcode_core::ConfigDocument;
 use rcode_protocol::{
     keys, session_metadata_keys, AgentContextState, FileAction, FileOperation, FilePolicy, FileRule,
-    ModelSpec, SessionMeta, ThinkingLevel, WorkspacePolicy,
+    ModelSpec, SessionMeta, ThinkingLevel, VirtualFilePolicy, VirtualFileRule, WorkspacePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +35,7 @@ const MAX_OUTPUT_BYTES_FIELD: &str = "max_output_bytes";
 const EDIT_MODE_FIELD: &str = "edit_mode";
 const EDIT_RULES_FIELD: &str = "edit_rules";
 const FILE_POLICY_FIELD: &str = "file_policy";
+const VIRTUAL_FILES_FIELD: &str = "virtual_files";
 
 const EDIT_MODE_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_mode"]);
 const EDIT_RULES_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_rules"]);
@@ -573,6 +574,46 @@ pub(crate) fn parse_file_policy(
         .collect()
 }
 
+pub(crate) fn parse_virtual_files(
+    value: &Value,
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<Vec<VirtualFileRule>, ConfigDiagnostic> {
+    let invalid = || ConfigDiagnostic::new(
+        NAMESPACE, field, "invalid_value",
+        "use virtual file rules with a valid virtual path, optional operation, and action",
+    );
+    let items = value.as_array().ok_or_else(invalid)?;
+    let mut rules = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item.as_object().ok_or_else(invalid)?;
+        if object.keys().any(|key| !["path", "operation", "action"].contains(&key.as_str())) {
+            return Err(invalid());
+        }
+        let path = object.get("path").and_then(Value::as_str).ok_or_else(invalid)?;
+        if !matches!(rcode_protocol::parse_virtual_target(path), Ok(Some(_))) {
+            return Err(invalid());
+        }
+        let operation = match object.get("operation") {
+            None => None,
+            Some(value) => Some(match value.as_str() {
+                Some("read") => FileOperation::Read,
+                Some("write") => FileOperation::Write,
+                Some("edit") => FileOperation::Edit,
+                _ => return Err(invalid()),
+            }),
+        };
+        let action = match object.get("action").and_then(Value::as_str) {
+            Some("allow") => FileAction::Allow,
+            Some("deny") => FileAction::Deny,
+            Some("ask") => FileAction::Ask,
+            _ => return Err(invalid()),
+        };
+        rules.push(VirtualFileRule { path: path.to_string(), operation, action });
+    }
+    Ok(rules)
+}
+
 fn parse_file_rule(rule: &Value, field: &'static str) -> Result<FileRule, ConfigDiagnostic> {
     let object = rule
         .as_object()
@@ -758,6 +799,8 @@ struct RawToolRuntimeConfig {
     #[serde(default, deserialize_with = "present_value")]
     file_policy: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
+    virtual_files: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
     enable_builtin_subagent_tool: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     enable_custom_subagent: Option<Value>,
@@ -816,6 +859,11 @@ impl RawToolRuntimeConfig {
                 .map_err(ConfigReadError::Config)?,
             None => defaults.file_policy,
         };
+        let virtual_files = match self.virtual_files {
+            Some(value) => parse_virtual_files(&value, context, VIRTUAL_FILES_FIELD)
+                .map_err(ConfigReadError::Config)?,
+            None => defaults.virtual_files,
+        };
         let enable_builtin_subagent_tool = match self.enable_builtin_subagent_tool {
             Some(value) => serde_json::from_value::<bool>(value)
                 .map_err(|_| ConfigReadError::Section)?,
@@ -837,6 +885,7 @@ impl RawToolRuntimeConfig {
             edit_mode,
             edit_rules,
             file_policy,
+            virtual_files,
             enable_builtin_subagent_tool,
             enable_custom_subagent,
         })
@@ -929,6 +978,8 @@ pub struct ToolRuntimeConfig {
     pub edit_rules: Vec<EditRule>,
     /// Ordered first-match-wins file authorization rules for `read`, `write`, and `edit`.
     pub file_policy: Vec<FileRule>,
+    /// Ordered virtual file authorization rules.
+    pub virtual_files: Vec<VirtualFileRule>,
     /// Exposes `spawn_subagent` and enables resuming builtin-launched children.
     pub enable_builtin_subagent_tool: bool,
     /// Exposes `spawn_custom_subagent` and enables resuming custom-launched children.
@@ -951,6 +1002,7 @@ impl Default for ToolRuntimeConfig {
             edit_mode: EditMode::Sloppy,
             edit_rules: Vec::new(),
             file_policy: Vec::new(),
+            virtual_files: Vec::new(),
             enable_builtin_subagent_tool: true,
             enable_custom_subagent: false,
         }
@@ -1008,6 +1060,9 @@ impl ToolRuntimeConfig {
         for rule in &self.file_policy {
             validate_file_rule_path(&rule.path, FILE_POLICY_FIELD)?;
         }
+        VirtualFilePolicy { rules: self.virtual_files.clone() }.validate().map_err(|_| {
+            ConfigDiagnostic::new(NAMESPACE, VIRTUAL_FILES_FIELD, "invalid_value", "use valid virtual file rule paths")
+        })?;
         Ok(())
     }
 
@@ -1024,6 +1079,7 @@ impl ToolRuntimeConfig {
             max_output_bytes: self.max_output_bytes,
             shell: shell.to_policy(),
             files: FilePolicy { rules: self.file_policy.clone() },
+            virtual_files: VirtualFilePolicy { rules: self.virtual_files.clone() },
             base_directory: None,
         }
     }

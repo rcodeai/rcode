@@ -337,6 +337,7 @@ mod tests {
             max_output_bytes,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
+            virtual_files: Default::default(),
         }
     }
 

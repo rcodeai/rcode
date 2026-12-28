@@ -804,6 +804,7 @@ fn session_agent_and_turn_state_roundtrip() {
                 },
             ],
         },
+        virtual_files: Default::default(),
     });
 }
 
@@ -897,6 +898,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         max_output_bytes: 4_096,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
+        virtual_files: Default::default(),
     };
 
     let encoded = serde_json::to_value(&policy).expect("WorkspacePolicy must serialize");
@@ -920,6 +922,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         max_output_bytes: 4_096,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
+        virtual_files: Default::default(),
     };
     let root_json = serde_json::to_value(&root_policy).expect("root policy serializes");
     assert_eq!(root_json["ancestor_roots"], json!([]));
@@ -940,6 +943,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         max_output_bytes: 4_096,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
+        virtual_files: Default::default(),
     };
     let dot_json = serde_json::to_value(&dot_policy).expect("dot-root policy serializes");
     assert_eq!(

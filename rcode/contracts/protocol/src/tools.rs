@@ -351,6 +351,9 @@ pub trait Tool: Send + Sync {
         workspace_policy: &WorkspacePolicy,
         args: serde_json::Map<String, Value>,
     ) -> CoreResult<String>;
+    fn output_is_error(&self, _output: &str) -> bool { false }
+    fn output_truncated(&self, _output: &str) -> bool { false }
+    fn preserve_output(&self, _output: &str) -> bool { false }
     /// Executes the tool while observing the explicit per-invocation presentation handle.
     ///
     /// The default delegates unchanged to [`Tool::execute`] and ignores the handle.

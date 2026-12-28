@@ -3657,6 +3657,28 @@ async fn approval_rpc_owns_live_requests_and_closes_on_disconnect() {
     assert_eq!(deny_response["result"], json!({}));
     assert_eq!(denied_without_advice.await, ApprovalDecision::Deny(None));
 
+    let virtual_decision = broker.request(
+        SessionId::new(&session), AgentId::new("child"), TurnId::new("turn"),
+        "virtual-call".into(), "move virtual file",
+        ApprovalOperation::VirtualFile {
+            action: FileOperation::Edit,
+            path: "notes://source\u{1b}[2J".into(),
+            destination: Some("notes://destination".into()),
+        },
+    );
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    assert_eq!(listed["result"][0]["operation"], json!({
+        "type": "virtual_file", "action": "edit",
+        "path": "notes://source\u{1b}[2J", "destination": "notes://destination"
+    }));
+    let virtual_id = listed["result"][0]["request_id"].as_str().unwrap();
+    let foreign_reply = foreign.send_request("approval.respond", json!({"request_id":virtual_id,"allow":true})).await;
+    assert!(foreign.read_until_response(foreign_reply).await.0.get("error").is_some());
+    let allow = owner.send_request("approval.respond", json!({"request_id":virtual_id,"allow":true})).await;
+    assert_eq!(owner.read_until_response(allow).await.0["result"], json!({}));
+    assert_eq!(virtual_decision.await, ApprovalDecision::Allow);
+
 
     let pending = request();
     drop(owner);

@@ -45,6 +45,7 @@ pub(super) struct AuthorizedSet {
 fn location_path(location: &Location) -> &Path {
     match location {
         Location::Disk(path) => path,
+        Location::Virtual(_) => unreachable!("disk authorization received a virtual location"),
     }
 }
 
@@ -53,11 +54,15 @@ fn lexical_path(
     urls: &HashMap<String, UrlAnswer>,
     authored: &str,
 ) -> Option<PathBuf> {
+    if !matches!(rcode_protocol::parse_virtual_target(authored), Ok(None)) {
+        return None;
+    }
     policy
         .resolve(authored, urls)
         .ok()
         .map(|resolved| match resolved.location {
             Location::Disk(path) => path,
+            Location::Virtual(_) => unreachable!("disk path policy returned a virtual location"),
         })
 }
 
@@ -82,12 +87,16 @@ impl AuthorizedSet {
 
     /// Resolves an authored path to the authorized location of an existing target, if any.
     pub(super) fn existing_location(&self, authored: &str) -> Option<Location> {
+        if !matches!(rcode_protocol::parse_virtual_target(authored), Ok(None)) {
+            return None;
+        }
         let resolved = self.path_policy.resolve(authored, &self.urls).ok()?;
         let target = self.lookup(location_path(&resolved.location))?;
         target
             .exists
             .then(|| Location::Disk(target.resolved_path.clone()))
     }
+
 
     fn register_target(
         &mut self,
@@ -108,6 +117,35 @@ impl AuthorizedSet {
         self.by_key.entry(resolved_path).or_insert(index);
     }
 
+    pub(super) async fn load_pre_authorized(
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        path_policy: PathPolicy,
+        path: &str,
+        destination: Option<&str>,
+        call_id: &str,
+        description: Option<&str>,
+        authorized: Arc<AuthorizedFile>,
+        mixed: Option<(&HashSet<PathBuf>, &mut Vec<(PathBuf, PathBuf)>)>,
+    ) -> CoreResult<Self> {
+        let mut set = Self::new(path_policy);
+        set.description = description.map(str::to_owned);
+        let requested = lexical_path(&set.path_policy, &set.urls, path)
+            .ok_or_else(|| policy::tool_error("invalid disk edit target"))?;
+        set.edit_auths.push(Arc::clone(&authorized));
+        set.register_target(requested, authorized.resolved_path.clone(), Arc::clone(&authorized));
+        if let Some(destination) = destination {
+            let requested = lexical_path(&set.path_policy, &set.urls, destination)
+                .ok_or_else(|| policy::tool_error("invalid disk edit destination"))?;
+            let resolved = authorized.resolved_destination.clone()
+                .ok_or_else(|| policy::tool_error("disk edit destination was not authorized"))?;
+            set.register_target(requested, resolved, Arc::clone(&authorized));
+        }
+        set.check_mixed_targets(0, mixed)?;
+        set.load_targets(scope, workspace_policy, call_id, 0).await?;
+        Ok(set)
+    }
+
     /// Authorizes every edit-effect target (including both ends of moves) first, then authorizes
     /// reads for existing targets before any file contents are read.
     pub(super) async fn load_initial(
@@ -117,6 +155,7 @@ impl AuthorizedSet {
         call_id: &str,
         description: Option<&str>,
         inspection: &Inspection,
+        mut mixed: Option<(&HashSet<PathBuf>, &mut Vec<(PathBuf, PathBuf)>)>,
     ) -> CoreResult<Self> {
         let mut set = Self::new(path_policy);
         let description = description.map(str::to_string);
@@ -174,7 +213,7 @@ impl AuthorizedSet {
         }
 
         for (from, to) in moves {
-            let authorized = fs::authorize(
+            let authorized = fs::authorize_with_resolved(
                 scope,
                 workspace_policy,
                 FileOperation::Edit,
@@ -182,6 +221,7 @@ impl AuthorizedSet {
                 Some(&to),
                 call_id,
                 description.as_deref(),
+                mixed.as_mut().map(|(_, resolved)| &mut **resolved),
             )
             .await?;
             let authorized = Arc::new(authorized);
@@ -198,7 +238,7 @@ impl AuthorizedSet {
         }
 
         for path in standalone {
-            let authorized = fs::authorize(
+            let authorized = fs::authorize_with_resolved(
                 scope,
                 workspace_policy,
                 FileOperation::Edit,
@@ -206,6 +246,7 @@ impl AuthorizedSet {
                 None,
                 call_id,
                 description.as_deref(),
+                mixed.as_mut().map(|(_, resolved)| &mut **resolved),
             )
             .await?;
             let authorized = Arc::new(authorized);
@@ -214,6 +255,7 @@ impl AuthorizedSet {
             set.register_target(path, resolved, Arc::clone(&authorized));
         }
 
+        set.check_mixed_targets(0, mixed)?;
         let start = 0;
         set.load_targets(scope, workspace_policy, call_id, start)
             .await?;
@@ -228,6 +270,7 @@ impl AuthorizedSet {
         workspace_policy: &WorkspacePolicy,
         pending: Vec<PathBuf>,
         call_id: &str,
+        mut mixed: Option<(&HashSet<PathBuf>, &mut Vec<(PathBuf, PathBuf)>)>,
     ) -> CoreResult<bool> {
         let start = self.targets.len();
         let description = self.description.clone();
@@ -246,7 +289,7 @@ impl AuthorizedSet {
             if self.by_key.contains_key(&lex) {
                 continue;
             }
-            let authorized = fs::authorize(
+            let authorized = fs::authorize_with_resolved(
                 scope,
                 workspace_policy,
                 FileOperation::Edit,
@@ -254,6 +297,7 @@ impl AuthorizedSet {
                 None,
                 call_id,
                 description.as_deref(),
+                mixed.as_mut().map(|(_, resolved)| &mut **resolved),
             )
             .await?;
             let authorized = Arc::new(authorized);
@@ -264,9 +308,26 @@ impl AuthorizedSet {
         if self.targets.len() == start {
             return Ok(false);
         }
+        self.check_mixed_targets(start, mixed)?;
         self.load_targets(scope, workspace_policy, call_id, start)
             .await?;
         Ok(true)
+    }
+
+    fn check_mixed_targets(
+        &self,
+        start: usize,
+        mixed: Option<(&HashSet<PathBuf>, &mut Vec<(PathBuf, PathBuf)>)>,
+    ) -> CoreResult<()> {
+        if let Some((failed, resolved)) = mixed {
+            for target in &self.targets[start..] {
+                resolved.push((target.requested.clone(), target.resolved_path.clone()));
+            }
+            if self.targets[start..].iter().any(|target| failed.contains(&target.resolved_path)) {
+                return Err(policy::tool_error("dependent edit target failed"));
+            }
+        }
+        Ok(())
     }
 
     async fn load_targets(
@@ -413,6 +474,9 @@ impl FileSource for AuthorizedSource<'_> {
     }
 
     fn resolve(&mut self, authored: &str, _must_exist: bool) -> EditResult<Resolved> {
+        if !matches!(rcode_protocol::parse_virtual_target(authored), Ok(None)) {
+            return Err(EditError::apply("invalid disk edit target"));
+        }
         let resolved = self.set.path_policy.resolve(authored, &self.set.urls)?;
         let lexical = location_path(&resolved.location);
         if let Some(target) = self.set.lookup(lexical) {

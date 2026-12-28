@@ -1,0 +1,532 @@
+//! Structured virtual file results and invocation-local dispatch provenance.
+//!
+//! Spec: PROTO-API-04, TOOL-API-06
+
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use rcode_protocol::{ToolCallResult, VirtualFileFeedback};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetResult {
+    pub path: String,
+    pub status: String,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "feedback_absent")]
+    pub feedback: Option<VirtualFileFeedback>,
+}
+
+impl TargetResult {
+    /// Attaches optional provider feedback, omitting an empty feedback object.
+    ///
+    /// Spec: PROTO-API-04, TOOL-API-06
+    pub(crate) fn with_feedback(mut self, feedback: Option<VirtualFileFeedback>) -> Self {
+        self.feedback = normalize_feedback(feedback);
+        self
+    }
+}
+
+fn feedback_absent(feedback: &Option<VirtualFileFeedback>) -> bool {
+    feedback.as_ref().is_none_or(VirtualFileFeedback::is_empty)
+}
+
+fn normalize_feedback(feedback: Option<VirtualFileFeedback>) -> Option<VirtualFileFeedback> {
+    feedback.filter(|value| !value.is_empty())
+}
+
+fn normalize_feedback_in(results: &mut [TargetResult]) {
+    for result in results {
+        let feedback = normalize_feedback(result.feedback.take());
+        result.feedback = if result.status == "success" { feedback } else { None };
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    status: String,
+    results: Vec<TargetResult>,
+}
+
+tokio::task_local! {
+    static VIRTUAL_DISPATCH: Arc<AtomicBool>;
+}
+
+pub(crate) fn mark_virtual_dispatch() {
+    let _ = VIRTUAL_DISPATCH.try_with(|marked| marked.store(true, Ordering::Relaxed));
+}
+
+pub(crate) async fn track<F: Future>(marked: Arc<AtomicBool>, future: F) -> F::Output {
+    VIRTUAL_DISPATCH.scope(marked, future).await
+}
+
+fn status(results: &[TargetResult]) -> &'static str {
+    let successes = results.iter().filter(|result| result.status == "success").count();
+    if successes == results.len() { "success" } else if successes == 0 { "failure" } else { "partial" }
+}
+
+fn parse(output: &str) -> Option<Envelope> {
+    let mut value: Envelope = serde_json::from_str(output).ok()?;
+    if value.results.is_empty() || value.status != status(&value.results) || value.results.iter().any(|r| {
+        !matches!(r.status.as_str(), "success" | "failure") || (r.status == "success" && r.error.is_some())
+    }) { return None; }
+    for result in &mut value.results {
+        let feedback = normalize_feedback(result.feedback.take());
+        if feedback.is_some() && result.status != "success" { return None; }
+        result.feedback = feedback;
+    }
+    Some(value)
+}
+
+pub(crate) fn is_envelope(output: &str) -> bool { parse(output).is_some() }
+pub(crate) fn is_error(output: &str) -> bool { parse(output).is_some_and(|value| value.status != "success") }
+pub(crate) fn is_truncated(output: &str) -> bool { parse(output).is_some_and(|value| value.results.iter().any(|r| r.truncated)) }
+
+fn serialize(value: &Envelope) -> String { serde_json::to_string(value).expect("virtual result serialization") }
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn serialized_len(value: &Envelope) -> usize {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).expect("virtual result serialization");
+    counter.0
+}
+
+fn bounded(mut value: Envelope, max_bytes: usize) -> String {
+    normalize_feedback_in(&mut value.results);
+    if serialized_len(&value) <= max_bytes { return serialize(&value); }
+    // Feedback is optional observational metadata: drop each whole object rather than cutting
+    // any field, marking affected targets truncated.
+    for index in (0..value.results.len()).rev() {
+        if value.results[index].feedback.take().is_some() {
+            value.results[index].truncated = true;
+            if serialized_len(&value) <= max_bytes { return serialize(&value); }
+        }
+    }
+    // Remove variable details from the end first, retaining as much of earlier results as fits.
+    for index in (0..value.results.len()).rev() {
+        for error in [true, false] {
+            let field = if error { &mut value.results[index].error } else { &mut value.results[index].output };
+            let Some(original) = field.take() else { continue };
+            value.results[index].truncated = true;
+            if serialized_len(&value) > max_bytes { continue; }
+            let (mut low, mut high) = (0, original.len() + 1);
+            while low < high {
+                let mid = (low + high) / 2;
+                let mut boundary = mid;
+                while !original.is_char_boundary(boundary) { boundary -= 1; }
+                let field = if error { &mut value.results[index].error } else { &mut value.results[index].output };
+                *field = Some(original[..boundary].to_owned());
+                if serialized_len(&value) <= max_bytes { low = mid + 1; } else { high = mid; }
+            }
+            let field = if error { &mut value.results[index].error } else { &mut value.results[index].output };
+            *field = low.checked_sub(1).map(|mut boundary| {
+                while !original.is_char_boundary(boundary) { boundary -= 1; }
+                original[..boundary].to_owned()
+            });
+            return serialize(&value);
+        }
+    }
+    // The fixed metadata is authoritative even when larger than the budget.
+    for result in &mut value.results {
+        result.output = None;
+        result.error = None;
+        result.feedback = None;
+        result.truncated = true;
+    }
+    serialize(&value)
+}
+
+pub(crate) fn envelope(results: Vec<TargetResult>, max_bytes: usize) -> String {
+    let value = Envelope { status: status(&results).to_owned(), results };
+    bounded(value, max_bytes)
+}
+
+fn settle_with_replacement(original: &str, replacement: &str, max_bytes: usize) -> (String, bool) {
+    let Some(authoritative) = parse(original) else { return (original.to_owned(), false) };
+    let accepted = parse(replacement).filter(|candidate| {
+        candidate.status == authoritative.status && candidate.results.len() == authoritative.results.len()
+            && candidate.results.iter().zip(&authoritative.results).all(|(a, b)| {
+                a.path == b.path && a.status == b.status && a.feedback == b.feedback
+                    && (!b.truncated || a.truncated)
+                    && (b.status != "failure" || b.error.as_deref().is_none_or(str::is_empty)
+                        || a.truncated || a.error.as_deref().is_some_and(|error| !error.is_empty()))
+            })
+    });
+    let replaced = accepted.as_ref().is_some_and(|candidate| {
+        candidate.results.iter().zip(&authoritative.results).any(|(a, b)| {
+            a.output != b.output || a.error != b.error
+        })
+    });
+    (bounded(accepted.unwrap_or(authoritative), max_bytes), replaced)
+}
+
+#[cfg(test)]
+fn settle(original: &str, replacement: &str, max_bytes: usize) -> String {
+    settle_with_replacement(original, replacement, max_bytes).0
+}
+
+pub(crate) fn settle_result(original: &ToolCallResult, replacement: &ToolCallResult, max_bytes: usize) -> (ToolCallResult, bool) {
+    let (output, replaced) = settle_with_replacement(&original.output, &replacement.output, max_bytes);
+    (ToolCallResult {
+        call_id: original.call_id.clone(),
+        name: original.name.clone(),
+        is_error: is_error(&output),
+        truncated: is_truncated(&output),
+        output,
+    }, replaced)
+}
+
+pub(crate) fn read_output(output: &str) -> Option<(String, bool)> {
+    let value = parse(output)?;
+    let result = value.results.into_iter().next()?;
+    if result.status != "success" { return None; }
+    result.output.map(|output| (output, result.truncated))
+}
+
+pub(crate) fn edit_outputs(output: &str) -> Option<Vec<(String, Option<String>, bool)>> {
+    let value = parse(output)?;
+    Some(value.results.into_iter().map(|result| {
+        let output = if result.status == "success" { result.output } else { None };
+        (result.path, output, result.truncated)
+    }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn target(text: &str) -> TargetResult {
+        TargetResult {
+            path: "mem://a".into(),
+            status: "success".into(),
+            output: Some(text.into()),
+            error: None,
+            truncated: false,
+            feedback: None,
+        }
+    }
+
+    fn feedback(message: &str) -> VirtualFileFeedback {
+        VirtualFileFeedback { message: Some(message.into()), ..Default::default() }
+    }
+
+    fn with_raw_feedback(output: &str, index: usize, feedback: Value) -> String {
+        let mut value: Value = serde_json::from_str(output).unwrap();
+        value["results"][index]["feedback"] = feedback;
+        value.to_string()
+    }
+
+    fn without_feedback(output: &str, index: usize) -> String {
+        let mut value: Value = serde_json::from_str(output).unwrap();
+        value["results"][index].as_object_mut().unwrap().remove("feedback");
+        value.to_string()
+    }
+
+    fn replace_output(output: &str, index: usize, text: &str) -> String {
+        let mut value: Value = serde_json::from_str(output).unwrap();
+        value["results"][index]["output"] = Value::String(text.into());
+        value.to_string()
+    }
+    #[test]
+    fn budget_counts_json_escaping_and_utf8() {
+        let full = envelope(vec![target("\"é\\long")], usize::MAX);
+        let bounded = envelope(vec![target("\"é\\long")], full.len() - 2);
+        assert!(bounded.len() < full.len());
+        assert!(bounded.len() <= full.len() - 2);
+        assert!(is_truncated(&bounded));
+        assert!(is_envelope(&bounded));
+    }
+    #[test]
+    fn oversized_metadata_retains_identity_and_status() {
+        let result = envelope(vec![target("details")], 1);
+        let decoded = parse(&result).unwrap();
+        assert_eq!(decoded.results[0].path, "mem://a");
+        assert_eq!(decoded.results[0].status, "success");
+        assert!(decoded.results[0].output.is_none());
+        assert!(decoded.results[0].truncated);
+    }
+    #[test]
+    fn replacement_cannot_change_target_or_status() {
+        let original = envelope(vec![target("ok")], usize::MAX);
+        let replacement = original.replace("mem://a", "mem://b");
+        assert_eq!(settle(&original, &replacement, usize::MAX), original);
+        let replacement = original.replace("success", "failure");
+        assert_eq!(settle(&original, &replacement, usize::MAX), original);
+    }
+    #[test]
+    fn replacement_cannot_clear_actual_truncation_or_failure() {
+        let mut failed = target("partial");
+        failed.path = "mem://b".into();
+        failed.status = "failure".into();
+        failed.error = Some("denied".into());
+        failed.truncated = true;
+        let original = envelope(vec![target("ok"), failed], usize::MAX);
+        let replacement = original.replace("\"truncated\":true", "\"truncated\":false");
+        let final_output = settle(&original, &replacement, usize::MAX);
+        assert_eq!(final_output, original);
+        assert!(is_error(&final_output));
+        assert!(is_truncated(&final_output));
+    }
+    #[test]
+    fn replacement_cannot_silently_remove_failure_diagnostic() {
+        let mut failed = target("partial");
+        failed.status = "failure".into();
+        failed.error = Some("denied".into());
+        let original = envelope(vec![failed], usize::MAX);
+        let removed = original.replace("\"error\":\"denied\"", "\"error\":null");
+        assert_eq!(settle(&original, &removed, usize::MAX), original);
+        let empty = original.replace("\"error\":\"denied\"", "\"error\":\"\"");
+        assert_eq!(settle(&original, &empty, usize::MAX), original);
+        let marked = removed.replace("\"truncated\":false", "\"truncated\":true");
+        assert_eq!(settle(&original, &marked, usize::MAX), marked);
+    }
+
+    #[test]
+    fn settled_result_uses_authoritative_identity_and_decoded_flags() {
+        let mut failed = target("partial");
+        failed.status = "failure".into();
+        failed.error = Some("denied".into());
+        let original = ToolCallResult {
+            call_id: "original-id".into(), name: "edit".into(),
+            output: envelope(vec![failed], usize::MAX), is_error: true, truncated: false,
+        };
+        let mut replacement = original.clone();
+        replacement.call_id = "other-id".into();
+        replacement.name = "other-tool".into();
+        replacement.is_error = false;
+        replacement.truncated = true;
+        let (result, replaced) = settle_result(&original, &replacement, usize::MAX);
+        assert_eq!(result.call_id, "original-id");
+        assert_eq!(result.name, "edit");
+        assert!(result.is_error);
+        assert!(!result.truncated);
+        assert!(!replaced);
+    }
+
+    #[test]
+    fn accepted_content_replacement_is_distinct_from_budget_and_rejection() {
+        let original = envelope(vec![target("first\nsecond\n")], usize::MAX);
+        let replacement = original.replace("first\\nsecond\\n", "first\\n")
+            .replace("\"truncated\":false", "\"truncated\":true");
+        let (output, replaced) = settle_with_replacement(&original, &replacement, usize::MAX);
+        assert_eq!(output, replacement);
+        assert!(replaced);
+
+        let (output, replaced) = settle_with_replacement(&original, &original, original.len() - 1);
+        assert!(is_truncated(&output));
+        assert!(!replaced);
+
+        let invalid = replacement.replace("mem://a", "mem://b");
+        let (output, replaced) = settle_with_replacement(&original, &invalid, usize::MAX);
+        assert_eq!(output, original);
+        assert!(!replaced);
+    }
+
+    #[test]
+    fn edit_outputs_excludes_failed_target_and_diagnostic_from_credit() {
+        let mut failed = target("context");
+        failed.path = "mem://b".into();
+        failed.status = "failure".into();
+        failed.error = Some("diagnostic".into());
+        let output = envelope(vec![target("visible"), failed], usize::MAX);
+        assert_eq!(edit_outputs(&output), Some(vec![
+            ("mem://a".into(), Some("visible".into()), false),
+            ("mem://b".into(), None, false),
+        ]));
+    }
+
+    #[test]
+    fn empty_feedback_is_omitted() {
+        let empty = envelope(
+            vec![target("body").with_feedback(Some(VirtualFileFeedback::default()))],
+            usize::MAX,
+        );
+        assert!(!empty.contains("feedback"));
+        let literal_empty = envelope(vec![TargetResult {
+            feedback: Some(VirtualFileFeedback::default()),
+            ..target("body")
+        }], usize::MAX);
+        assert_eq!(literal_empty, empty);
+
+        let present = envelope(vec![target("body").with_feedback(Some(feedback("note")))], usize::MAX);
+        let decoded: Value = serde_json::from_str(&present).unwrap();
+        assert_eq!(decoded["results"][0]["feedback"]["message"], "note");
+        assert!(decoded["results"][0]["feedback"].get("warnings").is_none());
+    }
+
+    #[test]
+    fn failure_feedback_is_never_exposed() {
+        let mut failed = target("partial");
+        failed.status = "failure".into();
+        failed.error = Some("denied".into());
+        failed.feedback = Some(feedback("internal"));
+        let output = envelope(vec![failed], usize::MAX);
+        assert!(!output.contains("feedback"));
+        assert!(parse(&output).unwrap().results[0].feedback.is_none());
+
+        let forged = with_raw_feedback(&output, 0, serde_json::json!({"message":"forged"}));
+        assert!(!is_envelope(&forged));
+        assert_eq!(settle(&output, &forged, usize::MAX), output);
+    }
+
+    #[test]
+    fn target_result_rejects_unknown_fields() {
+        let output = envelope(vec![target("ok")], usize::MAX);
+        let extra_field = output.replace("\"truncated\":false", "\"truncated\":false,\"extra\":true");
+        assert!(!is_envelope(&extra_field));
+        let extra_envelope = output.replace("\"results\":", "\"extra\":1,\"results\":");
+        assert!(!is_envelope(&extra_envelope));
+    }
+
+    #[test]
+    fn feedback_budget_is_atomic_and_marks_truncated() {
+        let rich = VirtualFileFeedback {
+            message: Some("provider note".into()),
+            data: Some(serde_json::json!({"line": 1, "kind": "é"})),
+            warnings: vec!["warn".into()],
+            suggestions: vec!["try".into()],
+        };
+        let full = envelope(vec![target("body").with_feedback(Some(rich.clone()))], usize::MAX);
+        let exact = envelope(vec![target("body").with_feedback(Some(rich.clone()))], full.len());
+        assert_eq!(exact, full);
+        assert!(parse(&exact).unwrap().results[0].feedback.is_some());
+
+        let dropped = envelope(vec![target("body").with_feedback(Some(rich))], full.len() - 1);
+        let decoded = parse(&dropped).unwrap();
+        assert!(decoded.results[0].feedback.is_none());
+        assert_eq!(decoded.results[0].output.as_deref(), Some("body"));
+        assert!(decoded.results[0].truncated);
+        assert!(is_truncated(&dropped));
+        assert!(is_envelope(&dropped));
+        assert!(dropped.len() <= full.len() - 1);
+    }
+
+    #[test]
+    fn feedback_is_dropped_from_the_end_only_as_needed() {
+        let first = target("one").with_feedback(Some(feedback("keep")));
+        let second = target("two").with_feedback(Some(feedback("drop")));
+        let mut dropped_second = second.clone();
+        dropped_second.feedback = None;
+        dropped_second.truncated = true;
+        let wanted = Envelope { status: "success".into(), results: vec![first.clone(), dropped_second] };
+        let output = envelope(vec![first.clone(), second], serialized_len(&wanted));
+        let decoded = parse(&output).unwrap();
+        assert_eq!(decoded.results[0].feedback, first.feedback);
+        assert!(decoded.results[1].feedback.is_none());
+        assert!(decoded.results[1].truncated);
+        assert!(is_truncated(&output));
+    }
+
+    #[test]
+    fn fixed_metadata_overflow_drops_feedback_and_keeps_valid_json() {
+        let output = envelope(vec![target("details").with_feedback(Some(feedback("note")))], 1);
+        let decoded = parse(&output).unwrap();
+        assert_eq!(decoded.results[0].path, "mem://a");
+        assert_eq!(decoded.results[0].status, "success");
+        assert!(decoded.results[0].output.is_none());
+        assert!(decoded.results[0].error.is_none());
+        assert!(decoded.results[0].feedback.is_none());
+        assert!(decoded.results[0].truncated);
+        assert!(is_envelope(&output));
+        assert!(is_truncated(&output));
+    }
+
+    #[test]
+    fn hook_replacement_cannot_forge_alter_move_or_remove_feedback() {
+        let original_without = envelope(vec![target("body")], usize::MAX);
+        let forge = with_raw_feedback(&original_without, 0, serde_json::json!({"message":"forged"}));
+        assert_eq!(settle(&original_without, &forge, usize::MAX), original_without);
+
+        let original = envelope(vec![target("body").with_feedback(Some(feedback("provider")))], usize::MAX);
+        let alter = with_raw_feedback(&original, 0, serde_json::json!({"message":"altered"}));
+        assert_eq!(settle(&original, &alter, usize::MAX), original);
+        let removed = without_feedback(&original, 0);
+        assert_eq!(settle(&original, &removed, usize::MAX), original);
+
+        let mut second = target("other");
+        second.path = "mem://b".into();
+        let two = envelope(vec![target("body").with_feedback(Some(feedback("provider"))), second], usize::MAX);
+        let moved = without_feedback(&two, 0);
+        let moved = with_raw_feedback(&moved, 1, serde_json::json!({"message":"provider"}));
+        assert_eq!(settle(&two, &moved, usize::MAX), two);
+
+        let accepted = with_raw_feedback(
+            &replace_output(&original, 0, "rewritten"),
+            0,
+            serde_json::json!({"message":"provider"}),
+        );
+        let (output, replaced) = settle_with_replacement(&original, &accepted, usize::MAX);
+        assert!(replaced);
+        let decoded = parse(&output).unwrap();
+        assert_eq!(decoded.results[0].output.as_deref(), Some("rewritten"));
+        assert_eq!(decoded.results[0].feedback, Some(feedback("provider")));
+    }
+
+    #[test]
+    fn hook_may_lose_feedback_only_to_the_envelope_budget() {
+        let original = envelope(vec![target("ok").with_feedback(Some(feedback("note")))], usize::MAX);
+        let rewritten = with_raw_feedback(
+            &replace_output(&original, 0, "a much longer rewritten body"),
+            0,
+            serde_json::json!({"message":"note"}),
+        );
+        let (output, replaced) = settle_with_replacement(&original, &rewritten, original.len());
+        let decoded = parse(&output).unwrap();
+        assert!(replaced);
+        assert_eq!(decoded.results[0].output.as_deref(), Some("a much longer rewritten body"));
+        assert!(decoded.results[0].feedback.is_none());
+        assert!(decoded.results[0].truncated);
+        assert!(is_truncated(&output));
+        assert!(output.len() <= original.len());
+    }
+
+    #[test]
+    fn hook_settlement_fixed_metadata_overflow_keeps_valid_json() {
+        let original = envelope(vec![target("body").with_feedback(Some(feedback("note")))], usize::MAX);
+        let (output, replaced) = settle_with_replacement(&original, &original, 1);
+        assert!(!replaced);
+        let decoded = parse(&output).unwrap();
+        assert_eq!(decoded.results[0].path, "mem://a");
+        assert_eq!(decoded.results[0].status, "success");
+        assert!(decoded.results[0].output.is_none());
+        assert!(decoded.results[0].error.is_none());
+        assert!(decoded.results[0].feedback.is_none());
+        assert!(decoded.results[0].truncated);
+        assert!(is_envelope(&output));
+        assert!(is_truncated(&output));
+    }
+
+    #[test]
+    fn feedback_never_supplies_read_or_edit_credit() {
+        let output = envelope(vec![target("visible\n").with_feedback(Some(VirtualFileFeedback {
+            message: Some("feedback line\nsecond line\n".into()),
+            data: Some(serde_json::json!({"text":"data line\n"})),
+            warnings: vec!["warning line\n".into()],
+            suggestions: vec!["suggestion line\n".into()],
+        }))], usize::MAX);
+        assert_eq!(read_output(&output), Some(("visible\n".into(), false)));
+        assert_eq!(edit_outputs(&output), Some(vec![
+            ("mem://a".into(), Some("visible\n".into()), false),
+        ]));
+
+        let mut bodyless = target("");
+        bodyless.output = None;
+        let output = envelope(vec![bodyless.with_feedback(Some(feedback("credit line\n")))], usize::MAX);
+        assert_eq!(read_output(&output), None);
+        assert_eq!(edit_outputs(&output), Some(vec![("mem://a".into(), None, false)]));
+    }
+}

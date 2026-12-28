@@ -986,6 +986,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             max_output_bytes: 4_096,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
+            virtual_files: Default::default(),
         };
         let policy_for_setup = policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {

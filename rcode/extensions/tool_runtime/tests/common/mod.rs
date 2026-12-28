@@ -337,6 +337,7 @@ pub fn policy(
         max_output_bytes,
         shell: rcode_protocol::ShellPolicy::default(),
         files: rcode_protocol::FilePolicy::default(),
+        virtual_files: rcode_protocol::VirtualFilePolicy::default(),
     }
 }
 

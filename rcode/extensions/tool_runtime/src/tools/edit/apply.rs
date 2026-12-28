@@ -10,7 +10,7 @@ use omp_edit::store::{EditStore, file_hash, seen_lines_from_body};
 use omp_edit::text::{normalize_to_lf, strip_bom};
 use omp_edit::{FileOp, HeaderKind, Location, StagedFile};
 use rcode_core::CoreResult;
-use rcode_protocol::ToolPresentationHandle;
+use rcode_protocol::{ToolPresentationHandle, VirtualFileFeedback};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ const RESPONSE_ADDED_RUN_CONTEXT_LINES: usize = 20;
 fn location_path(location: &Location) -> &Path {
     match location {
         Location::Disk(path) => path,
+        Location::Virtual(_) => unreachable!("disk commit received a virtual location"),
     }
 }
 
@@ -87,6 +88,18 @@ fn commit_failure(
     }
     policy::tool_error(sections.join(EDIT_RESULT_SEPARATOR))
 }
+pub(super) struct FeedbackEffect {
+    pub path: String,
+    pub feedback: Option<VirtualFileFeedback>,
+}
+
+#[derive(Default)]
+pub(super) struct EndpointEffects {
+    pub attempted: Vec<String>,
+    pub committed: Vec<String>,
+    pub feedback: Option<FeedbackEffect>,
+}
+
 
 /// Verifies all pre-images and applies staged files in payload order under the shared writer
 /// serialization guard. Earlier successful writes are never rolled back on a later failure; the
@@ -100,7 +113,7 @@ pub(super) async fn commit_and_format(
     presentation: Option<&ToolPresentationHandle>,
 ) -> CoreResult<String> {
     let mut display = presentation.map(|_| EditDisplay::default());
-    let result = commit_effects(auth, staged, store, display.as_mut()).await;
+    let result = commit_effects(auth, staged, store, display.as_mut(), None, None).await;
     if let (Some(presentation), Some(display)) = (presentation, display) {
         if display.has_observation() {
             if let Some(extra) = display.into_extra() {
@@ -111,11 +124,13 @@ pub(super) async fn commit_and_format(
     result
 }
 
-async fn commit_effects(
+pub(super) async fn commit_effects(
     auth: &AuthorizedSet,
     staged: Vec<StagedFile>,
     store: Arc<EditStore>,
     mut display: Option<&mut EditDisplay>,
+    mut effects: Option<&mut EndpointEffects>,
+    credit: Option<(&super::EditState, &rcode_core::Scope, &str, &str)>,
 ) -> CoreResult<String> {
     let summaries: Vec<String> = staged.iter().map(operation_summary).collect();
     let mut touched: BTreeMap<PathBuf, String> = BTreeMap::new();
@@ -295,7 +310,11 @@ async fn commit_effects(
         match file.op {
             FileOp::Noop => {
                 if file.record_snapshot {
-                    tag = Some(store.record(&source_location, &file.after, None));
+                    tag = Some(if credit.is_some() {
+                        store.record_bounded(&source_location, &file.after)
+                    } else {
+                        store.record(&source_location, &file.after, None)
+                    });
                 }
             }
             FileOp::Delete => {
@@ -329,7 +348,11 @@ async fn commit_effects(
                         );
                         return Err(commit_failure(failed, &texts, &unattempted));
                     }
+                    if let Some(effects) = effects.as_deref_mut() {
+                        effects.committed.push(destination_display.to_owned());
+                    }
                     if let Err(error) = tokio::fs::remove_file(&source).await {
+                        store.invalidate(&Location::Disk(destination.clone()));
                         let error = policy::io_error("remove moved edit source", &source, error);
                         let failed = format!(
                             "move '{}' to '{}': the destination was written, but removing the source failed: {error}; the source '{}' remains in place",
@@ -372,16 +395,25 @@ async fn commit_effects(
                 };
                 if file.record_snapshot {
                     tag = Some(if track_provenance {
-                        store.record_edit(&key, &file.before, &file.after)
+                        if credit.is_some() {
+                            super::record_bounded_edit(&store, &key, &file.before, &file.after)
+                        } else {
+                            store.record_edit(&key, &file.before, &file.after)
+                        }
+                    } else if credit.is_some() {
+                        store.record_bounded(&key, &file.after)
                     } else {
                         store.record(&key, &file.after, None)
                     });
-                    if track_provenance {
+                    if track_provenance || (credit.is_some() && file.header == HeaderKind::HashlineTag) {
                         provenance = Some(key);
                     }
                 }
                 store.reset_noop(&source_location);
             }
+        }
+        if let Some(effects) = effects.as_deref_mut() {
+            effects.committed.push(file.display.clone());
         }
         if let Some(clipboard) = file.clipboard_after.take() {
             store.commit_clipboard(&clipboard);
@@ -401,10 +433,14 @@ async fn commit_effects(
         );
         let text = format_file_text(&file, &header);
         if let Some(key) = &provenance {
-            let seen_lines = seen_lines_from_body(&text);
-            if !seen_lines.is_empty() {
-                if let Some(tag) = tag.as_deref() {
-                    store.record_seen_lines(key, tag, &seen_lines);
+            if let Some(tag) = tag.as_deref() {
+                if let Some((state, scope, execution_id, credit_path)) = credit {
+                    state.pending_virtual_edit(scope, execution_id, credit_path, key.clone(), tag.to_owned(), text.clone());
+                } else {
+                    let seen_lines = seen_lines_from_body(&text);
+                    if !seen_lines.is_empty() {
+                        store.record_seen_lines(key, tag, &seen_lines);
+                    }
                 }
             }
         }
@@ -415,7 +451,7 @@ async fn commit_effects(
     Ok(texts.join(EDIT_RESULT_SEPARATOR))
 }
 
-fn format_file_text(file: &StagedFile, header: &str) -> String {
+pub(super) fn format_file_text(file: &StagedFile, header: &str) -> String {
     if let Some(text) = &file.text_override {
         return text.clone();
     }
@@ -434,12 +470,13 @@ fn format_file_text(file: &StagedFile, header: &str) -> String {
         let mut lines: Vec<&str> = vec![header];
         lines.extend(file.before_preview.iter().map(String::as_str));
         let moved = file.move_to.as_ref().map(|move_to| {
-            let source = location_path(&file.location);
-            let destination = location_path(&move_to.location);
-            if source.parent() == destination.parent() {
-                format!("Moved to {}", move_to.display)
-            } else {
-                format!("Moved to {}", move_to.location.display())
+            match (&file.location, &move_to.location) {
+                (Location::Disk(source), Location::Disk(destination))
+                    if source.parent() != destination.parent() =>
+                {
+                    format!("Moved to {}", move_to.location.display())
+                }
+                _ => format!("Moved to {}", move_to.display),
             }
         });
         if let Some(moved) = &moved {

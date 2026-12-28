@@ -1,8 +1,12 @@
 //! Configurable `edit` tool, per-agent snapshot state, and hashline `read` rendering/credit.
 
 mod apply;
+mod disk_unit;
 mod display;
+mod mixed;
 mod source;
+mod virtual_edit;
+mod virtual_source;
 
 use super::render::{compact_path, diff_fence};
 use self::display::{DisplayFile, DisplayHunk, DisplayLine, decode_extra};
@@ -27,7 +31,7 @@ use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     keys, validate_tool_description, AgentContextState, ParamType, Tool, ToolCallRequest,
     ToolCallResult, ToolDefinition, ToolPresentationHandle, ToolPresentationHints,
-    ToolResultDisplay, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
+    ToolResultDisplay, VirtualFileInstanceId, VirtualFileVersion, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -59,6 +63,9 @@ pub(crate) struct EditState {
     /// Pending hashline read credit keyed by the presentation execution ID, which is unique per
     /// invocation even when model call IDs overlap.
     pending_reads: Mutex<HashMap<(String, String), HashMap<String, PendingRead>>>,
+    virtual_locations: Mutex<HashMap<(String, String, VirtualFileInstanceId, String, String, Option<VirtualFileVersion>), Location>>,
+    virtual_pending_reads: Mutex<HashMap<(String, String), HashMap<String, PendingRead>>>,
+    virtual_pending_edits: Mutex<HashMap<(String, String), HashMap<String, Vec<PendingEdit>>>>,
 }
 
 struct PendingRead {
@@ -66,6 +73,13 @@ struct PendingRead {
     text: String,
     rendered: String,
     displayed: Vec<u32>,
+}
+
+struct PendingEdit {
+    path: String,
+    location: Location,
+    tag: String,
+    rendered: String,
 }
 
 fn agent_key(scope: &Scope) -> (String, String) {
@@ -82,6 +96,9 @@ impl EditState {
             stores: Mutex::new(HashMap::new()),
             settle_locks: Mutex::new(HashMap::new()),
             pending_reads: Mutex::new(HashMap::new()),
+            virtual_locations: Mutex::new(HashMap::new()),
+            virtual_pending_edits: Mutex::new(HashMap::new()),
+            virtual_pending_reads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -124,6 +141,127 @@ impl EditState {
             .entry(key)
             .or_insert_with(|| Arc::new(EditStore::new()))
             .clone()
+    }
+
+    fn virtual_location(
+        &self,
+        scope: &Scope,
+        instance: VirtualFileInstanceId,
+        prefix: &str,
+        suffix: &str,
+        version: Option<VirtualFileVersion>,
+    ) -> Location {
+        let (session, agent) = agent_key(scope);
+        let key = (session, agent, instance, prefix.to_ascii_lowercase(), suffix.to_owned(), version);
+        let mut locations = self.virtual_locations.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = locations.len();
+        locations.entry(key).or_insert_with(|| Location::Virtual(next.to_string())).clone()
+    }
+
+    pub(crate) fn render_virtual_read(
+        &self,
+        scope: &Scope,
+        instance: VirtualFileInstanceId,
+        prefix: &str,
+        suffix: &str,
+        version: VirtualFileVersion,
+        text: String,
+        execution_id: &str,
+        mode: ConfigEditMode,
+    ) -> String {
+        if !matches!(mode, ConfigEditMode::Hashline) {
+            return text;
+        }
+        let location = self.virtual_location(scope, instance, prefix, suffix, Some(version));
+        let (_, body) = strip_bom(&text);
+        let normalized = normalize_to_lf(body).into_owned();
+        let tag = file_hash(&normalized);
+        let selected = split_addressable_file_lines(&normalized).join("\n");
+        let numbered = format_numbered_lines(&selected, 1);
+        let count = u32::try_from(numbered.split('\n').count()).unwrap_or(u32::MAX);
+        let displayed: Vec<u32> = (1..=count).collect();
+        let rendered = format!("[{prefix}://{suffix}#{tag}]\n{numbered}");
+        if execution_id.is_empty() {
+            credit_read(&self.store_for(scope), &location, &normalized, &displayed);
+        } else {
+            self.virtual_pending_reads.lock().unwrap_or_else(PoisonError::into_inner)
+                .entry(agent_key(scope)).or_default().insert(execution_id.to_owned(), PendingRead {
+                    location, text: normalized, rendered: rendered.clone(), displayed,
+                });
+        }
+        rendered
+    }
+
+    pub(crate) fn settle_virtual_read_call(
+        &self,
+        scope: &Scope,
+        execution_id: &str,
+        output: &str,
+        truncated: bool,
+        mode: ConfigEditMode,
+    ) {
+        let pending = self.virtual_pending_reads.lock().unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&agent_key(scope)).and_then(|pending| pending.remove(execution_id));
+        let Some(pending) = pending else { return; };
+        if !matches!(mode, ConfigEditMode::Hashline) { return; }
+        let complete = if output == pending.rendered {
+            output
+        } else if truncated && pending.rendered.starts_with(output) {
+            output.rfind('\n').map_or("", |index| &output[..=index])
+        } else {
+            return;
+        };
+        let allowed: HashSet<u32> = pending.displayed.iter().copied().collect();
+        let mut credited: Vec<u32> = seen_lines_from_body(complete).into_iter()
+            .filter(|line| allowed.contains(line)).collect();
+        credited.sort_unstable();
+        credited.dedup();
+        credit_read(&self.store_for(scope), &pending.location, &pending.text, &credited);
+    }
+
+    fn pending_virtual_edit(&self, scope: &Scope, execution_id: &str, path: &str, location: Location, tag: String, rendered: String) {
+        self.virtual_pending_edits.lock().unwrap_or_else(PoisonError::into_inner)
+            .entry(agent_key(scope)).or_default().entry(execution_id.to_owned()).or_default()
+            .push(PendingEdit { path: path.to_owned(), location, tag, rendered });
+    }
+
+    fn remap_virtual_edit_path(&self, scope: &Scope, execution_id: &str, old_path: &str, new_path: &str) {
+        if let Some(entries) = self.virtual_pending_edits.lock().unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&agent_key(scope)).and_then(|pending| pending.get_mut(execution_id))
+        {
+            for entry in entries.iter_mut().filter(|entry| entry.path == old_path) {
+                entry.path = new_path.to_owned();
+            }
+        }
+    }
+
+
+    pub(crate) fn settle_virtual_edit_call(
+        &self,
+        scope: &Scope,
+        execution_id: &str,
+        outputs: &[(String, Option<String>, bool)],
+        mode: ConfigEditMode,
+    ) {
+        let pending = self.virtual_pending_edits.lock().unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&agent_key(scope)).and_then(|pending| pending.remove(execution_id));
+        let Some(pending) = pending else { return; };
+        if !matches!(mode, ConfigEditMode::Hashline) { return; }
+        let store = self.store_for(scope);
+        for (path, output, truncated) in outputs {
+            let Some(output) = output else { continue; };
+            let entries: Vec<_> = pending.iter().filter(|entry| &entry.path == path).collect();
+            let original = entries.iter().map(|entry| entry.rendered.as_str()).collect::<Vec<_>>().join("\n\n");
+            let Some(complete) = complete_edit_output(&original, output, *truncated) else { continue; };
+            let mut offset = 0;
+            for entry in entries {
+                if offset >= complete.len() { break; }
+                let end = (offset + entry.rendered.len()).min(complete.len());
+                let seen = seen_lines_from_body(&complete[offset..end]);
+                if !seen.is_empty() { store.record_seen_lines(&entry.location, &entry.tag, &seen); }
+                offset += entry.rendered.len() + 2;
+            }
+        }
     }
 
     /// Renders a read result in hashline mode; `path` is the authorized absolute actual target.
@@ -253,6 +391,56 @@ impl EditState {
         {
             pending.remove(credit_id);
         }
+        if let Some(pending) = self.virtual_pending_reads.lock()
+            .unwrap_or_else(PoisonError::into_inner).get_mut(&key)
+        {
+            pending.remove(credit_id);
+        }
+        if let Some(pending) = self.virtual_pending_edits.lock()
+            .unwrap_or_else(PoisonError::into_inner).get_mut(&key)
+        {
+            pending.remove(credit_id);
+        }
+    }
+}
+
+fn complete_edit_output<'a>(original: &str, output: &'a str, truncated: bool) -> Option<&'a str> {
+    if output == original { Some(output) }
+    else if truncated && original.starts_with(output) {
+        Some(output.rfind('\n').map_or("", |index| &output[..=index]))
+    } else { None }
+}
+
+fn record_bounded_edit(store: &EditStore, location: &Location, before: &str, after: &str) -> String {
+    let tag = store.record_bounded_edit(location, before, after);
+    tag
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::record_bounded_edit;
+    use omp_edit::{store::EditStore, Location};
+    use std::path::PathBuf;
+
+    #[test]
+    fn bounded_edit_without_inherited_rows_stays_restricted() {
+        let store = EditStore::new();
+        let location = Location::Disk(PathBuf::from("/credit-test"));
+        store.record(&location, "before\n", Some(&[1]));
+        let tag = record_bounded_edit(&store, &location, "before\n", "after\n");
+        let snapshot = store.by_hash(&location, &tag).unwrap();
+        let seen = snapshot.seen_lines.unwrap();
+        assert!(seen.is_empty());
+        assert!(snapshot.restricted_empty);
+    }
+
+    #[test]
+    fn bounded_edit_keeps_inherited_rows() {
+        let store = EditStore::new();
+        let location = Location::Disk(PathBuf::from("/credit-test"));
+        store.record(&location, "kept\nbefore\n", Some(&[1]));
+        let tag = record_bounded_edit(&store, &location, "kept\nbefore\n", "kept\nafter\n");
+        assert!(store.by_hash(&location, &tag).unwrap().seen_lines.unwrap().contains(&1));
     }
 }
 
@@ -364,6 +552,46 @@ impl EditTool {
         }
         let engine = modes::engine_for(mode, true, 0.95, mode == OmpEditMode::Hashline, 0);
         let inspection = engine.inspect(&snapshot);
+        let base = match &workspace_policy.base_directory {
+            Some(base) => base.clone(),
+            None => std::env::current_dir().map_err(|error| {
+                policy::tool_error(format!("workspace policy violation: cannot capture the working directory: {error}"))
+            })?,
+        };
+        let cwd = if workspace_policy.workspace_root.is_absolute() {
+            workspace_policy.workspace_root.clone()
+        } else {
+            base.join(&workspace_policy.workspace_root)
+        };
+        let planning_policy = PathPolicy {
+            cwd: cwd.clone(), home_dir: cwd.clone(), url_schemes: Vec::new(),
+            url_alias_schemes: Vec::new(), plan_writable_roots: vec![cwd],
+            plan_active: false, block_auto_generated: false,
+        };
+        let plan = engine.plan(&snapshot, &planning_policy);
+        let dispatch_virtual = match &plan {
+            Ok(units) => mixed::plan_contains_virtual(units),
+            Err(_) => mixed::contains_virtual(&inspection),
+        };
+        if dispatch_virtual {
+            return mixed::execute(
+                &self.state, scope, workspace_policy, mode, &snapshot, plan, &planning_policy, &inspection,
+                &call_id, description.as_deref(), presentation,
+            ).await;
+        }
+        let planned_inspection = plan.as_ref().ok().map(|units| {
+            let mut inspection = omp_edit::Inspection::default();
+            for unit in units {
+                inspection.paths.push(unit.path.clone());
+                for destination in &unit.destinations {
+                    inspection.file_ops.push(omp_edit::FileOpIntent::Move {
+                        from: unit.path.clone(),
+                        to: destination.clone(),
+                    });
+                }
+            }
+            inspection
+        });
         let path_policy = path_policy_for(workspace_policy).await?;
         let store = self.state.store_for(scope);
         let mut auth = source::AuthorizedSet::load_initial(
@@ -372,7 +600,8 @@ impl EditTool {
             path_policy,
             &call_id,
             description.as_deref(),
-            &inspection,
+            planned_inspection.as_ref().unwrap_or(&inspection),
+            None,
         )
         .await?;
 
@@ -401,7 +630,7 @@ impl EditTool {
             };
             if !pending.is_empty() {
                 let progressed = auth
-                    .authorize_pending(scope, workspace_policy, pending, &call_id)
+                    .authorize_pending(scope, workspace_policy, pending, &call_id, None)
                     .await?;
                 if !progressed {
                     return Err(policy::tool_error(
@@ -414,7 +643,7 @@ impl EditTool {
                 let missing = auth.missing_staged_targets(staged);
                 if !missing.is_empty() {
                     let progressed = auth
-                        .authorize_pending(scope, workspace_policy, missing, &call_id)
+                        .authorize_pending(scope, workspace_policy, missing, &call_id, None)
                         .await?;
                     if progressed {
                         continue;
@@ -456,7 +685,7 @@ impl EditTool {
             if !pending.is_empty() {
                 drop(settle_guard);
                 let progressed = auth
-                    .authorize_pending(scope, workspace_policy, pending, &call_id)
+                    .authorize_pending(scope, workspace_policy, pending, &call_id, None)
                     .await?;
                 if !progressed {
                     return Err(policy::tool_error(
@@ -471,7 +700,7 @@ impl EditTool {
                     if !missing.is_empty() {
                         drop(settle_guard);
                         let progressed = auth
-                            .authorize_pending(scope, workspace_policy, missing, &call_id)
+                            .authorize_pending(scope, workspace_policy, missing, &call_id, None)
                             .await?;
                         if progressed {
                             continue;
@@ -713,6 +942,18 @@ impl Tool for EditTool {
 
     fn display_id(&self) -> Option<&str> {
         Some(EDIT_DISPLAY_ID)
+    }
+
+    fn output_is_error(&self, output: &str) -> bool {
+        crate::virtual_output::is_error(output)
+    }
+
+    fn output_truncated(&self, output: &str) -> bool {
+        crate::virtual_output::is_truncated(output)
+    }
+
+    fn preserve_output(&self, output: &str) -> bool {
+        crate::virtual_output::is_envelope(output)
     }
 
     /// Supplies the compact path title for the original requested target; the executor combines

@@ -168,44 +168,54 @@ fn blocked_operation_text(request: &ApprovalRequest) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FilePanelInfo {
     action: &'static str,
-    workspace_root: String,
+    workspace_root: Option<String>,
     path: String,
-    resolved_path: String,
+    resolved_path: Option<String>,
     destination: Option<String>,
     resolved_destination: Option<String>,
 }
 
 impl FilePanelInfo {
     fn from_operation(operation: &ApprovalOperation) -> Option<Self> {
-        let ApprovalOperation::File {
-            action,
-            workspace_root,
-            path,
-            resolved_path,
-            destination,
-            resolved_destination,
-        } = operation
-        else {
-            return None;
-        };
-        Some(Self {
-            action: file_operation_label(*action),
-            workspace_root: display_path(workspace_root),
-            path: display_path(path),
-            resolved_path: display_path(resolved_path),
-            destination: destination.as_deref().map(display_path),
-            resolved_destination: resolved_destination.as_deref().map(display_path),
-        })
+        match operation {
+            ApprovalOperation::File {
+                action, workspace_root, path, resolved_path, destination, resolved_destination,
+            } => Some(Self {
+                action: file_operation_label(*action),
+                workspace_root: Some(display_path(workspace_root)),
+                path: display_path(path),
+                resolved_path: Some(display_path(resolved_path)),
+                destination: destination.as_deref().map(display_path),
+                resolved_destination: resolved_destination.as_deref().map(display_path),
+            }),
+            ApprovalOperation::VirtualFile { action, path, destination } => Some(Self {
+                action: file_operation_label(*action),
+                workspace_root: None,
+                path: display_text(path),
+                resolved_path: None,
+                destination: destination.as_deref().map(display_text),
+                resolved_destination: None,
+            }),
+            _ => None,
+        }
     }
 
     fn primary_text(&self) -> String {
-        format!("{} {}", self.action, self.path)
+        if self.workspace_root.is_none() {
+            format!("Virtual {} {}", self.action, self.path)
+        } else {
+            format!("{} {}", self.action, self.path)
+        }
     }
 
     fn compact_operation_texts(&self) -> Vec<String> {
-        let mut lines = vec![format!("Resolved target: {}", self.resolved_path)];
+        let mut lines = Vec::new();
+        if let Some(resolved_path) = &self.resolved_path {
+            lines.push(format!("Resolved target: {resolved_path}"));
+        }
         if let Some(destination) = &self.destination {
-            lines.push(format!("Destination: {destination}"));
+            let label = if self.workspace_root.is_none() { "Virtual destination" } else { "Destination" };
+            lines.push(format!("{label}: {destination}"));
         }
         if let Some(destination) = &self.resolved_destination {
             lines.push(format!("Resolved destination: {destination}"));
@@ -279,7 +289,7 @@ impl TuiApproval {
             ApprovalOperation::Shell {
                 command, shell_type, ..
             } => super::markdown::highlight_shell(command, shell_type),
-            ApprovalOperation::File { .. } => vec![Line::raw(
+            ApprovalOperation::File { .. } | ApprovalOperation::VirtualFile { .. } => vec![Line::raw(
                 file.as_ref()
                     .map(FilePanelInfo::primary_text)
                     .unwrap_or_default(),
@@ -331,13 +341,13 @@ impl TuiApproval {
 
     fn header_parts(&self) -> (String, String) {
         if let Some(file) = &self.file {
-            return (file.action.to_string(), file.workspace_root.clone());
+            return (file.action.to_string(), file.workspace_root.clone().unwrap_or_else(|| "Virtual target".to_string()));
         }
         match &self.request.operation {
             ApprovalOperation::Shell {
                 cwd, shell_type, ..
             } => (display_text(shell_type), display_path(cwd)),
-            ApprovalOperation::File { .. } => (String::new(), String::new()),
+            ApprovalOperation::File { .. } | ApprovalOperation::VirtualFile { .. } => (String::new(), String::new()),
         }
     }
 
@@ -555,11 +565,18 @@ fn build_detail_source(
             ])
         };
         lines.push(words(field("Action: ", file.action)));
-        lines.push(words(field("Workspace: ", &file.workspace_root)));
-        lines.push(words(field("Path: ", &file.path)));
-        lines.push(words(field("Resolved target: ", &file.resolved_path)));
+        if let Some(workspace_root) = &file.workspace_root {
+            lines.push(words(field("Workspace: ", workspace_root)));
+            lines.push(words(field("Path: ", &file.path)));
+        } else {
+            lines.push(words(field("Virtual path: ", &file.path)));
+        }
+        if let Some(resolved_path) = &file.resolved_path {
+            lines.push(words(field("Resolved target: ", resolved_path)));
+        }
         if let Some(destination) = &file.destination {
-            lines.push(words(field("Destination: ", destination)));
+            let label = if file.workspace_root.is_none() { "Virtual destination: " } else { "Destination: " };
+            lines.push(words(field(label, destination)));
         }
         if let Some(destination) = &file.resolved_destination {
             lines.push(words(field("Resolved destination: ", destination)));
@@ -1396,5 +1413,37 @@ fn render_expanded(
             .take(layout.footer_height)
             .collect();
         frame.render_widget(Paragraph::new(visible), footer_area);
+    }
+}
+
+#[cfg(test)]
+mod virtual_tests {
+    use super::*;
+    use rcode_protocol::{AgentId, FileOperation, SessionId, TurnId};
+
+    #[test]
+    fn virtual_move_details_are_inert_and_have_no_disk_fields() {
+        let request = ApprovalRequest {
+            request_id: "request".into(),
+            session_id: SessionId::new("session"),
+            agent_id: AgentId::new("agent"),
+            turn_id: TurnId::new("turn"),
+            call_id: "call".into(),
+            description: "move".into(),
+            operation: ApprovalOperation::VirtualFile {
+                action: FileOperation::Edit,
+                path: "notes://source\u{1b}[2J".into(),
+                destination: Some("notes://destination".into()),
+            },
+        };
+        let approval = TuiApproval::new(request);
+        assert_eq!(approval.header_parts().1, "Virtual target");
+        let text = approval.detail_source.iter().flat_map(|line| &line.line.spans)
+            .map(|span| span.content.as_ref()).collect::<String>();
+        assert!(text.contains("Virtual path: notes://source\\u{1b}[2J"));
+        assert!(text.contains("Virtual destination: notes://destination"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("Workspace:"));
+        assert!(!text.contains("Resolved"));
     }
 }

@@ -52,6 +52,7 @@ fn policy_with_ancestry_and_shell(
         max_output_bytes,
         shell,
         files: FilePolicy::default(),
+        virtual_files: Default::default(),
     }
 }
 

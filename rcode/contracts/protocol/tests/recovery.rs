@@ -286,6 +286,7 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
                 action: FileAction::Allow,
             }],
         },
+        virtual_files: Default::default(),
     };
     let captured = WorkspaceCeiling::from(&live);
     assert_eq!(captured.ancestor_roots, live.ancestor_roots);

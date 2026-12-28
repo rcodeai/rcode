@@ -128,6 +128,7 @@ fn workspace_policy_or_default(scope: &Scope) -> WorkspacePolicy {
             max_output_bytes: 0,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
+            virtual_files: Default::default(),
         })
 }
 

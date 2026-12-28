@@ -49,6 +49,7 @@ fn workspace_policy() -> WorkspacePolicy {
         max_output_bytes: 65_536,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
+        virtual_files: Default::default(),
     }
 }
 

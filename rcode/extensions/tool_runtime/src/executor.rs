@@ -9,6 +9,7 @@ use crate::events::{self, Identity};
 use crate::executor_bgtask;
 use crate::output;
 use crate::policy;
+use crate::virtual_output;
 use crate::tools::{
     EditState, EditTool, ReadFileTool, ResumeSubagentTool, SpawnCustomSubagentTool,
     SpawnSubagentTool, SubagentLimits, CALL_ID_ARGUMENT, EDIT_MODE_ARGUMENT,
@@ -180,6 +181,7 @@ impl Drop for WaitReceiptGuard {
 /// Settles or discards deferred hashline read credit for one bound `read` call.
 struct ReadCreditGuard {
     state: Option<(Arc<EditState>, Scope, String, ConfigEditMode)>,
+    edit: bool,
     settled: bool,
 }
 
@@ -188,6 +190,7 @@ impl ReadCreditGuard {
         state: Option<Arc<EditState>>,
         mode: Option<ConfigEditMode>,
         scope: &Scope,
+        edit: bool,
         credit_id: String,
     ) -> Self {
         Self {
@@ -195,12 +198,30 @@ impl ReadCreditGuard {
                 .zip(mode)
                 .map(|(state, mode)| (state, scope.clone(), credit_id, mode)),
             settled: false,
+            edit,
         }
     }
 
     fn settle(&mut self, output: &str, truncated: bool) {
         if let Some((state, scope, credit_id, mode)) = &self.state {
             state.settle_read_call(scope, credit_id, output, truncated, *mode);
+        }
+        self.settled = true;
+    }
+
+    fn settle_virtual(&mut self, output: &str) {
+        if let Some((state, scope, credit_id, mode)) = &self.state {
+            if self.edit {
+                if let Some(outputs) = virtual_output::edit_outputs(output) {
+                    state.settle_virtual_edit_call(scope, credit_id, &outputs, *mode);
+                } else {
+                    state.discard_read_call(scope, credit_id);
+                }
+            } else if let Some((body, truncated)) = virtual_output::read_output(output) {
+                state.settle_virtual_read_call(scope, credit_id, &body, truncated, *mode);
+            } else {
+                state.discard_read_call(scope, credit_id);
+            }
         }
         self.settled = true;
     }
@@ -959,12 +980,12 @@ impl ToolRuntimeExecutor {
         } else {
             None
         };
-        let read_credit_state = if is_bound_read_file {
+        let read_credit_state = if is_bound_read_file || is_bound_edit {
             self.edit_state()
         } else {
             None
         };
-        let read_credit_mode = if is_bound_read_file {
+        let read_credit_mode = if is_bound_read_file || is_bound_edit {
             active_edit_mode
         } else {
             None
@@ -1385,20 +1406,22 @@ impl ToolRuntimeExecutor {
             }
         }
 
-        if let Err(error) = policy::resolve_boundaries(&workspace_policy).await {
-            return self
-                .reject_post_capture(
-                    scope,
-                    caller,
-                    &presentation,
-                    &call.id,
-                    &call.name,
-                    error.to_string(),
-                    started,
-                    workspace_policy.max_output_bytes,
-                    ToolPresentationStatus::Failed,
-                )
-                .await;
+        if !is_bound_fs {
+            if let Err(error) = policy::resolve_boundaries(&workspace_policy).await {
+                return self
+                    .reject_post_capture(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        error.to_string(),
+                        started,
+                        workspace_policy.max_output_bytes,
+                        ToolPresentationStatus::Failed,
+                    )
+                    .await;
+            }
         }
 
         let subagent_dispatch = self.subagent_tools.dispatch_for(&tool);
@@ -1509,6 +1532,7 @@ impl ToolRuntimeExecutor {
                     resume_limits,
                     work_read_credit_state,
                     work_read_credit_mode,
+                    is_bound_edit,
                 )
                 .await
             };
@@ -1613,11 +1637,14 @@ impl ToolRuntimeExecutor {
             read_credit_state,
             read_credit_mode,
             scope,
+            is_bound_edit,
             presentation.snapshot().execution_id,
         );
         let execution_presentation = presentation.clone();
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
+        let virtual_dispatch = Arc::new(AtomicBool::new(false));
+        let execution_tool = Arc::clone(&tool);
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
@@ -1649,7 +1676,7 @@ impl ToolRuntimeExecutor {
                         )
                         .await
                         .map(ExecutionOutcome::Subagent),
-                    None => tool
+                    None => execution_tool
                         .execute_presented(scope, policy, arguments, execution_presentation)
                         .await
                         .map(ExecutionOutcome::Output),
@@ -1657,7 +1684,7 @@ impl ToolRuntimeExecutor {
             };
             let timed = tokio::time::timeout(
                 Duration::from_millis(workspace_policy.default_timeout_ms),
-                invocation,
+                virtual_output::track(Arc::clone(&virtual_dispatch), invocation),
             );
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
@@ -1770,16 +1797,20 @@ impl ToolRuntimeExecutor {
             }
         };
 
-        let result = output::cap_result(
-            ToolCallResult {
-                call_id: call.id,
-                name: call.name,
-                output,
-                is_error: false,
-                truncated: false,
-            },
-            workspace_policy.max_output_bytes,
-        );
+        let virtual_result = virtual_dispatch.load(Ordering::Relaxed);
+        let mut result = ToolCallResult {
+            call_id: call.id,
+            name: call.name,
+            output,
+            is_error: false,
+            truncated: false,
+        };
+        if virtual_result && tool.preserve_output(&result.output) {
+            result.is_error = tool.output_is_error(&result.output);
+            result.truncated = tool.output_truncated(&result.output);
+        } else {
+            result = output::cap_result(result, workspace_policy.max_output_bytes);
+        }
         let authoritative_result = result.clone();
 
         let mut after = ToolResultHookPayload {
@@ -1806,8 +1837,8 @@ impl ToolRuntimeExecutor {
                     scope,
                     caller,
                     &presentation,
-                    &after.result.call_id,
-                    &after.result.name,
+                    &authoritative_result.call_id,
+                    &authoritative_result.name,
                     format!("tool.after_execute hook failed: {error}"),
                     started,
                     workspace_policy.max_output_bytes,
@@ -1824,13 +1855,23 @@ impl ToolRuntimeExecutor {
             wait_receipt_guard.disarm();
         }
         // Re-apply the cap so a post-processing hook can never expand output past policy.
-        let result = output::cap_result(after.result, workspace_policy.max_output_bytes);
+        let (result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
+            virtual_output::settle_result(&authoritative_result, &after.result, workspace_policy.max_output_bytes)
+        } else {
+            (output::cap_result(after.result, workspace_policy.max_output_bytes), false)
+        };
         let status = if result.is_error {
             ToolPresentationStatus::Failed
         } else {
             ToolPresentationStatus::Succeeded
         };
-        if !after_rewritten && !result.is_error {
+        if virtual_result && tool.preserve_output(&authoritative_result.output) {
+            if virtual_replaced {
+                read_credit.discard();
+            } else {
+                read_credit.settle_virtual(&result.output);
+            }
+        } else if !after_rewritten && !result.is_error && !is_bound_edit {
             read_credit.settle(&result.output, result.truncated);
         } else {
             read_credit.discard();
@@ -1873,6 +1914,7 @@ impl ToolRuntimeExecutor {
         resume_limits: SubagentLimits,
         read_credit_state: Option<Arc<EditState>>,
         read_credit_mode: Option<ConfigEditMode>,
+        is_bound_edit: bool,
     ) -> ToolCallResult {
         let max_output_bytes = policy.max_output_bytes;
         let default_timeout_ms = policy.default_timeout_ms;
@@ -1883,12 +1925,15 @@ impl ToolRuntimeExecutor {
             read_credit_state,
             read_credit_mode,
             &scope,
+            is_bound_edit,
             wait_execution_id.clone(),
         );
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
         let execution_presentation = presentation.clone();
         let invocation_scope = scope.clone();
+        let virtual_dispatch = Arc::new(AtomicBool::new(false));
+        let execution_tool = Arc::clone(&tool);
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
@@ -1920,7 +1965,7 @@ impl ToolRuntimeExecutor {
                         )
                         .await
                         .map(ExecutionOutcome::Subagent),
-                    None => tool
+                    None => execution_tool
                         .execute_presented(
                             &invocation_scope,
                             &policy,
@@ -1932,7 +1977,7 @@ impl ToolRuntimeExecutor {
                 }
             };
             let timed =
-                tokio::time::timeout(Duration::from_millis(default_timeout_ms), invocation);
+                tokio::time::timeout(Duration::from_millis(default_timeout_ms), virtual_output::track(Arc::clone(&virtual_dispatch), invocation));
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
             pin_mut!(cancelled);
@@ -1996,16 +2041,20 @@ impl ToolRuntimeExecutor {
         let (result, status, feedback) = match executed {
             Ok(ExecutionOutcome::Output(output))
             | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => {
-                let result = output::cap_result(
-                    ToolCallResult {
-                        call_id: call_id.clone(),
-                        name: tool_name.clone(),
-                        output,
-                        is_error: false,
-                        truncated: false,
-                    },
-                    max_output_bytes,
-                );
+                let virtual_result = virtual_dispatch.load(Ordering::Relaxed);
+                let mut result = ToolCallResult {
+                    call_id: call_id.clone(),
+                    name: tool_name.clone(),
+                    output,
+                    is_error: false,
+                    truncated: false,
+                };
+                if virtual_result && tool.preserve_output(&result.output) {
+                    result.is_error = tool.output_is_error(&result.output);
+                    result.truncated = tool.output_truncated(&result.output);
+                } else {
+                    result = output::cap_result(result, max_output_bytes);
+                }
                 let authoritative_result = result.clone();
                 let mut after = ToolResultHookPayload {
                     session_id: caller.session_id.clone(),
@@ -2051,13 +2100,23 @@ impl ToolRuntimeExecutor {
                         wait_receipt_guard.disarm();
                     }
                     // Re-apply the cap so a post-processing hook can never expand output.
-                    let result = output::cap_result(after.result, max_output_bytes);
+                    let (result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
+                        virtual_output::settle_result(&authoritative_result, &after.result, max_output_bytes)
+                    } else {
+                        (output::cap_result(after.result, max_output_bytes), false)
+                    };
                     let status = if result.is_error {
                         ToolPresentationStatus::Failed
                     } else {
                         ToolPresentationStatus::Succeeded
                     };
-                    if !after_rewritten && !result.is_error {
+                    if virtual_result && tool.preserve_output(&authoritative_result.output) {
+                        if virtual_replaced {
+                            read_credit.discard();
+                        } else {
+                            read_credit.settle_virtual(&result.output);
+                        }
+                    } else if !after_rewritten && !result.is_error && !is_bound_edit {
                         read_credit.settle(&result.output, result.truncated);
                     } else {
                         read_credit.discard();

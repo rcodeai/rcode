@@ -8,6 +8,7 @@ use crate::config::EditMode as ConfigEditMode;
 use crate::events::Identity;
 use crate::executor::DESCRIPTION_ARGUMENT;
 use crate::policy::{self, Boundaries, FilePolicyDecision};
+use crate::virtual_output::{self, TargetResult};
 use crate::tools::{
     additions_only_diff_markdown, bool_argument, parameter, string_argument,
     take_edit_mode_argument, EditState, CALL_ID_ARGUMENT,
@@ -18,8 +19,9 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileOperation,
     ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
-    ToolPresentationHints, ToolResultDisplay, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
-    validate_tool_description,
+    ToolPresentationHints, ToolResultDisplay, VirtualFileChange, VirtualFileCommit,
+    VirtualFileExpected, VirtualFileFeedback, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
+    parse_virtual_target, validate_tool_description,
 };
 use serde_json::{Map, Value};
 use std::ffi::OsString;
@@ -37,6 +39,7 @@ const READ_FILE_DISPLAY_ID: &str = "rcode.read";
 const WRITE_FILE_DISPLAY_ID: &str = "rcode.write";
 const READ_FILE_LEN_EXTRA: &str = "file_len";
 const READ_FILE_FORMAT_EXTRA: &str = "format";
+const READ_FILE_VIRTUAL_EXTRA: &str = "virtual";
 const READ_FILE_FORMAT_HASHLINE: &str = "hashline";
 const READ_FILE_FORMAT_TEXT: &str = "text";
 const REQUESTED_ADDITIONS_LABEL: &str = "Requested additions";
@@ -228,6 +231,19 @@ pub(crate) async fn authorize(
     call_id: &str,
     description: Option<&str>,
 ) -> CoreResult<AuthorizedFile> {
+    authorize_with_resolved(scope, policy, action, path, destination, call_id, description, None).await
+}
+
+pub(crate) async fn authorize_with_resolved(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    path: &Path,
+    destination: Option<&Path>,
+    call_id: &str,
+    description: Option<&str>,
+    mut resolved: Option<&mut Vec<(PathBuf, PathBuf)>>,
+) -> CoreResult<AuthorizedFile> {
     let boundaries = policy::resolve_boundaries(policy).await?;
     let requested_path = normalize_requested_path(&boundaries, path);
     let requested_destination = destination.map(|path| normalize_requested_path(&boundaries, path));
@@ -271,6 +287,12 @@ pub(crate) async fn authorize(
             )));
         }
         FilePolicyDecision::DenyRule => {
+            if let Some(resolved) = resolved.as_deref_mut() {
+                resolved.push((requested_path.clone(), resolved_path.clone()));
+                if let (Some(requested), Some(actual)) = (&requested_destination, &resolved_destination) {
+                    resolved.push((requested.clone(), actual.clone()));
+                }
+            }
             return Err(policy::tool_error(format!(
                 "file operation denied by file policy: {}",
                 action_label(action)
@@ -295,7 +317,7 @@ pub(crate) async fn authorize(
     let caller_before = Identity::from_scope(scope).ok();
 
     if decision == FilePolicyDecision::Ask {
-        request_file_approval(
+        if let Err(error) = request_file_approval(
             scope,
             policy,
             action,
@@ -305,8 +327,15 @@ pub(crate) async fn authorize(
             &resolved_path,
             &requested_destination,
             &resolved_destination,
-        )
-        .await?;
+        ).await {
+            if let Some(resolved) = resolved.as_deref_mut() {
+                resolved.push((requested_path.clone(), resolved_path.clone()));
+                if let (Some(requested), Some(actual)) = (&requested_destination, &resolved_destination) {
+                    resolved.push((requested.clone(), actual.clone()));
+                }
+            }
+            return Err(error);
+        }
     }
 
     let authorized = AuthorizedFile {
@@ -323,6 +352,12 @@ pub(crate) async fn authorize(
         caller: caller_before,
     };
     authorized.revalidate().await?;
+    if let Some(resolved) = resolved {
+        resolved.push((authorized.requested_path.clone(), authorized.resolved_path.clone()));
+        if let (Some(requested), Some(actual)) = (&authorized.requested_destination, &authorized.resolved_destination) {
+            resolved.push((requested.clone(), actual.clone()));
+        }
+    }
     Ok(authorized)
 }
 
@@ -702,6 +737,18 @@ impl Tool for ReadFileTool {
         path_presentation(call)
     }
 
+    fn output_is_error(&self, output: &str) -> bool {
+        virtual_output::is_error(output)
+    }
+
+    fn output_truncated(&self, output: &str) -> bool {
+        virtual_output::is_truncated(output)
+    }
+
+    fn preserve_output(&self, output: &str) -> bool {
+        virtual_output::is_envelope(output)
+    }
+
     /// Supplies only a file information header suffix; the read body itself is never framed.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
@@ -721,6 +768,25 @@ impl Tool for ReadFileTool {
             .and_then(|extra| extra.get(READ_FILE_FORMAT_EXTRA))
             .and_then(Value::as_str)
             == Some(READ_FILE_FORMAT_HASHLINE);
+        if extra
+            .and_then(|extra| extra.get(READ_FILE_VIRTUAL_EXTRA))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let (output, truncated) = virtual_output::read_output(&result.output)?;
+            let count = output.lines().count().saturating_sub(usize::from(hashline && !output.is_empty()));
+            let label = if count == 1 { "line" } else { "lines" };
+            let suffix = if truncated {
+                format!("{count} {label} shown (partial)")
+            } else {
+                format!("{count} {label}")
+            };
+            return Some(ToolResultDisplay {
+                markdown: String::new(),
+                max_lines: None,
+                header_suffix: Some(suffix),
+            });
+        }
         let suffix = read_file_header_suffix(result, extra, hashline);
         Some(ToolResultDisplay {
             markdown: String::new(),
@@ -776,6 +842,77 @@ impl ReadFileTool {
             .map(|presentation| presentation.snapshot().execution_id)
             .unwrap_or_default();
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
+        match parse_virtual_target(path) {
+            Ok(None) => {}
+            target => {
+                virtual_output::mark_virtual_dispatch();
+                let direct_credit_id = if execution_id.is_empty() {
+                    Some(format!(
+                        "virtual-direct-{}",
+                        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                    ))
+                } else {
+                    None
+                };
+                let credit_id = direct_credit_id.as_deref().unwrap_or(&execution_id);
+                if let Some(presentation) = &presentation {
+                    let mut extra = Map::new();
+                    extra.insert(READ_FILE_VIRTUAL_EXTRA.to_string(), Value::Bool(true));
+                    extra.insert(
+                        READ_FILE_FORMAT_EXTRA.to_string(),
+                        Value::String(if matches!(mode, ConfigEditMode::Hashline) {
+                            READ_FILE_FORMAT_HASHLINE
+                        } else {
+                            READ_FILE_FORMAT_TEXT
+                        }.to_string()),
+                    );
+                    let _ = presentation.submit_extra(extra);
+                }
+                let result = match target {
+                    Err(error) => Err(error),
+                    Ok(Some(target)) => {
+                        let authorized = crate::virtual_access::authorize(
+                            scope, workspace_policy, FileOperation::Read, path, None,
+                            &call_id, description.as_deref(),
+                        ).await;
+                        match authorized {
+                            Err(error) => Err(error),
+                            Ok(authorized) => match authorized.revalidate() {
+                                Err(error) => Err(error),
+                                Ok(()) => match authorized.handle.provider().read(&authorized.request).await {
+                                    Err(error) => Err(error),
+                                    Ok(None) => Err(policy::tool_error("virtual file not found")),
+                                    Ok(Some(snapshot)) => {
+                                        let feedback = snapshot.feedback;
+                                        let rendered = self.state.render_virtual_read(
+                                            scope,
+                                            authorized.handle.instance_id(),
+                                            target.prefix,
+                                            target.path,
+                                            snapshot.version,
+                                            snapshot.text,
+                                            credit_id,
+                                            mode,
+                                        );
+                                        Ok((rendered, feedback))
+                                    }
+                                },
+                            },
+                        }
+                    }
+                    Ok(None) => unreachable!(),
+                };
+                let output = virtual_result(path, result, workspace_policy.max_output_bytes)?;
+                if let Some(credit_id) = direct_credit_id {
+                    if let Some((body, truncated)) = virtual_output::read_output(&output) {
+                        self.state.settle_virtual_read_call(scope, &credit_id, &body, truncated, mode);
+                    } else {
+                        self.state.discard_read_call(scope, &credit_id);
+                    }
+                }
+                return Ok(output);
+            }
+        }
         let authorized = authorize(
             scope,
             workspace_policy,
@@ -938,6 +1075,18 @@ impl Tool for WriteFileTool {
         path_presentation(call)
     }
 
+    fn output_is_error(&self, output: &str) -> bool {
+        virtual_output::is_error(output)
+    }
+
+    fn output_truncated(&self, output: &str) -> bool {
+        virtual_output::is_truncated(output)
+    }
+
+    fn preserve_output(&self, output: &str) -> bool {
+        virtual_output::is_envelope(output)
+    }
+
     /// Projects the original requested content as an additions-only fenced diff on confirmed
     /// success without reading the old file. Ordinary success starts directly with the diff
     /// fence; only a hook-rewritten invocation labels it as the original request rather than
@@ -986,6 +1135,20 @@ impl Tool for WriteFileTool {
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
         let content = string_argument(&arguments, CONTENT_ARGUMENT)?;
         let create_parents = bool_argument(&arguments, CREATE_PARENTS_ARGUMENT)?;
+        match parse_virtual_target(path) {
+            Ok(None) => {}
+            target => {
+                virtual_output::mark_virtual_dispatch();
+                let result = match target {
+                    Err(error) => Err(error),
+                    Ok(Some(_)) => write_virtual(
+                        scope, workspace_policy, path, content, &call_id, description.as_deref(),
+                    ).await,
+                    Ok(None) => unreachable!(),
+                };
+                return virtual_result(path, result, workspace_policy.max_output_bytes);
+            }
+        }
 
         let requested = Path::new(path);
         if requested.file_name().is_none() {
@@ -1048,6 +1211,55 @@ impl Tool for WriteFileTool {
             target.display()
         ))
     }
+}
+
+async fn write_virtual(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    path: &str,
+    content: &str,
+    call_id: &str,
+    description: Option<&str>,
+) -> CoreResult<(String, Option<VirtualFileFeedback>)> {
+    let authorized = crate::virtual_access::authorize(
+        scope, policy, FileOperation::Write, path, None, call_id, description,
+    ).await?;
+    authorized.revalidate()?;
+    let snapshot = authorized.handle.provider().read(&authorized.request).await?;
+    let expected = match snapshot {
+        Some(snapshot) => VirtualFileExpected::Version(snapshot.version),
+        None => VirtualFileExpected::Missing,
+    };
+    authorized.revalidate()?;
+    let committed = authorized.handle.provider().commit(
+        &authorized.request,
+        VirtualFileCommit {
+            expected,
+            change: VirtualFileChange::Put { text: content.to_string() },
+        },
+    ).await?;
+    let persisted_len = committed.actual_text.as_deref().unwrap_or(content).len();
+    Ok((format!("wrote {persisted_len} bytes to {path}"), committed.feedback))
+}
+
+fn virtual_result(
+    path: &str,
+    result: CoreResult<(String, Option<VirtualFileFeedback>)>,
+    cap: usize,
+) -> CoreResult<String> {
+    let (status, output, error, feedback) = match result {
+        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        Ok((output, feedback)) => ("success", Some(output), None, feedback),
+        Err(error) => ("failure", None, Some(error.to_string()), None),
+    };
+    Ok(virtual_output::envelope(vec![TargetResult {
+        path: path.to_string(),
+        status: status.to_string(),
+        output,
+        error,
+        truncated: false,
+        feedback: None,
+    }.with_feedback(feedback)], cap))
 }
 
 /// Creates the missing parent directories of a canonical actual target one component at a time,

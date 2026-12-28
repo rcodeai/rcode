@@ -19,6 +19,8 @@ mod shell_bindings;
 mod shell_config;
 mod shell_worker;
 mod tools;
+mod virtual_access;
+mod virtual_output;
 
 pub use config::{EditMode, EditRule, ToolRuntimeConfig};
 pub use shell_config::ShellConfig;
@@ -34,7 +36,7 @@ use rcode_core::{
 };
 use rcode_protocol::{
     keys, ApprovalBroker, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation,
-    ToolVisibility,
+    ToolVisibility, VirtualFileRegistry,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -296,6 +298,8 @@ impl Extension for ToolRuntimeExtension {
 
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
+        let virtual_registry = scope.get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
+        scope.register_service::<virtual_access::CanonicalRegistry>(Arc::new(virtual_access::CanonicalRegistry(virtual_registry)))?;
         scope.register_service::<ApprovalBroker>(Arc::new(ApprovalBroker::default()))?;
 
         // Reserve every built-in name unconditionally for the registry lifetime, even when the

@@ -2671,6 +2671,7 @@ pub(crate) fn resume_child_workspace_policy(
         max_output_bytes: parent.max_output_bytes.min(original.max_output_bytes),
         shell: parent.shell.clone(),
         files: parent.files.clone(),
+        virtual_files: parent.virtual_files.clone(),
     }))
 }
 
@@ -2712,6 +2713,7 @@ fn narrow_child_workspace_policy(
         max_output_bytes: parent.max_output_bytes,
         shell: parent.shell.clone(),
         files: parent.files.clone(),
+        virtual_files: parent.virtual_files.clone(),
     };
     parent.narrow(&requested).map(Some)
 }
@@ -2759,6 +2761,7 @@ mod resume_workspace_policy_tests {
             max_output_bytes,
             shell,
             files: FilePolicy::default(),
+            virtual_files: Default::default(),
         }
     }
 
