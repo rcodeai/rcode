@@ -865,7 +865,7 @@ edition = "2021"
                 "libs/base/src/lib.rs",
                 "pub fn value() -> &'static str {\n    \"base\"\n}\n",
             );
-            fixture.write_extension("local_ext", "local-ext", true);
+            fixture.write_extension("local-ext", "local-ext", true);
             fixture.write_extension("starter-template", "starter-template", true);
             fixture.write_extension("plain_dep", "plain-dep", false);
             fixture
@@ -1146,7 +1146,7 @@ edition = "2021"
         let variant_manifest =
             fs::read_to_string(&variant_manifest_path).expect("read generated manifest");
         assert!(variant_manifest.contains("local-ext"));
-        assert!(variant_manifest.contains("user_extensions/local_ext"));
+        assert!(variant_manifest.contains("user_extensions/local-ext"));
         assert!(!variant_manifest.contains("starter-template"));
         assert!(!variant_manifest.contains("plain-dep"));
         let canonical_root = fixture
@@ -1200,7 +1200,7 @@ edition = "2021"
             variant_manifest
         );
 
-        fs::remove_dir_all(fixture.path("user_extensions/local_ext"))
+        fs::remove_dir_all(fixture.path("user_extensions/local-ext"))
             .expect("remove local extension");
         assert_eq!(
             fixture
@@ -1211,7 +1211,7 @@ edition = "2021"
         let manifest_after_removal =
             fs::read_to_string(&variant_manifest_path).expect("read manifest after removal");
         assert!(!manifest_after_removal.contains("local-ext"));
-        assert!(!manifest_after_removal.contains("user_extensions/local_ext"));
+        assert!(!manifest_after_removal.contains("user_extensions/local-ext"));
         assert_eq!(
             fs::read(&source_manifest_path).expect("read source manifest after removal"),
             source_manifest
@@ -1351,7 +1351,7 @@ edition = "2021"
         let fixture = Fixture::new();
         let source_lock_path = fixture.path("presets/demo/Cargo.lock");
         let variant_lock_path = fixture.path("presets/.local/demo/Cargo.lock");
-        fs::remove_dir_all(fixture.path("user_extensions/local_ext"))
+        fs::remove_dir_all(fixture.path("user_extensions/local-ext"))
             .expect("remove local extension so source lock matches");
 
         assert_eq!(

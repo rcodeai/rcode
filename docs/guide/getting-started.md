@@ -33,6 +33,8 @@ Source archives such as GitHub zip or tarball downloads omit submodule contents;
 > `cargo rcode-preset` variants use an independent lockfile under `rcode/presets/.local/<preset>/`: a missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source.
 >
 > Cargo flags such as `--offline`, `--locked`, and `--frozen` after the preset apply to that local copy.
+>
+> The outer alias bootstrap always uses `--locked` against `rcode/Cargo.lock` and fails if it needs updating. User extensions are standalone crates with their own lockfiles; presets resolve them under the consuming preset or generated variant lockfile.
 
 ## Configure `~/.rcode/shared/config.toml`
 

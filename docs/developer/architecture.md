@@ -16,7 +16,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
         │       (composition-selected backend; chatbot/daemon discover; minimal excludes it and registers it explicitly)
         ├──▶ rcode/extensions/config_command (optional shared caller-bound `/config`)
         ├──▶ rcode/extensions/*          (other official extensions; auto-discovered)
-        ├──▶ rcode/user_extensions/*     (custom extensions; auto-discovered)
+        ├──▶ rcode/user_extensions/*     (standalone custom extensions; discovered when composed)
         │
         ▼
    rcode/contracts/{protocol,config,command} (base protocol and feature contracts; zero-I/O shared DTOs, traits, hooks, topics)
@@ -32,6 +32,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
   Dev and build dependencies are not discovered, and optional and feature/target selection are honored. `BuildOptions.excluded_packages` can omit exact Cargo package names from generated registration (`BLD-API-02`).
 
   Discovery is registration only and does not select an extension for a role. The same package provides the repository-root `cargo rcode-preset <command> <preset>` local composition command and `cargo rcode-<command>` workspace aliases (`BLD-API-03`).
+
+  User extensions and presets are standalone Cargo projects outside the root workspace. Each has its own lockfile; generated local compositions have separate lockfiles and resolve their user-extension path dependencies independently.
 - **`rcode/extensions/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared file-backed checkpoint extension.
 
   Every composition explicitly selects exactly one checkpoint backend independent of extension origin and checkpoint participation. Only the selected provider may register it; discovery alone is not authorization, and ordinary extensions must not install or replace it (`CTR-INV-08`, `CTR-INV-11`).

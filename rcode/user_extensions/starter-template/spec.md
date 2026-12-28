@@ -101,6 +101,7 @@ async fn execute(
 ## Dependencies & Configuration
 
 - Dependencies: `rcode-core`, `rcode-protocol`, `async-trait`, `serde`, `serde_json`, `tracing`; dev-only `tokio` (`macros`, `rt`) for `#[tokio::test]`.
+- The template is a standalone workspace under `UEXT-INV-01`. Copies must update their own lockfile after renaming the package.
 - Configuration namespace: `"starter_template"` (see `USTR-API-02`). No environment variables, files, or global state are read.
 - Checkpoint participation: `Stateless`; no participant ID, no backend dependency, no retention or directory settings owned here.
 

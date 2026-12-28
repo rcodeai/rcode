@@ -7,7 +7,7 @@ description: Workspace and preset tests, release builds, and local docs commands
 
 Run repository-root Cargo aliases from the repository root; they are defined in the repository-root `.cargo/config.toml`. Do not `cd rcode` before using them.
 
-The standalone presets remain outside the `rcode/` workspace and are built or tested directly with `--manifest-path rcode/presets/<preset>/Cargo.toml`.
+Standalone presets and user extensions remain outside the `rcode/` workspace. Build or test each directly with its own `--manifest-path` and lockfile.
 
 For component boundaries, see the [architecture guide](/developer/architecture); the [configuration overview](/configuration/) covers user-facing settings, and the [minimal template](/presets/minimal) shows the smallest standalone composition to build on.
 
@@ -45,8 +45,12 @@ cargo rcode-clean
 From the repository root:
 
 ```sh
-# Source workspace (core, build_support, checkpoint_support, extensions/*, user_extensions/*; real contract crates join automatically through native path dependencies (`members=auto`, CTR-INV-05), not a `contracts/*` wildcard or explicit contract member list)
+# Source workspace; real contract crates join through path dependencies
 cargo rcode-test --workspace --lib --tests
+
+# Standalone user extensions, including the copyable template
+cargo test --locked --manifest-path rcode/user_extensions/starter-template/Cargo.toml
+cargo test --locked --manifest-path rcode/user_extensions/rcode-openai-codex/Cargo.toml
 
 # Local composition variants: run against the actual local composition
 cargo rcode-preset test minimal
@@ -117,7 +121,9 @@ Removing a local extension removes it from the next generated manifest. Local ex
 
 Each generated variant has its own Cargo lockfile. On first use, a missing local lock is initialized from the source preset lockfile if present; an existing local lock is never refreshed from the source preset lock.
 
-Cargo options after the preset (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and are enforced against that local copy; the workspace alias bootstrap runs first and may update `rcode/Cargo.lock`. Authored preset files and lockfiles are never modified (`PRE-INV-06`).
+Cargo options after the preset (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and its local lockfile. The outer workspace alias bootstrap always uses `--locked` and fails if `rcode/Cargo.lock` needs updating. Authored presets and their lockfiles are never modified (`PRE-INV-06`).
+
+The root workspace, each standalone user extension, each authored preset, and each generated variant resolve independently. A preset consuming a user extension as a path dependency uses the preset's lockfile, not the extension's lockfile.
 
 Ordinary stock commands are unchanged: `cargo build`, `cargo run`, and `cargo test` with `--manifest-path rcode/presets/<preset>/Cargo.toml` discover only the dependencies declared in that preset's manifest, and the stock preset guarantees (including `minimal`'s empty discovery set) describe those direct builds.
 

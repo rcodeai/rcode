@@ -9,7 +9,7 @@ See the parent [user extension authoring guide](../README.md) for the full `UEXT
 From the workspace root (`rcode/`), copy the directory into a new extension crate:
 
 ```sh
-cp -R user_extensions/starter-template user_extensions/my_guard
+cp -R user_extensions/starter-template user_extensions/my-guard
 ```
 
 Update `Cargo.toml`'s package name and description. Keep the static factory metadata, changing `entry` only if the factory function is renamed:
@@ -23,7 +23,15 @@ Rename the extension identity (`StarterTemplateExtension::name()` and `EXTENSION
 
 Replace the copied root `spec.md`, `tasks.md`, and README with documents for the behavior you actually ship. The copied crate must continue to export `create_extension() -> CoreResult<Arc<dyn Extension>>` and to declare checkpoint participation explicitly.
 
-The in-repository manifest inherits the workspace Rust version and dependency versions. If you move the crate outside this workspace, adapt those inherited manifest entries to the destination workspace.
+This is a standalone workspace with explicit dependency versions and its own `Cargo.lock`. Its project dependencies use relative paths to `rcode-core` and `rcode-protocol`; adjust those paths if moving the crate elsewhere.
+
+After renaming the package or changing dependencies, update the copied crate's lockfile. From the repository root, test it independently:
+
+```sh
+cargo test --locked --manifest-path rcode/user_extensions/my-guard/Cargo.toml
+```
+
+Workspace aliases do not test user extensions. A consuming preset resolves the path dependency using its own lockfile, independently of the extension lockfile.
 
 Keep runtime dependencies limited to public `rcode-core`, `rcode-protocol`, and any thin feature `*-contract` crates.
 
@@ -40,7 +48,7 @@ rcode-user-starter-template = { path = "../../user_extensions/starter-template" 
 For a renamed copy, use its package name and path, for example:
 
 ```toml
-my-guard = { path = "../../user_extensions/my_guard" }
+my-guard = { path = "../../user_extensions/my-guard" }
 ```
 
 `rcode-build` discovers the dependency's `[package.metadata.rcode]` factory and links the extension into the preset. No manual factory call or edits to `core/`, `contracts/protocol/`, or official extension source are needed.

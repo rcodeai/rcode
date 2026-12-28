@@ -1,5 +1,5 @@
 [alias]
-rcode-preset = "run --quiet --manifest-path rcode/Cargo.toml --package rcode-build --bin cargo-rcode --features compose --"
+rcode-preset = "run --locked --quiet --manifest-path rcode/Cargo.toml --package rcode-build --bin cargo-rcode --features compose --"
 rcode-build = "build --manifest-path rcode/Cargo.toml"
 rcode-check = "check --manifest-path rcode/Cargo.toml"
 rcode-test = "test --manifest-path rcode/Cargo.toml"

@@ -22,8 +22,8 @@
 
 ## Workspace & Architecture
 
-- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `build_support`, `extensions/*`, `user_extensions/*`; contract packages join automatically through path dependencies from real in-workspace consumers, with no `contracts/*` glob, explicit contract-member list, contract-specific exclusion, or placeholder/spec-only packages; `exclude = ["presets", "vendor"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
-- [x] `rcode/rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets declare their own `rust-version`)
+- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `build_support`, `extensions/*`; contract packages join automatically through path dependencies from real in-workspace consumers, with no `contracts/*` glob, explicit contract-member list, contract-specific exclusion, or placeholder/spec-only packages; `exclude = ["presets", "user_extensions", "vendor"]`; shared `[workspace.dependencies]`, `resolver = "2"`; user extensions are standalone projects with independent lockfiles)
+- [x] `rcode/rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets and user extensions declare their own `rust-version`)
 - [x] Workspace dependency audit (`cargo tree`, run from `rcode/`, confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
 - [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace`, run from `rcode/`, passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
 - [x] Shared checkpoint component (`extensions/checkpoint_support/` → `rcode-checkpoint-support` workspace member; the file-backed `CheckpointBackend` is registered exactly once per composition; chatbot and daemon discover `rcode-checkpoint-support`, while minimal excludes it and explicitly registers `CheckpointSupport`; only the `presets/*` → `extensions/checkpoint_support/` → `core/` dependency edge) (`ARCH-INV-02`, `CSP-API-01`)

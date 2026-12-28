@@ -13,8 +13,9 @@ The normative directory contract is [`spec.md`](spec.md): `UEXT-INV-01..06` and 
 Use a runnable crate when the code owns behavior or runtime resources. In this repository, keep its component specification at the crate root, not under `src/`:
 
 ```text
-user_extensions/my_guard/
+user_extensions/my-guard/
 ├── Cargo.toml
+├── Cargo.lock
 ├── spec.md
 ├── tasks.md
 ├── README.md
@@ -49,7 +50,7 @@ Put the contract in one crate and let both the feature implementation and siblin
 
 The requirements below summarize [`UEXT-INV-01..06`](spec.md#child-entry-requirements):
 
-1. **`UEXT-INV-01` — layout:** keep each in-repository extension under `user_extensions/<name>/` with `Cargo.toml`, root-level `spec.md`, `tasks.md`, `README.md`, and `src/lib.rs`.
+1. **`UEXT-INV-01` — layout:** keep each in-repository extension under `user_extensions/<name>/` with a kebab-case child directory, `Cargo.toml`, `Cargo.lock`, root-level `spec.md`, `tasks.md`, `README.md`, and `src/lib.rs`. Each crate is a standalone workspace with explicit dependency versions and path dependencies to project crates.
 2. **`UEXT-INV-02` — discovery and ownership:** implement `rcode_core::Extension`, choose a unique extension name, declare the metadata entry, export the factory, and explicitly choose `Stateless` or a checkpoint participant. Participant IDs must be path-safe and must not collide with the root participant ID.
 3. **`UEXT-INV-03` — typed collaboration:** depend on `rcode-core`, `rcode-protocol`, and thin `*-contract` crates. Integrate with public registries, service traits, typed hooks, and topics instead of reaching into sibling implementation modules.
 4. **`UEXT-INV-04` — scope and reload safety:**
@@ -186,7 +187,7 @@ Virtual providers use `ProviderDeclaration::virtual_groups(callback, validator)`
 4. Add the extension as a path dependency under `[dependencies]` in your copied preset's or custom composition's `Cargo.toml` (adjust the package/key to the renamed crate). The examples below assume a preset at `presets/my_preset/`; adjust the paths for other locations:
 
    ```toml
-   my-guard = { path = "../../user_extensions/my_guard" }
+   my-guard = { path = "../../user_extensions/my-guard" }
    ```
 
    For the unrenamed starter crate, the path dependency is:
@@ -197,9 +198,13 @@ Virtual providers use `ProviderDeclaration::virtual_groups(callback, validator)`
 
 5. Let `rcode-build` discover the dependency's `[package.metadata.rcode]` factory during the normal preset build. Do not add a manual factory call or source registration to `core/`, `contracts/protocol/`, or official extension crates.
 
-   If the crate is copied outside this repository's Cargo workspace, replace the template's inherited workspace dependency/version entries with entries appropriate to that workspace.
+   The starter is already standalone. When copying it elsewhere, adjust its project path dependencies to point to the corresponding crates.
 
-6. Update the copied crate's own root `spec.md`, `README.md`, and `tasks.md` to describe the actual extension, then run the owning composition's verification.
+6. Update the copied crate's own root `spec.md`, `README.md`, and `tasks.md` to describe the actual extension. Update its independent lockfile after renaming or changing dependencies, then test it directly from the repository root:
+
+   ```sh
+   cargo test --locked --manifest-path rcode/user_extensions/my-guard/Cargo.toml
+   ```
 
 Adding the dependency to your own composition is the integration boundary described by `DIR-INV-04`; copying a preset keeps upstream preset manifests and source untouched.
 
@@ -221,7 +226,7 @@ Local extensions are trusted Rust code compiled into the binary; inclusion disco
 
 The generated project lives under `rcode/presets/.local/<preset>/` and has an independent Cargo lockfile, so authored presets and their lockfiles stay unchanged (`PRE-INV-06`). A missing local lock is initialized from the source preset lock when present; an existing local lock is never refreshed from the source preset lock.
 
-Cargo options after `<preset>` (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and apply to that local copy; the workspace alias bootstrap runs first and may update `rcode/Cargo.lock`.
+Cargo options after `<preset>` (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and apply to that local copy. The outer workspace alias bootstrap always uses `--locked` and fails rather than updating `rcode/Cargo.lock`. Each standalone extension and authored preset has its own lockfile; a consuming preset resolves the extension under the preset's lockfile.
 
 Tests run against the actual local composition and preserve explicit and automatically discovered integration test targets and their options; stock-only assumptions may fail and are never silently skipped (for example, `minimal`'s stock empty-registry test can fail when local user extensions are present).
 

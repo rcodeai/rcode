@@ -1440,7 +1440,10 @@ tempfile = "3"
     fn excludes_only_the_exact_starter_template_directory() {
         let (tree, preset) =
             TempTree::preset_fixture("starter-directory", "minimal", minimal_manifest());
-        tree.write_extension("starter-template", "excluded-template");
+        tree.write(
+            "user_extensions/starter-template/Cargo.toml",
+            "[package]\nname = \"excluded-template\"\nversion = \"0.1.0\"\n\n[package.metadata.rcode]\nentry = \"create_extension\"\n\n[workspace]\n",
+        );
         tree.write_extension("starter_template", "starter-template");
 
         let rendered = render(tree.path(), &preset).expect("render");
@@ -1468,7 +1471,7 @@ tempfile = "3"
             "[package]\nname = \"starter-pkg\"\nversion = \"0.1.0\"\n\n[package.metadata.rcode]\nentry = \"create_extension\"\n",
         );
         tree.write(
-            "user_extensions/not_an_extension/Cargo.toml",
+            "user_extensions/not-an-extension/Cargo.toml",
             "[package]\nname = \"helper-pkg\"\nversion = \"0.1.0\"\n",
         );
         tree.write("user_extensions/notes.txt", "not a crate\n");
@@ -1815,7 +1818,7 @@ foo_bar = { path = "../../b" }
 
         let (tree, preset) = TempTree::preset_fixture("bad-entry", "custom", minimal_manifest());
         tree.write(
-            "user_extensions/bad_entry/Cargo.toml",
+            "user_extensions/bad-entry/Cargo.toml",
             "[package]\nname = \"bad-entry\"\nversion = \"0.1.0\"\n\n[package.metadata.rcode]\nentry = \"not valid\"\n",
         );
         let error = render(tree.path(), &preset).expect_err("malformed entry");
@@ -2008,13 +2011,13 @@ tokio = { version = "1", features = ["rt", "time"] }
 [workspace]
 "#;
         let (tree, preset) = TempTree::preset_fixture("repeated-deps", "custom", manifest);
-        tree.write_extension("local_ext", "local-ext");
+        tree.write_extension("local-ext", "local-ext");
 
         let rendered = render(tree.path(), &preset).expect("render");
         let doc = rendered.parse::<DocumentMut>().expect("parse rendered");
         assert_eq!(
             dep_path(&doc, "dependencies", "local-ext"),
-            "../../../user_extensions/local_ext"
+            "../../../user_extensions/local-ext"
         );
         let base_features = doc["dependencies"]["tokio"]["features"]
             .as_array()
@@ -2105,7 +2108,7 @@ name = "other-entry"
             "user_extensions/bundle/nested/Cargo.toml",
             "[package]\nname = \"nested-ext\"\nversion = \"0.1.0\"\n\n[package.metadata.rcode]\nentry = \"create_extension\"\n",
         );
-        tree.write_extension("local_ext", "local-ext");
+        tree.write_extension("local-ext", "local-ext");
 
         let rendered = render(tree.path(), &preset).expect("skip virtual workspace child");
         let doc = rendered.parse::<DocumentMut>().expect("parse rendered");

@@ -7,9 +7,8 @@ members = [
     "core",
     "build_support",
     "extensions/*",
-    "user_extensions/*",
 ]
-exclude = ["presets", "vendor"]
+exclude = ["presets", "user_extensions", "vendor"]
 
 [workspace.package]
 edition = "2021"

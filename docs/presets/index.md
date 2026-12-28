@@ -5,7 +5,7 @@ description: Compare the standalone rcode binary presets and choose one for your
 
 # Presets
 
-`rcode/presets/` contains ready-to-build, pre-composed Cargo binary projects. Each preset has its own `Cargo.toml` and `Cargo.lock` and is excluded from the `rcode/` root Cargo workspace (`exclude = ["presets", "vendor"]` in the [workspace manifest](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml)).
+`rcode/presets/` contains ready-to-build, pre-composed Cargo binary projects. Each preset has its own `Cargo.toml` and `Cargo.lock` and is excluded from the `rcode/` root Cargo workspace, as are user extensions.
 
 This keeps each preset's dependency resolution and lockfile independent from the root workspace.
 
@@ -23,7 +23,7 @@ Before building, initialize both vendored forks with `git submodule update --ini
 
   Each variant has an independent Cargo lockfile: a missing local lock is initialized from the source preset lock when present, while an existing local lock is never refreshed from the source preset lock. Cargo flags after the preset (`--offline`, `--locked`, `--frozen`, features, target) apply to that local copy.
 
-  The workspace alias bootstrap runs first and may update `rcode/Cargo.lock`; authored presets and their lockfiles are never modified (`BLD-API-03`, `BLD-INV-05`, `PRE-INV-06`).
+  The workspace alias bootstrap always uses `--locked` and fails if `rcode/Cargo.lock` needs updating; authored presets and their lockfiles are never modified (`BLD-API-03`, `BLD-INV-05`, `PRE-INV-06`). Standalone user extensions also have independent lockfiles, but a preset resolves its path dependencies under the preset's own lockfile.
 - **Direct stock build:** `cargo build --release --manifest-path rcode/presets/<preset>/Cargo.toml` builds the authored preset without local composition. Stock preset guarantees—including `minimal`'s empty generated registry—describe those direct builds.
 
   Stock workspace aliases (`cargo rcode-build`, `cargo rcode-test`, and related `cargo rcode-<command>` commands) target `rcode/Cargo.toml` instead and preserve Cargo options.

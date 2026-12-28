@@ -61,6 +61,8 @@ cargo rcode-preset run chatbot
 
 It composes local `user_extensions/` crates into a generated variant under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile. A missing local lock is seeded once from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock.
 
+Each user extension is also a standalone crate with its own `Cargo.lock`; it is not tested by workspace aliases. The outer `cargo rcode-preset` bootstrap always uses `--locked` against `rcode/Cargo.lock` and fails if that lock needs updating. Options after the preset constrain the generated variant, not the bootstrap.
+
 Direct stock builds remain available with `cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml` (add `--features tui` for the TUI).
 
 `cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
