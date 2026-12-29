@@ -1,3 +1,8 @@
+[env]
+# Avoid clang's xcrun_db temp-cache writes on macOS; non-Apple targets do not consume SDKROOT.
+# User-provided SDKROOT values take precedence because Cargo does not force env entries.
+SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+
 [alias]
 rcode-preset = "run --locked --quiet --manifest-path rcode/Cargo.toml --package rcode-build --bin cargo-rcode --features compose --"
 rcode-build = "build --manifest-path rcode/Cargo.toml"
