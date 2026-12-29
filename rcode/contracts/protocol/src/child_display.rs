@@ -168,6 +168,7 @@ impl SubagentMessage {
     /// Reconstitutes a display-only message for shared CLI rendering, never model use.
     pub fn to_dialog(&self) -> DialogMessage {
         let mut message = DialogMessage {
+            id: None,
             role: self.role,
             content: self.content.clone(),
             tool_calls: if self.role == Role::Assistant {

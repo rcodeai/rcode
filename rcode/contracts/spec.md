@@ -40,6 +40,9 @@ contracts/
 ```
 
 - **`CCT-INV-01` (Distinct Contract Roles)**: `protocol/` is the frozen shared base contract crate, retaining package name `rcode-protocol`. The authorized relocation from `rcode/protocol/` to `rcode/contracts/protocol/` preserves its existing public contract and permitted dependencies unchanged; that preservation promise applies to the relocation only. The relocation itself does not authorize API or dependency changes, compatibility shims, or arbitrary feature growth in the base role. Independent public amendments require their own approval and MUST follow Tier 1 and component-spec governance (including `CTR-EVT-03` and `PROTO-API-12`); they are not authorized by the relocation. `config/` and `command/` are separate, owner-specific contract crates; they are not replacements for, interchangeable with, or presumed to share the API or dependency policy of `protocol/`. Their package names are `rcode-config-contract` and `rcode-command-contract`, respectively.
+
+This explicitly approved amendment adds shared context capability contracts in `PROTO-API-14` and the shared `DataStore` service contract in `PROTO-API-15` to the foundational Protocol. It does not authorize implementation, storage policy, directory configuration, codec dependencies, or runtime discovery inside Protocol; those belong to the implementing extensions (`rcode-context-management`, `rcode-data-store`).
+
 - Directory names use `snake_case`; Cargo package names use the established `rcode-<kebab-case-name>` form, subject to the explicit package mappings above and `CTR-INV-06`. Any additional feature contract crate and its package name require an owning component specification and follow `CTR-API-04`; this rule does not make every crate in this container a generic `*-contract` crate.
 
 ## Child Entry Requirements

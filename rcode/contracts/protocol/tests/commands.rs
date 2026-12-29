@@ -4701,6 +4701,36 @@ fn input_source_spec(name: &str, aliases: &[&str], history: CommandHistory) -> C
     spec
 }
 
+struct SharedSourceCommand { spec: CommandSpec }
+
+#[async_trait]
+impl SharedCommand for SharedSourceCommand {
+    fn spec(&self) -> &CommandSpec { &self.spec }
+    fn kind(&self, _: &CommandInvocation) -> CommandKind { CommandKind::Action }
+    fn completion_sources(&self, _: &Scope) -> Vec<CommandInputSource> {
+        vec![input_source("registered")]
+    }
+    async fn execute(&self, _: &Scope, _: Option<OperationContext>, _: &CommandContext, _: &CommandInvocation) -> CoreResult<CommandOutput> {
+        unreachable!("completion does not execute commands")
+    }
+}
+
+#[test]
+fn proto_api_08_shared_sources_are_selected_for_both_completion_paths() {
+    let registry = CommandRegistry::new();
+    registry.register(Arc::new(SharedSourceCommand {
+        spec: input_source_spec("/alpha", &["/a"], CommandHistory::Persistent),
+    })).unwrap();
+    let scope = Scope::new_root(Map::new());
+    let input = "/a ";
+    let checkpoint = registry.checkpoint_inputs(&scope).for_completion(input, input.len());
+    let dynamic = poll_ready(registry.command_inputs_at(&scope, input, input.len()));
+    for inputs in [&checkpoint, &dynamic] {
+        assert_eq!(inputs.completion_sources(input)[0].candidates[0].value, "registered");
+        assert!(inputs.completion_sources("/help ").is_empty());
+    }
+}
+
 struct TargetAwareCaller {
     spec: CommandSpec,
 }

@@ -479,6 +479,11 @@ pub trait SharedCommand: Send + Sync {
     /// Purely classifies the complete parsed invocation before operation admission.
     fn kind(&self, invocation: &CommandInvocation) -> CommandKind;
 
+    /// Synchronous, command-scoped completion candidates.
+    fn completion_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
+        Vec::new()
+    }
+
     /// Returns how an action's terminal feedback is delivered.
     fn feedback(&self) -> CommandFeedback {
         CommandFeedback::Direct
@@ -926,18 +931,9 @@ impl CommandRegistry {
         snapshot
     }
 
-    fn caller_handlers(&self) -> Vec<Arc<dyn CallerCommand>> {
-        let commands = {
-            let entries = self.inner.read();
-            entries.commands.values().cloned().collect::<Vec<_>>()
-        };
-        let mut handlers = commands
-            .into_iter()
-            .filter_map(|command| match command {
-                RegisteredCommand::Caller(handler) => Some(handler),
-                RegisteredCommand::Shared(_) => None,
-            })
-            .collect::<Vec<_>>();
+    fn input_handlers(&self) -> Vec<RegisteredCommand> {
+        let entries = self.inner.read();
+        let mut handlers = entries.commands.values().cloned().collect::<Vec<_>>();
         handlers.sort_unstable_by(|left, right| left.spec().name.cmp(&right.spec().name));
         handlers
     }
@@ -947,15 +943,18 @@ impl CommandRegistry {
         CommandInputs {
             scope: Some(scope.clone()),
             commands: self
-                .caller_handlers()
+                .input_handlers()
                 .into_iter()
                 .map(|command| {
-                    let sources = command.checkpoint_sources(scope);
+                    let (sources, raw_syntax_sources) = match &command {
+                        RegisteredCommand::Caller(handler) => (handler.checkpoint_sources(scope), handler.checkpoint_raw_syntax_sources(scope)),
+                        RegisteredCommand::Shared(handler) => (handler.completion_sources(scope), Vec::new()),
+                    };
                     CommandInputEntry {
                         history_sources: sources.clone(),
                         sources,
                         context: None,
-                        raw_syntax_sources: command.checkpoint_raw_syntax_sources(scope),
+                        raw_syntax_sources,
                         command,
                     }
                 })
@@ -977,15 +976,21 @@ impl CommandRegistry {
         else {
             return CommandInputs::default();
         };
-        let Some(RegisteredCommand::Caller(command)) =
-            self.get(classification.decoded_name.as_ref())
-        else {
+        let Some(command) = self.get(classification.decoded_name.as_ref()) else {
             return CommandInputs::default();
         };
         let context = input_context(input, cursor, command.spec());
-        let history_sources = command.checkpoint_sources(scope);
-        let sources = command.input_sources_for_input(scope, &context).await;
-        let raw_syntax_sources = command.raw_syntax_sources_for_input(scope, &context).await;
+        let (history_sources, sources, raw_syntax_sources) = match &command {
+            RegisteredCommand::Caller(handler) => (
+                handler.checkpoint_sources(scope),
+                handler.input_sources_for_input(scope, &context).await,
+                handler.raw_syntax_sources_for_input(scope, &context).await,
+            ),
+            RegisteredCommand::Shared(handler) => {
+                let sources = handler.completion_sources(scope);
+                (sources.clone(), sources, Vec::new())
+            }
+        };
         CommandInputs {
             scope: Some(scope.clone()),
             commands: vec![CommandInputEntry {
@@ -1486,7 +1491,7 @@ pub struct CommandInputs {
 
 #[derive(Clone)]
 struct CommandInputEntry {
-    command: Arc<dyn CallerCommand>,
+    command: RegisteredCommand,
     context: Option<CommandInputContext>,
     history_sources: Vec<CommandInputSource>,
     sources: Vec<CommandInputSource>,
@@ -1507,8 +1512,15 @@ impl CommandInputs {
         let context = input_context(input, cursor, entry.command.spec());
         let mut entry = entry.clone();
         if entry.context.as_ref() != Some(&context) {
-            entry.sources = entry.command.checkpoint_sources_for_input(scope, &context);
-            entry.raw_syntax_sources = entry.command.checkpoint_raw_syntax_sources_for_input(scope, &context);
+            match &entry.command {
+                RegisteredCommand::Caller(handler) => {
+                    entry.sources = handler.checkpoint_sources_for_input(scope, &context);
+                    entry.raw_syntax_sources = handler.checkpoint_raw_syntax_sources_for_input(scope, &context);
+                }
+                RegisteredCommand::Shared(handler) => {
+                    entry.sources = handler.completion_sources(scope);
+                }
+            }
             entry.context = Some(context);
         }
         Self { commands: vec![entry], scope: Some(scope.clone()) }
@@ -1586,9 +1598,10 @@ impl CommandInputs {
                 let spec = entry.command.spec();
                 let policy = command_input_policy(input, std::slice::from_ref(spec)).history;
                 let available = restrictive_history(eligibility, policy);
-                let refined = entry
-                    .command
-                    .refine_history(input, &entry.history_sources, available);
+                let refined = match &entry.command {
+                    RegisteredCommand::Caller(handler) => handler.refine_history(input, &entry.history_sources, available),
+                    RegisteredCommand::Shared(_) => available,
+                };
                 restrictive_history(history, restrictive_history(available, refined))
             })
     }

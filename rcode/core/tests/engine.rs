@@ -6,9 +6,9 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
+    BoxFuture, ConfigDiagnostic, ConfigDocument, ConfigPath,
     ConfigReloadStatus, ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult,
-    Engine, EngineBuilder, Extension, ExtensionRegistry, HookOutcome, InMemoryCheckpointBackend,
+    EngineBuilder, Extension, ExtensionRegistry, HookOutcome,
     Scope, StateKey, HOOK_CONFIG_VALIDATE,
 };
 use std::sync::{Arc, Mutex};
@@ -18,16 +18,7 @@ use tokio::sync::Barrier;
 type Log = Arc<Mutex<Vec<String>>>;
 
 fn builder() -> EngineBuilder {
-    EngineBuilder::new().with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-}
-
-fn with_backend(engine: Engine) -> Engine {
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend)
-        .unwrap();
-    engine
+    EngineBuilder::new()
 }
 
 const VALIDATED_VERSION: StateKey<u64> = StateKey::new("test.engine.validated_version");
@@ -96,10 +87,6 @@ impl Extension for ProbeExtension {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn depends_on(&self) -> &[&str] {
         self.required
     }
@@ -166,10 +153,6 @@ impl Extension for ConfigSourceCarrier {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
         record(&self.log, format!("bind:{}", self.name));
         let mut slot = self.authority.lock().expect("authority slot poisoned");
@@ -215,10 +198,6 @@ impl Extension for WaitingExtension {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, _scope: &Scope) -> CoreResult<()> {
         record(&self.log, format!("init:{}", self.name));
         Ok(())
@@ -254,10 +233,6 @@ impl FailingRunExtension {
 impl Extension for FailingRunExtension {
     fn name(&self) -> &str {
         self.name
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, _scope: &Scope) -> CoreResult<()> {
@@ -301,10 +276,6 @@ impl BarrierExtension {
 impl Extension for BarrierExtension {
     fn name(&self) -> &str {
         self.name
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, _scope: &Scope) -> CoreResult<()> {
@@ -383,10 +354,6 @@ impl Extension for ValidatorExtension {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         if self.reject {
             scope
@@ -442,10 +409,6 @@ impl Extension for RegistrarExtension {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         scope.config_store().declare_restart_required(self.path.clone())?;
         record(&self.log, format!("init:{}", self.name));
@@ -483,10 +446,6 @@ struct PostInitDeclarer {
 impl Extension for PostInitDeclarer {
     fn name(&self) -> &str {
         self.name
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, _scope: &Scope) -> CoreResult<()> {
@@ -531,10 +490,6 @@ impl Extension for ServiceProvider {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         scope.register_service::<u32>(Arc::new(7))?;
         record(&self.log, format!("init:{}", self.name));
@@ -546,10 +501,6 @@ impl Extension for ServiceProvider {
 impl Extension for ServiceConsumer {
     fn name(&self) -> &str {
         self.name
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     fn depends_on(&self) -> &[&str] {
@@ -596,10 +547,6 @@ impl PostInitProbe {
 impl Extension for PostInitProbe {
     fn name(&self) -> &str {
         self.name
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     fn depends_on(&self) -> &[&str] {
@@ -701,7 +648,6 @@ async fn builder_merges_registry_and_keeps_deterministic_order() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.run_lifecycle().await.unwrap();
     let entries = entries(&log);
@@ -732,7 +678,6 @@ async fn builder_replace_overrides_extensions_with_the_same_name() {
         )))
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.run_lifecycle().await.unwrap();
     let entries = entries(&log);
@@ -760,7 +705,6 @@ async fn lifecycle_follows_dependencies_and_after_hints() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.run_lifecycle().await.unwrap();
     let entries = entries(&log);
@@ -840,7 +784,6 @@ async fn init_failure_rolls_back_initialized_extensions_in_reverse_order() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     assert!(engine.init().await.is_err());
     assert_eq!(
@@ -871,7 +814,6 @@ async fn startup_validation_runs_after_all_inits() {
         .with_initial_config(config)
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.init().await.unwrap();
     assert_eq!(entries(&log), vec!["init:worker", "init:validator"]);
@@ -891,7 +833,6 @@ async fn startup_validation_rejection_rolls_back_every_extension() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     let error = engine.init().await.unwrap_err();
     match error {
@@ -934,7 +875,6 @@ async fn startup_freezes_registry_after_validation_before_post_init() {
         .with_config_source_coordinator("source")
         .build()
         .unwrap();
-    let engine = with_backend(engine);
     engine
         .root_scope()
         .hooks()
@@ -1016,7 +956,6 @@ async fn engine_builder_binds_source_authority_privately_before_init() {
         .with_config_source_coordinator("source")
         .build()
         .unwrap();
-    let engine = with_backend(engine);
     let root = engine.root_scope();
     assert_eq!(entries(&log), vec!["bind:source"], "binding occurs during build before init");
     assert!(root.service::<ConfigSourceAuthority>().is_none(), "authority is never a service");
@@ -1051,7 +990,6 @@ async fn no_coordinator_selection_grants_no_source_authority() {
     let log = log();
     let (carrier, authority_slot) = ConfigSourceCarrier::new("source", &log);
     let engine = builder().register(carrier).unwrap().build().unwrap();
-    let engine = with_backend(engine);
     let root = engine.root_scope();
     assert!(root.service::<ConfigSourceAuthority>().is_none());
     engine.init().await.unwrap();
@@ -1081,7 +1019,6 @@ async fn failed_startup_validation_leaves_registry_unfrozen() {
         .with_config_source_coordinator("source")
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     let error = engine.init().await.unwrap_err();
     match error {
@@ -1121,7 +1058,6 @@ async fn engine_freezes_empty_registry_and_allows_reload() {
         .with_config_source_coordinator("source")
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.init().await.unwrap();
     let root = engine.root_scope();
@@ -1155,7 +1091,6 @@ async fn post_init_declaration_failure_rolls_back_after_freeze() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     let error = engine.init().await.unwrap_err();
     match error {
@@ -1202,7 +1137,6 @@ async fn post_init_runs_after_all_inits_and_startup_validation_in_topological_or
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.init().await.unwrap();
     assert_eq!(
@@ -1229,7 +1163,6 @@ async fn post_init_success_completes_before_any_run_starts() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.run_lifecycle().await.unwrap();
     let entries = entries(&log);
@@ -1279,7 +1212,6 @@ async fn post_init_failure_rolls_back_cancels_root_and_prevents_run() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     let error = engine.init().await.unwrap_err();
     match error {
@@ -1338,7 +1270,6 @@ async fn run_is_concurrent_and_shutdown_is_guaranteed() {
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.run_lifecycle().await.unwrap();
     let entries = entries(&log);
@@ -1365,7 +1296,6 @@ async fn run_failure_cancels_root_and_still_shuts_down() {
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.init().await.unwrap();
     let error = engine.run().await.unwrap_err();
@@ -1394,7 +1324,6 @@ async fn lifecycle_transitions_are_strictly_checked() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     match engine.run().await {
         Err(CoreError::InvalidLifecycleState { expected, actual }) => {
@@ -1437,7 +1366,6 @@ async fn run_lifecycle_runs_init_run_shutdown() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.run_lifecycle().await.unwrap();
     assert_eq!(entries(&log), vec!["init:solo", "run:solo", "shutdown:solo"]);
@@ -1459,7 +1387,6 @@ async fn dependent_init_sees_services_registered_by_dependency() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
 
     engine.init().await.unwrap();
     let root = engine.root_scope();

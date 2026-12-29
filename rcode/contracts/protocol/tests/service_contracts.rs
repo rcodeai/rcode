@@ -261,6 +261,7 @@ impl ToolExecutor for ScopeCheckingExecutor {
                 output: format!("{batch_id}#{index}:same_scope={same_scope}"),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             })
             .collect())
     }
@@ -1721,7 +1722,9 @@ impl SessionController for RecordingController {
         session_id: &SessionId,
         turn_id: TurnId,
         _input: String,
+        _images: Vec<ImageInput>,
         _source_frontend: String,
+        _admission: Option<Arc<dyn TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let operation_id = operation.operation_id().clone();
         Ok(OperationResult {
@@ -1905,7 +1908,9 @@ fn session_controller_direct_results_keep_typed_outcomes_and_operation_ids() {
         &session_id,
         turn_id,
         "input".to_string(),
+        Vec::new(),
         "frontend-test".to_string(),
+        None,
     ))
     .expect("submit turn");
     assert_eq!(completed.operation_id, operation_id);

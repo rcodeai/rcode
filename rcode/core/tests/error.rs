@@ -17,10 +17,6 @@ fn display_renders_underlying_reason_without_framework_wrappers() {
         CoreError::Config("configuration value is invalid".to_string()).to_string(),
         "configuration value is invalid"
     );
-    assert_eq!(
-        CoreError::Checkpoint("checkpoint staging failed".to_string()).to_string(),
-        "checkpoint staging failed"
-    );
 
     let publish = CoreError::EventPublishFailed {
         topic: "test.topic".to_string(),
@@ -132,10 +128,6 @@ fn debug_retains_variant_identity_structured_fields_and_error_chains() {
     assert!(rejected_debug.contains("test_owner"), "{rejected_debug}");
 
     assert!(format!("{:?}", CoreError::Config("config failure".to_string())).contains("Config"));
-    assert!(
-        format!("{:?}", CoreError::Checkpoint("checkpoint failure".to_string()))
-            .contains("Checkpoint")
-    );
 }
 
 #[test]
@@ -153,12 +145,6 @@ fn diagnostic_preserves_previous_wrapper_formats_exactly() {
     assert_eq!(
         config.diagnostic().to_string(),
         "configuration error: configuration value is invalid"
-    );
-
-    let checkpoint = CoreError::Checkpoint("checkpoint staging failed".to_string());
-    assert_eq!(
-        checkpoint.diagnostic().to_string(),
-        "checkpoint error: checkpoint staging failed"
     );
 
     let publish = CoreError::EventPublishFailed {
@@ -275,12 +261,12 @@ fn diagnostic_recursively_renders_nested_core_errors_without_duplicating_prefixe
 
     let io_nested = CoreError::Io(io::Error::new(
         io::ErrorKind::Other,
-        CoreError::Checkpoint("inner io failure".to_string()),
+        CoreError::Config("inner io failure".to_string()),
     ));
     assert_eq!(io_nested.to_string(), "inner io failure");
     assert_eq!(
         io_nested.diagnostic().to_string(),
-        "I/O error: checkpoint error: inner io failure"
+        "I/O error: configuration error: inner io failure"
     );
     let hook_over_io_nested = CoreError::HookExecutionFailed {
         hook: "io.hook".to_string(),

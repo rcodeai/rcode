@@ -2063,6 +2063,7 @@ fn history_result_display(
         output: message.content.clone(),
         is_error,
         truncated: presentation.is_some_and(|presentation| presentation.truncated),
+        images: Vec::new(),
     };
     let hook_rewritten = presentation.is_some_and(|presentation| presentation.hook_rewritten);
     project_render_result(
@@ -3439,6 +3440,7 @@ mod tests {
             output: output.to_string(),
             is_error,
             truncated,
+            images: Vec::new(),
         }
     }
 

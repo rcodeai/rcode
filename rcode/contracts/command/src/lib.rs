@@ -250,6 +250,26 @@ pub fn balance_command_spec() -> CommandSpec {
     ])
 }
 
+/// Canonical context usage query (`CMD-API-01`).
+pub fn context_command_spec() -> CommandSpec {
+    command_spec("/context", "inspect context usage", vec![vec![]])
+}
+
+/// Canonical manual context operations (`CMD-API-01`).
+pub fn compact_command_spec() -> CommandSpec {
+    let action = |value, description| literal_argument("action", value, description, CommandArgCardinality::Required);
+    let token = |name| argument(name, CommandArgKind::Token, CommandArgCardinality::Required);
+    command_spec("/compact", "compact session context", vec![
+        vec![],
+        vec![action("strategy", "Run a selected strategy"), context_argument("name", CommandArgKind::Token, CommandArgCardinality::Required, "context.strategies")],
+        vec![action("restore", "Restore a replacement"), token("ref")],
+        vec![action("prune", "Prune a source unit"), token("ref")],
+        vec![action("relevance", "Select context by relevance"), argument("query", CommandArgKind::FreeTextRemainder, CommandArgCardinality::Required)],
+        vec![action("handoff", "Create a handoff summary")],
+        vec![action("rollover", "Advance the logical context window")],
+    ])
+}
+
 /// Builds a safe catalog listing popup with its plain-text fallback.
 ///
 /// Spec: CMD-API-01
@@ -686,6 +706,17 @@ mod tests {
         parse_command, CommandCandidateValue, CommandCompletionContext, ProviderModelInfo,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn ctx_acc_01_context_and_compact_grammar() {
+        let specs = [context_command_spec(), compact_command_spec()];
+        for input in ["/context", "/compact", "/compact strategy native", "/compact restore ref", "/compact prune ref", "/compact relevance useful evidence", "/compact handoff", "/compact rollover"] {
+            assert!(parse_command(input, &specs).is_ok(), "{input}");
+        }
+        for input in ["/context extra", "/compact strategy", "/compact restore", "/compact prune a b", "/compact relevance", "/compact handoff extra", "/compact rollover extra"] {
+            assert!(parse_command(input, &specs).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn quota_and_balance_grammar_rejects_excess_and_preserves_actions() {

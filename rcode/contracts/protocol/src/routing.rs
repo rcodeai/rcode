@@ -16,6 +16,7 @@ pub enum ProviderFailure {
     Http { status: u16, retry_after: Option<Duration> },
     Network,
     Timeout,
+    ContextOverflow,
     Cancelled,
     Other,
 }
@@ -35,7 +36,7 @@ impl InvocationRetryPolicy {
             ProviderFailure::Http { status, .. } => self.http_status.contains(status),
             ProviderFailure::Network => self.network_error,
             ProviderFailure::Timeout => self.timeout,
-            ProviderFailure::Cancelled | ProviderFailure::Other => false,
+            ProviderFailure::Cancelled | ProviderFailure::ContextOverflow | ProviderFailure::Other => false,
         }
     }
 }
@@ -128,6 +129,8 @@ pub struct RouteSelection {
     pub physical_provider: String,
     pub physical_model: String,
     pub thinking_level: Option<ThinkingLevel>,
+    /// Effective logical route window captured for this selection; unknown remains `None`.
+    pub effective_window: Option<u64>,
     pub outcome: RouteOutcome,
     pub retry_policy: InvocationRetryPolicy,
     /// Failure cooldown policy captured with this routing decision.

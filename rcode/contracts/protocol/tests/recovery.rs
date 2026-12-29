@@ -70,6 +70,7 @@ fn child_recovery() -> AgentRecovery {
         mailbox: AgentMailboxSnapshot {
             capacity: 4,
             unread: vec![AgentMailboxMessage {
+                message_id: MessageId::new("message-recovery"),
                 session_id,
                 from: AgentId::new("agent-parent"),
                 to: agent_id,
@@ -720,6 +721,7 @@ fn history_binding_preimage_is_deterministic_and_binds_exact_messages() {
 
 fn mailbox_message(session_id: &SessionId, agent_id: &AgentId, body: &str) -> AgentMailboxMessage {
     AgentMailboxMessage {
+        message_id: MessageId::new(format!("message-{body}")),
         session_id: session_id.clone(),
         from: AgentId::new("agent-parent"),
         to: agent_id.clone(),
@@ -733,25 +735,20 @@ fn mailbox_and_artifact_snapshots_capture_and_restore() {
     let session_id = SessionId::new("session-1");
     let agent_id = AgentId::new("agent-child");
 
-    let mailbox = AgentMailbox::new(2);
-    assert_eq!(mailbox.capacity(), 2);
-    assert!(!mailbox.push(mailbox_message(&session_id, &agent_id, "one")));
-    assert!(!mailbox.push(mailbox_message(&session_id, &agent_id, "two")));
-    let snapshot = mailbox.snapshot();
-    assert_eq!(snapshot.capacity, 2);
-    assert_eq!(
-        snapshot
-            .unread
-            .iter()
-            .map(|message| message.body.as_str())
-            .collect::<Vec<_>>(),
-        vec!["one", "two"]
-    );
+    let snapshot = AgentMailboxSnapshot {
+        capacity: 2,
+        unread: vec![
+            mailbox_message(&session_id, &agent_id, "one"),
+            mailbox_message(&session_id, &agent_id, "two"),
+        ],
+    };
+    snapshot.validate().expect("valid mailbox snapshot");
     let restored = AgentMailbox::from_snapshot(&snapshot).expect("valid snapshot restores");
+    assert_eq!(restored.capacity(), 2);
     assert_eq!(restored.snapshot(), snapshot);
     assert_eq!(
         restored
-            .drain_all()
+            .unread()
             .iter()
             .map(|message| message.body.as_str())
             .collect::<Vec<_>>(),
@@ -765,19 +762,27 @@ fn mailbox_and_artifact_snapshots_capture_and_restore() {
     .validate()
     .is_err());
 
-    let store = ArtifactStore::new();
-    for (key, content, created_at_ms) in [
-        ("b", "b1", 1),
-        ("a", "a1", 2),
-        ("b", "b2", 3),
-    ] {
-        store.append(ArtifactEntry {
-            key: key.to_string(),
+    let raw_entries = vec![
+        ArtifactEntry {
+            key: "a".to_string(),
             author: agent_id.clone(),
-            content: content.to_string(),
-            created_at_ms,
-        });
-    }
+            content: "a1".to_string(),
+            created_at_ms: 2,
+        },
+        ArtifactEntry {
+            key: "b".to_string(),
+            author: agent_id.clone(),
+            content: "b1".to_string(),
+            created_at_ms: 1,
+        },
+        ArtifactEntry {
+            key: "b".to_string(),
+            author: agent_id.clone(),
+            content: "b2".to_string(),
+            created_at_ms: 3,
+        },
+    ];
+    let store = ArtifactStore::from_snapshot(&raw_entries);
     let entries = store.snapshot();
     assert_eq!(
         entries
@@ -793,8 +798,8 @@ fn mailbox_and_artifact_snapshots_capture_and_restore() {
     assert_eq!(restored_store.snapshot(), entries);
     assert_eq!(restored_store.latest("b").map(|entry| entry.content), Some("b2".to_string()));
 
-    let store2 = ArtifactStore::from_snapshot(&snapshot.entries);
-    store2.append(ArtifactEntry {
+    let mut next_entries = snapshot.entries.clone();
+    next_entries.push(ArtifactEntry {
         key: "a".to_string(),
         author: agent_id,
         content: "a2".to_string(),
@@ -802,7 +807,7 @@ fn mailbox_and_artifact_snapshots_capture_and_restore() {
     });
     let next = AgentArtifactSnapshot {
         revision: 3,
-        entries: store2.snapshot(),
+        entries: ArtifactStore::from_snapshot(&next_entries).snapshot(),
     };
     next.validate_progress_from(&snapshot).expect("append-only artifact progress");
 }

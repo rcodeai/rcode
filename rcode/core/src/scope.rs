@@ -50,6 +50,7 @@ impl Scope {
         Self::root_with_store(ConfigStore::new(initial_config))
     }
     /// Standalone root plus the private source authority bound to its fresh store (`CORE-API-03`, `CORE-API-07`).
+    /// The root also owns the graceful drain and forced teardown tokens.
     pub fn new_root_with_config_source(initial_config: ConfigDocument) -> (Self, ConfigSourceAuthority) {
         let (store, authority) = ConfigStore::new_with_source_authority(initial_config);
         (Self::root_with_store(store), authority)
@@ -115,7 +116,7 @@ impl Scope {
     /// token and never aborts in-flight work (`CORE-API-03`).
     pub fn request_shutdown(&self) { self.root_node().shutdown.cancel(); }
     /// Forces non-graceful termination: cancels the root work token immediately and skips
-    /// checkpoint preparation (`CORE-API-03`).
+    /// graceful drain (`CORE-API-03`).
     pub fn request_forced_shutdown(&self) { self.root_node().token.cancel(); }
     fn ancestors(&self) -> impl Iterator<Item = &ScopeNode> {
         std::iter::successors(Some(&*self.node), |node| node.parent.as_deref())

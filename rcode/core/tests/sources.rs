@@ -1,8 +1,7 @@
 use async_trait::async_trait;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, CoreError, CoreResult, Engine, EngineBuilder,
-    Extension, InMemoryCheckpointBackend, PreparedSources, Scope, SourceContext, SourceInputs,
-    SourcePass,
+    CoreError, CoreResult, EngineBuilder, Extension, PreparedSources, Scope, SourceContext,
+    SourceInputs, SourcePass,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,10 +38,6 @@ impl Extension for SourceExtension {
 
     fn depends_on(&self) -> &[&str] {
         self.dependencies
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn prepare_sources(&self, context: &mut SourceContext<'_>) -> CoreResult<()> {
@@ -146,10 +141,6 @@ impl Extension for InputSourceExtension {
         self.dependencies
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn prepare_source_inputs(
         &self,
         _scope: &Scope,
@@ -221,14 +212,7 @@ impl Extension for InputSourceExtension {
 }
 
 fn builder() -> EngineBuilder {
-    EngineBuilder::new().with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-}
-
-fn register_backend(engine: &Engine) {
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(Arc::new(InMemoryCheckpointBackend::new()))
-        .unwrap();
+    EngineBuilder::new()
 }
 
 fn entries(log: &Log) -> Vec<String> {
@@ -245,7 +229,6 @@ async fn sources_run_in_topological_order_before_init() {
         .unwrap()
         .build()
         .unwrap();
-    register_backend(&engine);
     let root = engine.root_scope();
 
     assert!(root.service::<SourcePass>().is_some());
@@ -309,7 +292,6 @@ async fn each_source_collect_is_fresh_isolated_and_type_safe() {
         .unwrap()
         .build()
         .unwrap();
-    register_backend(&engine);
     let root = engine.root_scope();
     let source_pass = root.service::<SourcePass>().unwrap();
     engine.init().await.unwrap();
@@ -380,7 +362,6 @@ async fn source_inputs_precede_writers_and_are_available_to_collectors() {
         .unwrap()
         .build()
         .unwrap();
-    register_backend(&engine);
     let root = engine.root_scope();
     let source_pass = root.service::<SourcePass>().unwrap();
 

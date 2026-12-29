@@ -3,10 +3,12 @@
 //! Spec: PROTO-API-06, PROTO-API-12, PROTO-DEC-03
 
 use crate::{
-    child_history_prefix, AgentId, AgentRecovery, ContextMode, DialogMessage, ModelSpec, SessionId,
-    SessionMeta, SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage,
-    ToolPresentationDetail, ToolPresentationPage, ToolResultDisplay, TurnCompletionStatus, TurnId,
-    SubagentSummary, SubagentView, TurnDisplayAnchor, WorkspacePolicy,
+    child_history_prefix, AgentId, AgentMailboxMessage, AgentRecovery, ContextMode, DataEntry,
+    DataExpectation, DataMutationOutcome, DataNamespace, DialogMessage, MailboxPushOutcome,
+    ModelSpec, SessionDataOwner, SessionId, SessionMeta, SessionPromptCache, ThinkingLevel,
+    TokenMeasurements, TokenUsage, ToolPresentationDetail, ToolPresentationPage, ToolResultDisplay,
+    TurnCompletionStatus, TurnId, SubagentSummary, SubagentView, TurnDisplayAnchor,
+    WorkspacePolicy,
 };
 use crate::{OperationContext, OperationResult, TurnCompletedEvent};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
@@ -707,6 +709,12 @@ pub enum ModelFieldPatch<T> {
     Clear,
     Set(T),
     SetIfAbsent(T),
+    /// Prepend resolved preset targets to preserved fallbacks atomically.
+    Prepend(T),
+    /// Prepend resolved preset targets to the controller's reset defaults.
+    PrependReset(T),
+    /// Replace alias-expanded fallbacks, deduplicating against the preserved primary atomically.
+    SetResolved(T),
 }
 
 /// Independent patches for the primary model and fallback list.
@@ -786,6 +794,18 @@ pub trait SessionStore: Send + Sync {
             message: "update_session_metadata is not supported by this session store".to_string(),
         })
     }
+    /// Atomically patch ordinary metadata and model fields under one lease (`PROTO-API-06`).
+    async fn patch_session_metadata_and_model(
+        &self,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, Option<String>>,
+        _patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "patch_session_metadata_and_model is not supported by this session store".to_string(),
+        })
+    }
     /// Atomically applies reserved model-field patches under one internally acquired session
     /// lease, preserving unrelated metadata and returning the authoritative post-operation meta.
     async fn patch_session_model(
@@ -820,6 +840,20 @@ pub trait SessionStore: Send + Sync {
     /// the last handle releases the lease without awaiting I/O (residual writer state is
     /// discarded, never flushed in `Drop`).
     async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>>;
+    /// Nonblocking standalone acquisition: fails fast when the lease is busy, returning
+    /// `CoreError::External { extension: "session_store", message: "session is busy" }`, without
+    /// waiting or leaving a detached waiter. Other identity/error behavior matches
+    /// `lease_session`. Implementations that do not support nonblocking acquisition return the
+    /// default unsupported error with no effect.
+    ///
+    /// Spec: PROTO-API-06
+    async fn try_lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
+        let _ = session_id;
+        Err(CoreError::External {
+            extension: "session_store".to_string(),
+            message: "nonblocking session lease acquisition is unsupported".to_string(),
+        })
+    }
 }
 
 /// Result of one serialized message append, including retained-history removals.
@@ -833,6 +867,13 @@ pub struct MessageAppendReceipt {
     pub removed_positions: Vec<usize>,
 }
 
+fn session_namespace_data_unsupported() -> CoreError {
+    CoreError::External {
+        extension: "session_store".to_string(),
+        message: "session namespace data is unsupported".to_string(),
+    }
+}
+
 /// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
 /// processes for a shared backend). All message access for the session happens through this
 /// handle; the lease is held for exactly one turn (or one standalone operation) and never across
@@ -843,6 +884,72 @@ pub struct MessageAppendReceipt {
 pub trait SessionLease: Send + Sync {
     /// The single session bound to this lease.
     fn session_id(&self) -> &SessionId;
+    /// Opaque per-agent namespace state (`PROTO-API-14`).
+    async fn load_agent_blob(&self, _agent_id: &AgentId, _namespace: &str) -> CoreResult<Option<crate::AgentBlob>> {
+        Ok(None)
+    }
+    /// Compare and replace opaque state; unsupported stores return false without effects.
+    async fn save_agent_blob(&self, _agent_id: &AgentId, _namespace: &str, _expected_revision: Option<u64>, _blob: &crate::AgentBlob) -> CoreResult<bool> {
+        Ok(false)
+    }
+    /// Reads one session namespace entry under the bound lease (`PROTO-API-15`).
+    /// Default reports unsupported with no effect.
+    async fn data_get(
+        &self,
+        _owner: &SessionDataOwner,
+        _namespace: &DataNamespace,
+        _key: &str,
+    ) -> CoreResult<Option<DataEntry>> {
+        Err(session_namespace_data_unsupported())
+    }
+    /// Checks presence of one session namespace entry under the bound lease; default unsupported.
+    async fn data_contains(
+        &self,
+        _owner: &SessionDataOwner,
+        _namespace: &DataNamespace,
+        _key: &str,
+    ) -> CoreResult<bool> {
+        Err(session_namespace_data_unsupported())
+    }
+    /// Lists sorted unique keys in one session namespace under the bound lease; default unsupported.
+    async fn data_keys(
+        &self,
+        _owner: &SessionDataOwner,
+        _namespace: &DataNamespace,
+    ) -> CoreResult<Vec<String>> {
+        Err(session_namespace_data_unsupported())
+    }
+    /// Atomically applies one conditional session namespace set under the bound lease.
+    /// Default reports unsupported with no effect.
+    async fn data_set(
+        &self,
+        _owner: &SessionDataOwner,
+        _namespace: &DataNamespace,
+        _key: &str,
+        _expectation: DataExpectation,
+        _value: Value,
+    ) -> CoreResult<DataMutationOutcome> {
+        Err(session_namespace_data_unsupported())
+    }
+    /// Atomically applies one conditional session namespace removal under the bound lease.
+    /// Default reports unsupported with no effect.
+    async fn data_remove(
+        &self,
+        _owner: &SessionDataOwner,
+        _namespace: &DataNamespace,
+        _key: &str,
+        _expectation: DataExpectation,
+    ) -> CoreResult<DataMutationOutcome> {
+        Err(session_namespace_data_unsupported())
+    }
+    /// Atomically clears one session namespace under the bound lease; default unsupported.
+    async fn data_clear(
+        &self,
+        _owner: &SessionDataOwner,
+        _namespace: &DataNamespace,
+    ) -> CoreResult<DataMutationOutcome> {
+        Err(session_namespace_data_unsupported())
+    }
     /// Read current metadata without acquiring another session lease (`PROTO-API-05`).
     async fn route_metadata(&self) -> CoreResult<SessionMeta> {
         Err(CoreError::Config("route metadata is unsupported by this session lease".to_string()))
@@ -1145,6 +1252,11 @@ pub struct SessionDeleteOutcome {
     pub status: SessionDeleteStatus,
     pub was_live: bool,
 }
+/// Observes successful turn admission, never rejection (`PROTO-API-06`).
+pub trait TurnAdmissionObserver: Send + Sync {
+    fn accepted(&self, session_id: &SessionId, turn_id: &TurnId);
+}
+
 /// Live session lifecycle control registered as a root `Service`.
 ///
 /// Spec: PROTO-API-06
@@ -1336,7 +1448,9 @@ pub trait SessionController: Send + Sync {
         session_id: &SessionId,
         turn_id: TurnId,
         input: String,
+        images: Vec<crate::ImageInput>,
         source_frontend: String,
+        admission: Option<Arc<dyn TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>>;
     /// Explicitly retries only the latest proven interrupted request of an idle live session,
     /// without appending new input. Uses the same direct submission correlation, lifecycle,
@@ -1478,6 +1592,24 @@ pub trait SessionController: Send + Sync {
         _limit: usize,
     ) -> CoreResult<Option<ToolPresentationDetail>> {
         Ok(None)
+    }
+    /// Durably enqueues one agent mailbox message and returns only after the target mailbox's
+    /// session-data mutation outcome is known (`PROTO-API-02`, `PROTO-API-15`). Only
+    /// `MailboxPushOutcome.mutation == DataMutationOutcome::Applied(_)` is durable success;
+    /// `Conflict` and `CommittedDurabilityFailure` are explicit failures returned to the sender,
+    /// and zero capacity reports `overflowed = true` with `Unchanged` (dropped, not persisted).
+    /// Event-bus publication is never a persistence acknowledgement. The default reports
+    /// unsupported without effects.
+    ///
+    /// Spec: PROTO-API-02, PROTO-API-06
+    async fn send_agent_mailbox_message(
+        &self,
+        _message: AgentMailboxMessage,
+    ) -> CoreResult<MailboxPushOutcome> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "send_agent_mailbox_message is unsupported".to_string(),
+        })
     }
 }
 

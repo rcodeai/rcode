@@ -211,6 +211,15 @@ impl AgentMailboxSnapshot {
                 "zero-capacity mailbox cannot contain unread messages",
             ));
         }
+        if self.unread.iter().any(|message| {
+            message.message_id.is_empty()
+                || message.message_id.len() > 512
+                || message.message_id.as_bytes().contains(&0)
+        }) {
+            return Err(recovery_error(
+                "mailbox unread message identity is invalid",
+            ));
+        }
         Ok(())
     }
 }

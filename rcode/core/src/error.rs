@@ -22,7 +22,6 @@ impl fmt::Display for Diagnostic<'_> {
             CoreError::ConfigReloadRejected { reason } => {
                 write!(f, "configuration reload rejected: {reason}")
             }
-            CoreError::Checkpoint(message) => write!(f, "checkpoint error: {message}"),
             CoreError::Io(error) => {
                 write!(f, "I/O error: ")?;
                 fmt_io_error(f, error)
@@ -84,7 +83,6 @@ pub enum CoreError {
     ConfigStoreStartupClosed { operation: &'static str },
     #[error("config store is terminal after observer '{observer_id}' panicked while committing configuration version {version}")]
     ConfigObserverPanicked { observer_id: &'static str, version: u64 },
-    #[error("{0}")] Checkpoint(String),
     #[error("resource limit exceeded: {resource} (limit: {limit})")]
     LimitExceeded { resource: String, limit: usize },
     #[error("operation timed out after {timeout_ms}ms: {operation}")]

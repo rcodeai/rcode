@@ -5,10 +5,10 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
+    BoxFuture, ConfigDiagnostic, ConfigDocument, ConfigPath,
     ConfigReloadFailedEvent, ConfigReloadStatus, ConfigReloadedEvent, ConfigRestartRequiredEvent,
-    ConfigSourceAuthority, ConfigStore, ConfigValidationPayload, CoreError, CoreResult, Engine,
-    EngineBuilder, EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, Scope,
+    ConfigSourceAuthority, ConfigStore, ConfigValidationPayload, CoreError, CoreResult,
+    EngineBuilder, EventReceiver, Extension, HookOutcome, Scope,
     ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
@@ -29,16 +29,7 @@ fn source_scope(initial: ConfigDocument) -> (Scope, ConfigSourceAuthority) {
 }
 
 fn builder() -> EngineBuilder {
-    EngineBuilder::new().with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-}
-
-fn with_backend(engine: Engine) -> Engine {
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend)
-        .unwrap();
-    engine
+    EngineBuilder::new()
 }
 
 fn document(value: serde_json::Value) -> ConfigDocument {
@@ -664,10 +655,6 @@ impl Extension for TerminalExtension {
         "terminal-extension"
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
         *self.authority.lock().expect("authority slot poisoned") = Some(authority);
         Ok(())
@@ -716,7 +703,6 @@ async fn engine_init_surfaces_discarded_post_init_observer_panic() {
         .with_config_source_coordinator("terminal-extension")
         .build()
         .unwrap();
-    let engine = with_backend(engine);
     let root = engine.root_scope();
 
     match engine.init().await {
@@ -749,7 +735,6 @@ async fn engine_run_surfaces_discarded_observer_panic() {
         .with_config_source_coordinator("terminal-extension")
         .build()
         .unwrap();
-    let engine = with_backend(engine);
     let root = engine.root_scope();
     engine.init().await.unwrap();
 
@@ -782,10 +767,6 @@ impl Extension for PostInitRegistrationProbe {
         "registration-probe"
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         scope
             .config_store()
@@ -813,7 +794,6 @@ async fn post_init_cannot_register_config_observers() {
         .unwrap()
         .build()
         .unwrap();
-    let engine = with_backend(engine);
     engine.init().await.unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["closed:true"]);
     engine.shutdown().await.unwrap();

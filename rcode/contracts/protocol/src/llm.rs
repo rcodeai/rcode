@@ -5,7 +5,7 @@
 use crate::{
     DialogMessage, FinishReason, LlmPromptCacheResponse, LlmPromptCacheStream,
     PromptCacheContext, Role, ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition,
-    BGTASK_PRIVATE_EXTRA_KEYS, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    ACCEPTED_REPLY_KEY, BGTASK_PRIVATE_EXTRA_KEYS, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
     TOOL_PRESENTATION_KEY,
 };
 use crate::domain::DebugSafeExtra;
@@ -223,6 +223,12 @@ impl NativeContinuationExtra<'_> {
         if self.map.contains_key(TOOL_PRESENTATION_KEY) {
             entry_count -= 1;
         }
+        if self.map.contains_key(ACCEPTED_REPLY_KEY) {
+            entry_count -= 1;
+        }
+        if self.map.contains_key(crate::NATIVE_COMPACTION_KEY) {
+            entry_count -= 1;
+        }
         for key in BGTASK_PRIVATE_EXTRA_KEYS {
             if self.map.contains_key(*key) {
                 entry_count -= 1;
@@ -245,6 +251,8 @@ impl Serialize for NativeContinuationExtra<'_> {
             if key.as_str() == THINKING_DISPLAY_KEY
                 || key.as_str() == PROVIDER_CONTINUATION_KEY
                 || key.as_str() == TOOL_PRESENTATION_KEY
+                || key.as_str() == ACCEPTED_REPLY_KEY
+                || key.as_str() == crate::NATIVE_COMPACTION_KEY
                 || BGTASK_PRIVATE_EXTRA_KEYS.contains(&key.as_str())
                 || (self.skip_projected && key.as_str() == TURN_INJECTION_PROJECTED_KEY)
             {
@@ -343,6 +351,25 @@ pub fn native_continuation_prefix_bytes(
     Ok(bytes)
 }
 
+/// Includes the exact compaction layer in a provider-continuation proof (`PROTO-API-05`).
+pub fn native_continuation_replay_prefix_bytes(
+    effective_request: &LlmRequest,
+    prefix_len: usize,
+) -> Result<Vec<u8>, NativeContinuationPrefixError> {
+    let prefix = native_continuation_prefix_bytes(effective_request, prefix_len)?;
+    let Some(layer) = effective_request.extra.get(crate::NATIVE_COMPACTION_KEY) else {
+        return Ok(prefix);
+    };
+    let mut bytes = Vec::with_capacity(prefix.len() + 64);
+    bytes.extend_from_slice(b"rcode.provider-continuation.replay.v1\0");
+    bytes.extend_from_slice(&(prefix.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&prefix);
+    let canonical = canonicalize_native_continuation_json(layer.clone());
+    serde_json::to_writer(&mut bytes, &canonical)
+        .map_err(NativeContinuationPrefixError::Serialization)?;
+    Ok(bytes)
+}
+
 /// LLM provider implementation registered by official or user extensions.
 ///
 /// Spec: PROTO-API-05
@@ -352,6 +379,10 @@ pub trait LlmProvider: Send + Sync {
     /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
     fn native_continuation(&self) -> Option<NativeContinuationCapability> {
         None
+    }
+    /// Optional native context compaction (`PROTO-API-14`).
+    async fn compact_native(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<Option<crate::NativeCompaction>> {
+        Ok(None)
     }
     /// Synchronous, object-safe capability query. True preserves injected system messages in
     /// place; the default keeps legacy providers non-positional so the runtime projects marked
@@ -444,6 +475,24 @@ mod tests {
             .extra
             .insert(TURN_INJECTION_PROJECTED_KEY.to_string(), json!("system"));
         message
+    }
+
+    #[test]
+    fn replay_prefix_binds_canonical_compaction_layer() {
+        let mut req = request(vec![DialogMessage::user("input", 1)]);
+        assert_eq!(
+            native_continuation_replay_prefix_bytes(&req, 1).unwrap(),
+            native_continuation_prefix_bytes(&req, 1).unwrap()
+        );
+        let layer = json!({"version":1,"provider":"p","model":"m","dialect":"openai_responses",
+            "scope":"s","source_prefix":"a".repeat(64),"payload":[{"type":"compaction",
+            "encrypted_content":"opaque","id":"c"}]});
+        req.extra.insert(crate::NATIVE_COMPACTION_KEY.into(), layer);
+        let first = native_continuation_replay_prefix_bytes(&req, 1).unwrap();
+        assert_ne!(first, native_continuation_prefix_bytes(&req, 1).unwrap());
+        assert_eq!(first, native_continuation_replay_prefix_bytes(&req, 1).unwrap());
+        req.extra.get_mut(crate::NATIVE_COMPACTION_KEY).unwrap()["payload"][0]["encrypted_content"] = json!("other");
+        assert_ne!(first, native_continuation_replay_prefix_bytes(&req, 1).unwrap());
     }
 
     #[test]

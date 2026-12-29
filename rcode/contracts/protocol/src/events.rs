@@ -88,6 +88,8 @@ pub struct TurnSubmittedEvent {
     pub session_id: SessionId,
     pub turn_id: TurnId,
     pub input: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::ImageInput>,
     pub source_frontend: String,
     #[serde(skip)]
     pub source: OperationSource,
@@ -237,6 +239,7 @@ pub struct SubagentCompletedEvent {
 /// Spec: PROTO-API-03
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMailboxMessage {
+    pub message_id: crate::MessageId,
     pub session_id: SessionId,
     pub from: AgentId,
     pub to: AgentId,

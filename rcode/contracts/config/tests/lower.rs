@@ -2,8 +2,7 @@ use rcode_config_contract::{
     ConfigLayer, ConfigOverrides, LowerConfig, LowerSource,
 };
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
-    ConfigValue, CoreResult, EngineBuilder, Extension, InMemoryCheckpointBackend,
+    BoxFuture, ConfigDocument, ConfigPath, ConfigValue, CoreResult, EngineBuilder, Extension,
     Scope, SourceContext, SourceInputs,
 };
 use std::collections::BTreeMap;
@@ -20,10 +19,6 @@ struct LowerInputExtension {
 impl Extension for LowerInputExtension {
     fn name(&self) -> &str {
         "lower-input"
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     fn prepare_source_inputs<'life0, 'life1, 'life2, 'async_trait>(
@@ -107,14 +102,9 @@ fn source_and_init_reads_share_view_but_frozen_current_requires_sink() {
     });
     let extension: Arc<dyn Extension> = source.clone();
     let engine = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .register_arc(extension)
         .unwrap()
         .build()
-        .unwrap();
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(Arc::new(InMemoryCheckpointBackend::new()))
         .unwrap();
 
     run_ready(engine.init()).unwrap();

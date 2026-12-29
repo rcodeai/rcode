@@ -252,6 +252,7 @@ mod tests {
                 output: "output".to_string(),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             },
             3,
         );
@@ -310,7 +311,7 @@ mod tests {
         let messages = vec![
             DialogMessage::user("input", 1),
             DialogMessage::assistant("", vec![ToolCallRequest { id: "call".to_string(), name: "shell".to_string(), arguments: serde_json::Map::new() }], 2),
-            DialogMessage::tool_result(&crate::ToolCallResult { call_id: "call".to_string(), name: "shell".to_string(), output: "out".to_string(), is_error: false, truncated: false }, 3),
+            DialogMessage::tool_result(&crate::ToolCallResult { call_id: "call".to_string(), name: "shell".to_string(), output: "out".to_string(), is_error: false, truncated: false, images: Vec::new() }, 3),
             malformed,
         ];
         assert_eq!(projected_system_injection_content(&messages[3]), None);

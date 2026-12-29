@@ -168,6 +168,7 @@ pub struct StatusValueDemand {
     pub config_version: bool,
     pub live_session_count: bool,
     pub turn_metrics_summary: bool,
+    pub context: bool,
 }
 
 impl StatusValueDemand {
@@ -181,6 +182,7 @@ impl StatusValueDemand {
             config_version: self.config_version || other.config_version,
             live_session_count: self.live_session_count || other.live_session_count,
             turn_metrics_summary: self.turn_metrics_summary || other.turn_metrics_summary,
+            context: self.context || other.context,
         }
     }
 }
@@ -199,6 +201,7 @@ const EMPTY_STATUS_VALUE_DEMAND: StatusValueDemand = StatusValueDemand {
     config_version: false,
     live_session_count: false,
     turn_metrics_summary: false,
+    context: false,
 };
 const SESSION_METADATA_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
     session_metadata: true,
@@ -233,8 +236,12 @@ const TURN_METRICS_SUMMARY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand 
     turn_metrics_summary: true,
     ..EMPTY_STATUS_VALUE_DEMAND
 };
+const CONTEXT_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
+    context: true,
+    ..EMPTY_STATUS_VALUE_DEMAND
+};
 
-static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 30] = [
+static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 31] = [
     StatusVariableDeclaration {
         key: "background_busy",
         demand: BACKGROUND_BUSY_STATUS_DEMAND,
@@ -258,6 +265,10 @@ static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 30] = [
     StatusVariableDeclaration {
         key: "config_version",
         demand: CONFIG_VERSION_STATUS_DEMAND,
+    },
+    StatusVariableDeclaration {
+        key: "context",
+        demand: CONTEXT_STATUS_DEMAND,
     },
     StatusVariableDeclaration {
         key: "input_tokens",
@@ -396,6 +407,7 @@ pub struct StatusDisplayInput<'a> {
     pub background_busy_count: Option<usize>,
     pub summary: Option<&'a crate::TurnMetricsSummary>,
     pub live_session_count: Option<usize>,
+    pub context: Option<&'a crate::ContextStatus>,
 }
 
 fn sanitize_status_value<'a>(value: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
@@ -441,8 +453,18 @@ pub fn project_status_value<'a>(
     key: &str,
     known_session_ids: impl IntoIterator<Item = &'a SessionId>,
 ) -> Option<std::borrow::Cow<'a, str>> {
-    // Numeric arms below follow STATUS_VARIABLE_DECLARATIONS' sorted key order.
-    let declaration_index = status_variable_index(key)?;
+    let index = status_variable_index(key)?;
+    if key == "context" {
+        input.session_id?;
+        let context = input.context?;
+        return Some(std::borrow::Cow::Owned(format!(
+            "{}/{}",
+            context.used_tokens?,
+            context.observation.as_ref()?.context_window?
+        )));
+    }
+    // The existing projection indices exclude the context declaration.
+    let declaration_index = if index > 6 { index - 1 } else { index };
     if matches!(
         declaration_index,
         2 | 3 | 4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28
@@ -1084,6 +1106,7 @@ mod tests {
             "cache_read_input_tokens",
             "cache_write_input_tokens",
             "config_version",
+            "context",
             "input_tokens",
             "last_root_turn_completed_at_ms",
             "last_root_turn_duration_ms",
@@ -1161,6 +1184,16 @@ mod tests {
                 intervals: Vec::new(),
             }),
         };
+        let context = crate::ContextStatus {
+            observation: Some(crate::ContextObservation {
+                model: model.clone(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                context_window: Some(100),
+            }),
+            used_tokens: Some(2),
+            input_budget: Some(85),
+        };
         let input = StatusDisplayInput {
             session_id: Some(&session_id),
             title: Some("Target title"),
@@ -1173,6 +1206,7 @@ mod tests {
             background_busy_count: Some(1),
             summary: Some(&summary),
             live_session_count: Some(1),
+            context: Some(&context),
         };
         for declaration in status_variable_declarations() {
             assert_eq!(
@@ -1211,6 +1245,7 @@ mod tests {
             session_activity: true,
             primary_model: true,
             live_session_count: true,
+            context: true,
             ..StatusValueDemand::default()
         };
         assert_eq!(
@@ -1223,8 +1258,42 @@ mod tests {
                 config_version: true,
                 live_session_count: true,
                 turn_metrics_summary: true,
+                context: true,
             }
         );
+    }
+
+    #[test]
+    fn context_status_projects_measured_used_and_total_ctx_acc_02() {
+        let session = SessionId("session".to_owned());
+        let mut context = crate::ContextStatus {
+            observation: Some(crate::ContextObservation {
+                model: crate::ModelSpec {
+                    provider: "provider".into(),
+                    model: "model".into(),
+                    thinking_level: None,
+                },
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                context_window: Some(100),
+            }),
+            used_tokens: Some(0),
+            input_budget: Some(85),
+        };
+        let project = |context: &crate::ContextStatus| {
+            project_status_value(
+                &StatusDisplayInput { session_id: Some(&session), context: Some(context), ..Default::default() },
+                "context",
+                std::iter::empty(),
+            ).map(|value| value.into_owned())
+        };
+        assert_eq!(project(&context).as_deref(), Some("0/100"));
+        context.used_tokens = None;
+        assert_eq!(project(&context), None);
+        context.used_tokens = Some(5);
+        context.observation.as_mut().unwrap().context_window = None;
+        assert_eq!(project(&context), None);
+        assert!(status_value_demand("context").unwrap().context);
     }
 
     #[test]

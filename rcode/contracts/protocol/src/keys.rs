@@ -4,7 +4,7 @@
 
 use crate::{
     AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, ModelSpec,
-    SessionMeta, TurnState, WorkspacePolicy,
+    SessionDataCapability, SessionMeta, TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -14,6 +14,13 @@ pub const SESSION_META: StateKey<SessionMeta> = StateKey::new("session.meta");
 
 /// Agent identity, ancestry, depth, context mode, and narrowed tool allowlist (agent-context scope).
 pub const AGENT_CONTEXT: StateKey<AgentContextState> = StateKey::new("agent.context");
+
+/// Active-turn/participant scope binding carrying a revocable data-only session capability
+/// (`PROTO-API-15`); the full `SessionLease` remains private to runtime.
+///
+/// Sole trusted writer: `rcode-agent-runtime`.
+pub const SESSION_DATA: StateKey<Arc<dyn SessionDataCapability>> =
+    StateKey::new("session.data");
 
 /// Turn identity, iteration counter, active provider/model, and start timestamp (turn scope).
 pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");

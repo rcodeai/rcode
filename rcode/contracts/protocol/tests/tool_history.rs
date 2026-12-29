@@ -39,6 +39,7 @@ fn success_result(call_id: &str, timestamp_ms: u64) -> DialogMessage {
             output: "done".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         },
         timestamp_ms,
     )

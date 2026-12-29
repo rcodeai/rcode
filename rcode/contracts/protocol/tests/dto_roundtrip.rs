@@ -82,6 +82,7 @@ fn sample_result() -> ToolCallResult {
         output: "file contents".to_string(),
         is_error: false,
         truncated: true,
+        images: Vec::new(),
     }
 }
 
@@ -1096,6 +1097,7 @@ fn all_event_payloads_roundtrip() {
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
             input: "summarize the repository".to_string(),
+            images: Vec::new(),
             source_frontend: "frontend_cli".to_string(),
             source: OperationSource::Internal,
             operation_id: Some(operation_id.clone()),
@@ -1183,6 +1185,7 @@ fn all_event_payloads_roundtrip() {
         Some(operation_id),
     );
     assert_roundtrip(AgentMailboxMessage {
+        message_id: MessageId::new("message-1"),
         session_id: session_id.clone(),
         from: agent_id.clone(),
         to: AgentId::new("agent-child"),
@@ -3593,6 +3596,7 @@ fn child_tool_message(
         output: output.to_string(),
         is_error: false,
         truncated: false,
+        images: Vec::new(),
     };
     let owner = ToolPresentationOwner::new(ToolPresentation::running(
         session_id.clone(),
@@ -3691,6 +3695,7 @@ fn child_tool_projection_sanitizes_reference_body_and_retains_typed_links() {
             output: "LEGACY-BODY".to_string(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         },
         43,
     );
@@ -3721,6 +3726,7 @@ fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapsh
         output: "activity-body".to_string(),
         is_error: false,
         truncated: false,
+        images: Vec::new(),
     };
     let mut presentation = ToolPresentation::running(
         SessionId::new("session-presentation"),

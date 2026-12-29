@@ -276,6 +276,7 @@ impl ProviderRouter for CatalogRouter {
         Ok(RouteSelection {
             physical_provider: self.selected.into(), physical_model: "model".into(),
             thinking_level: request.logical.thinking_level.clone(),
+            effective_window: None,
             outcome: RouteOutcome { group_id: "group".into(), member_id: self.selected.into(), model: "model".into(), generation: 1, activation_identity: "identity".into(), account_identity: None, revision: 1 },
             retry_policy: InvocationRetryPolicy::default(),
             cooldown_secs: 0,

@@ -1,7 +1,7 @@
 //! Virtual file provider contracts and instance-bound registry (PROTO-API-04).
 
 use crate::{AgentContextState, FileAction, FileOperation, TurnState};
-use rcode_core::{CoreError, CoreResult};
+use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -220,7 +220,7 @@ pub trait VirtualFileProvider: Send + Sync {
     /// - `Edit`: the edit tool's preimage read before a conditional `Put`, `Delete`, or same-prefix
     ///   `Move` commit. The preimage read and its later `commit` both retain `Edit`, and snapshot
     ///   `feedback` is internal and never exposed.
-    async fn read(&self, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>>;
+    async fn read(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>>;
 
     /// Atomically compares every expectation in `commit` and applies the final result, failing
     /// without mutation on mismatch. Never interprets edit instructions.
@@ -230,7 +230,7 @@ pub trait VirtualFileProvider: Send + Sync {
     /// for the returned version; nonempty `feedback` may be exposed for a confirmed commit.
     /// `content_withheld: true` on a confirmed `Put` or `Move` suppresses submitted and persisted
     /// text from presentation, diffs, snapshots, credit and byte claims.
-    async fn commit(&self, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult>;
+    async fn commit(&self, scope: &Scope, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult>;
 
     /// Returns the action for an endpoint with no matching explicit policy rule (`None` from
     /// [`VirtualFilePolicy::action`]).

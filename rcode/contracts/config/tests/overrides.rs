@@ -1,8 +1,7 @@
 use rcode_config_contract::{ConfigOverrides, OverrideOp};
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigPath, ConfigValue, CoreError,
-    CoreResult, Engine, EngineBuilder, Extension, InMemoryCheckpointBackend, PreparedSources,
-    ScopeId, SourceContext,
+    BoxFuture, ConfigPath, ConfigValue, CoreError, CoreResult, Engine, EngineBuilder, Extension,
+    PreparedSources, ScopeId, SourceContext,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -31,10 +30,6 @@ impl Extension for OverrideSource {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn prepare_sources<'a, 'b, 'c, 'async_trait>(
         &'a self,
         context: &'b mut SourceContext<'c>,
@@ -59,17 +54,11 @@ impl Extension for OverrideSource {
 
 fn engine_with(source: Arc<OverrideSource>) -> Engine {
     let extension: Arc<dyn Extension> = source;
-    let engine = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+    EngineBuilder::new()
         .register_arc(extension)
         .unwrap()
         .build()
-        .unwrap();
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(Arc::new(InMemoryCheckpointBackend::new()))
-        .unwrap();
-    engine
+        .unwrap()
 }
 
 fn run_ready<F: Future>(future: F) -> F::Output {

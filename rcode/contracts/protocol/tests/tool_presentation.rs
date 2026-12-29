@@ -29,6 +29,7 @@ fn result_for(
         output: output.to_string(),
         is_error,
         truncated,
+        images: Vec::new(),
     }
 }
 

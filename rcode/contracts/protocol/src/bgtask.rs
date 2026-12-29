@@ -558,6 +558,7 @@ impl BgTaskAck {
             ),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         }
     }
 
@@ -1670,6 +1671,7 @@ mod tests {
             output: output.to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         }
     }
 
@@ -1960,6 +1962,7 @@ mod tests {
                 output: "failed".to_string(),
                 is_error: true,
                 truncated: false,
+                images: Vec::new(),
             }),
             provider_extra: None,
             display_eligible: false,
@@ -2239,6 +2242,7 @@ mod tests {
             output: "real output".to_string(),
             is_error,
             truncated: false,
+            images: Vec::new(),
         };
         let running = snapshot("run", BgTaskStatus::Running, None);
         let succeeded = snapshot(

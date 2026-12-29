@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use rcode_core::CoreResult;
+use rcode_core::{CoreResult, Scope};
 use rcode_protocol::*;
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -41,8 +41,8 @@ fn trusted_request(intent: FileOperation, path: &str) -> VirtualFileRequest {
 struct Provider;
 #[async_trait::async_trait]
 impl VirtualFileProvider for Provider {
-    async fn read(&self, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> { Ok(None) }
-    async fn commit(&self, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+    async fn read(&self, _: &Scope, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> { Ok(None) }
+    async fn commit(&self, _: &Scope, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
         Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
     }
 }
@@ -78,8 +78,8 @@ fn unregister_drops_provider_after_unlocking_registry() {
     }
     #[async_trait::async_trait]
     impl VirtualFileProvider for ReentrantProvider {
-        async fn read(&self, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> { Ok(None) }
-        async fn commit(&self, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+        async fn read(&self, _: &Scope, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> { Ok(None) }
+        async fn commit(&self, _: &Scope, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
             Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
         }
     }

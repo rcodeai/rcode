@@ -103,6 +103,7 @@ fn tool_result_error_marker_is_explicit_and_legacy_absence_means_success() {
         output: "permission denied".to_string(),
         is_error: true,
         truncated: false,
+        images: Vec::new(),
     };
     let failed = DialogMessage::tool_result(&failed_result, 10);
     assert_eq!(failed.extra.get(TOOL_RESULT_IS_ERROR_KEY), Some(&Value::Bool(true)));
@@ -271,6 +272,7 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
             output: "failed".to_string(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         },
         102,
     );

@@ -23,6 +23,57 @@ impl SessionId {
     }
 }
 
+/// Opaque stable message identity preserved through mailbox events, history and recovery.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MessageId(String);
+
+impl MessageId {
+    /// Wraps any string-like value as a stable message identifier.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the exact stable identity spelling.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for MessageId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for MessageId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for MessageId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for MessageId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl From<&str> for MessageId {
+    fn from(id: &str) -> Self {
+        Self(id.to_string())
+    }
+}
+
 /// Strongly typed agent-context identifier.
 ///
 /// Spec: PROTO-API-01
@@ -83,6 +134,50 @@ pub struct ToolCallRequest {
     /// Structured JSON object arguments validated against `ToolDefinition::parameters`.
     pub arguments: serde_json::Map<String, Value>,
 }
+/// Normalized encoded image (`PROTO-API-01`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageAttachments {
+    pub version: u32,
+    pub images: Vec<ImageAttachment>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageInput {
+    Bytes { mime_type: Option<String>, bytes: Arc<[u8]> },
+    Inline(ImageAttachment),
+}
+
+impl std::fmt::Debug for ImageAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageAttachment").field("mime_type", &self.mime_type).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ImageAttachments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageAttachments").field("version", &self.version).field("images", &self.images).finish()
+    }
+}
+
+impl std::fmt::Debug for ImageInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes { mime_type, .. } => f.debug_struct("Bytes").field("mime_type", mime_type).finish_non_exhaustive(),
+            Self::Inline(image) => f.debug_tuple("Inline").field(image).finish(),
+        }
+    }
+}
+
+pub const IMAGE_ATTACHMENTS_KEY: &str = "image_attachments_v1";
+
 
 /// Outcome of a single executed tool invocation.
 ///
@@ -94,6 +189,8 @@ pub struct ToolCallResult {
     pub output: String,
     pub is_error: bool,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 /// A single conversation message exchanged between the agent loop, providers, and storage.
@@ -104,6 +201,8 @@ pub struct ToolCallResult {
 /// Spec: PROTO-API-01
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<MessageId>,
     pub role: Role,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -119,6 +218,7 @@ pub struct DialogMessage {
 impl std::fmt::Debug for DialogMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DialogMessage")
+            .field("id", &self.id)
             .field("role", &self.role)
             .field("content", &self.content)
             .field("tool_calls", &self.tool_calls)
@@ -133,6 +233,7 @@ impl DialogMessage {
     /// Builds a system message.
     pub fn system(content: impl Into<String>, timestamp_ms: u64) -> Self {
         Self {
+            id: None,
             role: Role::System,
             content: content.into(),
             tool_calls: Vec::new(),
@@ -145,6 +246,7 @@ impl DialogMessage {
     /// Builds a user message.
     pub fn user(content: impl Into<String>, timestamp_ms: u64) -> Self {
         Self {
+            id: None,
             role: Role::User,
             content: content.into(),
             tool_calls: Vec::new(),
@@ -161,6 +263,7 @@ impl DialogMessage {
         timestamp_ms: u64,
     ) -> Self {
         Self {
+            id: None,
             role: Role::Assistant,
             content: content.into(),
             tool_calls,
@@ -177,7 +280,14 @@ impl DialogMessage {
             TOOL_RESULT_IS_ERROR_KEY.to_string(),
             Value::Bool(result.is_error),
         );
+        if !result.images.is_empty() {
+            extra.insert(IMAGE_ATTACHMENTS_KEY.to_string(), serde_json::json!({
+                "version": 1,
+                "images": result.images,
+            }));
+        }
         Self {
+            id: None,
             role: Role::Tool,
             content: result.output.clone(),
             tool_calls: Vec::new(),
@@ -196,6 +306,7 @@ impl DialogMessage {
             Value::String(TOOL_RESULT_OUTCOME_UNKNOWN.to_string()),
         );
         Self {
+            id: None,
             role: Role::Tool,
             content: "No tool outcome was observed; side effects may have occurred.".to_string(),
             tool_calls: Vec::new(),
@@ -224,6 +335,11 @@ pub const TOOL_RESULT_IS_ERROR_KEY: &str = "tool_result_is_error";
 /// Spec: PROTO-API-01
 pub const TOOL_RESULT_OUTCOME_KEY: &str = "tool_result_outcome";
 
+/// Reserved `DialogMessage.extra` key carrying a delivered mailbox notice's stable `MessageId`.
+///
+/// Spec: PROTO-API-01, PROTO-API-03
+pub const MAILBOX_MESSAGE_ID_KEY: &str = "mailbox_message_id";
+
 /// The only defined value for `TOOL_RESULT_OUTCOME_KEY`.
 ///
 /// Spec: PROTO-API-01
@@ -238,6 +354,10 @@ pub const PROVIDER_CONTINUATION_KEY: &str = "provider_continuation";
 ///
 /// Spec: PROTO-API-01
 pub const TURN_DISPLAY_ANCHOR_KEY: &str = "turn_display_anchor";
+/// Reserved `DialogMessage.extra` key for Runtime-authored accepted-reply confirmation metadata.
+///
+/// Spec: PROTO-API-01
+pub const ACCEPTED_REPLY_KEY: &str = "accepted_reply";
 
 /// The kind of message identified by a display anchor.
 ///
@@ -408,6 +528,151 @@ impl DialogMessage {
             TurnDisplayAnchor::from_extra_value(self.extra.get(TURN_DISPLAY_ANCHOR_KEY)?)?;
         anchor.is_valid_for_message(self).then_some(anchor)
     }
+
+    /// Returns Runtime-authored accepted-reply confirmation metadata when strictly valid.
+    ///
+    /// Absent, malformed, unknown-field, or mis-scoped metadata is ignored; history prefix and
+    /// scope validation happen in [`confirmed_prefix_end`].
+    ///
+    /// Spec: PROTO-API-01
+    pub fn accepted_reply_proof(&self) -> Option<AcceptedReplyProof> {
+        let proof: AcceptedReplyProof =
+            serde_json::from_value(self.extra.get(ACCEPTED_REPLY_KEY)?.clone()).ok()?;
+        proof.is_valid_for_message(self).then_some(proof)
+    }
+}
+
+/// Runtime-internal proof that one accepted complete real assistant response acknowledged the
+/// exact canonical input prefix ending at `input_id`.
+///
+/// `input_id` is the stable ID of the last canonical request message dispatched before this
+/// assistant message, and `reply_id` is this assistant message's own stable ID. Scope fields bind
+/// the proof to one session and agent. The structure is persisted in canonical assistant
+/// `DialogMessage.extra` under [`ACCEPTED_REPLY_KEY`], masked from untrusted hooks and provider
+/// wire formats, and never model-visible. No positional index is stored.
+///
+/// Spec: PROTO-API-01, PROTO-API-14
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedReplyProof {
+    pub version: u32,
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub reply_id: MessageId,
+    pub input_id: MessageId,
+}
+
+impl AcceptedReplyProof {
+    /// Constructs a version-1 proof binding an accepted reply to its confirmed input tail.
+    pub fn new(
+        session_id: SessionId,
+        agent_id: AgentId,
+        reply_id: MessageId,
+        input_id: MessageId,
+    ) -> Self {
+        Self {
+            version: 1,
+            session_id,
+            agent_id,
+            reply_id,
+            input_id,
+        }
+    }
+
+    /// Checks version, scope presence, assistant placement, reply identity, and reply shape.
+    pub fn is_valid_for_message(&self, message: &DialogMessage) -> bool {
+        if self.version != 1
+            || self.session_id.0.is_empty()
+            || self.agent_id.0.is_empty()
+            || self.reply_id.as_str().is_empty()
+            || self.input_id.as_str().is_empty()
+            || message.role != Role::Assistant
+            || message.tool_call_id.is_some()
+            || message.id.as_ref() != Some(&self.reply_id)
+        {
+            return false;
+        }
+        if message.tool_calls.is_empty() {
+            !message.content.is_empty()
+        } else {
+            true
+        }
+    }
+
+    /// Persists this validated proof into canonical assistant message metadata.
+    ///
+    /// The message must already carry its canonical ID equal to `reply_id`.
+    pub fn write_to_message(&self, message: &mut DialogMessage) -> CoreResult<()> {
+        if !self.is_valid_for_message(message) {
+            return Err(CoreError::Config(
+                "accepted reply proof does not match the canonical assistant message".into(),
+            ));
+        }
+        let value = serde_json::to_value(self)
+            .map_err(|error| CoreError::Config(format!("accepted reply proof serialization failed: {error}")))?;
+        message
+            .extra
+            .insert(ACCEPTED_REPLY_KEY.to_string(), value);
+        Ok(())
+    }
+}
+
+/// Returns the exclusive end of the longest canonical history prefix confirmed by a valid accepted
+/// reply proof in `session_id`.
+///
+/// The helper resolves stable `MessageId` values only; it never trusts an index. A proof is valid
+/// only when:
+/// - every canonical message from index `0` through the assistant reply has a nonempty, unique
+///   `MessageId`;
+/// - the proof's `session_id` equals `session_id`, its `reply_id` equals the message's ID, and its
+///   `input_id` equals the immediately preceding canonical message's ID; and
+/// - the message shape is an accepted tool-free reply (nonempty assistant content) or an accepted
+///   tool-call response (nonempty `tool_calls`).
+///
+/// `proof.agent_id` records the immutable original authoring agent for provenance. It is not
+/// required to equal the evaluating agent because agent forks copy canonical history and its
+/// proofs verbatim; the session identity scopes the confirmed history lineage, while fork-local
+/// derived replacement state is validated separately.
+///
+/// An accepted tool-free reply confirms through itself (`reply_index + 1`). An accepted tool-call
+/// response confirms only its prior input prefix (`reply_index`), keeping the new call batch and
+/// its results out of the ceiling as an indivisible pending group until a later accepted reply.
+/// Returns `0` when no valid proof exists, when the prefix contains a legacy message without an ID,
+/// or when duplicate identities make the prefix ambiguous.
+///
+/// Spec: PROTO-API-01, PROTO-API-14
+pub fn confirmed_prefix_end(messages: &[DialogMessage], session_id: &SessionId) -> usize {
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    let mut confirmed = 0usize;
+    for (index, message) in messages.iter().enumerate() {
+        let Some(id) = message.id.as_ref().filter(|id| !id.as_str().is_empty()) else {
+            break;
+        };
+        if !seen.insert(id.as_str()) {
+            break;
+        }
+        if index == 0 {
+            continue;
+        }
+        let Some(proof) = message.accepted_reply_proof() else {
+            continue;
+        };
+        if &proof.session_id != session_id {
+            continue;
+        }
+        if messages[index - 1].id.as_ref() != Some(&proof.input_id) {
+            continue;
+        }
+        let candidate = if message.tool_calls.is_empty() {
+            index + 1
+        } else {
+            index
+        };
+        confirmed = confirmed.max(candidate);
+    }
+    confirmed
 }
 
 
@@ -418,7 +683,9 @@ impl std::fmt::Debug for DebugSafeExtra<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut map = f.debug_map();
         for (key, value) in self.0 {
-            if key.as_str() != PROVIDER_CONTINUATION_KEY {
+            if key.as_str() != PROVIDER_CONTINUATION_KEY
+                && key.as_str() != IMAGE_ATTACHMENTS_KEY
+                && key.as_str() != crate::NATIVE_COMPACTION_KEY {
                 map.entry(key, value);
             }
         }
@@ -693,6 +960,9 @@ impl ModelSpec {
         if provider.chars().any(char::is_whitespace) {
             return Err(invalid_model_spec(raw, "provider must not contain whitespace"));
         }
+        if provider.starts_with('@') {
+            return Err(invalid_model_spec(raw, "provider must not contain '@'"));
+        }
         if rest.is_empty() {
             return Err(invalid_model_spec(raw, "model must not be empty"));
         }
@@ -709,6 +979,9 @@ impl ModelSpec {
         }
         if model.chars().any(char::is_whitespace) {
             return Err(invalid_model_spec(raw, "model must not contain whitespace"));
+        }
+        if model.starts_with('@') {
+            return Err(invalid_model_spec(raw, "model must not contain '@'"));
         }
 
         Ok(Self { provider: provider.to_string(), model: model.to_string(), thinking_level })
@@ -743,6 +1016,40 @@ impl ModelSpec {
         formatted
     }
 }
+/// Pure captured model-alias resolver (`PROTO-API-01`).
+#[derive(Debug, Clone, Default)]
+pub struct ModelPresets {
+    aliases: BTreeMap<String, Vec<ModelSpec>>,
+}
+
+impl ModelPresets {
+    pub fn new(aliases: BTreeMap<String, Vec<String>>) -> CoreResult<Self> {
+        let mut parsed = BTreeMap::new();
+        for (name, entries) in aliases {
+            if name.is_empty() || name.contains('@') || name.chars().any(char::is_whitespace) || entries.is_empty() {
+                return Err(CoreError::Config("invalid model preset".to_string()));
+            }
+            let mut targets = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let target = ModelSpec::parse(&entry)?;
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            parsed.insert(name, targets);
+        }
+        Ok(Self { aliases: parsed })
+    }
+
+    pub fn resolve(&self, selection: &str) -> CoreResult<Vec<ModelSpec>> {
+        if let Some(name) = selection.strip_prefix('@') {
+            return self.aliases.get(name).cloned()
+                .ok_or_else(|| CoreError::Config("unknown model preset".to_string()));
+        }
+        Ok(vec![ModelSpec::parse(selection)?])
+    }
+}
+
 
 fn invalid_model_spec(raw: &str, reason: &str) -> CoreError {
     CoreError::Config(format!("invalid model specification '{raw}': {reason}"))
@@ -1045,4 +1352,139 @@ fn normalize_root(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+#[cfg(test)]
+mod accepted_reply_tests {
+    use super::*;
+
+    fn session() -> SessionId {
+        SessionId("session-1".into())
+    }
+
+    fn agent() -> AgentId {
+        AgentId("agent-1".into())
+    }
+
+    fn identified(mut message: DialogMessage, id: &str) -> DialogMessage {
+        message.id = Some(MessageId::new(id));
+        message
+    }
+
+    fn attached(
+        mut message: DialogMessage,
+        input: &str,
+    ) -> DialogMessage {
+        let reply_id = message.id.clone().expect("reply id");
+        AcceptedReplyProof::new(
+            session(),
+            agent(),
+            reply_id,
+            MessageId::new(input),
+        )
+        .write_to_message(&mut message)
+        .unwrap();
+        message
+    }
+
+    fn tool_call() -> ToolCallRequest {
+        ToolCallRequest {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn stop_reply_confirms_through_itself_by_stable_ids() {
+        let messages = vec![
+            identified(DialogMessage::system("system", 0), "system-1"),
+            identified(DialogMessage::user("request", 1), "input-1"),
+            attached(
+                identified(DialogMessage::assistant("answer", Vec::new(), 2), "reply-1"),
+                "input-1",
+            ),
+            identified(DialogMessage::user("later", 3), "input-2"),
+        ];
+        assert_eq!(confirmed_prefix_end(&messages, &session()), 3);
+    }
+
+    #[test]
+    fn tool_call_reply_excludes_pending_group_until_next_reply() {
+        let mut messages = vec![
+            identified(DialogMessage::user("request", 1), "input-1"),
+            attached(
+                identified(
+                    DialogMessage::assistant("", vec![tool_call()], 2),
+                    "call-reply-1",
+                ),
+                "input-1",
+            ),
+        ];
+        assert_eq!(confirmed_prefix_end(&messages, &session()), 1);
+        messages.push(identified(
+            DialogMessage::tool_result(
+                &ToolCallResult {
+                    call_id: "call-1".into(),
+                    name: "read".into(),
+                    output: "contents".into(),
+                    is_error: false,
+                    truncated: false,
+                    images: Vec::new(),
+                },
+                3,
+            ),
+            "tool-result-1",
+        ));
+        assert_eq!(confirmed_prefix_end(&messages, &session()), 1);
+        messages.push(attached(
+            identified(DialogMessage::assistant("done", Vec::new(), 4), "reply-2"),
+            "tool-result-1",
+        ));
+        assert_eq!(confirmed_prefix_end(&messages, &session()), 4);
+    }
+
+    #[test]
+    fn foreign_or_malformed_or_legacy_proofs_never_confirm() {
+        let base = vec![
+            identified(DialogMessage::user("request", 1), "input-1"),
+            attached(
+                identified(DialogMessage::assistant("answer", Vec::new(), 2), "reply-1"),
+                "input-1",
+            ),
+        ];
+        assert_eq!(
+            confirmed_prefix_end(&base, &SessionId("other".into())),
+            0
+        );
+
+        let mut wrong_input = base.clone();
+        wrong_input[1] = attached(
+            identified(DialogMessage::assistant("answer", Vec::new(), 2), "reply-1"),
+            "missing-input",
+        );
+        assert_eq!(confirmed_prefix_end(&wrong_input, &session()), 0);
+
+        let mut legacy = vec![DialogMessage::user("request", 1)];
+        legacy.push(attached(
+            identified(DialogMessage::assistant("answer", Vec::new(), 2), "reply-1"),
+            "input-1",
+        ));
+        assert_eq!(confirmed_prefix_end(&legacy, &session()), 0);
+
+        let mut duplicate = base.clone();
+        duplicate[1].id = Some(MessageId::new("input-1"));
+        duplicate[1] = attached(duplicate[1].clone(), "input-1");
+        assert_eq!(confirmed_prefix_end(&duplicate, &session()), 0);
+
+        let mut unknown_field = base.clone();
+        unknown_field[1]
+            .extra
+            .get_mut(ACCEPTED_REPLY_KEY)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("index".into(), Value::from(1));
+        assert!(unknown_field[1].accepted_reply_proof().is_none());
+        assert_eq!(confirmed_prefix_end(&unknown_field, &session()), 0);
+    }
 }
