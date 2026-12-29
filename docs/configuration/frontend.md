@@ -131,6 +131,7 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | `background_busy` | Empty at zero; otherwise `<n> background session(s) busy`, excluding the focused session. |
 | `busy` | `true` when the focused session is busy (queued or running), `false` when known idle; unavailable otherwise. |
 | `model` | Focused session's model specification, when available. |
+| `context` | Context usage as `used/total` from measured tokens and the effective total window; unavailable when either is unknown or no context manager is available. Demand-driven: active turns read live observations, idle reads use committed data. |
 | `config_version` | Effective configuration version as a decimal string. |
 | `session_state` | `busy`, `idle`, or `unknown`; no focused session is `unknown`. |
 | `session_created_at_ms` | Focused session creation time in raw Unix milliseconds. |
@@ -157,6 +158,8 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | `subagent_cache_write_input_tokens` | Cache-write input-token total for subagent turns only, read from `subagent_totals`. |
 
 Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow project as `≥<known_sum>`; saturated counters project as `≥<value>`.
+
+`{context}` is provided by `rcode-context-management`; without that extension, or when used tokens or the effective total window are unknown, it stays unavailable. The default `status_bar` above does not include `{context}`; add it to a custom template explicitly.
 
 Pairwise cache usage is additive on totals projections as `cache_usage`: `input_tokens`, `cache_read_input_tokens`, and `reported_responses` are `u64` sums with a common `overflowed` flag. `cache_rate` uses the focused session's committed `totals`, including nested children, while `turn_cache_rate` uses only the selected turn interval or legacy execution.
 

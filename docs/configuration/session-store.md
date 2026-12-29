@@ -15,7 +15,7 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 
 <ConfigSectionTable section="session_store" />
 
-For JSONL, the default session directory contains `meta.json`, `turns.jsonl`, and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
+For JSONL, the default session directory is `~/.rcode/local/sessions/<id>/data/`, with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory. The lease lock lives at `~/.rcode/local/sessions/<id>.lock` by default, or `<data_dir>/sessions/<id>.lock` with an explicit `data_dir`.
 
 Both official backends preserve complete per-agent histories and report no removals through the append receipt; no count-based pruning or compaction rewrites stored messages. A custom `SessionStore` implementation that removes history messages must report its exact removals through that receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
 
@@ -29,9 +29,19 @@ Both official backends persist metadata, including this object, losslessly (`PRO
 
 Missing values on an older stored session are initialized only when that session is attached, and present values including empty ones are preserved exactly. Missing-only initialization never adds or replaces a role selection: an absent selection stays null and a present selection is never re-resolved. Malformed stored roles reject attach.
 
-Checkpoint capture and restore preserve stored metadata verbatim; see [Checkpoint configuration](/configuration/checkpoint). Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
+Captured settings include the `agent_runtime.model_presets` map so `@name` aliases resolve later against the session's own snapshot. Only resolved physical model targets persist in selections; reloads never reinterpret a captured alias map. Only validated owner projections of `NewSession` fields are stored, never a raw configuration document or extension internals.
 
 Owner ordinary classification, including transitive sensitivity, decides capture safety independently of presentation visibility and input provenance; resolved `!command` values pass the same validation as literals (`CQC-INV-90`).
+
+## Session data
+
+Session-scoped small data is stored by `SessionStore`, separate from global namespaces owned by `data_store`. JSONL keeps it in `session_data.jsonl` beside `meta.json` as an append-only v1 journal of `set`, `remove`, and `clear` operations scoped by owner and namespace.
+
+Each record is applied in order under the session lease, with the completed newline as the visibility boundary. Reads ignore an incomplete final tail, which is truncated only before an exclusive write. Malformed complete records, identity mismatches, unknown versions, and over-limit data fail closed; a revision conflict or no-op writes nothing.
+
+The journal survives restart independently of `fsync_on_append`, is never copied by history forks, and is deleted with its session. There is no legacy `session_data.json` lookup, fallback, or migration, and no global capture of session data.
+
+Opaque per-agent blobs store owner-defined state such as context projections and notes under the session lease, using revision-checked conditional saves. JSONL persists blobs; memory-backed sessions lose them on process restart. Child history forks copy source blobs atomically with retained history, while generic session namespace data is never copied by forks.
 
 ## Execution journal
 
@@ -53,7 +63,7 @@ Selected values whose evidence comes from `!command` or is otherwise unproven re
 
 Prompt-cache storage contains bounded cache metadata only; it does not store provider KV data or conversation history. The JSONL backend keeps this metadata in the optional `prompt-cache.json` sidecar, so it can remain available across process restarts.
 
-The memory backend keeps it only in process-local memory, and it is not included in checkpoint state.
+The memory backend keeps it only in process-local memory.
 
 Persisted metadata is only a hint for a future request. Provider, route, binding, prefix, and cache-policy differences can make it unusable, so persistence does not guarantee a cache hit.
 
@@ -89,7 +99,7 @@ Both backends store per-agent recovery state under the live session lease, separ
 
 Recovery state is never forked, is removed with its session, and rejects malformed records, wrong identities, and unresolved history append markers.
 
-Recovery records preserve the pinned streaming idle timeout and trusted input-free retry provenance across later requests and checkpoints; older records without `streaming_timeout_ms` inherit the recorded request timeout, and missing retry links are never invented.
+Recovery records preserve the pinned streaming idle timeout and trusted input-free retry provenance across later requests; older records without `streaming_timeout_ms` inherit the recorded request timeout, and missing retry links are never invented.
 
 Stored recovery state lets an explicit input-free retry continue the latest interrupted request, but it is not authority and never triggers work on its own. Missing records never make a request retryable, and a failed recovery write fails closed.
 
@@ -103,11 +113,11 @@ A retry in the same running process can still proceed for the latest proven inte
 
 A timeout is not proof by itself when a model or tool effect remains in flight or unproven, and ambiguous or unsafe phases are rejected; the restart limitations above apply once the process has lost that in-memory record.
 
-`memory` storage is process-local and does not survive restart; a restored Memory or fallback checkpoint record has retry freshness cleared, and older checkpoint generations carry no recovery evidence.
+`memory` storage is process-local and does not survive restart. Startup never restores session state from a global snapshot; sessions load only when attached through their active store.
 
 An unresolved `agents/<agent_id>.jsonl.pending` marker makes that agent's history and recovery operations fail closed; rcode does not remove the marker, repair raw history, or infer whether an append committed. See the Windows append limitations above for platform directory-sync limits.
 
-Child registrations preserve their optional immutable display titles and creation/resume timestamps across both backends and checkpoint restore. Legacy unnamed records remain readable and resumable without a title; re-registration or resume never renames a child.
+Child registrations preserve their optional immutable display titles and creation/resume timestamps across both backends. Legacy unnamed records remain readable and resumable without a title; re-registration or resume never renames a child.
 
 ## TOML examples
 

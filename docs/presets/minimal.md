@@ -5,24 +5,20 @@ description: Use rcode-minimal as a clean starting point for a custom binary.
 
 # `rcode-minimal`
 
-`rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and `rcode-checkpoint-support`; `BuildOptions.excluded_packages` excludes the exact Cargo package name `rcode-checkpoint-support` from auto-discovery so the entry point can register it with the `minimal` namespace.
+`rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and `rcode-build`; the stock build auto-discovers zero extensions and links no storage, data store, context manager, config loader, agent runtime, CLI, or daemon.
 
-This explicit registration is the composition's checkpoint backend selection: discovery alone does not authorize registering a backend, and the same role-based rules apply to official, user-authored, and external backend extensions (`CTR-INV-08`, `CTR-INV-11`).
+It has no configuration loader, `rcode-config-command`, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime. Because there is no configuration loader, it does not read `~/.rcode/shared/config.toml`, any other TOML file, or rcode configuration environment variables, and it creates no session, data, or shared directories.
 
-It has no configuration loader, `rcode-config-command` extension, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime.
-
-Because there is no configuration loader, this preset does not read the default `~/.rcode/shared/config.toml`, any other TOML file, or rcode configuration environment variables. Checkpoint settings use the built-in defaults below; they cannot be overridden through a TOML file or environment configuration layer in the unmodified preset.
-
-## Checkpoint defaults
+## Lifecycle defaults
 
 | Setting | Default |
 | --- | --- |
-| Checkpoint directory | `~/.rcode/local/checkpoints/minimal` |
-| Retained complete generations | `3` |
-| Checkpoint preparation deadline | `30` seconds |
-| Ordinary shutdown task-drain deadline | `5` seconds |
+| Graceful drain deadline | `30` seconds |
+| Post-cancel run-task drain deadline | `5` seconds |
 
-On startup, the preset restores the latest complete checkpoint generation before its normal lifecycle begins. A graceful shutdown commits a new generation. If the checkpoint backend is missing or the newest generation is corrupt or incompatible, startup fails instead of silently continuing with empty state.
+On startup, the preset validates and initializes its empty extension set and begins its run phase. There is no global checkpoint load, snapshot restore, or global state store.
+
+On `SIGTERM` or an unhandled idle `SIGINT`, rcode requests graceful shutdown. With no extensions, the ordered drain phases are no-ops; core then force-cancels remaining root work, allows up to five seconds for run tasks to drain, and runs reverse-topological shutdown. A fatal error or forced cancellation skips graceful drain.
 
 ## Build and test
 
@@ -54,7 +50,7 @@ Copy [`rcode/presets/minimal/`](https://github.com/rcodeai/rcode/tree/main/rcode
 
 The template's build script discovers active direct normal extension dependencies that declare `[package.metadata.rcode]` at build time, so adding one does not require editing `src/main.rs` just to register it.
 
-Discovery registers an extension but does not select a checkpoint backend; a custom composition must still explicitly select exactly one backend.
+Adding `rcode-session-store` and `rcode-data-store` enables session persistence and shared/local data roots. Adding `rcode-context-management` enables context commands, status, virtual files, and image normalization; without it, image-bearing requests fail explicitly.
 
 The shared `/config` command is optional: include `rcode-config-command` in a custom composition to register it. It can show owner-attested built-in defaults without a configuration loader, but status, editing, saving, and `/config reload` require the Loader; without the command extension there is no `/config` fallback.
 
@@ -64,6 +60,6 @@ Only that selected instance receives the private store-bound configuration sourc
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions cannot change restart-required configuration.
 
-Choose only the other extensions your binary needs. The unmodified `rcode-minimal` itself still has no built-in agent, terminal interface, daemon, or TOML/environment configuration loading.
+Choose only the other extensions your binary needs. The unmodified `rcode-minimal` itself still has no built-in agent, terminal interface, daemon, TOML/environment configuration loading, session storage, or data store.
 
-See the [presets overview](/presets/) for the other starting points and the [lifecycle guide](/guide/lifecycle) for checkpoint startup and shutdown behavior.
+See the [presets overview](/presets/) for the other starting points and the [lifecycle guide](/guide/lifecycle) for graceful-drain behavior.

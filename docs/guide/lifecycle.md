@@ -1,21 +1,22 @@
 ---
 title: Lifecycle & Signals
-description: How rcode restores state, reloads configuration, and shuts down safely.
+description: How rcode initializes, reloads configuration, recovers retries, and shuts down safely.
 ---
 
 # Lifecycle & Signals
 
-`rcode` keeps session data and checkpoints in separate locations. On startup, a preset restores its latest complete checkpoint before it accepts CLI input or daemon requests. A graceful exit can save a new checkpoint before the process stops.
+rcode has no global checkpoint or startup snapshot restore. Startup initializes validated extensions and data roots, then accepts work; sessions load only when attached through the active store. A graceful exit quiesces owners so each flushes its own state locally.
 
 ## Default storage locations
 
-- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `~/.rcode/local/sessions/<session_id>/data/`. The `rcode-minimal` preset does not include a session store by default.
-- **Checkpoints:** the default directory is `~/.rcode/local/checkpoints/<namespace>/`. The namespace is `chatbot`, `daemon`, or `minimal`, according to the preset.
+- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `~/.rcode/local/sessions/<session_id>/data/`. The `rcode-minimal` preset includes no session store or data store.
+- **Shared and local roots:** `data_store.shared_dir` defaults to `~/.rcode/shared` and `data_store.local_dir` defaults to `~/.rcode/local`.
+- **Configuration:** chatbot and daemon use `~/.rcode/shared/config.toml` by default; minimal has no configuration loader.
 - **Home directory:** rcode resolves `~` from `HOME` on Unix and `USERPROFILE` on Windows.
 
-The session-data root can be changed with `session_store.data_dir`; the checkpoint root can be changed with `checkpoint.directory`. Both settings require a restart. See [session store configuration](/configuration/session-store) and [checkpoint configuration](/configuration/checkpoint) for details.
+The session-data root can be changed with `session_store.data_dir`; both data-store roots require changing `data_store.shared_dir` or `data_store.local_dir`. These settings require a restart. Changing a directory selects a new location; nothing is moved, migrated, or copied from an older location.
 
-## Startup and restore
+## Startup and initialization
 
 The chatbot and daemon presets load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
 
@@ -23,21 +24,15 @@ If it is missing, startup creates its parent directories and writes a comment-on
 
 Selector precedence is `RCODE_CONFIG` (highest), `RCODE__CONFIG_LOADER__PATH`, then preset-supplied `config_loader.path`; missing files selected explicitly fail startup rather than being created. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
 
-Before normal work begins, each preset initializes its `rcode-checkpoint-support` backend and restores the latest complete checkpoint. Chatbot and daemon discover the extension with the `chatbot` or `daemon` namespace supplied by the preset; minimal excludes the exact package from discovery and explicitly registers it with `minimal`.
+After configuration, startup validates and initializes discovered extensions in order. When present, `rcode-data-store` creates and validates its shared and local roots before normal work begins. Invalid configuration, extension initialization failure, or data-root failure aborts startup with no fallback.
 
-If there is no checkpoint yet, the preset starts without restored state. Startup fails closed in these cases:
+Sessions are not loaded or restored globally at startup. Each session initializes missing `NewSession` settings only when attached, without re-resolving a selected role. Malformed stored roles reject attach, and missing role selections remain unroled. Stored metadata is never replaced by a global snapshot.
 
-- A custom composition has no checkpoint backend registered. rcode does not silently skip restore.
-- Another process holds the lock for the same checkpoint directory and preset namespace. The new process fails to start rather than using the same checkpoint store concurrently.
-- The latest checkpoint is corrupt or incompatible with the running preset. Startup fails instead of silently starting with empty state or falling back to an older checkpoint.
-
-Checkpoint generations preserve stored session metadata, including captured `NewSession` settings, verbatim; restore does not migrate or initialize live handles. Older stored sessions initialize missing settings and model selections only on explicit attach (`CQC-INV-90`, `PROTO-API-06`).
-
-Stored main-role selections are validated before live handles are applied. Malformed stored roles fail restore, and reconciliation never adopts a different frozen role; legacy absent selections remain unroled (null). The stored role, including prompt, is Ordinary metadata visible in full `SessionMeta` responses, so never put secrets in roles.
+Model preset aliases are captured with each session. Stored physical selections remain unchanged on reload, and reloads never reinterpret a session's captured `agent_runtime.model_presets` map. See [session settings](/configuration/session-store#session-settings).
 
 ## Recovery and explicit retry
 
-Startup restore rebuilds persisted state; it never re-runs an interrupted turn or resumes a child conversation automatically. A crash that happens before a new checkpoint commit leaves the previous complete checkpoint authoritative, and a restart does not infer retry eligibility from stored metrics or history shape.
+Startup never re-runs an interrupted turn or resumes a child conversation automatically. A restart does not infer retry eligibility from stored metrics or history shape.
 
 Transferred background tool calls are not ordinary turn retries. After handoff they are session-owned and survive ordinary turn completion or cancellation; explicit stop or session close cancels and drains them. Unresolved acknowledgements after a crash or restart become `outcome_unknown` reports on admission and are never re-executed.
 
@@ -51,7 +46,7 @@ A retry is input-free: it appends no duplicate user message, replays committed h
 
 Each execution has a unique journal `record_id`; `turn_id` is the caller correlation label, including legacy and repeated values. Each displayed turn keeps its own response anchor and interval metrics under its execution.
 
-Each input-free retry retains trusted provenance to the original input anchor and its own attempt anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay.
+Each input-free retry retains trusted provenance to the original input anchor and its own attempt anchor and metric identity across later attempts, continuation tasks, and replay.
 
 The streaming idle timeout pinned in recovery settings carries across retry and resume, and older records without it inherit the recorded request timeout.
 
@@ -71,9 +66,9 @@ Retry freshness across a restart depends on verified durable recovery state.
 
 JSONL crash retry requires `session_store.fsync_on_append = true` and a platform with durable replacement ordering (Unix); on Windows, retry after restart is disabled even with `fsync_on_append = true`.
 
-Weaker or legacy records, older checkpoint generations without recovery evidence, and Memory or fallback checkpoint restores preserve applicable recoverable state where available but cannot authorize an input-free retry.
+Weaker or legacy records and memory-backed session state preserve applicable recoverable state where available but cannot authorize an input-free retry after restart. An explicit task continuation can still continue a registered child whose conversation history is intact.
 
-An explicit task continuation can still continue a registered child whose conversation history is intact. See [Session store](/configuration/session-store) and [Checkpoint configuration](/configuration/checkpoint) for the storage and restore rules.
+See [Session store](/configuration/session-store) for storage and recovery rules.
 
 ## Signals and configuration reloads
 
@@ -95,18 +90,14 @@ The minimal preset does not include the configuration loader, so `SIGHUP` does n
 
 ## Graceful shutdown
 
-A graceful shutdown stops new external work and prepares a checkpoint before cancelling remaining work. The three standard presets allow up to **30,000 ms** for checkpoint preparation.
+Graceful shutdown stops new ingress, then drains producers and observers in order so owners can quiesce and flush their own state locally. Session and extension persistence happens during this drain. The standard presets allow **30,000 ms** for these drain phases.
+
+After drain, core force-cancels remaining root work and allows a separate **5,000 ms** window for remaining run tasks to drain before running reverse-topological shutdown. Tasks still running when that window expires are aborted.
+
+If graceful drain exceeds its 30,000 ms deadline, remaining drain phases are skipped and the run phase reports a timeout; the separate 5,000 ms post-cancel drain still applies. A fatal runtime error or forced work cancellation skips graceful drain entirely.
 
 Background work does not bypass shutdown. Session closure cancels and drains transferred tasks; work left unresolved when a process stops is never replayed and appears as `outcome_unknown` on the next admission.
 
-If preparation succeeds, rcode starts one atomic checkpoint commit; that commit is awaited to its actual result and is not cancelled once it begins.
-
-Only after the commit returns does rcode cancel remaining work and allow up to a separate **5,000 ms** for background tasks to drain. Remaining tasks are aborted if they do not drain within that window.
-
-If checkpoint preparation fails or its deadline expires before the atomic commit begins, no new checkpoint is committed and the previous complete checkpoint remains authoritative. The failure is reported rather than replaced with a successful-looking exit.
-
-A forced shutdown is non-graceful and skips checkpoint preparation; a fatal runtime error or panic before the atomic commit begins also aborts preparation without committing a checkpoint.
-
-If a forced shutdown, fatal error, or panic is observed after the atomic commit has begun, that commit is allowed to finish because an in-progress atomic publication is not rolled back.
+No global state is captured, committed, or restored during shutdown. Failures in drain or shutdown are reported; there is no older snapshot fallback.
 
 For the first-run setup and preset commands, see [Getting Started](/guide/getting-started) and the [presets overview](/presets/).

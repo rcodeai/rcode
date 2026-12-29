@@ -47,12 +47,12 @@
           <span class="rcode-preset-tag">Starter</span>
         </div>
         <p class="rcode-preset-desc">
-          Minimal composition wiring only the microkernel and file-backed checkpoints as a clean base for custom applications.
+          Minimal composition wiring only the microkernel as a clean base for custom applications.
         </p>
       </div>
       <div>
         <div class="rcode-preset-meta">
-          <span class="rcode-preset-chip">Core + Checkpoint</span>
+          <span class="rcode-preset-chip">Core only</span>
           <span class="rcode-preset-chip">No config loader</span>
         </div>
         <div class="rcode-preset-link" style="margin-top: 12px;">Read Minimal guide →</div>

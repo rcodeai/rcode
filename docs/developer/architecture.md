@@ -12,8 +12,8 @@ description: The rcode microkernel, extension composition, layout, and specifica
 ```text
 rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode-build)
         │
-        ├──▶ rcode/extensions/checkpoint_support
-        │       (composition-selected backend; chatbot/daemon discover; minimal excludes it and registers it explicitly)
+        ├──▶ rcode/extensions/data_store (shared/local data roots; chatbot/daemon)
+        ├──▶ rcode/extensions/context_management (compaction, status, images; chatbot/daemon)
         ├──▶ rcode/extensions/config_command (optional shared caller-bound `/config`)
         ├──▶ rcode/extensions/*          (other official extensions; auto-discovered)
         ├──▶ rcode/user_extensions/*     (standalone custom extensions; discovered when composed)
@@ -25,7 +25,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
       rcode/core                         (rcode-core microkernel; zero domain logic)
 ```
 
-- **`rcode/core/` (`rcode-core`)**: Engine lifecycle, `Scope` hierarchy, typed `Services`, `HookRegistry`, `EventBus`, `ConfigStore`, and checkpoint orchestration.
+- **`rcode/core/` (`rcode-core`)**: Engine lifecycle, ordered graceful drain, `Scope` hierarchy, typed `Services`, `HookRegistry`, `EventBus`, and `ConfigStore`.
 - **`rcode/contracts/protocol/` (`rcode-protocol`)**: Shared zero-I/O agent DTOs, service traits (`SessionStore`, `LlmProvider`, `Tool`, `ToolExecutor`, `SubagentSpawner`), typed hooks, and event topics.
 - **`rcode/build_support/` (`rcode-build`)**: Build-script crate. It discovers active direct normal dependencies that declare `[package.metadata.rcode]`.
 
@@ -35,11 +35,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 
   User extensions and presets are standalone Cargo projects outside the root workspace. Each has its own lockfile; generated local compositions have separate lockfiles and resolve their user-extension path dependencies independently.
 - **`rcode/docs_support/` (`rcode-docs-support`)**: Offline documentation reference generator invoked via `cargo rcode-docs` (`DOC-API-01`). It emits `docs/.vitepress/data/reference.json` from an isolated ephemeral runtime and static `syn` AST inspection, keeping `rcode-build` free of runtime dependencies. Never linked into runtime binaries.
-- **`rcode/extensions/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared file-backed checkpoint extension.
-
-  Every composition explicitly selects exactly one checkpoint backend independent of extension origin and checkpoint participation. Only the selected provider may register it; discovery alone is not authorization, and ordinary extensions must not install or replace it (`CTR-INV-08`, `CTR-INV-11`).
-
-  Chatbot and daemon discover it and provide their `CheckpointNamespace` before initialization; minimal excludes package name `rcode-checkpoint-support` from discovery and explicitly registers it with `minimal` (`CSP-API-01`, `PRE-INV-02`).
+- **`rcode/extensions/data_store/` (`rcode-data-store`)**: Optional shared/local data roots, extension data directories, and revision-checked global namespaced JSON data. Chatbot and daemon include it; minimal excludes it. Session-scoped data belongs exclusively to the session store.
+- **`rcode/extensions/context_management/` (`rcode-context-management`)**: Optional usage inspection, reversible request compaction, `context://` virtual files, `{context}` status, and image normalization. Chatbot and daemon include it; without it, text-only operation continues and image-bearing requests fail explicitly.
 - **`rcode/extensions/config_command/` (`rcode-config-command`)**: Optional discoverable extension that registers the shared caller-bound `/config` command. It does not require the Loader or a frontend (`CCM-API-01`).
 - **`rcode/contracts/provider_auth/` (`rcode-provider-auth-contract`)**: Independent typed account lifecycle registry and handler contract, usable before inference provider activation (`PAU-API-01`).
 - **`rcode/extensions/provider_command/` (`rcode-provider-command`)**: Shared `/provider` command consuming that contract without depending on sibling extensions. Chatbot and daemon include it; minimal does not (`PCM-EXC-01`).
@@ -77,10 +74,11 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 │   │   ├── llm-balancer.md
 │   │   ├── agent-runtime.md
 │   │   ├── session-store.md
+│   │   ├── data-store.md
+│   │   ├── context-management.md
 │   │   ├── tool-runtime.md
 │   │   ├── shell.md
 │   │   ├── vault.md
-│   │   ├── checkpoint.md
 │   │   ├── config-loader.md
 │   │   ├── frontend.md
 │   │   ├── frontend-cli.md
@@ -106,7 +104,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
     ├── docs_support/       # Offline VitePress reference generator (`rcode-docs-support`)
     ├── extensions/
     │   ├── spec.md
-    │   ├── checkpoint_support/
+    │   ├── data_store/
+    │   ├── context_management/
     │   ├── config_command/
     │   ├── llm_balancer/
     │   ├── provider_command/

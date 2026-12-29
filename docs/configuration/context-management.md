@@ -1,0 +1,103 @@
+---
+title: Context Management
+description: Inspect usage, compact requests, use context virtual files, and normalize images.
+---
+
+# Context management
+
+`rcode-context-management` adds usage inspection, reversible request compaction, scoped context virtual files, and image normalization. Chatbot and daemon include it. Without this extension, text-only operation works, no `/context`, `/compact`, or `context://` provider exists, and image-bearing requests fail explicitly.
+
+The optional `context_management` section supports partial fields. Unknown keys, invalid ratios, malformed targets, and invalid trigger lists are rejected.
+
+<ConfigSectionTable section="context_management" />
+
+## Configuration
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `triggers` | `["usage_threshold", "context_overflow"]` | Ordered automatic compaction triggers. |
+| `strategy_order` | `["native", "incremental_summary"]` | Ordered compaction strategy names. |
+| `threshold` | `0.90` | Usage-threshold trigger as a fraction of input budget. |
+| `output_reserve_ratio` | `0.15` | Fraction of the route window reserved for output. |
+| `recovery_target_ratio` | `0.65` | Target fraction of input budget after recovery. |
+| `summary_target` | omitted | Complete physical target or `@preset` for summary calls. |
+
+Ratios must be finite and strictly between zero and one, with `recovery_target_ratio` below `threshold`. `triggers` must be a nonempty unique array containing only `"usage_threshold"` and `"context_overflow"`; both are enabled by default in that order.
+
+`strategy_order` must be nonempty, and each name is lowercase ASCII letters, digits, or underscores; unknown names are skipped during automatic chains and rejected by explicit strategy selection.
+
+When `summary_target` is omitted, summary calls use the current physical target. An explicit target is resolved against the session's captured model configuration and never silently falls back.
+
+## Automatic compaction
+
+Compaction differentiates request-only projections from canonical history. The stored conversation is never rewritten, and projections are validated against the current source before every provider dispatch.
+
+All unsent or unconfirmed inputs are preserved verbatim and in order. Automatic and manual compaction may only replace a previously model-confirmed history prefix; unsent or unconfirmed input is never erased or reordered. When no eligible confirmed prefix exists, compaction reports that and leaves the input unchanged.
+
+Derived state uses stable IDs. Source references bind each message's stable identity (`DialogMessage.id`) with a content-validation digest; content digests validate content only and are never the identity key. Generated markers, summaries, and replacements use stable scoped derived IDs. Conversation ordinals and byte offsets are traversal cursors only.
+
+Derived projections and notes persist in the session's opaque per-agent `context_management` blob. JSONL sessions reopen valid state after restart only when source message identities, scope, agent identity, and bindings match; stale or corrupt derived state is discarded or rejected without rewriting history, while valid notes stay independent. Memory-backed sessions lose derived state on process end and start clean.
+
+Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage or an unknown window disables this trigger, not manual operations or `context_overflow`.
+
+For `usage_threshold`, input budget is the effective total window minus the output reserve. At or above `threshold` of that budget, rcode compacts at a safe settled boundary using `strategy_order`.
+
+`context_overflow` is enabled by default alongside `usage_threshold`. It handles any provider-reported context-too-long response, including HTTP failures and structured mid-stream or progress errors, regardless of meter data, known window, or streaming progress. It runs before ordinary retry or failover and shares the at-most-one compaction and retry budget per logical request.
+
+The default chain tries compatible provider-native compaction first, then incremental summary. An unavailable, inapplicable, or failed strategy is skipped without partial publication.
+
+A hook-modified source prefix, model change, or incompatible native state invalidates bound projections. Complete tool-call/result groups and active unresolved work are never split or removed. Forked conversations copy the derived state atomically with history.
+
+## Commands and status
+
+`/context` reports the latest accepted root measurement: actual physical model, input tokens, output tokens, used tokens, context window, and input budget. Missing values display as `unknown`, never as zero. `/compact` is available in the chatbot CLI and daemon `command.execute`.
+
+```text
+/context
+/compact
+/compact strategy <name>
+/compact restore <ref>
+/compact prune <ref>
+/compact relevance <query>
+/compact handoff
+/compact rollover
+```
+
+No-argument `/compact` runs the configured chain. `restore` removes valid derived replacements; `prune` selects eligible settled units; `relevance` ranks settled units from the query text. `handoff` commits a bounded summary for the current settled scope, and `rollover` advances the logical window using a handoff. Pruning, relevance, handoff, and rollover preserve stable source and derived IDs.
+
+`/context` is a read-only `CommandFeedback::Direct` query and emits no `operation.message`; `/compact` uses `CommandFeedback::OperationMessage` and its outer command owner emits one `operation.message` of kind `context.compact` (`CONTEXT_COMPACT`) per admitted run (`CTX-API-05`, `PROTO-API-12`). Wire `content` is an unlabelled human summary: a short completion message on success, `Context operation cancelled` on cancellation, or a `Failed ...: <public reason>` body on failure (`CTX-API-05`).
+
+In rcode CLI, the frontend prepends its own local label when displaying those messages; Plain uses `[you · cli]` and TUI uses `[you · tui]` (`CLI-API-06`).
+
+```text
+[you · cli] Compacted context using incremental summary
+[you · cli] Failed to compact context: native compaction is unavailable for manual requests; incremental summary needs more completed conversation history
+[you · cli] Failed to compact context: incremental summary needs more completed conversation history
+```
+
+Failure `<public reason>` values are closed human explanations, never internal enum names, `context planner:` prefixes, or `strategy: unavailable (...)` debug strings. Short settled history means incremental summary needs more completed conversation history, and manual native-only requests explain that native compaction is unavailable for manual requests; stale references fail without naming raw reference values (`CTX-API-05`, `PROTO-API-12`). For `/new --dir`, existing-directory failures name the resolved path (`AGT-API-03`).
+
+References are opaque, scoped to the caller's session and agent, and never positional. Source references bind stable message identities with content-validation digests; replacement references bind stable derived IDs. Legacy references and messages without stable IDs are unavailable, with no positional compatibility. A stale, foreign, or unavailable reference fails without mutation. Completion offers static actions and registered strategy names only; references and query text are never completed.
+
+In `[frontend]` templates, `{context}` displays measured used tokens against the effective total window as `used/total`. It is omitted when either value is unknown. Active turns read the live observation; idle reads use the last committed observation.
+
+## Virtual files
+
+The extension registers the `context://` virtual-file provider. Standard [virtual-file policy](/configuration/tool-runtime#virtual-files) governs access; unmatched requests use the provider default.
+
+- `context://history` is a bounded index page of canonical history with stable message-ID source references and a `next` reference.
+- `context://history/<ref>` resolves a stable message identity to its exact bounded source unit, including history omitted or replaced by a projection; follow `next` to continue paging.
+- `context://usage` is read-only JSON status for the caller's context.
+- `context://notes` is scoped user-editable text with independent versioning, up to 64 KiB.
+
+History and usage are read-only. Notes accept normal virtual-file writes and edits with version checks; an oversized or stale write fails atomically. Notes survive projection invalidation.
+
+## Images
+
+The runtime is the sole normalization boundary for submitted images and tool-result images. Frontends only transport image input. The `read` tool returns authorized PNG, JPEG, and WebP files as typed image attachments.
+
+Supported inputs are single-frame PNG, JPEG, and WebP. The actual format must match any declared MIME type, and base64 must be standard padded encoding. Malformed, mismatched, unsupported, or animated/multi-frame images fail the whole operation without partial output.
+
+Limits are 32 images per message, 32 MiB input bytes and 64 million pixels per image, and one frame per image. Normalized output is at most 4 MiB per image and 8 MiB aggregate. Larger images may be downsized while preserving aspect ratio; if no valid bounded result exists, all images fail.
+
+Chatbot stages local files with `/attach <path>` and sends them with the next prompt. Daemon clients send inline `{ mime_type, data_base64 }` entries in the optional `images` array of `turn.submit`. Without `rcode-context-management`, text-only work still functions, but any image-bearing request fails because the `ContextManager` service is absent.

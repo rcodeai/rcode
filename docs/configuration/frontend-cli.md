@@ -85,9 +85,21 @@ Grouping changes generated spacing only: it preserves authored blank rows, messa
 
 For example, set `notification_grouping = "all"` to group adjacent notifications across both categories. (`CLI-API-02`, `CLI-API-07`.)
 
-Transient session errors and turn notices are rendered in the TUI as `[session · <source>] <message>`, where `<source>` is `llm` or `turn`, using the global notification prefix and body palette and Markdown rules. The same projection applies to child LLM errors in subagent inspection.
+Transient session errors and turn notices render in TUI as `[session · <source>] <message>`, where `<source>` is `llm` or `turn`, using the global notification prefix/body palette and Markdown rules. The same projection applies to child LLM errors in subagent inspection (`CLI-API-06`).
 
-The label is local TUI presentation only: it does not publish a global message or make session content eligible for `hidden_notifications` or other global kind filtering. Session routing, hook input, error deduplication, ordinary notification grouping, and Plain text are unchanged.
+Session labels are local TUI presentation only: they never publish a global message or make session content eligible for `hidden_notifications` or global kind filtering, and Plain text is unchanged. For global `operation.message` rows, wire `content` is an unlabelled owner summary and rcode CLI prepends its own local `<label>` followed by one ASCII space (`CLI-API-06`, `PROTO-API-12`).
+
+CLI computes `<label>` from trusted `OperationSource`: self TUI `[you · tui]`, self Plain `[you · cli]`, other clients `[tui #<identity>]`, `[cli #<identity>]`, or `[rpc #<identity>]`, and automated/internal sources `[file watcher]`, `[signal]`, or `[internal]`. Failed and Cancelled rows use error styling and global notification grouping (`CLI-API-06`, `CLI-ACC-22`).
+
+```text
+[you · cli] Failed to compact context: incremental summary needs more completed conversation history
+[you · tui] Failed to compact context: native compaction is unavailable for manual requests; incremental summary needs more completed conversation history
+[you · tui] Failed to create session: session directory '/work/missing' cannot be accessed: No such file or directory (os error 2)
+[session · llm] provider request failed
+[session · turn] turn cancelled.
+```
+
+Choose an existing directory for `/new --dir`; missing directories are never created (`AGT-API-03`). In the examples above, the leading `[you · …]` label is rcode CLI's local rendering, never part of wire `OperationMessage.content` (`CLI-API-06`, `AGT-API-09`).
 
 ## Thinking display
 
@@ -101,7 +113,7 @@ With `show_thinking = true`, the TUI renders the retained text literally as it a
 
 When a successful response includes completed readable thinking, rcode saves it with the assistant message as display-only history metadata: the reserved `thinking_display` field records the generating turn ID and the thinking text.
 
-Because it belongs to the message, it is preserved by stored conversation history and by checkpoints that capture that history, and it is visible to history readers and to subscribers of the completed-response event.
+Because it belongs to the message, it is preserved by stored conversation history and visible to history readers and to subscribers of the completed-response event.
 
 It is not a separate output or transcript record, and the completed-response event does not add a second copy to the live transcript.
 
@@ -117,9 +129,9 @@ The setting does not change the model, the requested reasoning effort, request e
 
 Native provider continuation is separate from thinking display: `show_thinking` never renders the opaque `provider_continuation` payload.
 
-When a supported adapter returns native payload, it remains attached to the assistant message in history, checkpoints, and completed-response events, and may contain sensitive provider-returned data.
+When a supported adapter returns native payload, it remains attached to the assistant message in history and completed-response events, and may contain sensitive provider-returned data.
 
-It follows existing history and checkpoint persistence behavior. `LLM_BEFORE_REQUEST` receives message copies without `provider_continuation`, and `LLM_AFTER_RESPONSE` does not receive the native envelope.
+It follows existing history persistence behavior. `LLM_BEFORE_REQUEST` receives message copies without `provider_continuation`, and `LLM_AFTER_RESPONSE` does not receive the native envelope.
 
 ### `/thinking` command
 
@@ -230,7 +242,7 @@ Only a confirmed result retains accepted extra; unobserved, malformed, rejected,
 
 Provider extra is storage metadata, not conversation content. It is excluded from LLM input, hooks, raw events, presentation DTOs, token accounting, continuation fingerprints, and cache identity. Callback Markdown is never stored there; frontend replay copies are scrubbed of private extra after projection while stored messages remain intact.
 
-Tools MUST NOT use extra, background report data, checkpoints, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
+Tools MUST NOT use extra, background report data, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
 
 A tool's optional stable `display_id` and final display eligibility are recorded in compact presentation metadata, never in presentation DTOs. Only confirmed matching provider outcomes, including real errors, qualify. Replay checks the whole ordered assistant batch, position, session, call, and tool attribution before invoking any callback.
 
@@ -313,6 +325,18 @@ Background reports retain their own tool projection rather than appearing as com
 With an empty editor draft, `pop_injection` (`Ctrl+P` by default) withdraws the latest pending root user entry into the editor. With a non-empty draft, it prompts you to clear it first without withdrawing. Modal input precedence is preserved, and a withdrawal never overwrites a draft or redirects after a focus change.
 
 The shared global `/inject` command manages pending entries for the focused live session root or an exact live execution; see the [chatbot guide](/presets/chatbot#turn-injection) for grammar and examples. Delivery ordering, timeouts, scope, and provider projection are described under [agent runtime](/configuration/agent-runtime#turn-injection-queue).
+
+## Image attachments
+
+In Plain and TUI builds, `/attach <path>` reads a local file and stages it for the focused live session, up to 32 staged images per session and 32 MiB per read. `/attach --clear` discards the staged batch without sending it. An unreadable path or missing focused live session leaves the batch unchanged.
+
+The next prompt sends the staged batch in order. Staging is consumed only after a matching session and turn acceptance; a rejected submission keeps the batch so it can be retried or cleared. Image acceptance and normalization limits are documented under [context images](/configuration/context-management#images).
+
+## Context commands
+
+With `rcode-context-management`, `/context` prints the latest accepted measurement for the focused session, and `/compact` runs the configured compaction chain. `/compact` also accepts `strategy <name>`, `restore <ref>`, `prune <ref>`, `relevance <query>`, `handoff`, and `rollover`.
+
+Without the extension, these commands are absent and the `{context}` placeholder stays unavailable. See [context management](/configuration/context-management#commands-and-status) for output fields and completion rules.
 
 ## TUI prompt formatting
 
@@ -460,6 +484,8 @@ Completion reads the cached snapshot and performs no per-keystroke network reque
 
 Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens are custom levels, and `auto`/`default` canonicalize to `:default` (unspecified upstream thinking, not `none`).
 
+`/model` also accepts `@name` preset aliases in primary and fallback selections. Aliases resolve through the session's captured `agent_runtime.model_presets` map and persist only as physical targets; catalog completion does not enumerate alias names.
+
 `/model reset` copies both session reset defaults — the default primary and `fallback_models` — into the focused session atomically. For an unroled session these are the current `agent_runtime` defaults from one configuration snapshot; for a session with a main role they are frozen role-adjusted defaults captured at creation.
 
 `/model fallbacks reset` copies only the fallback reset default, while `/model fallbacks clear` stores a present empty fallback list. Existing sessions keep their captured settings and stored selections across reloads, and resets never change captured settings. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults) for target syntax, defaults, old sessions, and examples.
@@ -506,7 +532,7 @@ Behavior varies by terminal/version: `/config` uses arrow keys to scroll, while 
 
 Input-history policy applies in both the plain CLI and TUI. With an active persistent history sink, rcode maintains two input histories: an in-process recall list and the persistent subset in `history_file`. The recall list includes eligible `Process` and `Persistent` submissions; only `Persistent` submissions are written to the file.
 
-Ordinary prompts and commands default to persistent history and submitted-input echo. Process-only submissions remain recallable in memory but are excluded from the input-history file and checkpoints; private editor input is not echoed into the transcript or sent through generic output hooks or events.
+Ordinary prompts and commands default to persistent history and submitted-input echo. Process-only submissions remain recallable in memory but are excluded from the input-history file and other persisted state; private editor input is not echoed into the transcript or sent through generic output hooks or events.
 
 `None` omits a submission from both histories, independently of its echo setting.
 
@@ -518,7 +544,7 @@ A path-bearing `/config show <path>` or `/config unset <path>` form is persisten
 
 These rules govern rcode-managed input handling only: terminal and operating-system echo, scrollback, and history are outside the application's control. They do not change the explicit `/config save` operation or its normal confirmation rules.
 
-Successful history loads, file switches, and recovery/retry replace the active histories rather than merging with old in-memory entries. Imported legacy entries are reclassified under current input policies; excluding an entry from current persistent history does not erase bytes already present in its source file or an older checkpoint.
+Successful history loads, file switches, and recovery/retry replace the active histories rather than merging with old in-memory entries. Imported legacy entries are reclassified under current input policies; excluding an entry from current persistent history does not erase bytes already present in its source file or stored history.
 
 At the bottom, the transcript follows new output. Scrolling up switches the focused session to manual reading: its position stays anchored through streamed output, turn completion, footer updates, session switches, and reflow when possible. Scroll back to the bottom or submit a new prompt to resume following.
 

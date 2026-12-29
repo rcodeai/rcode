@@ -127,7 +127,7 @@ Conservative built-in allows still run without prompting. Add `[shell]` rules to
 
 ## Default data locations
 
-The chatbot preset uses JSONL session storage by default. Session data is stored under `~/.rcode/local/sessions/<session_id>/data/`; its checkpoints are stored under `~/.rcode/local/checkpoints/chatbot/`. The daemon and minimal presets use their own checkpoint namespace directories under `~/.rcode/local/checkpoints/`.
+The chatbot and daemon presets use JSONL session storage by default. Session data is stored under `~/.rcode/local/sessions/<session_id>/data/`. Both presets also include `rcode-data-store`, whose shared and local roots default to `~/.rcode/shared` and `~/.rcode/local`. `rcode-minimal` composes no storage or data store and has no global checkpoint or startup restore.
 
 The chatbot and daemon presets also compose the optional Vault service. Its single `redb` database defaults to `~/.rcode/local/vault.db`, and its private master-key file, used only in file custody, defaults to `~/.rcode/local/vault.key`; the master key otherwise lives in the OS credential service.
 
@@ -137,12 +137,12 @@ Configure `[vault]` with `store_path`, `key_path`, and tri-state `system_storage
 
 See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain).
 
-For these default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change the session-data and checkpoint roots with `session_store.data_dir` and `checkpoint.directory`; both take effect after a restart.
+For these default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change the session-data root with `session_store.data_dir`, and the data-store roots with `data_store.shared_dir` and `data_store.local_dir`; these settings take effect after a restart and never move existing data.
 
-See [session store configuration](/configuration/session-store), [checkpoint configuration](/configuration/checkpoint), and the [lifecycle guide](/guide/lifecycle) for restore and shutdown behavior.
+See [session store configuration](/configuration/session-store), [data store configuration](/configuration/data-store), and the [lifecycle guide](/guide/lifecycle) for startup and shutdown behavior.
 
-Restoring saved state does not automatically resume or retry interrupted work; explicit retry, child resume, and crash durability rules are in the lifecycle guide.
+Restart does not automatically resume or retry interrupted work; explicit retry, child resume, and crash durability rules are in the lifecycle guide.
 
 `rcode-chatbot` and `rcode-daemon` have no CLI flags or subcommands; they use `~/.rcode/shared/config.toml` by default (or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority path selector. `rcode-minimal` has no configuration loader.
 
-See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for startup restore, signals, reloads, and shutdown behavior.
+See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for signals, reloads, and shutdown behavior.

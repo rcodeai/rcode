@@ -63,7 +63,7 @@ Use `/balance` or `/balance show [provider]` to inspect groups, member health, c
 
 `/balance rebalance [provider]` redistributes open assignments, maximizing safe moves before minimizing imbalance. Busy moves wait for a safe boundary and are revalidated; the result reports moved, pending, and unchanged counts once. Closed sessions and direct provider selections are not changed (`BAL-API-05`).
 
-Routing preferences are nonsecret. With a session store they persist with the session and are revalidated on reopen; without a store they remain in memory and are never checkpointed. Cooldowns, eligibility, and live load are not restored from preferences.
+Routing preferences are nonsecret. With a session store they persist with the session and are revalidated on reopen; without a store they remain in process memory and are never persisted. Cooldowns, eligibility, and live load are not restored from preferences.
 
 ## Reload behavior
 

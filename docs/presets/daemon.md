@@ -9,6 +9,8 @@ description: Configure and call the rcode-daemon JSON-RPC service.
 
 The daemon binary has no command-line flags or subcommands; it reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
 
+The preset includes JSONL session storage, shared/local data roots, and context management. It has no global checkpoint or startup snapshot restore; sessions load when attached, and shutdown flushes owner-local state during graceful drain.
+
 ## Provider accounts
 
 Chatbot and daemon include the shared `/provider` command, but the command itself supplies no account handler (`PCM-EXC-01`). Use `command.list`, `command.complete`, and `command.execute`; the [chatbot examples](/presets/chatbot#provider-accounts) cover account operations, including supported removal.
@@ -164,7 +166,7 @@ Read methods return their listed result shape directly. Business actions return 
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | `{ status: "ok", config_version, metrics }`; `metrics` is an `AgentMetrics` object or `null`. |
 | `status.get` | Optional `session_id` (string). | `{ items: map, rendered: string[] }` from registered providers, or empty fields when no registry is registered. Empty values remain in `items` and are omitted from `rendered`. |
-| `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. Full `SessionMeta` includes `extra["session_settings_v1"]`, including any selected role and prompt as Ordinary metadata; omitted `role` creates an unroled session. |
+| `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. Full `SessionMeta` includes `extra[\"session_settings_v1\"]`, including captured `model_presets`, any selected role, and its prompt as Ordinary metadata; omitted `role` creates an unroled session. |
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories, metadata, and `extra` are included when present, including any selected main role. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
@@ -174,14 +176,14 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
-| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the session reset default: frozen role-adjusted defaults for a roled session, or the current global `agent_runtime` value for an unroled session. `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
+| `session.update_model` | Required `session_id`; optional `model` (complete `provider/model:level` target, `@preset` alias string, or `null`) and `fallbacks` (array of selection strings using the same syntax, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the session reset default: frozen role-adjusted defaults for a roled session, or the current global `agent_runtime` value for an unroled session. `[]` stores a present empty fallback list. Resets never change captured `NewSession` settings. `@name` aliases resolve against the session's captured `agent_runtime.model_presets` map, and only physical targets are stored. Every non-alias non-null target requires its final `:level` and complete `provider/model:level` syntax. |
 | `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
 | `provider.usage` | Optional `provider` (physical provider ID) and `refresh` (boolean, default `false`); omission selects all physical providers. | Quota reports with status, observation time, available limits and safe diagnostics; virtual groups are not quota sources. |
 | `balance.show` | Optional `provider` (virtual group ID); omission selects all groups. | Group and member health, cooldown, known quota and live load. |
 | `balance.rebalance` | Optional `provider` (virtual group ID); omission selects all groups. | `OperationResult` containing `moved`, `pending` and `unchanged` counts. Busy moves wait for a safe boundary. |
 | `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
 | `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
-| `turn.submit` | Required `session_id` and `input` (strings). | `OperationResult<TurnCompletedEvent>` from the actual terminal execution, including its terminal status, content/error, usage, optional metrics, and matching operation correlation. |
+| `turn.submit` | Required `session_id` and `input` (strings); optional `images` (array of `{ mime_type: string, data_base64: string }`). `mime_type` must be exactly `image/png`, `image/jpeg`, or `image/webp`; `data_base64` is standard padded base64, never paths or URLs. | `OperationResult<TurnCompletedEvent>` from the actual terminal execution, including its terminal status, content/error, usage, optional metrics, and matching operation correlation. The daemon transports images without decoding them; the runtime normalizes them and may reject the submission. |
 | `turn.retry` | Strict `{ session_id: string }`; no other fields. | `OperationResult<TurnCompletedEvent>` with the same terminal result and operation semantics as `turn.submit`, using a fresh turn ID and no new input. Only an idle live session whose latest request is a proven interrupted request is eligible; other requests are rejected without dispatch, and no session is created or attached. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | `OperationResult<{ accepted: boolean }>`; `accepted` reports cancellation request admission, not terminal completion. |
 | `turn.injection.targets` | Strict `{ session_id: string }`. | Live `InjectionTarget[]` for the exact session; open targets only, with no implicit attach. |
@@ -224,15 +226,17 @@ The message content omits private input, titles, raw configuration paths/values,
 
 `turn.submit` stays pending until the actual turn completes and returns that terminal result in its single JSON-RPC response. Do not wait for `session.turn.completed` to construct or confirm the response: event observation and client delivery are independent and best-effort.
 
+When `images` is nonempty, the runtime validates and normalizes the batch before dispatch. Rejection fails the action without partial image acceptance; see [context images](/configuration/context-management#images).
+
 If explicitly subscribed, a client may separately receive the actual `session.turn.completed` owner event.
 
 `turn.submit` and `session.turn.completed` correlate by the caller `turn_id`; the execution journal assigns each execution its own unique `record_id`. One execution may contain multiple displayed turns, each represented by a response interval and footer.
 
-`turn.retry` returns the same direct terminal result using a fresh turn ID and no new input, and rejects ineligible requests without creating, attaching, queueing, or dispatching work. It is never invoked automatically on startup, checkpoint restore, cancellation, or process loss.
+`turn.retry` returns the same direct terminal result using a fresh turn ID and no new input, and rejects ineligible requests without creating, attaching, queueing, or dispatching work. It is never invoked automatically on startup, cancellation, or process loss.
 
 Like `/retry` in the CLI, it appends no duplicate user input, replays committed history without re-executing previously dispatched tool calls, and preserves pending mailbox and shared artifact state.
 
-Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay. Caller `turn_id` values, including legacy and repeated labels, remain valid; `record_id` identifies each new retry or resume execution, and each displayed turn keeps its own response interval and anchor.
+Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, and replay. Caller `turn_id` values, including legacy and repeated labels, remain valid; `record_id` identifies each new retry or resume execution, and each displayed turn keeps its own response interval and anchor.
 
 Retries are rejected before dispatch with a normal action error and no fabricated `session.turn.started` or `session.turn.completed` events for any of these:
 
@@ -243,7 +247,7 @@ Retries are rejected before dispatch with a normal action error and no fabricate
 - unsafe phases;
 - history mismatches;
 - busy or stored-only sessions; or
-- unverified restore state.
+- unverified recovery state;
 
 Child conversations, including legacy unnamed children, are not resumed by a daemon RPC; a turn can continue one with the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) for the shared safe retry contract.
 
@@ -624,6 +628,8 @@ Quote paths containing whitespace. For `/new`, an unquoted standalone `--` ends 
 
 A supplied path must name an existing directory; relative paths use the daemon process working directory, and omission defaults to it. The created `SessionMeta` records the canonical absolute directory and freezes any selected role as Ordinary metadata, including prompt; never put secrets in roles. This does not change the daemon's process working directory.
 
+Failed session action `operation.message` wire `content` is unlabelled `<existing Failed-to headline>: <CoreError Display reason>` (`AGT-API-03`, `PROTO-API-12`), using `CoreError` Display, never `diagnostic()` (`DMN-API-03`). For invalid `--dir`, content is `Failed to create session: session directory '<resolved path>' cannot be accessed: <OS cause>`, creating no session or directory. Clients prepend display labels locally; labels never travel on the wire (`DMN-API-03`).
+
 `/session` is CLI-local and is not a daemon shared command. Direct session JSON-RPC methods, including `session.close` and `session.delete`, remain the daemon lifecycle interface; slash-command changes do not replace them.
 
 `session.list` retains its existing source selection and result shape. Legacy `status.get` queries registered status providers for its optional `session_id`; it is separate from the typed bar methods.
@@ -992,15 +998,17 @@ A successful provider snapshot is committed before `models.updated` is attempted
 
 **Update a session's model**
 
-New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. An empty fallback list is stored as the present empty string `""`.
+New sessions materialize `model` and `model_fallbacks` from one current configuration snapshot. A physical default uses `default_provider/default_model:default_thinking_level`; `default_model = "@name"` expands a preset, taking its first target as primary and its tail before explicit fallbacks, with stable deduplication excluding the effective primary. An empty fallback list is stored as the present empty string `""`.
 
-A selected main role overlays role `model` and nonempty role `fallback_models` on those captured defaults. Creation also captures `NewSession` settings, including the frozen role selection (name and validated configuration, including prompt), into `SessionMeta.extra["session_settings_v1"]` (`CQC-INV-90`).
+A selected main role overlays role `model` and nonempty role `fallback_models` on those captured defaults. Creation also captures `NewSession` settings, including `model_presets` and the frozen role selection (name and validated configuration, including prompt), into `SessionMeta.extra[\"session_settings_v1\"]` (`CQC-INV-90`).
 
 Existing sessions retain captured settings and stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, while present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`). Missing-only attach never adds or replaces a role selection, and malformed stored roles reject attach.
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session settings verbatim. A restored main-role selection is validated before apply.
+Every live handle requires both model keys with valid complete targets. Incomplete or invalid live model metadata is rejected, and startup performs no migration or deferred initialization. New sessions capture `model_presets`; `@name` selections in model updates or defaults resolve against that captured map and persist only physical targets.
 
-Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the session reset default into the session: frozen role-adjusted defaults for a roled session, or the current global value for an unroled session. `[]` stores a present empty fallback list.
+Targets require complete `provider/model:level` syntax, or `@name` selecting an ordered preset from the session's captured `agent_runtime.model_presets`. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`).
+
+Omitted fields preserve selections. Explicit `null` copies the session reset default into the session: frozen role-adjusted defaults for a roled session, or the current global value for an unroled session. `[]` stores a present empty fallback list.
 
 Resets never change captured `NewSession` settings. For an unroled session, `null` copies the value current at that moment rather than creating a live link to later reloads; for a roled session it copies the frozen role-adjusted default.
 
@@ -1202,4 +1210,20 @@ The pending response queue holds at most 64 frames / 8 MiB; the lossy notificati
 
 Notification overflow may drop a notification; an oversized response, full response queue, or write timeout closes the connection without truncation. These delivery limits do not cancel or change the completed owner operation.
 
-See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared startup and checkpoint behavior.
+See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared startup, graceful-drain, and retry behavior.
+
+## Storage, context, and images
+
+Daemon defaults to JSONL session storage under `~/.rcode/local/sessions/<id>/data/`, including `session_data.jsonl` for session-scoped small data. Its data-store roots default to `~/.rcode/shared` and `~/.rcode/local`. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
+
+Context management adds `/context` and `/compact` through `command.execute`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. `{context}` participates in `status.get` and status-bar reads when the extension is available and both used tokens and the effective total window are measured; it is unavailable otherwise. The default shared status bar does not include `{context}`.
+
+`/context` is a query with no `operation.message`; `/compact` is an action whose owner emits one `CONTEXT_COMPACT` (`context.compact`) `operation.message` with unlabelled `content` (`CTX-API-05`, `PROTO-API-12`, `DMN-API-03`). On `/compact` failure, wire `content` and RPC direct error text carry the clean public summary `Failed to compact context: <public reason>` (or `PROTO-API-12` action variants), never `diagnostic()` wrappers, `context planner:` prefixes, or `strategy: unavailable (...)` debug details (`CTX-API-05`, `DMN-API-03`).
+
+`turn.submit` accepts inline images:
+
+```json
+{"jsonrpc":"2.0","id":20,"method":"turn.submit","params":{"session_id":"sess-1","input":"Describe this image.","images":[{"mime_type":"image/png","data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}}
+```
+
+The maximum frame size applies before JSON parsing, so large image payloads may require raising `frontend.daemon.max_frame_bytes`. Without `rcode-context-management`, `/context`, `/compact`, and `context://` are absent, text-only turns still work, and image submissions fail explicitly. See [context management](/configuration/context-management).

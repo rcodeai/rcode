@@ -116,13 +116,13 @@ Writing `base_url` explicitly makes it a custom route even when its text matches
 
 Set `auto_discover = true` to opt that provider into automatic startup and periodic discovery when its adapter supports listing. `false` disables that background work but still permits an explicit refresh.
 
-Automatic discovery starts asynchronously after restore, not during initialization, configuration validation, or provider construction, and the runtime refreshes its 30-minute catalog cache periodically. `/model ls`, `provider.list`, `model.list`, and completion read the committed snapshot and do not make provider requests.
+Automatic discovery starts asynchronously after startup, not during initialization, configuration validation, or provider construction, and the runtime refreshes its 30-minute catalog cache periodically. `/model ls`, `provider.list`, `model.list`, and completion read the committed snapshot and do not make provider requests.
 
 `/model refresh [<provider>]` and daemon `model.refresh` are explicit session-independent actions; they may query any enabled discovery-capable provider, including one with a custom endpoint, regardless of `auto_discover`.
 
 Built-in discovery uses an authenticated relative `GET models` request under the configured provider base path and follows Anthropic pagination.
 
-Catalog snapshots and notifications contain only safe known model metadata; they never expose credentials, headers, endpoint URLs, raw provider responses, or arbitrary remote fields. The catalog is process-local and is not checkpointed.
+Catalog snapshots and notifications contain only safe known model metadata; they never expose credentials, headers, endpoint URLs, raw provider responses, or arbitrary remote fields. The catalog is process-local and is not persisted.
 
 ## How provider routing and credentials work
 
@@ -200,7 +200,7 @@ When present, non-empty thinking is forwarded separately from answer text during
 
 When a response completes successfully, the agent runtime saves that thinking as display-only metadata on the appended assistant message with the generating turn ID.
 
-The metadata is stored with conversation history, preserved by checkpoints that capture that history, visible to history readers and to subscribers of the completed-response event, and stripped from request-message copies before `LLM_BEFORE_REQUEST` and the provider request.
+The metadata is stored with conversation history, visible to history readers and to subscribers of the completed-response event, and stripped from request-message copies before `LLM_BEFORE_REQUEST` and the provider request.
 
 Unfinished streamed fragments and failed or incomplete attempts are not stored.
 
@@ -290,9 +290,9 @@ Hooks and fallback candidates cannot bypass structural or active-binding checks:
 
 Direct adapters still reject foreign or invalid envelopes; ordinary projection is the runtime's responsibility.
 
-The complete native payload remains attached to the assistant message and is retained by session history, checkpoints, and completed-response events. Provider-returned payloads may contain sensitive data, so treat those stores and event consumers accordingly.
+The complete native payload remains attached to the assistant message and is retained by session history and completed-response events. Provider-returned payloads may contain sensitive data, so treat those stores and event consumers accordingly.
 
-Native continuation does not change existing history storage or checkpoint retention behavior.
+Native continuation does not change existing history storage or retention behavior.
 
 `LLM_BEFORE_REQUEST` receives request-message copies with `provider_continuation`, `thinking_display`, and `tool_presentation` removed; `LLM_AFTER_RESPONSE` does not receive the native envelope.
 

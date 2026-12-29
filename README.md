@@ -14,7 +14,8 @@
 - Async Rust microkernel with structured lifecycle, typed services, events, and hooks.
 - Compile-time extension discovery with no dynamic loader or scripting runtime.
 - Pure-Rust HTTPS/TLS using `rustls`.
-- Append-only session storage and file-backed graceful checkpoints.
+- Append-only JSONL session storage, shared/local data roots, and graceful shutdown without global checkpoints.
+- Reversible context compaction, measured context status, bounded image inputs, and model preset aliases.
 - Three standalone presets for an interactive CLI, a daemon, or a custom composition.
 
 ## Documentation
@@ -104,19 +105,27 @@ See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuratio
 
 ## Session Settings
 
-Model defaults (`agent_runtime.default_provider`, `default_model`, `default_thinking_level`, `fallback_models`), a selected main role (`agent_runtime.roles`), and edit selection (`tool_runtime.edit_mode`, `edit_rules`) apply at `NewSession` (`CQC-INV-90`). Each session captures them into immutable settings stored at `SessionMeta.extra["session_settings_v1"]`; reloads affect future captures only.
+Model defaults (`agent_runtime.default_provider`, `model_presets`, `default_model`, `default_thinking_level`, `fallback_models`), a selected main role (`agent_runtime.roles`), and edit selection (`tool_runtime.edit_mode`, `edit_rules`) apply at `NewSession` (`CQC-INV-90`). Each session captures them into immutable settings stored at `SessionMeta.extra[\"session_settings_v1\"]`; reloads affect future captures only.
 
 A selected main role freezes its name and validated configuration, including prompt, at that setting. Roles are Ordinary metadata stored and visible in full `SessionMeta` responses, so never put secrets in role fields. An unroled session, including a legacy session, stores null.
 
 `/model reset` updates current selections from reset defaults: frozen role-adjusted defaults for a roled session, current global defaults for an unroled session. It never changes captured settings.
 
-Older stored sessions initialize missing settings on attach without re-resolving a selected role, and checkpoints preserve stored metadata verbatim. The settings object contains no credentials, is not conversation content, and never enters model requests.
+Older stored sessions initialize missing settings on attach without re-resolving a selected role. Model preset aliases (`@name`) resolve against the session's captured `model_presets` map into ordered physical targets; sessions persist only physical targets. The settings object contains no credentials, is not conversation content, and never enters model requests.
+
+## Context, Images, and Data
+
+`rcode-chatbot` and `rcode-daemon` include context management. `/context` reports provider-measured usage without estimating missing counts; `/compact` performs reversible request compaction without rewriting canonical history. Automatic usage-threshold and provider-overflow triggers are enabled by default under `[context_management]`; see [context management](docs/configuration/context-management.md).
+
+Image inputs accept single-frame PNG, JPEG, and WebP. The runtime detects the actual format, validates MIME and base64, enforces per-message and byte/pixel limits, and downsizes oversized images when possible. Chatbot uses `/attach <path>`; daemon clients send inline images with `turn.submit`. The `read` tool returns authorized images as typed attachments.
+
+Chatbot and daemon include `rcode-data-store`, which owns shared/local roots (`~/.rcode/shared` and `~/.rcode/local`) and global namespaced small data. Session data lives exclusively in the session store, with JSONL session namespaces appended to `session_data.jsonl`. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).
 
 ## Presets
 
 - [`rcode-chatbot`](rcode/presets/chatbot/README.md) — Interactive CLI with an optional TUI.
 - [`rcode-daemon`](rcode/presets/daemon/README.md) — Headless JSON-RPC daemon.
-- [`rcode-minimal`](rcode/presets/minimal/README.md) — Minimal starting point for a custom composition.
+- [`rcode-minimal`](rcode/presets/minimal/README.md) — Core-only minimal starting point for a custom composition.
 
 See the [preset documentation](https://rcodeai.github.io/rcode/presets/) for configuration and usage details.
 

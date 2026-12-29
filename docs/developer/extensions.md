@@ -13,7 +13,7 @@ An extension's directory, package prefix, and authorship grant no runtime author
 
 `BuildOptions.excluded_packages` omits packages by exact Cargo package name, not by dependency alias or Rust crate identifier (`BLD-API-02`).
 
-Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime. Discovery is build-time registration only: it does not select an extension for a role or authorize registering a checkpoint backend.
+Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime. Discovery is build-time registration only: it does not select extensions for roles or grant runtime privileges.
 
 ## Official extensions
 
@@ -21,13 +21,11 @@ The inventory below is generated from `rcode/extensions/*/Cargo.toml` by `cargo 
 
 <ExtensionInventoryTable />
 
-Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`).
+A composition includes only its declared extensions; there is no global lifecycle backend requirement. Optional extensions may be present or absent with their documented degradation.
 
-Only the selected provider may register the backend on its behalf, discovery alone is not authorization, and ordinary extensions must not install or replace it.
+`rcode-data-store` owns shared and local roots for extension data and global small JSON data with revisions and atomic replacement. Session small data is owned exclusively by `rcode-session-store` under the session lease. Extensions must use these provided services rather than assuming a fixed directory layout or writing session data globally.
 
-The chatbot and daemon presets discover both `rcode-checkpoint-support` and `rcode-config-command` and inject the `chatbot` or `daemon` checkpoint namespace before initialization.
-
-Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `BuildOptions.excluded_packages` and registers that extension explicitly with the `minimal` namespace (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+`rcode-context-management` owns request compaction, usage status, the `context://` virtual-file provider, and image normalization. Chatbot and daemon include both `rcode-data-store` and `rcode-context-management`; minimal includes neither. Optional context features and image-bearing requests fail explicitly when the extension is absent.
 
 `rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route.
 
@@ -60,7 +58,7 @@ Handlers own authorization workers and cancellation. Report only public instruct
 
 4. From the repository root, copy a standalone preset, such as `rcode/presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `rcode/presets/chatbot/`, to `rcode/presets/my_preset/`.
    - Add the extension crate as a normal dependency under `[dependencies]` in `rcode/presets/my_preset/Cargo.toml`.
-   - `rcode-build` discovers and links it automatically; discovery registers it but does not select a checkpoint backend.
+   - `rcode-build` discovers and links it automatically; discovery registers it in the generated extension set.
 
 ## Local composition with `cargo rcode-preset`
 
@@ -78,7 +76,7 @@ Each `cargo rcode-preset` invocation deterministically enumerates direct `user_e
 
 Existing equivalent dependencies and options are preserved; ambiguous names, collisions, malformed metadata, and unsupported layouts produce actionable diagnostics and never silently replace a provider. A removed local extension disappears on the next invocation.
 
-Inclusion is discovery only: it does not authorize replacing the composition-selected checkpoint backend (`CTR-INV-11`), and the generated manifest is fixed (`--manifest-path` cannot be overridden before the `--` program separator).
+Inclusion is discovery only, and the generated manifest is fixed (`--manifest-path` cannot be overridden before the `--` program separator).
 
 Local extensions are trusted native code compiled into the binary. The generated project is written under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile; authored presets and their lockfiles remain unchanged (`PRE-INV-06`).
 
@@ -180,7 +178,7 @@ async fn update_config(&self) -> CoreResult<()> {
 }
 ```
 
-On full reload, the previous accepted contribution is the starting point for each owner. Staging no operations keeps that contribution; stage `Remove` or `Clear` to withdraw owned values. Contributions are not persisted to TOML or checkpoints.
+On full reload, the previous accepted contribution is the starting point for each owner. Staging no operations keeps that contribution; stage `Remove` or `Clear` to withdraw owned values. Contributions are not persisted to TOML.
 
 The Loader's temporary overlay is a separate, higher-priority layer; when an extension value would mask an overlay entry in the TOML save target, ordinary `/config save` warns and writes nothing, while a confirmed save retains the masked live overlay entry.
 
@@ -261,7 +259,7 @@ A preparation failure aborts startup or rejects the reload.
 
 Runtime `ConfigOverrides` writes do not rerun preparation or alter what `LowerConfig` reads; they update only that owner's higher-priority contribution. See [configuration precedence](/configuration/#how-configuration-layers-combine).
 
-`LowerConfig` is not a persistence API. Extension contributions are never saved to TOML or checkpoints.
+`LowerConfig` is not a persistence API. Extension contributions are never saved to TOML.
 
 `/config save` writes the temporary overlay only, covering all accepted overlay entries as one all-or-nothing plan and targeting only the active selected TOML file; it does not create a missing file, use a pending desired path, or choose a fallback.
 
@@ -309,7 +307,7 @@ Session-bound readers use immutable captured settings rather than current root d
 
 Store implementations implement `SessionStore::initialize_session_settings` (`PROTO-API-06`). Under one exclusive lease they invoke the synchronous `SessionSettingsInitializer::initialize` on a private candidate of the latest metadata, without I/O or reentry. It may supply only missing settings and missing model selections. Stores validate before committing, merge only absent paths, preserve unknown entries and unrelated metadata, skip unchanged writes, and reject invalid input without changes. Missing sessions fail, and the default implementation is unsupported for stores without atomic initialization.
 
-Older stored sessions initialize missing settings and model keys atomically when attached; present values win. Missing-only initialization supplies no role selection, so an absent selection stays null and an existing frozen role is never re-resolved. Checkpoints preserve stored metadata verbatim, and startup performs no migration for live handles (`PROTO-API-06`).
+Older stored sessions initialize missing settings and model keys atomically when attached; present values win. Missing-only initialization supplies no role selection, so an absent selection stays null and an existing frozen role is never re-resolved. Startup performs no migration or deferred initialization for live handles (`PROTO-API-06`).
 
 Tools may vary definitions by caller context with `Tool::definition_scoped`, which defaults to `definition()` and never retains the caller scope. `ToolRegistry::definitions_scoped` and `get_with_definition_scoped` sample it once and omit invalid definitions (`PROTO-API-04`). Discovery does not pin a definition, and unscoped registration and lookup remain available (`PROTO-INV-03`).
 
@@ -367,7 +365,7 @@ When a before or after tool hook actually changes arguments or the outcome, the 
 
 Accepted extra persists only as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical tool result. It is storage metadata, not conversation content: exclude it from model input, hooks, raw events, presentation DTOs, token accounting, continuation fingerprints, and cache identity. Callback Markdown is never stored there.
 
-Tools MUST NOT use extra, background report data, checkpoints, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
+Tools MUST NOT use extra, background report data, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
 
 Optionally return a stable nonempty `Tool::display_id(&self)` to verify replay ownership. Display eligibility and that ID are recorded in compact private metadata, never emitted in presentation DTOs. Replay validates the ordered assistant batch, position, session, call, and tool attribution, then pairs the current provider and passes saved extra only when the stable ID matches.
 

@@ -59,7 +59,8 @@ export default defineConfig({
             { text: '[tool_runtime]', link: '/configuration/tool-runtime' },
             { text: '[shell]', link: '/configuration/shell' },
             { text: '[session_store]', link: '/configuration/session-store' },
-            { text: '[checkpoint]', link: '/configuration/checkpoint' },
+            { text: '[data_store]', link: '/configuration/data-store' },
+            { text: '[context_management]', link: '/configuration/context-management' },
           ],
         },
         {

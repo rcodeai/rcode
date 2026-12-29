@@ -7,6 +7,8 @@ description: Build and use rcode-chatbot in line-oriented CLI or full-screen TUI
 
 `rcode-chatbot` is the interactive preset for working with multiple sessions from a terminal. It starts in a plain, line-oriented CLI by default. The full-screen terminal UI (TUI) is opt-in at build time.
 
+The preset includes JSONL session storage, shared/local data roots, and context management. It has no global checkpoint or startup snapshot restore; sessions load when attached, and shutdown flushes owner-local state during graceful drain.
+
 ## Provider accounts
 
 The shared `/provider` command manages account handlers registered in the composition, even before an inference provider is active (`PCM-API-01`, `PAU-API-01`). The stock command does not itself supply an account handler. Use IDs and methods shown by the listing; the first listed method is the default.
@@ -151,6 +153,8 @@ The table below is generated directly from `CommandRegistry` via `cargo rcode-do
 
 <CommandReferenceTable />
 
+Because chatbot includes `rcode-context-management`, the shared command set includes `/context` and `/compact`. `/context` shows the latest accepted model and token measurement; `/compact` runs the configured compaction chain or one of `strategy`, `restore`, `prune`, `relevance`, `handoff`, or `rollover`. See [context management](/configuration/context-management#commands-and-status).
+
 ### CLI-local commands
 
 These commands are handled locally by `rcode-frontend-cli` and are not registered in the shared `CommandRegistry`:
@@ -162,6 +166,8 @@ These commands are handled locally by `rcode-frontend-cli` and are not registere
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
 | `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. |
 | `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally with expandable entries and child references. |
+| `/attach <path>` | Stage a local image file for the focused live session in Plain or TUI mode. The next prompt sends staged images in order; at most 32 images can be staged per session and each read accepts up to 32 MiB. |
+| `/attach --clear` | Discard the focused live session's staged image batch without sending it. Unreadable paths or a missing focused live session leave the batch unchanged. |
 | `/toolresult [hidden\|brief\|full]` | TUI-only local display command. Choose a result-frame mode or cycle hidden → brief → full → hidden; invalid arguments change nothing. Temporary for this TUI instance until a newer effective configuration version, never persisted. |
 | `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
@@ -190,7 +196,7 @@ Child tool presentations retain typed child references without bridge text. Open
 
 The child view's pinned header shows the role, exact child and parent IDs, context mode, and observed status: `running` first, then `failed` for confirmed failure, otherwise `not running`. Confirmed input-free retry eligibility is shown separately when known. Historical status is a projection, and retry admission rechecks it.
 
-Fresh spawns require a nonblank name, admitted uniquely per session after trimming; it becomes the child's immutable public title and survives resume and restore. Legacy unnamed children remain readable and keep an absent title. Global operation messages remain in the chat transcript only and never appear inside this child-view overlay.
+Fresh spawns require a nonblank name, admitted uniquely per session after trimming; it becomes the child's immutable public title and survives resume and session reopen. Legacy unnamed children remain readable and keep an absent title. Global operation messages remain in the chat transcript only and never appear inside this child-view overlay.
 
 While a view is loading or you are cycling children, the inspector remains modal and keeps input out of the prompt. While a child is running, the inspector follows new output until you scroll manually; refreshes preserve your reading position.
 
@@ -330,13 +336,13 @@ Interrupting input, exiting the client, closing the session, disconnecting, unsu
 
 `/model refresh [<provider>]` is an explicit session-independent action that may contact an enabled provider whose adapter supports discovery. Automatic network discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery).
 
-Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; any other nonempty token without whitespace, control characters, `:`, or `,` is passed through verbatim as a custom level. `auto` and `default` canonicalize to `:default` (unspecified upstream thinking) and are not aliases for `none`.
+Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. `@name` selects an ordered preset from the session's captured `agent_runtime.model_presets` map. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; any other nonempty token without whitespace, control characters, `:`, or `,` is passed through verbatim as a custom level. `auto` and `default` canonicalize to `:default` (unspecified upstream thinking) and are not aliases for `none`.
 
-New sessions capture `agent_runtime` defaults (`default_provider/default_model:default_thinking_level` and `fallback_models`) and other `NewSession` settings from one effective snapshot into immutable settings (`CQC-INV-90`). A selected main role overlays its `model` and nonempty `fallback_models` on those captured defaults and freezes its selection, including prompt, as Ordinary metadata; never put secrets in roles. Existing sessions keep captured settings and stored `model` and `model_fallbacks`; reloads affect only future sessions and resets.
+New sessions capture `agent_runtime` defaults (`default_provider`, `default_model`, `default_thinking_level`, `model_presets`, and `fallback_models`) and other `NewSession` settings from one effective snapshot into immutable settings (`CQC-INV-90`). A selected main role overlays its `model` and nonempty `fallback_models` on those captured defaults and freezes its selection, including prompt, as Ordinary metadata; never put secrets in roles. Existing sessions keep captured settings and stored `model` and `model_fallbacks`; reloads affect only future sessions and resets.
 
 When an older stored non-live session is missing either reserved key or its session settings, attach initializes only missing values from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting (`PROTO-API-06`).
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization. Checkpoints preserve stored session metadata, including `session_settings_v1`, verbatim (`CQC-INV-90`).
+New sessions capture `model_presets` with the other `NewSession` settings. `@name` selections resolve against that captured map, and stored `model` and `model_fallbacks` contain only physical targets. Reloads never reinterpret the captured map or stored selections; incomplete live model metadata is rejected without migration or deferred initialization (`CQC-INV-90`).
 
 `/model reset` copies both session reset defaults (default primary and fallback list) into session metadata atomically. For an unroled session they come from the current configuration snapshot; for a session with a main role they are the frozen role-adjusted defaults captured at creation.
 
@@ -348,6 +354,8 @@ Reset copies the applicable values at that moment; for an unroled session a late
 /model ls --all
 /model refresh openai
 /model openai/gpt-4o:xhigh openai/gpt-4o-mini:minimal
+/model @fast
+/model fallbacks @backup
 /model fallbacks openai/gpt-4o-mini:none,openai/gpt-4o:default
 /model fallbacks clear
 /model fallbacks reset
@@ -356,17 +364,20 @@ Reset copies the applicable values at that moment; for an unroled session a late
 
 ### Operation feedback
 
-For covered actions, Plain and TUI render each safe `operation.message` as a global notice, with the source label computed locally:
+For covered actions, rcode CLI renders each safe `operation.message` as a global notice with an unlabelled wire `content` body and a source label computed locally by the client (`CLI-API-06`, `PROTO-API-12`):
 
 ```text
 [you · tui] Created session sess-1
 [rpc #2] Closed session sess-1
 [file watcher] Configuration reloaded: Applied (version 8)
+[you · tui] Failed to compact context: incremental summary needs more completed conversation history
 ```
 
 The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice.
 
-Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`). A failed config reload or editor validation carries the same actionable owner `ConfigDiagnostic` once to all subscribers.
+Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. A failed config reload or editor validation carries the same actionable owner `ConfigDiagnostic` once to all subscribers.
+
+Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`), except two narrow owner `content` exceptions: failed session summaries use `<existing Failed-to headline>: <CoreError Display reason>` (`AGT-API-03`), and `/compact` failures use `Failed to compact context: <public reason>` or `PROTO-API-12` action variants (`CTX-API-05`). Neither permits `diagnostic()`, `context planner:` debug strings, or wire labels (`PROTO-API-12`).
 
 Only in automatic custody, when the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID.
 
@@ -406,6 +417,10 @@ Outside quotes, a backslash escapes the next character. Inside double quotes, `\
 The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them.
 
 `/new` accepts a multiword title and at most one `--dir <directory>` (or `-d`) option and one `--role <role>` (or `-r`) option before or after the title. Quote or escape paths containing whitespace. An unquoted standalone `--` ends option parsing for `/new`, so following option-looking text is part of the title. `/model` accepts the optional fallback arguments shown above.
+
+`--dir` must name an existing directory; relative paths resolve from the process working directory, and missing directories are not created. Failed session `operation.message` wire `content` is the unlabelled string `Failed to create session: <CoreError Display reason>` (`error.to_string()`, never `diagnostic()`), such as `Failed to create session: session directory '/abs/cwd/missing' cannot be accessed: No such file or directory (os error 2)` (`AGT-API-03`, `AGT-API-09`, `PROTO-API-12`).
+
+In rcode CLI TUI, the client prepends its own label and displays that row as `[you · tui] Failed to create session: session directory '/abs/cwd/missing' cannot be accessed: No such file or directory (os error 2)`; Plain uses `[you · cli] ...`. The bracket label is never part of wire `content` (`CLI-API-06`).
 
 `/new --role` completion lists configured main-eligible role names with descriptions from the controller, independent of focus. Unknown or ineligible roles are rejected before creating a session.
 
@@ -594,7 +609,7 @@ Text is one shell-like token: quote whitespace. Use `user` or `system` explicitl
 /inject remove inj-123
 ```
 
-Each live execution owns two independent FIFO queues, system before user, claimed together after the model response and all ordered tools settle, even after a final answer. Deadlines interrupt only the current iteration after retained work settles. Pending entries are process-local and never checkpointed; closure fails undelivered entries explicitly. See [agent runtime](/configuration/agent-runtime#turn-injection-queue) for ordering, timeouts, scope, and provider projection.
+Each live execution owns two independent FIFO queues, system before user, claimed together after the model response and all ordered tools settle, even after a final answer. Deadlines interrupt only the current iteration after retained work settles. Pending entries are process-local and never persisted; closure fails undelivered entries explicitly. See [agent runtime](/configuration/agent-runtime#turn-injection-queue) for ordering, timeouts, scope, and provider projection.
 
 The TUI pins the latest three pending root user entries and total count to the bottom of the message area without moving the scroll anchor; it never shows system entries there. Pending entries are not echoed as committed messages.
 
@@ -602,19 +617,27 @@ Render each committed ordinary root user or system injection once with its origi
 
 Durable background task reports are not pending injections and are never listed, popped, or removed by `/inject`. They keep their own tool projection rather than appearing as committed injection rows.
 
+## Storage, context, and images
+
+Chatbot defaults to JSONL session storage under `~/.rcode/local/sessions/<id>/data/`, including `session_data.jsonl` for session-scoped small data. Its data-store roots default to `~/.rcode/shared` and `~/.rcode/local`. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
+
+Context management adds `/context`, `/compact`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. `{context}` renders measured usage when added to a status template; the default status bar does not include it. Without this extension, text-only operation continues and image requests fail explicitly.
+
+`/attach <path>` stages a local image for the focused live session; `/attach --clear` discards it. Staging is consumed only after matching session and turn acceptance, so a rejected submission keeps the batch. The runtime accepts single-frame PNG, JPEG, and WebP up to its limits and fails oversized or malformed batches atomically. See [context images](/configuration/context-management#images).
+
 ## Interrupts and shutdown
 
 In the plain line-oriented CLI, `Ctrl+C` sends `SIGINT`: if a turn is running in the focused session, the CLI cancels that turn and stays open; if idle, the interrupt requests a graceful shutdown instead.
 
-In TUI mode, the default `Ctrl+C` binding first clears a non-empty draft without interrupting. When the draft is empty, it cancels the focused session's active turn, or requests graceful shutdown if idle. The preset completes checkpoint preparation and commits the checkpoint before exiting.
+In TUI mode, the default `Ctrl+C` binding first clears a non-empty draft without interrupting. When the draft is empty, it cancels the focused session's active turn, or requests graceful shutdown if idle.
 
-`/exit` (also available as `/q`), end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown and checkpointing. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit.
+`/exit` (also available as `/q`), end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit. Graceful shutdown drains owners within 30 seconds so they flush their own state, then allows five seconds for remaining run tasks after cancellation; there is no checkpoint commit.
 
-After a cancelled turn settles, the session returns to idle. Nothing retries it automatically, at cancellation or after a restore; use `/retry` when its latest request is eligible.
+After a cancelled turn settles, the session returns to idle. Nothing retries it automatically, at cancellation or after a restart; use `/retry` when its latest request is eligible.
 
 ## Recovery and explicit retry
 
-Startup restore and checkpoint loading never automatically retry an interrupted turn, resume a child, or replay dispatched work.
+Startup never automatically retries an interrupted turn, resumes a child, or replays dispatched work.
 
 After a turn is cancelled or fails at a proven safe boundary (a timeout is not proof by itself while a model or tool effect remains in flight or unproven), `/retry` explicitly retries the latest interrupted request in the focused live session.
 
@@ -626,11 +649,11 @@ It succeeds only when the request is proven retryable. Each of the following is 
 - unsafe phases;
 - history mismatches;
 - busy or stored-only sessions;
-- unverified restore state.
+- unverified recovery state.
 
 `/retry` takes no input, appends no duplicate user message, never reruns previously dispatched tool calls, and starts a new execution with a fresh turn ID and journal record under normal turn lifecycle, cancellation, and source correlation.
 
-Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, checkpoints, and replay. `turn_id` remains a caller correlation label, including legacy or repeated values; `record_id` identifies each execution.
+Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, and replay. `turn_id` remains a caller correlation label, including legacy or repeated values; `record_id` identifies each execution.
 
 Rejection is reported as private feedback without changing the conversation transcript; CLI input recall is separate from conversation history.
 
@@ -701,7 +724,7 @@ Valid `/config`, `/config show` without a path, `/config status`, `/config reloa
 
 A path-bearing `/config show <path>` or `/config unset <path>` form is persistent only when its decoded path is an exact verified safe leaf; a show prefix selector or trailing separator is process-only unless it names an exact safe canonical leaf. `/config set`, including its raw TOML value, and malformed or ambiguous editor input are process-only.
 
-Process-only inputs remain recallable during the process but are excluded from history files and checkpoints, so a sensitive live or recalled draft may still be visible to someone viewing the terminal.
+Process-only inputs remain recallable during the process but are excluded from history files and other persisted state, so a sensitive live or recalled draft may still be visible to someone viewing the terminal.
 
 Terminal and operating-system echo, scrollback, and history are outside rcode's control. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy) for import, recovery, and `/config save` details.
 

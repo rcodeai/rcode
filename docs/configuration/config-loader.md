@@ -236,7 +236,7 @@ Raw values may contain credentials, command expressions, unknown keys, or other 
 Plaintext environment secrets such as `OPENAI_API_KEY` are not imported into the configuration document; only applicable structured configuration overrides are lower sources.
 
 
-Extension contributions contain plain configuration data and are never persisted by the Loader to TOML or checkpoints. `/config save` writes the process-root temporary overlay, not extension contributions.
+Extension contributions contain plain configuration data and are never persisted by the Loader to TOML. `/config save` writes the process-root temporary overlay, not extension contributions.
 
 Because extension contributions have higher priority than TOML, they can mask overlay entries when those entries are saved to TOML: an ordinary save warns and writes nothing; a confirmed save may write the raw overlay value but retains the masked live overlay entry.
 

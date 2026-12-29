@@ -148,13 +148,21 @@ It can reach a configured custom endpoint, so expose the daemon only to trusted 
 
 ## Session model updates
 
-Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot, overlaid by a selected main role's `model` and nonempty `fallback_models`, and capture `NewSession` settings and any selected role into `SessionMeta.extra["session_settings_v1"]`; existing sessions retain captured settings and stored selections across reloads (`CQC-INV-90`).
+Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot, overlaid by a selected main role's `model` and nonempty `fallback_models`, and capture `NewSession` settings (including `model_presets`) and any selected role into `SessionMeta.extra[\"session_settings_v1\"]`; existing sessions retain captured settings and stored selections across reloads (`CQC-INV-90`). `@name` aliases resolve against the session's captured map, and only physical targets are stored.
 
 Attaching an older stored non-live session missing a reserved key or its session settings initializes only missing values, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting (`PROTO-API-06`). Missing-only initialization never adds or replaces a role selection, and malformed stored roles reject attach.
 
-Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, and checkpoints preserve stored session settings verbatim with no startup migration or deferred initialization (`PROTO-API-06`). Restored main-role selections are validated before apply, and malformed stored roles reject restore.
+Every live handle requires both reserved model keys with valid complete targets; incomplete or invalid live metadata is rejected. Malformed stored roles reject attach, and startup performs no migration, global restore, or deferred initialization (`PROTO-API-06`).
 
 `session.update_model` preserves omitted fields and stores `[]` as a present empty fallback list; `null` copies the session reset default: frozen role-adjusted defaults for a roled session, or current global defaults for an unroled session. Resets never change captured session settings. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
+
+## Images and context commands
+
+`turn.submit` accepts an optional `images` array of `{ "mime_type", "data_base64" }` objects. `mime_type` must be exactly `image/png`, `image/jpeg`, or `image/webp`; `data_base64` must be standard padded base64. Paths and URLs are not accepted, and the daemon does not decode or resize images.
+
+The connection's frame limit applies before JSON parsing, so large image submissions may require a larger `frontend.daemon.max_frame_bytes`. With `rcode-context-management`, the runtime validates real formats, rejects animation and malformed payloads atomically, and enforces submitted images' size, count, and pixel limits. Without it, image submissions fail explicitly.
+
+With `rcode-context-management`, `/context` and `/compact` are available through the shared `command.execute`, and `{context}` participates in daemon status reads when used tokens and the effective total window are measured. Without the extension, those commands are absent and `{context}` is unavailable.
 
 ## Turn injection
 

@@ -101,7 +101,8 @@ These sections support partial TOML tables: include only the values you want to 
 - `[agent_runtime]`
 - `[tool_runtime]`
 - `[shell]`
-- `[checkpoint]`
+- `[data_store]`
+- `[context_management]`
 - `[config_loader]`
 - `[frontend]` for shared status-bar and turn-footer templates
 - `[frontend.cli]`
@@ -110,9 +111,11 @@ These sections support partial TOML tables: include only the values you want to 
 
 `[tool_runtime]` and `[shell]` use built-in defaults when omitted and support partial tables; omitted fields use defaults, and unknown keys and null sections are rejected. Ordered file rules use `[[tool_runtime.file_policy]]` tables, and ordered virtual-target rules use `[[tool_runtime.virtual_files]]` tables. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable examples.
 
-`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only `data_dir`.
+`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = \"jsonl\"` and `fsync_on_append = true`, so a table in either preset can change only `data_dir`.
 
 A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
+
+`[data_store]` and `[context_management]` are optional partial sections with built-in defaults. `data_store.shared_dir` and `data_store.local_dir` require a restart. See [data store](/configuration/data-store) and [context management](/configuration/context-management).
 
 ## NewSession settings
 
@@ -124,7 +127,7 @@ A selected main role is frozen at `agent_runtime.roles` as its name and validate
 
 Hot reload affects future session captures only. Explicit model resets sample current global defaults for unroled sessions and frozen role-adjusted defaults for sessions with a main role, without changing captured settings.
 
-Older stored sessions missing settings are initialized missing-only on attach from one current effective snapshot without re-resolving a selected role (`PROTO-API-06`); checkpoints preserve stored metadata verbatim. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults), [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline), [Session store](/configuration/session-store#session-settings), and [Checkpoint](/configuration/checkpoint).
+Older stored sessions missing settings are initialized missing-only on attach from one current effective snapshot without re-resolving a selected role (`PROTO-API-06`). Metadata is persisted only by the session store. See [Agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults), [Tool runtime](/configuration/tool-runtime#file-editing-and-hashline), and [Session store](/configuration/session-store#session-settings).
 
 ## Reloading and restart requirements
 

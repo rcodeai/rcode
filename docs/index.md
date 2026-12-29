@@ -4,7 +4,7 @@ layout: home
 hero:
   name: rcode
   text: Spec-driven AI coding agent in Rust
-  tagline: A domain-free async microkernel with compile-time extension discovery, JSONL session persistence, and standalone presets.
+  tagline: A domain-free async microkernel with compile-time extension discovery, local session storage, context compaction, and standalone presets.
   image:
     src: /hero-diagram.svg
     alt: rcode microkernel and extension topology
@@ -22,7 +22,7 @@ hero:
 features:
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg>'
     title: Domain-free async microkernel
-    details: Hierarchical Scope cancellation, typed services, ordered hooks, reliable and broadcast event buses, atomic hot reload, and cooperative checkpoint orchestration.
+    details: Hierarchical Scope cancellation, typed services, ordered hooks, reliable and broadcast event buses, atomic hot reload, and ordered graceful drain.
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7"/></svg>'
     title: Compile-time static discovery
     details: rcode-build generates deterministic registration code from direct Cargo dependencies declaring package metadata—zero dlopen or scripting runtime overhead.
@@ -30,8 +30,8 @@ features:
     title: Pure-Rust networking and TLS
     details: HTTP and TLS run on reqwest with rustls, ring, and bundled WebPKI roots, keeping builds free of openssl-sys and native-tls.
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>'
-    title: Session persistence and checkpoints
-    details: Append-only JSONL session storage with fsync_on_append enabled in presets and cross-process leases, paired with generational file-backed checkpoints. See the [session-store configuration](/configuration/session-store) page for platform durability limits.
+    title: Local storage, context, and images
+    details: Append-only JSONL sessions, shared/local data roots, reversible context compaction, and bounded PNG, JPEG, and WebP inputs. See [session store](/configuration/session-store), [data store](/configuration/data-store), and [context management](/configuration/context-management).
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
     title: Standalone runnable presets
     details: Pick rcode-chatbot for interactive CLI or opt-in TUI, rcode-daemon for headless JSON-RPC 2.0, or rcode-minimal as a clean composition starter.
@@ -92,7 +92,7 @@ cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml
   <div class="rcode-section-header">
     <span class="rcode-section-kicker">Presets</span>
     <h2 class="rcode-section-title">Choose the binary shape that fits your workflow</h2>
-    <p class="rcode-section-desc">Each preset ships with an isolated <code>Cargo.lock</code> and restores its latest checkpoint generation on startup.</p>
+    <p class="rcode-section-desc">Each preset ships with an isolated <code>Cargo.lock</code> and runs the core graceful-drain lifecycle. Global checkpoints and startup restore are not used.</p>
   </div>
 
   <PresetCards />

@@ -41,7 +41,7 @@
   <!-- CLI invocation line -->
   <text x="52" y="92" fill="#fb923c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">$</text>
   <text x="64" y="92" fill="#f5ede8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">cargo rcode-preset run chatbot</text>
-  <text x="52" y="111" fill="#a89386" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">✓ restored checkpoint gen-04 · 8 official extensions active</text>
+  <text x="52" y="111" fill="#a89386" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">✓ initialized · data roots active · graceful drain ready</text>
   <!-- Connector lines from frontends -> core -> storage/providers -->
   <path d="M126 168 L175 186" stroke="url(#copperLine)" stroke-width="1.6" stroke-dasharray="4 3"/>
   <path d="M334 168 L285 186" stroke="url(#copperLine)" stroke-width="1.6" stroke-dasharray="4 3"/>
@@ -72,5 +72,5 @@
 
   <rect x="306" y="260" width="102" height="46" rx="9" fill="#201713" stroke="#57392b" stroke-width="1.2"/>
   <text x="357" y="281" text-anchor="middle" fill="#fdba74" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">Persistence</text>
-  <text x="357" y="296" text-anchor="middle" fill="#a89386" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">JSONL · Checkpoint</text>
+  <text x="357" y="296" text-anchor="middle" fill="#a89386" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">JSONL · Data roots</text>
 </svg>
