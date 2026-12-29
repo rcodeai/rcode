@@ -290,6 +290,7 @@ impl<'a> SensitivityLookup<'a> {
 /// Classifies one requested key by exact target path, every ancestor prefix, every public
 /// metadata key at or under the target, and (when rendered) the selected value shape
 /// (`CFG-API-11`, `CQC-ACC-16`).
+#[cfg(test)]
 pub(super) fn target_sensitivity(
     graph: &BindingGraph,
     registry: Option<&BindingRegistry>,
@@ -301,6 +302,7 @@ pub(super) fn target_sensitivity(
 
 /// Whether the exact target, any ancestor prefix, or any public metadata descendant is
 /// hard-coded write-only (`Sensitive`/`Credential`).
+#[cfg(test)]
 pub(super) fn target_is_write_only(
     graph: &BindingGraph,
     registry: Option<&BindingRegistry>,

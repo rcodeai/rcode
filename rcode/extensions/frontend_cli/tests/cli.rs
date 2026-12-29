@@ -5,13 +5,10 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant,
-    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadOutcome,
-    ConfigReloadStatus,
-    ConfigSourceAuthority, CoreError, CoreResult, Engine, EngineBuilder, EventTopic, Extension,
-    HookOutcome, InMemoryCheckpointBackend, InterruptSignalPayload, ParticipantSnapshot,
-    QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION, HOOK_CONFIG_VALIDATE,
-    HOOK_SIGNAL_INTERRUPT,
+    BoxFuture, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadOutcome,
+    ConfigReloadStatus, ConfigSourceAuthority, CoreError, CoreResult, EngineBuilder, EventTopic,
+    Extension, HookOutcome, InterruptSignalPayload, QuiescePhase, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_frontend_cli::{
     create_extension, CliConfig, CliIo, FrontendCliExtension, ToolResultMode,
@@ -23,15 +20,14 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     keys, operation_message_kinds, session_metadata_keys, ActivityStatus, AgentContextState,
     AgentId, CallerCommand, CallerCommandResult,
-    CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
-    CommandCandidateSource, CommandCaller, CommandContext, CommandFeedback, CommandGrammar,
-    CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation, CommandOutput,
-    CommandRegistry, CommandSpec, CommandTerminal, ContextMode, FrontendOutputDisplayEvent,
+    CommandCaller, CommandContext, CommandFeedback, CommandInvocation,
+    CommandOutput, CommandRegistry, CommandSpec, CommandTerminal, ContextMode,
+    FrontendOutputDisplayEvent,
     FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
     OperationIdIssuer, LlmErrorEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
     LiveSessionStatus, ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus,
     ModelCatalogUpdatedEvent, ProviderModelCatalog, ProviderModelInfo, ProviderRegistry,
-    parse_command, SegmentedCandidate,
+    SessionModelConfig,
 
     OperationMessage, OperationResult, OperationReloader, OperationSource, ReloadTerminalStatus,
     SafeReloadFailure, SessionCloseOutcome, SessionClosedEvent, SessionController,
@@ -44,7 +40,6 @@ use rcode_protocol::{
     TurnId, TurnStartedEvent, InjectionRequest, InjectionRole, InjectionTarget, PendingInjection,
     TurnInjectionUpdatedEvent, TurnInjectionStatus, UserInjectionCommittedEvent,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -295,6 +290,7 @@ fn apply_model_patch(
                 changed = true;
             }
         }
+        ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_) => return Err(CoreError::Config("invalid primary patch".to_string())),
     }
     match patch.fallbacks {
         ModelFieldPatch::Preserve => {}
@@ -325,6 +321,35 @@ fn apply_model_patch(
                 );
                 changed = true;
             }
+        }
+        ModelFieldPatch::SetResolved(fallbacks) => {
+            let current = SessionModelConfig::from_metadata(metadata)?;
+            let mut unique = Vec::new();
+            for model in fallbacks {
+                if current.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                    unique.push(model);
+                }
+            }
+            let raw = ModelSpec::format_list(&unique);
+            if metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&raw) {
+                metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), raw);
+                changed = true;
+            }
+        }
+        ModelFieldPatch::Prepend(mut fallbacks) => {
+            if let Some(raw) = metadata.get(session_metadata_keys::MODEL_FALLBACKS) {
+                for model in ModelSpec::parse_list(raw)? {
+                    if !fallbacks.contains(&model) {
+                        fallbacks.push(model);
+                    }
+                }
+            }
+            let value = ModelSpec::format_list(&fallbacks);
+            changed |= metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value.clone()).as_ref() != Some(&value);
+        }
+        ModelFieldPatch::PrependReset(fallbacks) => {
+            let value = ModelSpec::format_list(&fallbacks);
+            changed |= metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value.clone()).as_ref() != Some(&value);
         }
     }
     Ok(changed)
@@ -414,6 +439,7 @@ struct ControllerState {
     created_operation_ids: Vec<OperationId>,
     created_directories: Vec<Option<PathBuf>>,
     created_roles: Vec<Option<String>>,
+    create_failure: Option<String>,
     cancelled: Vec<(SessionId, Option<TurnId>)>,
     closed: Vec<SessionId>,
     deleted_calls: Vec<(OperationId, SessionId)>,
@@ -512,6 +538,20 @@ impl MockController {
             .retry_failure = Some(message.to_string());
     }
 
+    fn fail_create(&self, message: &str) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .create_failure = Some(message.to_string());
+    }
+
+    fn clear_create_failure(&self) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .create_failure = None;
+    }
+
     fn gate_retry(&self, entered: Arc<Notify>, release: Arc<Notify>) {
         self.state
             .lock()
@@ -573,6 +613,45 @@ impl SessionController for MockController {
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let provided_directory = directory.clone();
+        let create_failure = self
+            .state
+            .lock()
+            .expect("controller lock")
+            .create_failure
+            .clone();
+        if let Some(reason) = create_failure {
+            {
+                let mut state = self.state.lock().expect("controller lock");
+                state.created_directories.push(provided_directory);
+                state.created_operation_ids.push(operation_id.clone());
+            }
+            let error = CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: reason,
+            };
+            if let Some(permit) = operation.take_completion() {
+                let summary = format!("session creation failed: {error}");
+                let (message, event) = permit.into_message_and_event(
+                    "session.create".to_string(),
+                    ActivityStatus::Failed,
+                    None,
+                    operation_message_kinds::SESSION_CREATE,
+                    summary,
+                );
+                message.publish(&self.scope).await?;
+                self.scope
+                    .event_bus()
+                    .publish(
+                        &topics::ACTIVITY_COMPLETED,
+                        &self.scope,
+                        "frontend_cli_test",
+                        None,
+                        event,
+                    )
+                    .await?;
+            }
+            return Err(error);
+        }
         let directory = directory
             .unwrap_or_else(|| std::env::current_dir().expect("working directory exists"));
         let directory = directory.canonicalize().unwrap_or(directory);
@@ -1151,8 +1230,13 @@ impl SessionController for MockController {
         session_id: &SessionId,
         turn_id: TurnId,
         input: String,
+        _images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
+        admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        if let Some(admission) = admission {
+            admission.accepted(session_id, &turn_id);
+        }
         let operation_id = operation.operation_id().clone();
         let terminal = TurnCompletedEvent {
             session_id: session_id.clone(),
@@ -2864,6 +2948,122 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
     assert!(output.contains("[you · cli] created session s-1"), "{output}");
 }
 
+// Spec: CLI-API-06, CLI-ACC-22, PROTO-API-12
+#[tokio::test]
+async fn plain_self_compact_failure_renders_local_label_once_without_bare_error() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
+
+    let own_message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("creation message publishes")
+        .expect("operation message subscriber stays open");
+    assert_eq!(own_message.payload.source.kind(), "plain");
+    assert!(!own_message.payload.content.starts_with('['));
+    let self_source = own_message.payload.source;
+
+    let compact_content =
+        "Failed to compact context: native compaction is unavailable for manual requests; incremental summary needs more completed conversation history";
+    let message = OperationMessage::background(
+        self_source,
+        ActivityStatus::Failed,
+        operation_message_kinds::CONTEXT_COMPACT,
+        compact_content.to_string(),
+    );
+    assert!(!message.content.starts_with('['));
+    assert_eq!(message.content, compact_content);
+    message
+        .publish(&scope)
+        .await
+        .expect("self compact operation message publishes");
+
+    let expected_row = format!("[you · cli] {compact_content}");
+    terminal.wait_for(&expected_row).await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches(&expected_row).count(), 1, "{output}");
+    for line in output.lines() {
+        if line.contains("Failed to compact context:") {
+            assert!(line.contains(&expected_row), "unlabelled compact failure row: {line}");
+        }
+    }
+}
+
+// Spec: CLI-API-06, CLI-ACC-22, AGT-API-03, PROTO-API-12
+#[tokio::test]
+async fn plain_self_session_create_failure_renders_exact_label_once() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
+
+    let own_message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("creation message publishes")
+        .expect("operation message subscriber stays open");
+    assert_eq!(own_message.payload.source.kind(), "plain");
+    assert!(!own_message.payload.content.starts_with('['));
+    let self_source = own_message.payload.source;
+
+    let resolved = std::env::current_dir()
+        .expect("working directory")
+        .join("missing-session-dir")
+        .display()
+        .to_string();
+    let os_cause = std::io::Error::from_raw_os_error(2).to_string();
+    let session_content =
+        format!("Failed to create session: session directory '{resolved}' cannot be accessed: {os_cause}");
+    let message = OperationMessage::background(
+        self_source,
+        ActivityStatus::Failed,
+        operation_message_kinds::SESSION_CREATE,
+        session_content.clone(),
+    );
+    assert!(!message.content.starts_with('['));
+    assert_eq!(message.content, session_content);
+    message
+        .publish(&scope)
+        .await
+        .expect("self session-create failure message publishes");
+
+    let expected_row = format!("[you · cli] {session_content}");
+    terminal.wait_for(&expected_row).await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches(&expected_row).count(), 1, "{output}");
+    for line in output.lines() {
+        if line.contains("Failed to create session: session directory") {
+            assert!(line.contains(&expected_row), "unlabelled session failure row: {line}");
+        }
+    }
+}
+
 
 // Spec: CLI-API-02, CLI-ACC-01
 #[tokio::test]
@@ -3568,6 +3768,130 @@ async fn registered_new_creation_error_keeps_previous_focus() {
     let output = terminal.drain().await;
     assert_eq!(output.matches("[you · cli] session creation failed").count(), 1, "{output}");
 }
+
+#[tokio::test]
+async fn fallback_new_controller_failure_keeps_running_and_focus() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    let a = controller
+        .create_session(
+            test_operation(&scope),
+            Some("alpha".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("initial session creates")
+        .outcome;
+    controller.fail_create("directory missing does not exist");
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
+    let summary = "[you · cli] session creation failed: directory missing does not exist";
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new -d missing").await;
+    terminal.wait_for(summary).await;
+    let message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("fallback failure message publishes")
+        .expect("operation message subscriber stays open");
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(message.payload.kind, operation_message_kinds::SESSION_CREATE);
+    assert_eq!(
+        message.payload.content,
+        "session creation failed: directory missing does not exist"
+    );
+    assert_eq!(
+        message.payload.operation_id.as_ref(),
+        controller.created_operation_ids().last()
+    );
+    assert_eq!(
+        controller.created_directories().last(),
+        Some(&Some(PathBuf::from("missing")))
+    );
+
+    terminal.send_line("still on previous session").await;
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("subsequent submission is published")
+        .expect("submitted channel is open");
+    assert_eq!(submitted.payload.session_id, a.session_id);
+    assert_eq!(submitted.payload.input, "still on previous session");
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    let output = terminal.drain().await;
+    assert_eq!(output.matches(summary).count(), 1, "{output}");
+}
+
+#[tokio::test]
+async fn first_prompt_auto_create_failure_returns_to_prompt() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller.fail_create("auto-create directory unavailable");
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
+    let summary = "[you · cli] session creation failed: auto-create directory unavailable";
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("first prompt fails creation").await;
+    terminal.wait_for(summary).await;
+    let message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("auto-create failure message publishes")
+        .expect("operation message subscriber stays open");
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(message.payload.kind, operation_message_kinds::SESSION_CREATE);
+    assert_eq!(
+        message.payload.content,
+        "session creation failed: auto-create directory unavailable"
+    );
+    assert!(
+        controller
+            .list_active_sessions()
+            .await
+            .expect("list active sessions")
+            .is_empty()
+    );
+
+    controller.clear_create_failure();
+    terminal.send_line("second prompt after failed auto-create").await;
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("later prompt submits a turn")
+        .expect("submitted channel is open");
+    assert_eq!(
+        submitted.payload.input,
+        "second prompt after failed auto-create"
+    );
+    assert_eq!(submitted.payload.session_id, SessionId::new("s-1"));
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    let output = terminal.drain().await;
+    assert_eq!(output.matches(summary).count(), 1, "{output}");
+}
+
 
 // --- CLI-API-06: session model updates ---
 
@@ -7481,15 +7805,11 @@ fn factory_and_ordering_metadata_match_the_contract() {
     assert!(extension.depends_on().is_empty());
     assert_eq!(
         extension.after(),
-        &["config_loader", "agent_runtime"][..]
+        &["config_loader", "agent_runtime", "llm_balancer"][..]
     );
-    assert!(matches!(
-        extension.checkpoint_participation(),
-        CheckpointParticipation::Participant(_)
-    ));
 }
 
-// --- CLI-API-05 / CLI-ACC-12: checkpoint participation, drain windows, and history restore ---
+// --- CLI-API-05 / CLI-ACC-12: graceful drain windows ---
 
 struct GatedReloader {
     scope: Scope,
@@ -7546,286 +7866,6 @@ async fn assert_future_pending<F: Future>(future: &mut Pin<Box<F>>, label: &str)
             _ = tokio::task::yield_now() => {}
         }
     }
-}
-
-async fn quiesce_checkpoint(extension: &Arc<dyn Extension>, scope: &Scope) {
-    for phase in [
-        QuiescePhase::StopIngress,
-        QuiescePhase::DrainProducers,
-        QuiescePhase::DrainObservers,
-    ] {
-        tokio::time::timeout(WAIT, extension.quiesce(scope, phase))
-            .await
-            .unwrap_or_else(|_| panic!("quiesce phase {phase:?} completed"))
-            .unwrap_or_else(|error| panic!("quiesce phase {phase:?} failed: {error}"));
-    }
-}
-
-fn checkpoint_participant(extension: &Arc<dyn Extension>) -> Arc<dyn CheckpointParticipant> {
-    match extension.checkpoint_participation() {
-        CheckpointParticipation::Participant(participant) => {
-            assert_eq!(participant.schema_version(), 1);
-            participant
-        }
-        CheckpointParticipation::Stateless => {
-            panic!("frontend_cli must declare a checkpoint participant")
-        }
-    }
-}
-
-async fn stage_checkpoint(backend: &Arc<InMemoryCheckpointBackend>, payload: Vec<u8>) {
-    let data = CheckpointData {
-        format_version: CHECKPOINT_FORMAT_VERSION,
-        generation: 0,
-        participants: vec![ParticipantSnapshot {
-            participant_id: "frontend_cli".to_string(),
-            schema_version: 1,
-            payload,
-        }],
-    };
-    let expected = vec!["frontend_cli".to_string()];
-    let staging = backend
-        .stage(data, &expected, None)
-        .await
-        .expect("staged CLI checkpoint");
-    staging.commit().await.expect("committed CLI checkpoint");
-}
-
-const GENERIC_PRIVATE_FIELD_SOURCE: &str = "vault.private_fields";
-
-struct GenericPrivateHistoryCommand {
-    spec: CommandSpec,
-    private_fields: Arc<Mutex<Vec<String>>>,
-    source_refreshes: Arc<AtomicUsize>,
-    calls: Arc<AtomicUsize>,
-}
-
-impl GenericPrivateHistoryCommand {
-    fn new(
-        private_fields: Arc<Mutex<Vec<String>>>,
-        source_refreshes: Arc<AtomicUsize>,
-        calls: Arc<AtomicUsize>,
-    ) -> Self {
-        Self {
-            spec: CommandSpec {
-                name: "/vault".to_string(),
-                aliases: Vec::new(),
-                summary: "store a value".to_string(),
-                grammar: CommandGrammar {
-                    alternatives: vec![CommandAlternative {
-                        arguments: vec![
-                            CommandArgSpec {
-                                name: "action".to_string(),
-                                syntax_label: None,
-                                kind: CommandArgKind::Literal {
-                                    value: "set".to_string(),
-                                    description: "store a value".to_string(),
-                                },
-                                cardinality: CommandArgCardinality::Required,
-                                candidate_source: None,
-                                raw_syntax: None,
-                            },
-                            CommandArgSpec {
-                                name: "field".to_string(),
-                                syntax_label: None,
-                                kind: CommandArgKind::Token,
-                                cardinality: CommandArgCardinality::Required,
-                                candidate_source: Some(CommandCandidateSource::Context {
-                                    key: GENERIC_PRIVATE_FIELD_SOURCE.to_string(),
-                                }),
-                                raw_syntax: None,
-                            },
-                            CommandArgSpec {
-                                name: "value".to_string(),
-                                syntax_label: None,
-                                kind: CommandArgKind::RawRemainder,
-                                cardinality: CommandArgCardinality::Required,
-                                candidate_source: None,
-                                raw_syntax: None,
-                            },
-                        ],
-                        options: Vec::new(),
-                        input_policy: None,
-                    }],
-                },
-                input_policy: CommandInputPolicy {
-                    history: CommandHistory::Persistent,
-                    echo: false,
-                },
-            },
-            private_fields,
-            source_refreshes,
-            calls,
-        }
-    }
-
-    fn sources(&self) -> Vec<CommandInputSource> {
-        let fields = self
-            .private_fields
-            .lock()
-            .expect("private fields lock")
-            .clone();
-        vec![CommandInputSource {
-            key: GENERIC_PRIVATE_FIELD_SOURCE,
-            candidates: fields
-                .into_iter()
-                .map(|field| SegmentedCandidate {
-                    value: field.clone(),
-                    boundaries: Vec::new(),
-                    label: field,
-                    description: "private field".to_string(),
-                })
-                .collect(),
-            list_separator: None,
-        }]
-    }
-}
-
-#[async_trait]
-impl CallerCommand for GenericPrivateHistoryCommand {
-    fn spec(&self) -> &CommandSpec {
-        &self.spec
-    }
-
-    fn checkpoint_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
-        self.sources()
-    }
-
-    async fn input_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
-        self.source_refreshes.fetch_add(1, Ordering::SeqCst);
-        self.sources()
-    }
-
-    fn refine_history(
-        &self,
-        input: &str,
-        sources: &[CommandInputSource],
-        eligibility: CommandHistory,
-    ) -> CommandHistory {
-        let Ok(invocation) = parse_command(input, std::slice::from_ref(&self.spec)) else {
-            return eligibility;
-        };
-        let action = invocation
-            .arguments
-            .iter()
-            .find(|argument| argument.name == "action")
-            .map(|argument| argument.value.as_str());
-        let field = invocation
-            .arguments
-            .iter()
-            .find(|argument| argument.name == "field")
-            .map(|argument| argument.value.as_str());
-        if eligibility == CommandHistory::None || action != Some("set") {
-            return eligibility;
-        }
-        let Some(source) = sources
-            .iter()
-            .find(|source| source.key == GENERIC_PRIVATE_FIELD_SOURCE)
-        else {
-            return CommandHistory::Process;
-        };
-        let private_field = source
-            .candidates
-            .iter()
-            .any(|candidate| Some(candidate.value.as_str()) == field);
-        if private_field {
-            CommandHistory::Process
-        } else {
-            eligibility
-        }
-    }
-
-    async fn execute(
-        &self,
-        _scope: &Scope,
-        _caller: &mut CommandCaller,
-        _operation: Option<OperationContext>,
-        _context: &CommandContext,
-        _invocation: &CommandInvocation,
-    ) -> CoreResult<CallerCommandResult> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(CallerCommandResult {
-            operation_id: None,
-            output: CommandOutput {
-                content: "generic vault command handled".to_string(),
-                is_error: false,
-                extra: Default::default(),
-                presentation: None,
-            },
-        })
-    }
-}
-
-fn install_generic_private_history_caller(
-    scope: &Scope,
-    private_fields: Arc<Mutex<Vec<String>>>,
-) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let source_refreshes = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let registry = Arc::new(CommandRegistry::new());
-    registry
-        .register_caller(Arc::new(GenericPrivateHistoryCommand::new(
-            private_fields,
-            Arc::clone(&source_refreshes),
-            Arc::clone(&calls),
-        )))
-        .expect("generic private history caller registers");
-    scope
-        .register_service::<CommandRegistry>(registry)
-        .expect("generic private history registry registers once");
-    (source_refreshes, calls)
-}
-
-
-fn checkpoint_fingerprint(bytes: &[u8]) -> serde_json::Value {
-    use std::fmt::Write as _;
-
-    let digest = Sha256::digest(bytes);
-    let mut sha256 = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut sha256, "{byte:02x}");
-    }
-    serde_json::json!({
-        "length": bytes.len() as u64,
-        "sha256": sha256,
-    })
-}
-
-fn restore_engine(
-    config: &CliConfig,
-    backend: &Arc<InMemoryCheckpointBackend>,
-    io: CliIo,
-) -> (Arc<dyn Extension>, Engine) {
-    let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::with_io(io));
-    let engine = EngineBuilder::new()
-        .with_initial_config(config_document(config))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .register_arc(Arc::clone(&extension))
-        .expect("CLI extension registers")
-        .build()
-        .expect("checkpoint engine builds");
-    let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("checkpoint backend registers once");
-    (extension, engine)
-}
-
-async fn capture_history_payload(
-    scope: &Scope,
-    extension: &Arc<dyn Extension>,
-    terminal: &mut TerminalHarness,
-) -> Vec<u8> {
-    // The accepted line records `beta` and produces a failure receipt before the checkpoint
-    // latch; no other input is recorded.
-    terminal.send_line("beta").await;
-    terminal.wait_for(NO_CONTROLLER_SESSION_CREATION_FAILURE).await;
-    quiesce_checkpoint(extension, scope).await;
-    checkpoint_participant(extension)
-        .capture(scope)
-        .await
-        .expect("capture CLI history")
 }
 
 #[tokio::test]
@@ -7893,7 +7933,7 @@ async fn stop_ingress_stops_new_input_without_cancelling_admitted_work() {
 }
 
 #[tokio::test]
-async fn checkpoint_quiesce_is_idempotent_without_a_surface() {
+async fn quiesce_is_idempotent_without_a_surface() {
     let config = CliConfig::default();
     let scope = scope_with(&config);
     let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
@@ -7914,667 +7954,68 @@ async fn checkpoint_quiesce_is_idempotent_without_a_surface() {
 }
 
 #[tokio::test]
-async fn checkpoint_capture_restores_capture_time_baseline() {
+async fn engine_drain_preserves_independent_history_and_persists_on_shutdown() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    write_history(&path, "alpha\n");
-    let config = CliConfig {
-        prompt: "SECRET-PROMPT> ".to_string(),
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
+    let history_path = directory.path().join("state").join("cli-history");
+    std::fs::create_dir_all(
+        history_path
+            .parent()
+            .expect("history path has a parent directory"),
+    )
+    .expect("history directory creates");
+    write_history(&history_path, "alpha\n");
+
+    let mut config = CliConfig::default();
+    config.history_file = Some(history_path.clone());
     let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for("SECRET-PROMPT> ").await;
-    let payload = capture_history_payload(&scope, &extension, &mut terminal).await;
-    let payload_text = String::from_utf8_lossy(&payload);
-    assert!(
-        !payload_text.contains("SECRET-PROMPT"),
-        "capture must never store configuration values: {payload_text}"
-    );
-    let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload JSON");
-    assert_eq!(
-        value["history"]["path"].as_str(),
-        Some(path.to_str().expect("UTF-8 temporary path"))
-    );
-    let entries: Vec<&str> = value["history"]["entries"]
-        .as_array()
-        .expect("entries array")
-        .iter()
-        .map(|entry| entry.as_str().expect("entry string"))
-        .collect();
-    assert_eq!(entries.as_slice(), &["alpha", "beta"][..]);
-    assert!(
-        value["history"]["capture"].is_object(),
-        "capture-time baseline fingerprint is recorded"
-    );
-    assert!(
-        value["history"]["canonical"].is_object(),
-        "canonical persisted-form fingerprint is recorded"
-    );
-    assert_eq!(read_history(&path), "alpha\n");
+    let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::with_io(io));
+    let engine = EngineBuilder::new()
+        .register_arc(extension)
+        .expect("register frontend_cli")
+        .with_initial_config(config_document(&config))
+        .with_drain_timeout(WAIT)
+        .build()
+        .expect("build engine");
+    let scope = engine.root_scope();
+    let controller = install_controller(&scope);
+    let mut submissions = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let engine = Arc::new(engine);
+    engine.init().await.expect("engine init");
 
-    handle.abort();
-    let _ = handle.await;
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    stage_checkpoint(&backend, payload).await;
-
-    let restore_config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let (io, mut terminal) = TerminalHarness::new();
-    let (_extension, engine) = restore_engine(&restore_config, &backend, io);
-    engine.init().await.expect("baseline restore accepted");
-    let runner = tokio::spawn(async move { engine.run().await });
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/exit").await;
-    tokio::time::timeout(WAIT, runner)
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("startup".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            None,
+        )
         .await
-        .expect("restored engine run completes")
-        .expect("restored engine task joins")
-        .expect("restored engine run succeeds");
-
-    assert_eq!(read_history(&path), "alpha\nbeta\n/exit\n");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_capture_preserves_user_history_without_serializing_configuration_values() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    let reloaded_path = directory.path().join("reloaded-cli-history");
-    write_history(&path, "alpha\n");
-    let config = CliConfig {
-        prompt: "CONFIG-SECRET> ".to_string(),
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let (scope, authority) = scope_with_authority(&config);
-    let private_fields = Arc::new(Mutex::new(vec!["initial.private".to_string()]));
-    let (source_refreshes, calls) =
-        install_generic_private_history_caller(&scope, Arc::clone(&private_fields));
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for("CONFIG-SECRET> ").await;
-    terminal.send_line("user-secret=keep-me").await;
-    terminal.wait_for(NO_CONTROLLER_SESSION_CREATION_FAILURE).await;
-    freeze_reload(&scope);
-
-    let private_from_reloaded_history = "/vault set private.token RELOADED_HISTORY_SECRET";
-    let reloaded_history = format!(
-        "alpha\nuser-secret=keep-me\n{private_from_reloaded_history}\n"
-    );
-    write_history(&reloaded_path, &reloaded_history);
-    *private_fields.lock().expect("private fields lock") =
-        vec!["private.token".to_string()];
-    let refreshes_before_reload = source_refreshes.load(Ordering::SeqCst);
-    let reloaded_config = CliConfig {
-        prompt: "reloaded> ".to_string(),
-        history_file: Some(reloaded_path.clone()),
-        ..Default::default()
-    };
-    authority
-        .propose_reload(&scope, config_document(&reloaded_config))
-        .await
-        .expect("history configuration reload succeeds");
-    publish_output_barrier(&scope, &mut terminal, "generic-history-reload-barrier").await;
-    assert!(
-        source_refreshes.load(Ordering::SeqCst) > refreshes_before_reload,
-        "generic input sources refresh after configuration reload"
-    );
-
-    let private_after_reload = "/vault set private.token AFTER_RELOAD_SECRET";
-    terminal.send_line(private_after_reload).await;
-    terminal.wait_for("generic vault command handled").await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    quiesce_checkpoint(&extension, &scope).await;
-    let payload = checkpoint_participant(&extension)
-        .capture(&scope)
-        .await
-        .expect("capture verbatim user history");
-    let text = String::from_utf8_lossy(&payload);
-    assert!(
-        text.contains("user-secret=keep-me"),
-        "user-authored history is preserved verbatim: {text}"
-    );
-    assert!(
-        !text.contains("CONFIG-SECRET"),
-        "application configuration must never be captured: {text}"
-    );
-    for private_input in [private_from_reloaded_history, private_after_reload] {
-        assert!(
-            !text.contains(private_input),
-            "refined caller history must not enter the checkpoint: {text}"
-        );
-    }
-    let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload JSON");
-    let entries: Vec<&str> = value["history"]["entries"]
-        .as_array()
-        .expect("entries array")
-        .iter()
-        .map(|entry| entry.as_str().expect("entry string"))
-        .collect();
-    assert_eq!(entries.as_slice(), &["alpha", "user-secret=keep-me"][..]);
-    assert_eq!(read_history(&reloaded_path), reloaded_history);
-    assert_no_temporary_history_files(directory.path());
-
-    handle.abort();
-    let _ = handle.await;
-}
-
-
-#[tokio::test]
-async fn checkpoint_restore_filters_legacy_generic_process_only_entries_after_fingerprint_validation() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    let process_only = "/vault set private.token LEGACY_PRIVATE_CHECKPOINT_SECRET";
-    let unrelated = "ordinary prompt with private.token";
-    let legacy_bytes = format!("alpha\n{process_only}\n{unrelated}\n");
-    write_history(&path, &legacy_bytes);
-    let fingerprint = checkpoint_fingerprint(legacy_bytes.as_bytes());
-    let legacy_payload = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
-        "history": {
-            "path": path.to_str().expect("UTF-8 temporary path"),
-            "entries": ["alpha", process_only, unrelated],
-            "capture": fingerprint.clone(),
-            "canonical": fingerprint,
-        }
-    }))
-    .expect("legacy checkpoint payload");
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let private_fields = Arc::new(Mutex::new(vec!["private.token".to_string()]));
-
-    write_history(&path, "alpha\n");
-    let restore_scope = scope_with(&config);
-    let _ = install_generic_private_history_caller(&restore_scope, Arc::clone(&private_fields));
-    let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
-    restore_extension
-        .init(&restore_scope)
-        .await
-        .expect("tamper-guard extension init");
-    let participant = checkpoint_participant(&restore_extension);
-    let error = match participant
-        .prepare_restore(&restore_scope, 1, &legacy_payload)
-        .await
-    {
-        Ok(_) => panic!("filtered history must not bypass the captured fingerprint"),
-        Err(error) => error,
-    };
-    assert!(
-        !error.to_string().contains("LEGACY_PRIVATE_CHECKPOINT_SECRET"),
-        "checkpoint errors do not expose private history values"
-    );
-    assert_eq!(read_history(&path), "alpha\n");
-    restore_extension
-        .shutdown(&restore_scope)
-        .await
-        .expect("tamper-guard extension shutdown");
-
-    write_history(&path, &legacy_bytes);
-    let restore_scope = scope_with(&config);
-    let _ = install_generic_private_history_caller(&restore_scope, private_fields);
-    let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
-    restore_extension
-        .init(&restore_scope)
-        .await
-        .expect("legacy extension init");
-    let participant = checkpoint_participant(&restore_extension);
-    let prepared = participant
-        .prepare_restore(&restore_scope, 1, &legacy_payload)
-        .await
-        .expect("unchanged legacy baseline accepted");
-    participant
-        .apply_restore(&restore_scope, prepared)
-        .await
-        .expect("generic history refinement is applied in memory");
-    assert_eq!(
-        read_history(&path),
-        legacy_bytes,
-        "apply_restore does not write the backing file"
-    );
-    restore_extension
-        .shutdown(&restore_scope)
-        .await
-        .expect("legacy extension shutdown");
-    assert_eq!(
-        read_history(&path),
-        format!("alpha\n{unrelated}\n"),
-        "restart removes refined process-only input but keeps unrelated history"
-    );
-    assert_no_temporary_history_files(directory.path());
-}
-
-
-#[tokio::test]
-async fn checkpoint_restore_accepts_canonical_post_capture_save() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    write_history(&path, "alpha\n");
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    let payload = capture_history_payload(&scope, &extension, &mut terminal).await;
-
-    handle.abort();
-    let _ = handle.await;
-    extension.shutdown(&scope).await.expect("post-capture save");
-    assert_eq!(read_history(&path), "alpha\nbeta\n");
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    stage_checkpoint(&backend, payload).await;
-    let (io, mut terminal) = TerminalHarness::new();
-    let (_extension, engine) = restore_engine(&config, &backend, io);
-    engine.init().await.expect("canonical restore accepted");
-    assert_eq!(read_history(&path), "alpha\nbeta\n");
-    let runner = tokio::spawn(async move { engine.run().await });
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/exit").await;
-    tokio::time::timeout(WAIT, runner)
-        .await
-        .expect("canonical restore run completes")
-        .expect("canonical restore task joins")
-        .expect("canonical restore run succeeds");
-
-    assert_eq!(read_history(&path), "alpha\nbeta\n/exit\n");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_restore_fails_closed_on_drift_and_malformed_payloads() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    write_history(&path, "alpha\n");
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    let payload = capture_history_payload(&scope, &extension, &mut terminal).await;
-
-    handle.abort();
-    let _ = handle.await;
-
-    for mutated in ["other\n", "alph", "alpha\r\n", "alpha\nzeta\n", ""] {
-        write_history(&path, mutated);
-        let restore_scope = scope_with(&config);
-        let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
-        restore_extension
-            .init(&restore_scope)
-            .await
-            .expect("restore extension init");
-        let participant = checkpoint_participant(&restore_extension);
-        let error = match participant
-            .prepare_restore(&restore_scope, 1, &payload)
-            .await
-        {
-            Ok(_) => panic!("drifted history fails closed"),
-            Err(error) => error,
-        };
-        let message = error.to_string();
-        assert!(
-            !message.contains("alpha") && !message.contains("beta"),
-            "checkpoint errors must be value-free: {message}"
-        );
-        assert_eq!(read_history(&path), mutated);
-        assert_no_temporary_history_files(directory.path());
-        restore_extension
-            .shutdown(&restore_scope)
-            .await
-            .expect("restore extension shutdown");
-    }
-
-    std::fs::remove_file(&path).expect("history removed");
-    let restore_scope = scope_with(&config);
-    let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
-    restore_extension
-        .init(&restore_scope)
-        .await
-        .expect("restore extension init");
-    let participant = checkpoint_participant(&restore_extension);
-    assert!(participant
-        .prepare_restore(&restore_scope, 1, &payload)
-        .await
-        .is_err());
-    assert!(!path.exists());
-    assert!(participant
-        .prepare_restore(&restore_scope, 2, &payload)
-        .await
-        .is_err());
-    assert!(participant
-        .prepare_restore(&restore_scope, 1, b"not-json")
-        .await
-        .is_err());
-    restore_extension
-        .shutdown(&restore_scope)
-        .await
-        .expect("restore extension shutdown");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_capture_excludes_none_era_and_disabled_history() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let unreadable = directory.path().join("history-directory");
-    std::fs::create_dir(&unreadable).expect("unreadable history fixture");
-    let config = CliConfig {
-        history_file: Some(unreadable),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    terminal.wait_for("could not be loaded").await;
-    terminal.send_line("ephemeral").await;
-    terminal.wait_for(NO_CONTROLLER_SESSION_CREATION_FAILURE).await;
-    quiesce_checkpoint(&extension, &scope).await;
-    let payload = checkpoint_participant(&extension)
-        .capture(&scope)
-        .await
-        .expect("capture disabled history");
-    let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload JSON");
-    assert!(value["history"].is_null());
-    assert!(!String::from_utf8_lossy(&payload).contains("ephemeral"));
-
-    handle.abort();
-    let _ = handle.await;
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    stage_checkpoint(&backend, payload).await;
-    let restore_config = CliConfig::default();
-    let (io, mut terminal) = TerminalHarness::new();
-    let (_extension, engine) = restore_engine(&restore_config, &backend, io);
-    engine.init().await.expect("none restore accepted");
-    let runner = tokio::spawn(async move { engine.run().await });
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/exit").await;
-    tokio::time::timeout(WAIT, runner)
-        .await
-        .expect("none restore run completes")
-        .expect("none restore task joins")
-        .expect("none restore run succeeds");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_capture_excludes_history_when_none_is_configured() {
-    let config = CliConfig::default();
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("ephemeral").await;
-    terminal.wait_for(NO_CONTROLLER_SESSION_CREATION_FAILURE).await;
-
-    quiesce_checkpoint(&extension, &scope).await;
-    let payload = checkpoint_participant(&extension)
-        .capture(&scope)
-        .await
-        .expect("capture None-configured history");
-    let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload JSON");
-    assert!(value["history"].is_null());
-    assert!(!String::from_utf8_lossy(&payload).contains("ephemeral"));
-
-    handle.abort();
-    let _ = handle.await;
-}
-
-#[tokio::test]
-async fn checkpoint_restore_follows_current_config_without_migrating_captured_entries() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let first = directory.path().join("history-a");
-    let second = directory.path().join("history-b");
-    write_history(&first, "alpha\n");
-    write_history(&second, "gamma\n");
-    let config = CliConfig {
-        history_file: Some(first.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    let payload = capture_history_payload(&scope, &extension, &mut terminal).await;
-
-    handle.abort();
-    let _ = handle.await;
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    stage_checkpoint(&backend, payload.clone()).await;
-    let restore_config = CliConfig {
-        history_file: Some(second.clone()),
-        ..Default::default()
-    };
-    let (io, mut terminal) = TerminalHarness::new();
-    let (_extension, engine) = restore_engine(&restore_config, &backend, io);
-    engine.init().await.expect("changed-path restore accepted");
-    let runner = tokio::spawn(async move { engine.run().await });
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/exit").await;
-    tokio::time::timeout(WAIT, runner)
-        .await
-        .expect("changed-path run completes")
-        .expect("changed-path task joins")
-        .expect("changed-path run succeeds");
-    assert_eq!(read_history(&first), "alpha\n");
-    assert_eq!(read_history(&second), "gamma\n/exit\n");
-    assert_no_temporary_history_files(directory.path());
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    stage_checkpoint(&backend, payload).await;
-    let restore_config = CliConfig::default();
-    let (io, mut terminal) = TerminalHarness::new();
-    let (_extension, engine) = restore_engine(&restore_config, &backend, io);
-    engine.init().await.expect("none-path restore accepted");
-    let runner = tokio::spawn(async move { engine.run().await });
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/exit").await;
-    tokio::time::timeout(WAIT, runner)
-        .await
-        .expect("none-path run completes")
-        .expect("none-path task joins")
-        .expect("none-path run succeeds");
-    assert_eq!(read_history(&first), "alpha\n");
-    assert_eq!(read_history(&second), "gamma\n/exit\n");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_restore_accepts_absent_capture_baseline() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    assert!(!path.exists());
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    let payload = capture_history_payload(&scope, &extension, &mut terminal).await;
-
-    handle.abort();
-    let _ = handle.await;
-    assert!(!path.exists());
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    stage_checkpoint(&backend, payload).await;
-    let (io, mut terminal) = TerminalHarness::new();
-    let (_extension, engine) = restore_engine(&config, &backend, io);
-    engine.init().await.expect("absent-baseline restore accepted");
-    let runner = tokio::spawn(async move { engine.run().await });
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/exit").await;
-    tokio::time::timeout(WAIT, runner)
-        .await
-        .expect("absent-baseline run completes")
-        .expect("absent-baseline task joins")
-        .expect("absent-baseline run succeeds");
-
-    assert_eq!(read_history(&path), "beta\n/exit\n");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_empty_history_requires_the_exact_capture_baseline() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    quiesce_checkpoint(&extension, &scope).await;
-    let payload = checkpoint_participant(&extension)
-        .capture(&scope)
-        .await
-        .expect("capture empty history");
-
-    handle.abort();
-    let _ = handle.await;
-
-    let restore_scope = scope_with(&config);
-    let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
-    restore_extension
-        .init(&restore_scope)
-        .await
-        .expect("restore extension init");
-    let participant = checkpoint_participant(&restore_extension);
-
-    // The captured baseline (absence) is acceptable.
-    match participant
-        .prepare_restore(&restore_scope, 1, &payload)
-        .await
-    {
-        Ok(_) => {}
-        Err(error) => panic!("exact absent baseline must be accepted: {error}"),
-    }
-
-    // Empty history wrote nothing, so a newly present zero-byte file is external drift, not
-    // permission to accept an arbitrary no-write state.
-    std::fs::write(&path, "").expect("zero-byte history fixture");
-    let error = match participant
-        .prepare_restore(&restore_scope, 1, &payload)
-        .await
-    {
-        Ok(_) => panic!("zero-byte drift must fail closed"),
-        Err(error) => error,
-    };
-    let message = error.to_string();
-    assert!(
-        !message.contains("alpha") && !message.contains("beta"),
-        "checkpoint errors must be value-free: {message}"
-    );
-
-    // A present zero-byte capture baseline must likewise reject a later absence; the
-    // canonical "no write" form cannot authorize arbitrary absent/empty drift.
-    let zero_baseline = checkpoint_participant(&extension)
-        .capture(&scope)
-        .await
-        .expect("capture zero-byte baseline");
-    std::fs::remove_file(&path).expect("zero-byte history removed");
-    assert!(participant
-        .prepare_restore(&restore_scope, 1, &zero_baseline)
-        .await
-        .is_err());
-    assert!(!path.exists());
-    restore_extension
-        .shutdown(&restore_scope)
-        .await
-        .expect("restore extension shutdown");
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_capture_fails_closed_when_active_history_is_unreadable() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    write_history(&path, "alpha\n");
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-    let scope = scope_with(&config);
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
+        .expect("startup live session creates");
+    let run_engine = Arc::clone(&engine);
+    let run_task = tokio::spawn(async move { run_engine.run().await });
     terminal.wait_for(PROMPT).await;
     terminal.send_line("beta").await;
-    terminal.wait_for(NO_CONTROLLER_SESSION_CREATION_FAILURE).await;
-
-    std::fs::remove_file(&path).expect("history removed");
-    std::fs::create_dir(&path).expect("history replaced with a directory");
-    quiesce_checkpoint(&extension, &scope).await;
-    let error = checkpoint_participant(&extension)
-        .capture(&scope)
+    let submitted = tokio::time::timeout(WAIT, submissions.recv())
         .await
-        .expect_err("unreadable active history fails capture closed");
-    let message = error.to_string();
-    assert!(
-        !message.contains("alpha") && !message.contains("beta"),
-        "capture errors must be value-free: {message}"
-    );
-    assert!(path.is_dir());
+        .expect("submission is published")
+        .expect("submitted channel is open");
+    assert_eq!(submitted.payload.input, "beta");
 
-    handle.abort();
-    let _ = handle.await;
-    assert_no_temporary_history_files(directory.path());
-}
-
-#[tokio::test]
-async fn checkpoint_participant_set_mismatch_fails_closed_without_seeding() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("cli-history");
-    write_history(&path, "alpha\n");
-    let config = CliConfig {
-        history_file: Some(path.clone()),
-        ..Default::default()
-    };
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    let data = CheckpointData {
-        format_version: CHECKPOINT_FORMAT_VERSION,
-        generation: 0,
-        participants: Vec::new(),
-    };
-    let staging = backend
-        .stage(data, &[], None)
+    scope.request_shutdown();
+    tokio::time::timeout(WAIT, run_task)
         .await
-        .expect("empty generation stages");
-    staging.commit().await.expect("empty generation commits");
+        .expect("graceful engine run completes")
+        .expect("engine run task joins")
+        .expect("engine run returns Ok");
+    assert!(controller.cancelled_calls().is_empty());
 
-    let (io, _terminal) = TerminalHarness::new();
-    let (extension, engine) = restore_engine(&config, &backend, io);
-    let error = engine
-        .init()
-        .await
-        .expect_err("participant-set mismatch fails startup");
-    assert!(matches!(error, CoreError::Checkpoint(_)));
-    assert_eq!(read_history(&path), "alpha\n");
-    extension
-        .shutdown(&engine.root_scope())
-        .await
-        .expect("shutdown after failed restore");
-    assert_no_temporary_history_files(directory.path());
+    assert_eq!(read_history(&history_path), "alpha\nbeta\n");
+    assert_no_temporary_history_files(history_path.parent().expect("history directory"));
 }
 
 #[tokio::test]

@@ -10,12 +10,10 @@ use crate::{
     FrontendDaemonExtension, MonotonicClock, ScheduledTrigger, TestDispatchGate,
 };
 use rcode_core::{
-    CheckpointBackend, CheckpointData, CheckpointParticipation, CheckpointStaging,
     ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloadedEvent,
     ConfigSourceAuthority, ConfigValidationPayload, ConfigReloader, CoreError, CoreResult,
-    EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter, SourceContext, SourceInputs, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    EngineBuilder, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, SourceContext,
+    SourceInputs, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     session_metadata_keys, topics, ActivityStatus, AgentContextState, AgentId, AgentMetrics, AgentRoleInfo, CallerCommand, CallerCommandResult,
@@ -119,6 +117,7 @@ fn resolve_controller_model_patch(patch: SessionModelPatch) -> SessionModelPatch
         },
         fallbacks: match patch.fallbacks {
             ModelFieldPatch::Clear => ModelFieldPatch::Set(Vec::new()),
+            ModelFieldPatch::PrependReset(prefix) => ModelFieldPatch::Set(prefix),
             other => other,
         },
     }
@@ -151,6 +150,7 @@ fn apply_model_patch(
                 changed = true;
             }
         }
+        ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_) => return Err(CoreError::Config("invalid primary patch".to_string())),
     }
     match patch.fallbacks {
         ModelFieldPatch::Preserve => {}
@@ -173,6 +173,21 @@ fn apply_model_patch(
                 changed = true;
             }
         }
+        ModelFieldPatch::SetResolved(fallbacks) => {
+            let primary = metadata.get(session_metadata_keys::MODEL)
+                .map(|raw| ModelSpec::parse(raw)).transpose()?;
+            let mut unique = Vec::new();
+            for target in fallbacks {
+                if primary.as_ref() != Some(&target) && !unique.contains(&target) {
+                    unique.push(target);
+                }
+            }
+            let value = ModelSpec::format_list(&unique);
+            if metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&value) {
+                metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value);
+                changed = true;
+            }
+        }
         ModelFieldPatch::SetIfAbsent(fallbacks) => {
             if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
                 metadata.insert(
@@ -182,7 +197,23 @@ fn apply_model_patch(
                 changed = true;
             }
         }
+        ModelFieldPatch::Prepend(mut prefix) => {
+            if let Some(raw) = metadata.get(session_metadata_keys::MODEL_FALLBACKS) {
+                prefix.extend(ModelSpec::parse_list(raw)?);
+            }
+            let mut unique = Vec::new();
+            for target in prefix {
+                if !unique.contains(&target) { unique.push(target); }
+            }
+            let value = ModelSpec::format_list(&unique);
+            if metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&value) {
+                metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value);
+                changed = true;
+            }
+        }
+        ModelFieldPatch::PrependReset(_) => return Err(CoreError::Config("unresolved fallback reset".to_string())),
     }
+
     Ok(changed)
 }
 
@@ -323,7 +354,7 @@ fn spawn_run(
 /// Bare-`Scope` fixtures have no `Engine`, so nothing would cancel the root work token after a
 /// graceful request. This driver mirrors `Engine::run`: on `request_shutdown()` (shutdown intent
 /// only) it invokes the daemon's three quiesce phases, then force-cancels the root work token
-/// exactly as core does after checkpoint commit (`CORE-API-02`, `CORE-ACC-12`, `DMN-API-05`).
+/// exactly as core does after graceful drain (`CORE-API-02`, `CORE-ACC-12`, `DMN-API-05`).
 fn spawn_gracefully<F>(
     extension: &Arc<FrontendDaemonExtension>,
     scope: &Scope,
@@ -346,7 +377,7 @@ where
                     break;
                 }
             }
-            // Core cancels the root work token only after checkpoint commit.
+            // Core cancels the root work token only after graceful drain.
             scope.request_forced_shutdown();
         });
         let result = work.await;
@@ -806,6 +837,7 @@ struct MockController {
     retry_rejection: Mutex<Option<CoreError>>,
     delete_call_count: AtomicU64,
     turn_fixture: Mutex<(usize, bool)>,
+    submitted_images: Mutex<Vec<Vec<rcode_protocol::ImageInput>>>,
     turn_gate: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
     turn_metrics: Mutex<(Option<TurnMetricsView>, Option<TurnMetricsView>)>,
     injection_targets: Mutex<Vec<InjectionTarget>>,
@@ -830,6 +862,7 @@ impl MockController {
             retry_rejection: Mutex::new(None),
             delete_call_count: AtomicU64::new(0),
             turn_fixture: Mutex::new((1, false)),
+            submitted_images: Mutex::new(Vec::new()),
             turn_gate: Mutex::new(None),
             turn_metrics: Mutex::new((None, None)),
             injection_targets: Mutex::new(Vec::new()),
@@ -1033,6 +1066,14 @@ impl SessionController for MockController {
                 session_metadata_keys::SESSION_SETTINGS.to_string(),
                 json!({ "agent_runtime.roles": { "name": role } }),
             );
+        }
+        if let Some(presets) = self.scope.config().raw_section("agent_runtime")
+            .and_then(|section| section.get("model_presets")).cloned()
+        {
+            extra.entry(session_metadata_keys::SESSION_SETTINGS.to_string())
+                .or_insert_with(|| json!({}))
+                .as_object_mut().expect("session settings object")
+                .insert("agent_runtime.model_presets".to_string(), presets);
         }
         let meta = SessionMeta {
             session_id: SessionId::new(format!(
@@ -1631,11 +1672,14 @@ impl SessionController for MockController {
         session_id: &SessionId,
         turn_id: TurnId,
         _input: String,
+        images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
+        _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let session_scope = self
             .session_scope(session_id)
             .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        lock_or_recover(&self.submitted_images).push(images);
         let turn_gate = lock_or_recover(&self.turn_gate).clone();
         if let Some((entered, release)) = turn_gate {
             entered.add_permits(1);
@@ -2457,6 +2501,7 @@ async fn publish_mock_turn_events(
                 output: format!("tool-{}", session_id.0),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             },
             duration_ms: 1,
             feedback: ToolFeedback::Standard,
@@ -5965,6 +6010,104 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         .expect("stdio connection shutdown");
 }
 
+// DMN-API-03: preset patches preserve order and session isolation.
+#[tokio::test]
+async fn session_update_model_expands_presets_atomically() {
+    let config = DaemonConfig { transport: DaemonTransport::StdioNdjson, ..DaemonConfig::default() };
+    let mut config_document = document(&config);
+    config_document.insert("agent_runtime".to_string(), json!({
+        "model_presets": {
+            "fast": ["primary/one:default", "backup/two:default"],
+            "extra": ["primary/one:default", "backup/two:default", "backup/three:default"]
+        }
+    }));
+    let scope = Scope::new_root(config_document);
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller.clone()).expect("register controller");
+    let (mut client, serve_task) = creator_client(&scope).await;
+    let first = client.create_session("first").await;
+    let second = client.create_session("second").await;
+    let id = client.send_request("session.update_model", json!({
+        "session_id": first, "model": "@fast", "fallbacks": ["@extra"]
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["outcome"]["metadata"]["model"], json!("primary/one:default"));
+    assert_eq!(response["result"]["outcome"]["metadata"]["model_fallbacks"], json!("backup/two:default,backup/three:default"));
+    let id = client.send_request("session.update_model", json!({
+        "session_id": first, "model": "primary/one:default", "fallbacks": ["@extra"]
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["outcome"]["metadata"]["model_fallbacks"], json!("backup/two:default,backup/three:default"));
+    let id = client.send_request("session.update_model", json!({
+        "session_id": first, "fallbacks": ["@extra"]
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["outcome"]["metadata"]["model_fallbacks"], json!("backup/two:default,backup/three:default"));
+    let id = client.send_request("session.update_model", json!({
+        "session_id": first, "model": "@fast"
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["outcome"]["metadata"]["model_fallbacks"], json!("backup/two:default,backup/three:default"));
+    let id = client.send_request("session.update_model", json!({
+        "session_id": first, "model": "@fast", "fallbacks": null
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["outcome"]["metadata"]["model_fallbacks"], json!("backup/two:default"));
+    let id = client.send_request("session.update_model", json!({
+        "session_id": first, "model": "@missing"
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_fixed_error(&response, -32602, "Invalid params");
+    let sessions = controller.sessions();
+    let other = sessions.iter().find(|session| session.session_id.0 == second).expect("other session");
+    assert!(!other.metadata.contains_key("model"));
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("stdio connection shutdown");
+}
+
+// DMN-API-03, PROTO-API-14: inline images reach the runtime in wire order.
+#[tokio::test]
+async fn turn_submit_passes_inline_images_without_decoding() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller.clone()).expect("register controller");
+    let (mut client, serve_task) = creator_client(&scope).await;
+    let session_id = client.create_session("images").await;
+    let id = client.send_request("turn.submit", json!({
+        "session_id": session_id,
+        "input": "inspect",
+        "images": [
+            { "mime_type": "image/png", "data_base64": "Zmlyc3Q=" },
+            { "mime_type": "image/jpeg", "data_base64": "c2Vjb25k" }
+        ]
+    })).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert!(response.get("result").is_some());
+    let submitted = lock_or_recover(&controller.submitted_images);
+    assert_eq!(submitted.len(), 1);
+    assert!(matches!(&submitted[0][..], [
+        rcode_protocol::ImageInput::Inline(first),
+        rcode_protocol::ImageInput::Inline(second)
+    ] if first.mime_type == "image/png" && first.data_base64 == "Zmlyc3Q="
+        && second.mime_type == "image/jpeg" && second.data_base64 == "c2Vjb25k"));
+    drop(submitted);
+    let invalid = client.send_request("turn.submit", json!({
+        "session_id": session_id,
+        "input": "inspect",
+        "images": [{ "mime_type": "image/png" }]
+    })).await;
+    let (response, _) = client.read_until_response(invalid).await;
+    assert_fixed_error(&response, -32602, "Invalid params");
+    assert_eq!(lock_or_recover(&controller.submitted_images).len(), 1);
+    
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("stdio connection shutdown");
+}
+
 // Spec: DMN-ACC-13.
 #[tokio::test]
 async fn session_update_model_rejects_invalid_specs() {
@@ -6255,10 +6398,6 @@ impl Extension for LaterPostInitFailure {
         &["frontend_daemon"]
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn post_init(&self, _scope: &Scope) -> CoreResult<()> {
         self.saw_bound_socket
             .store(self.socket_path.exists(), Ordering::SeqCst);
@@ -6293,7 +6432,6 @@ async fn later_post_init_failure_cleans_up_the_daemon_socket() {
         .expect("register daemon")
         .register_arc(failure_extension)
         .expect("register later failing extension")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build the controlled composition");
 
@@ -8659,7 +8797,9 @@ impl SessionController for ApiTestController {
         session_id: &SessionId,
         turn_id: TurnId,
         _input: String,
+        _images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
+        _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let operation_id = operation.operation_id().clone();
         Ok(operation_result(
@@ -9260,6 +9400,7 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
     }];
     presentation.revision = 2;
     let mut tool_message = DialogMessage {
+        id: None,
         role: rcode_protocol::Role::Tool,
         content: bridge_body.to_string(),
         tool_calls: Vec::new(),
@@ -16787,7 +16928,7 @@ fn factory_reports_identity_ordering_and_defaults() {
     assert!(extension.depends_on().is_empty());
     assert_eq!(
         extension.after(),
-        &["config_loader", "agent_runtime"][..]
+        &["config_loader", "agent_runtime", "llm_balancer"][..]
     );
 
     let default = DaemonConfig::default();
@@ -16872,10 +17013,6 @@ impl Extension for StartupSourceCoordinator {
         STARTUP_SOURCE_COORDINATOR
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
         let mut slot = lock_or_recover(&self.authority);
         if slot.is_some() {
@@ -16901,7 +17038,6 @@ async fn assert_startup_error(
         .register(coordinator)
         .expect("register startup source coordinator")
         .with_config_source_coordinator(STARTUP_SOURCE_COORDINATOR)
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build validation engine");
     let scope = engine.root_scope();
@@ -17595,10 +17731,6 @@ impl Extension for MockTextProviderExtension {
         "dmn_acc_12_mock_provider"
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
             Arc::new(ProviderRegistry::new(scope))
@@ -17621,12 +17753,14 @@ impl Extension for MockTextProviderExtension {
 
 /// Delegating extension wrapper that signals only after a real `StopIngress` callback returns.
 ///
-/// Identity, ordering hints, and checkpoint participation are preserved verbatim so the engine
-/// graph still sees the real `agent_runtime`/`config_loader` edges and the real participant.
+/// Identity and ordering hints are preserved verbatim so the engine graph still sees the real
+/// `agent_runtime`/`config_loader` edges. An optional `DrainProducers` gate lets the test hold
+/// the engine before root cancellation while flushed daemon replies are observed (`DMN-ACC-12`).
 struct StopIngressProbe {
     inner: Arc<dyn Extension>,
     completed: Arc<Semaphore>,
     completions: Arc<AtomicU64>,
+    drain_producers: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
 }
 
 impl StopIngressProbe {
@@ -17639,7 +17773,13 @@ impl StopIngressProbe {
             inner,
             completed,
             completions,
+            drain_producers: None,
         }
+    }
+
+    fn with_drain_producers_gate(mut self, entered: Arc<Semaphore>, proceed: Arc<Semaphore>) -> Self {
+        self.drain_producers = Some((entered, proceed));
+        self
     }
 }
 
@@ -17655,10 +17795,6 @@ impl Extension for StopIngressProbe {
 
     fn after(&self) -> &[&str] {
         self.inner.after()
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        self.inner.checkpoint_participation()
     }
 
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
@@ -17690,9 +17826,22 @@ impl Extension for StopIngressProbe {
 
     async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         self.inner.quiesce(scope, phase).await?;
-        if phase == QuiescePhase::StopIngress {
-            self.completions.fetch_add(1, Ordering::SeqCst);
-            self.completed.add_permits(1);
+        match phase {
+            QuiescePhase::StopIngress => {
+                self.completions.fetch_add(1, Ordering::SeqCst);
+                self.completed.add_permits(1);
+            }
+            QuiescePhase::DrainProducers => {
+                if let Some((entered, proceed)) = &self.drain_producers {
+                    entered.add_permits(1);
+                    let permit = proceed.acquire().await.map_err(|_| CoreError::External {
+                        extension: self.name().to_string(),
+                        message: "drain probe gate closed".to_string(),
+                    })?;
+                    permit.forget();
+                }
+            }
+            QuiescePhase::DrainObservers => {}
         }
         Ok(())
     }
@@ -17703,39 +17852,6 @@ impl Extension for StopIngressProbe {
 
     async fn shutdown(&self, scope: &Scope) -> CoreResult<()> {
         self.inner.shutdown(scope).await
-    }
-}
-
-/// `InMemoryCheckpointBackend` behind a stage gate, so the test can hold checkpoint commit
-/// while proving both drained responses were already flushed (`DMN-ACC-12`).
-struct StageGatedCheckpointBackend {
-    inner: Arc<InMemoryCheckpointBackend>,
-    entered: Arc<Semaphore>,
-    proceed: Arc<Semaphore>,
-}
-
-#[async_trait::async_trait]
-impl CheckpointBackend for StageGatedCheckpointBackend {
-    async fn load_latest(&self) -> CoreResult<Option<CheckpointData>> {
-        self.inner.load_latest().await
-    }
-
-    async fn stage(
-        &self,
-        data: CheckpointData,
-        expected_participants: &[String],
-        deadline: Option<tokio::time::Instant>,
-    ) -> CoreResult<Box<dyn CheckpointStaging>> {
-        let staging = self
-            .inner
-            .stage(data, expected_participants, deadline)
-            .await?;
-        self.entered.add_permits(1);
-        let permit = self.proceed.acquire().await.map_err(|_| {
-            CoreError::Checkpoint("DMN-ACC-12 checkpoint stage gate closed".to_string())
-        })?;
-        permit.forget();
-        Ok(staging)
     }
 }
 
@@ -17787,12 +17903,13 @@ fn dmn_acc_12_real_composition_drain_window() {
 }
 
 /// Child half: composes the real daemon, agent runtime, and config loader with a protocol-only
-/// text provider and a gated `InMemoryCheckpointBackend` (`DMN-ACC-12`).
+/// text provider (`DMN-ACC-12`).
 ///
 /// Both request handlers are admitted and parked before `StopIngress`; the handler gate is
 /// released only after the real agent-runtime and config-loader `StopIngress` callbacks have
 /// completed. The parked turn and manual reload then run during `DrainProducers`, commit their
-/// effects, and flush their responses before checkpoint commit.
+/// effects, and flush their responses before the drain gate releases and root cancellation
+/// begins.
 #[tokio::test]
 #[ignore = "launched by dmn_acc_12_real_composition_drain_window via current_exe"]
 async fn dmn_acc_12_real_composition_drain_window_helper() {
@@ -17820,25 +17937,24 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
     let agent_stop_ingress = Arc::new(Semaphore::new(0));
     let loader_stop_ingress = Arc::new(Semaphore::new(0));
     let stop_ingress_completions = Arc::new(AtomicU64::new(0));
+    let loader_drain_entered = Arc::new(Semaphore::new(0));
+    let loader_drain_proceed = Arc::new(Semaphore::new(0));
     let agent = Arc::new(StopIngressProbe::new(
         agent_real,
         Arc::clone(&agent_stop_ingress),
         Arc::clone(&stop_ingress_completions),
     ));
-    let loader = Arc::new(StopIngressProbe::new(
-        loader_real,
-        Arc::clone(&loader_stop_ingress),
-        Arc::clone(&stop_ingress_completions),
-    ));
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
-    let stage_entered = Arc::new(Semaphore::new(0));
-    let stage_proceed = Arc::new(Semaphore::new(0));
-    let gated_backend = Arc::new(StageGatedCheckpointBackend {
-        inner: Arc::clone(&backend),
-        entered: Arc::clone(&stage_entered),
-        proceed: Arc::clone(&stage_proceed),
-    });
+    let loader = Arc::new(
+        StopIngressProbe::new(
+            loader_real,
+            Arc::clone(&loader_stop_ingress),
+            Arc::clone(&stop_ingress_completions),
+        )
+        .with_drain_producers_gate(
+            Arc::clone(&loader_drain_entered),
+            Arc::clone(&loader_drain_proceed),
+        ),
+    );
 
     let provider_extension: Arc<dyn Extension> = Arc::new(MockTextProviderExtension::new(
         Arc::clone(&provider),
@@ -17856,14 +17972,10 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         .register_arc(daemon_extension)
         .expect("register the real frontend daemon")
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build the real composition");
 
     let root = engine.root_scope();
-    let backend_service: Arc<dyn CheckpointBackend> = gated_backend;
-    root.register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register the gated in-memory checkpoint backend");
     let mut submissions = root
         .event_bus()
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
@@ -17888,7 +18000,7 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
     let run_task = tokio::spawn(async move { run_engine.run().await });
 
     let mut client = tcp_client(address).await;
-    // A health round-trip proves `run` (post-restore admission) is serving before requests.
+    // A health round-trip proves `run` (post-init admission) is serving before requests.
     let health = client.health().await;
     assert_eq!(health["result"]["status"], "ok");
     assert_eq!(health["result"]["config_version"].as_u64(), Some(1));
@@ -18019,18 +18131,18 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         "the real loader must commit the sentinel revision"
     );
 
-    // Hold checkpoint commit until both flushed responses are observed; the run task cannot
-    // have finished while staging is parked.
-    tokio::time::timeout(Duration::from_secs(5), stage_entered.acquire())
+    // The loader's DrainProducers holds the engine before root cancellation; both flushed
+    // responses must be observed while the run task is still draining.
+    tokio::time::timeout(Duration::from_secs(5), loader_drain_entered.acquire())
         .await
-        .expect("checkpoint staging did not begin")
-        .expect("checkpoint stage gate closed")
+        .expect("loader DrainProducers did not begin")
+        .expect("loader drain gate closed")
         .forget();
     assert!(
         !run_task.is_finished(),
-        "daemon responses must be flushed before checkpoint commit completes"
+        "daemon responses must be flushed before graceful drain completes"
     );
-    stage_proceed.add_permits(1);
+    loader_drain_proceed.add_permits(1);
 
     let joined = tokio::time::timeout(Duration::from_secs(10), run_task)
         .await
@@ -18038,7 +18150,6 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
     joined
         .expect("engine run task panicked")
         .expect("graceful engine run failed");
-    assert_eq!(backend.latest_generation(), Some(1));
 
     let mut submitted_events = 0;
     while tokio::time::timeout(Duration::ZERO, submissions.recv())
@@ -18068,7 +18179,7 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
     }
     assert_eq!(root.config().version(), reload_version);
 
-    println!("DMN_ACC_12_OK version={reload_version} revision=2 turn=completed generation=1");
+    println!("DMN_ACC_12_OK version={reload_version} revision=2 turn=completed");
 }
 // --- DMN-ACC-16 / DMN-API-02: typed config units and ExpandHome resolution ---
 
@@ -19686,6 +19797,7 @@ async fn raw_tool_event_subscriptions_remain_independent_of_presentation_streams
             output: "done".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         },
         duration_ms: 3,
         feedback: ToolFeedback::Standard,
@@ -20593,6 +20705,7 @@ async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
         presentation.references = references;
         presentation.content = None;
         let mut message = DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: stored_error.clone(),
             tool_calls: Vec::new(),
@@ -22752,4 +22865,86 @@ async fn status_role_projects_live_status_role_name_only() {
             (unroled_id.to_string(), false)
         ]
     );
+}
+
+struct FrontendContextRuntime {
+    root: rcode_core::ScopeId,
+    bound: Mutex<Vec<rcode_core::ScopeId>>,
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::ContextRuntime for FrontendContextRuntime {
+    fn bind_frontend(&self, authority: &Scope, request: &Scope) -> CoreResult<()> {
+        assert_eq!(authority.id(), self.root);
+        assert_ne!(request.id(), self.root);
+        lock_or_recover(&self.bound).push(request.id());
+        Ok(())
+    }
+
+    async fn open(
+        &self,
+        _scope: &Scope,
+        _session_id: &SessionId,
+        _agent_id: &AgentId,
+    ) -> CoreResult<Box<dyn rcode_protocol::ContextExecution>> {
+        Err(CoreError::Cancelled)
+    }
+
+    async fn status(
+        &self,
+        scope: &Scope,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+    ) -> CoreResult<rcode_protocol::ContextStatus> {
+        assert!(lock_or_recover(&self.bound).contains(&scope.id()));
+        assert_eq!(agent_id.0, format!("{}.agent-0", session_id.0));
+        Ok(rcode_protocol::ContextStatus {
+            observation: Some(rcode_protocol::ContextObservation {
+                model: rcode_protocol::ModelSpec {
+                    provider: "provider".into(),
+                    model: "model".into(),
+                    thinking_level: None,
+                },
+                input_tokens: Some(20),
+                output_tokens: Some(5),
+                context_window: Some(100),
+            }),
+            used_tokens: Some(25),
+            input_budget: Some(85),
+        })
+    }
+}
+
+#[tokio::test]
+async fn status_get_binds_actual_request_scope_for_context_ctx_acc_01() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(&config, json!({
+        "top_status_bar": ["{context}"]
+    })));
+    let session = SessionId::new("context-session");
+    let session_scope = scope.fork();
+    let meta = session_meta(&session.0);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), true, true, None),
+        None,
+    );
+    scope.register_service::<dyn SessionController>(controller).unwrap();
+    let runtime = Arc::new(FrontendContextRuntime {
+        root: scope.id(),
+        bound: Mutex::new(Vec::new()),
+    });
+    scope.register_service::<dyn rcode_protocol::ContextRuntime>(runtime.clone()).unwrap();
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let id = client.send_request("status.top.get", json!({"session_id": session.0})).await;
+    let (response, _) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["values"]["context"], json!("25/100"));
+    assert_eq!(lock_or_recover(&runtime.bound).len(), 1);
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
 }

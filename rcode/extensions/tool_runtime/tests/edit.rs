@@ -89,6 +89,7 @@ async fn execute_owned(root: &Scope, scope: &Scope, request: ToolCallRequest) ->
         output,
         is_error,
         truncated: false,
+        images: Vec::new(),
     };
     let extra = handle.accepted_extra();
     let status = if is_error {

@@ -1097,7 +1097,10 @@ mod tests {
         let config = resolve_section_value(snapshot.raw_section(crate::CONFIG_NAMESPACE))
             .expect("absent section");
         assert!(config.providers.is_empty());
-        assert_eq!(serde_json::to_value(&config).unwrap(), json!({ "providers": {} }));
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            json!({ "providers": {}, "usage_cache_secs": 60 })
+        );
     }
 
     #[test]

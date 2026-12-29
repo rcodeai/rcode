@@ -40,8 +40,7 @@ const LOCAL_STATE_DIR_RESOLVER: PathResolver = PathResolver::new(PathExpansion::
 /// Samples the process home directory once for the owner's resolution lifetime.
 ///
 /// The value is captured as a native [`PathBuf`] by the extension constructor and reused for
-/// startup loading, every desired/effective validation pass, live reload, and checkpoint
-/// restore comparisons.
+/// startup loading, every desired/effective validation pass, and live reload.
 pub(crate) fn system_home() -> Option<PathBuf> {
     #[cfg(windows)]
     const VARIABLE: &str = "USERPROFILE";

@@ -10,10 +10,9 @@ use rcode_config_contract::{
 };
 use rcode_config_loader::PresetDefaults;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
-    ConfigReloadStatus, ConfigReloader, ConfigResolutionContext, ConfigValidationPayload,
-    CoreError, CoreResult, Engine, EngineBuilder, Extension, HookOutcome,
-    InMemoryCheckpointBackend, Scope, ScopeFilter, SourceContext, HOOK_CONFIG_VALIDATE,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigReloader,
+    ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder,
+    Extension, HookOutcome, Scope, ScopeFilter, SourceContext, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus, OperationSource};
 use serde_json::{json, Value};
@@ -126,10 +125,6 @@ impl Extension for OverrideSource {
         self.name
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn prepare_sources(&self, ctx: &mut SourceContext<'_>) -> CoreResult<()> {
         let pass = self.preparations.fetch_add(1, Ordering::SeqCst);
         let lower = LowerConfig::for_source(ctx).expect("loader lower view is available");
@@ -196,10 +191,6 @@ impl Extension for TestSupport {
         AFTER_LOADER
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         if let Some((path, observed)) = &self.observation {
             *observed.lock().expect("startup observation lock") = read_path(scope, path);
@@ -217,8 +208,6 @@ impl Extension for TestSupport {
                 Some(observe_lower(&lower));
         }
 
-        let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-        scope.register_service::<dyn CheckpointBackend>(backend)?;
         Ok(())
     }
 }
@@ -284,10 +273,6 @@ impl Extension for DemoPublicOwner {
 
     fn after(&self) -> &[&str] {
         AFTER_LOADER
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -372,10 +357,6 @@ impl Extension for GateValidator {
         AFTER_LOADER
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
@@ -410,10 +391,6 @@ impl Extension for RejectingValidator {
 
     fn after(&self) -> &[&str] {
         AFTER_LOADER
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -487,7 +464,6 @@ fn build_engine(
 
     let mut builder = EngineBuilder::new()
         .with_initial_config(config)
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_config_source_coordinator("config_loader");
     for source in sources {
         builder = builder

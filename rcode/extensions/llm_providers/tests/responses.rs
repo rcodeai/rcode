@@ -242,6 +242,223 @@ fn request(provider: &str, messages: Vec<DialogMessage>, tools: Vec<ToolDefiniti
     }
 }
 
+// Spec: LLM-API-03, LLM-ACC-17, PROTO-API-14.
+#[tokio::test]
+async fn native_compaction_round_trips_through_complete_and_stream() {
+    let compacted = json!([{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}]);
+    let terminal = terminal_response("resp_done", "gpt-test", vec![json!({
+        "id":"msg_done", "type":"message", "status":"completed", "role":"assistant",
+        "content":[{"type":"output_text","text":"done"}]
+    })]);
+    let server = MockServer::start(vec![
+        Reply::json(json!({"id":"cmp_response","object":"response.compaction","created_at":1,"output":compacted})),
+        Reply::json(terminal.clone()),
+        Reply::sse(vec![frame("response.completed", json!({"response":terminal}))]),
+    ]).await;
+    let provider = provider(&server, "openai-primary", ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut req = request("openai-primary", vec![DialogMessage::user("covered", 1)], Vec::new());
+    req.messages.push(DialogMessage::assistant("", vec![rcode_protocol::ToolCallRequest {
+        id: "call".into(), name: "read".into(), arguments: Map::new(),
+    }], 2));
+    req.messages.push(DialogMessage::tool_result(&ToolCallResult {
+        call_id: "call".into(), name: "read".into(), output: "result".into(),
+        is_error: false, truncated: false, images: Vec::new(),
+    }, 3));
+    let native = provider.compact_native(&scope, &req).await.unwrap().unwrap();
+    assert_eq!(native.payload, compacted);
+    req.messages[1].extra.insert(PROVIDER_CONTINUATION_KEY.into(), json!({"version":0}));
+    req.messages.push(DialogMessage::user("suffix", 2));
+    req.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.into(), serde_json::to_value(&native).unwrap());
+    assert!(provider.complete(&scope, &req).await.is_err());
+    let dispatch = scope.fork();
+    dispatch.register_service(Arc::new(rcode_protocol::NativeCompactionBinding(native.clone()))).unwrap();
+    let mut forged = req.clone();
+    forged.extra[rcode_protocol::NATIVE_COMPACTION_KEY]["payload"][0]["encrypted_content"] = json!("changed");
+    assert!(provider.complete(&dispatch, &forged).await.is_err());
+    let mut stale = req.clone();
+    stale.messages[0].content = "changed".into();
+    assert!(provider.stream(&dispatch, &stale).await.is_err());
+    for mutate in 0..4 {
+        let mut incompatible = native.clone();
+        match mutate {
+            0 => incompatible.provider = "other".into(),
+            1 => incompatible.model = "other".into(),
+            2 => incompatible.scope = "other".into(),
+            _ => incompatible.dialect = NativeContinuationDialect::DeepseekResponses,
+        }
+        let bad_scope = scope.fork();
+        bad_scope.register_service(Arc::new(rcode_protocol::NativeCompactionBinding(incompatible.clone()))).unwrap();
+        let mut bad_request = req.clone();
+        bad_request.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.into(), serde_json::to_value(incompatible).unwrap());
+        assert!(provider.complete(&bad_scope, &bad_request).await.is_err());
+    }
+    provider.complete(&dispatch, &req).await.unwrap();
+    let mut stream = provider.stream(&dispatch, &req).await.unwrap();
+    while let Some(event) = stream.next().await { event.unwrap(); }
+    let requests = server.requests();
+    assert_eq!(requests[0].path, "/v1/responses/compact");
+    assert_eq!(requests[0].json()["input"][0]["content"], "covered");
+    assert_eq!(requests[0].json()["input"][1]["type"], "function_call");
+    assert_eq!(requests[0].json()["input"][2]["call_id"], "call");
+    for recorded in &requests[1..] {
+        let body = recorded.json();
+        assert_eq!(body["input"][0], compacted[0]);
+        assert_eq!(body["input"][1]["content"], "suffix");
+        assert_eq!(body["store"], false);
+        assert!(body.get("previous_response_id").is_none());
+    }
+}
+
+#[tokio::test]
+async fn native_compaction_rejects_incomplete_results() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({"object":"response.compaction","id":"cmp","created_at":1,"output":[]})),
+        Reply::status(400),
+    ]).await;
+    let openai = provider(&server, "openai-primary", ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let req = request("openai-primary", vec![DialogMessage::user("covered", 1)], Vec::new());
+    assert!(openai.compact_native(&scope, &req).await.is_err());
+    assert!(openai.compact_native(&scope, &req).await.is_err());
+    let unsupported = provider(&server, "deepseek", ResponsesDialect::Deepseek);
+    assert!(unsupported.compact_native(&scope, &request("deepseek", vec![], vec![])).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn native_compaction_cancellation_aborts_body_read() {
+    let (release, gate) = oneshot::channel();
+    let (reply, headers) = Reply::response_staged(200, "application/json", "{".into(), gate, "}".into());
+    let server = MockServer::start(vec![reply]).await;
+    let provider = provider(&server, "openai-primary", ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let task_scope = scope.clone();
+    let req = request("openai-primary", vec![DialogMessage::user("covered", 1)], Vec::new());
+    let task = tokio::spawn(async move { provider.compact_native(&task_scope, &req).await });
+    headers.await.unwrap();
+    scope.cancel();
+    assert!(matches!(task.await.unwrap(), Err(rcode_core::CoreError::Cancelled)));
+    drop(release);
+}
+
+// Spec: LLM-API-03, PROTO-API-05.
+#[tokio::test]
+async fn stream_overflow_feedback_requires_exact_code_before_visible_progress() {
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    let failure = frame("response.failed", json!({"response": {
+        "id":"resp_failed", "status":"failed", "output":[],
+        "error":{"code":"context_length_exceeded"}
+    }}));
+    let visible = vec![
+        frame("response.output_item.added", json!({"output_index":0,"item":{
+            "id":"msg","type":"message","status":"in_progress","role":"assistant","content":[]
+        }})),
+        frame("response.content_part.added", json!({"item_id":"msg","output_index":0,"content_index":0,
+            "part":{"type":"output_text","text":""}})),
+        frame("response.output_text.delta", json!({"item_id":"msg","output_index":0,"content_index":0,"delta":"shown"})),
+        failure.clone(),
+    ];
+    let replies = vec![
+        Reply::sse(vec![frame("error", json!({"code":"context_length_exceeded"}))]),
+        Reply::sse(vec![failure]),
+        Reply::sse(vec![frame("error", json!({"code":"other","message":"context_length_exceeded"}))]),
+        Reply::sse(vec![frame("error", json!({"code":"context_length_exceeded","padding":"x".repeat(9000)}))]),
+        Reply::sse(vec!["event: error\ndata: {broken\n\n".into()]),
+        Reply::sse(visible),
+    ];
+    let server = MockServer::start(replies).await;
+    let provider = provider(&server, "openai-primary", ResponsesDialect::Openai);
+    let root = Scope::new_root(ConfigDocument::new());
+    let req = request("openai-primary", vec![DialogMessage::user("question", 1)], Vec::new());
+    for expected in [true, true, false, false, false, true] {
+        let scope = root.fork();
+        let feedback = Arc::new(InvocationFailureFeedback::default());
+        scope.register_service(Arc::clone(&feedback)).unwrap();
+        let mut stream = provider.stream(&scope, &req).await.unwrap();
+        while let Some(event) = stream.next().await { if event.is_err() { break; } }
+        assert_eq!(feedback.take() == Some(ProviderFailure::ContextOverflow), expected);
+    }
+}
+
+#[tokio::test]
+async fn deepseek_stream_overflow_code_is_classified() {
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    let server = MockServer::start(vec![Reply::sse(vec![
+        frame("error", json!({"code":"context_length_exceeded"}))
+    ])]).await;
+    let provider = provider(&server, "deepseek", ResponsesDialect::Deepseek);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let feedback = Arc::new(InvocationFailureFeedback::default());
+    scope.register_service(Arc::clone(&feedback)).unwrap();
+    let req = request("deepseek", vec![DialogMessage::user("question", 1)], Vec::new());
+    let mut stream = provider.stream(&scope, &req).await.unwrap();
+    while let Some(event) = stream.next().await { if event.is_err() { break; } }
+    assert_eq!(feedback.take(), Some(ProviderFailure::ContextOverflow));
+}
+
+// Spec: LLM-API-03, PROTO-API-05, PROTO-API-14.
+#[tokio::test]
+async fn compacted_layer_binds_following_tool_continuations() {
+    for streaming in [false, true] {
+        let items = json!([{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}]);
+        let compact_response = || json!({"object":"response.compaction","id":"cmp_response","created_at":1,"output":items});
+        let tool_output = vec![json!({"id":"item_call","type":"function_call","status":"completed",
+            "call_id":"call_layer","name":"read_file","arguments":"{}"})];
+        let first = terminal_response("resp_tool", "gpt-test", tool_output);
+        let reply = if streaming {
+            Reply::sse(vec![frame("response.completed", json!({"response":first}))])
+        } else { Reply::json(first) };
+        let final_response = terminal_response("resp_done", "gpt-test", vec![json!({
+            "id":"msg_done","type":"message","status":"completed","role":"assistant",
+            "content":[{"type":"output_text","text":"done"}]
+        })]);
+        let server = MockServer::start(vec![
+            Reply::json(compact_response()), reply, Reply::json(final_response), Reply::json(compact_response()),
+        ]).await;
+        let provider = provider(&server, "openai-primary", ResponsesDialect::Openai);
+        let root = Scope::new_root(ConfigDocument::new());
+        let mut req = request("openai-primary", vec![DialogMessage::user("covered", 1)], Vec::new());
+        let native = provider.compact_native(&root, &req).await.unwrap().unwrap();
+        req.messages.push(DialogMessage::user("follow-up", 2));
+        req.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.into(), serde_json::to_value(&native).unwrap());
+        let scope = root.fork();
+        scope.register_service(Arc::new(rcode_protocol::NativeCompactionBinding(native.clone()))).unwrap();
+        let response = if streaming {
+            let mut stream = provider.stream(&scope, &req).await.unwrap();
+            let mut completed = None;
+            while let Some(event) = stream.next().await {
+                if let LlmStreamEvent::Completed(response) = event.unwrap() { completed = Some(response); }
+            }
+            completed.unwrap()
+        } else { provider.complete(&scope, &req).await.unwrap() };
+        req.messages.push(response.message);
+        req.messages.push(DialogMessage::tool_result(&ToolCallResult {
+            call_id:"call_layer".into(), name:"read_file".into(), output:"done".into(),
+            is_error:false, truncated:false, images:Vec::new(),
+        }, 4));
+        let mut missing = req.clone();
+        missing.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY);
+        assert!(provider.complete(&root, &missing).await.is_err());
+        let mut changed = native.clone();
+        changed.payload[0]["encrypted_content"] = json!("different");
+        let changed_scope = root.fork();
+        changed_scope.register_service(Arc::new(rcode_protocol::NativeCompactionBinding(changed.clone()))).unwrap();
+        let mut changed_request = req.clone();
+        changed_request.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.into(), serde_json::to_value(changed).unwrap());
+        assert!(provider.complete(&changed_scope, &changed_request).await.is_err());
+        provider.complete(&scope, &req).await.unwrap();
+        provider.compact_native(&scope, &req).await.unwrap().unwrap();
+        let requests = server.requests();
+        for recorded in &requests[2..] {
+            let body = recorded.json();
+            assert_eq!(body["input"][0], items[0]);
+            assert_eq!(body["input"][2]["type"], "function_call");
+            assert_eq!(body["input"][3]["call_id"], "call_layer");
+        }
+        assert_eq!(requests[3].path, "/v1/responses/compact");
+    }
+}
+
 fn terminal_response(id: &str, model: &str, output: Vec<Value>) -> Value {
     json!({
         "id": id,
@@ -422,6 +639,7 @@ async fn complete_replays_ordered_native_call_history_and_pairs_by_call_id() {
             output: "notes contents".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         },
         3,
     );
@@ -511,6 +729,7 @@ async fn rejects_stale_and_malformed_native_continuation_before_dispatch() {
             output: "notes contents".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         },
         3,
     );
@@ -2623,6 +2842,7 @@ async fn automatically_scoped_responses_bind_and_replay_reasoning_tool_calls() {
                     output: "notes contents".to_string(),
                     is_error: false,
                     truncated: false,
+                    images: Vec::new(),
                 },
                 3,
             );

@@ -12,8 +12,7 @@ use common::{
     section, section_with, EchoTool,
 };
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, CoreError, CoreResult, EngineBuilder,
-    EventReceiver, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter,
+    BoxFuture, CoreError, CoreResult, EngineBuilder, EventReceiver, HookOutcome, Scope, ScopeFilter,
 };
 use rcode_protocol::{
     accepted_bgtask_wait_report_execution_ids, hooks, topics, AgentId, BgTaskAdmission, BgTaskAck,
@@ -100,6 +99,7 @@ fn snapshot(
             output: output.to_string(),
             is_error,
             truncated,
+            images: Vec::new(),
         }),
     }
 }
@@ -951,18 +951,12 @@ async fn management_tools_honor_ordinary_tool_allowlists_including_child_scopes(
 async fn management_tools_are_registered_and_callable_in_an_engine_composition() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = workspace(&temp);
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
     let engine = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(config_document(section(&workspace)))
         .register_arc(rcode_tool_runtime::create_extension().expect("factory"))
         .expect("tool runtime extension")
         .build()
         .expect("engine");
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend)
-        .expect("checkpoint backend");
     let mock = Arc::new(ManagementOwner::new());
     mock.set_summaries(vec![summary(
         "task-visible",

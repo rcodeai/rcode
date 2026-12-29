@@ -44,7 +44,7 @@ fn title_provider_conflict() -> CoreError {
 
 #[async_trait]
 impl VirtualFileProvider for TitleFileProvider {
-    async fn read(&self, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+    async fn read(&self, _scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
         let files = self.0.lock().expect("title provider lock");
         Ok(files.get(&request.path).map(|(text, version)| VirtualFileSnapshot {
             text: text.clone(),
@@ -55,6 +55,7 @@ impl VirtualFileProvider for TitleFileProvider {
 
     async fn commit(
         &self,
+        _scope: &Scope,
         request: &VirtualFileRequest,
         commit: VirtualFileCommit,
     ) -> CoreResult<VirtualFileCommitResult> {
@@ -808,6 +809,7 @@ async fn read_suffix_distinguishes_whole_and_partial_reads() {
         output: "one\ntwo".to_string(),
         is_error: false,
         truncated: false,
+        images: Vec::new(),
     };
     let display = tool
         .render_result(&request, &result, None, false)
@@ -864,6 +866,7 @@ async fn read_suffix_replays_from_saved_observation_metadata() {
         output,
         is_error: false,
         truncated: false,
+        images: Vec::new(),
     };
     let snapshot = owner
         .finish(ToolPresentationStatus::Succeeded, Some(&result))
@@ -2170,6 +2173,7 @@ async fn read_replay_uses_persisted_rendering_mode_and_conservative_legacy_extra
         output,
         is_error: false,
         truncated: false,
+        images: Vec::new(),
     };
     let snapshot = owner
         .finish(ToolPresentationStatus::Succeeded, Some(&result))
@@ -2221,6 +2225,7 @@ async fn read_replay_uses_persisted_rendering_mode_and_conservative_legacy_extra
         output: "one\ntwo".to_string(),
         is_error: false,
         truncated: false,
+        images: Vec::new(),
     };
     let legacy_extra = json!({ "file_len": 7 })
         .as_object()

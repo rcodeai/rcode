@@ -2328,6 +2328,7 @@ fn short_circuit_before_execute<'a>(
             output: "short-circuited".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         });
         Ok(HookOutcome::ShortCircuit)
     })

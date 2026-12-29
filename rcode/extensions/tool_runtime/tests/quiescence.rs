@@ -1,10 +1,9 @@
-//! `TOOL-API-05` / `TOOL-ACC-08`: `Stateless` checkpoint participation, restart authority of the
-//! current `"tool_runtime"` configuration, and graceful quiescence that never captures or aborts
-//! in-flight tool work.
+//! `TOOL-API-05` / `TOOL-ACC-08`: fresh-restart authority of the current `"tool_runtime"`
+//! configuration and graceful quiescence that never captures or aborts in-flight tool work.
 //!
-//! Every composition registers `InMemoryCheckpointBackend` explicitly and declares root
-//! `Stateless` participation (`CORE-API-10`, `CTR-INV-07`, `CTR-INV-08`). Ordering uses
-//! notifications and committed generations; no test sleeps or relies on process-global state.
+//! Every composition is isolated and owns its scopes, tools, and temporary directories
+//! (`CTR-INV-07`). Ordering uses notifications and committed generations; no test sleeps or
+//! relies on process-global state.
 
 mod common;
 
@@ -16,8 +15,7 @@ use common::{
 };
 use futures_util::FutureExt;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, CoreResult, Engine, EngineBuilder, EventReceiver,
-    Extension, InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
+    CoreResult, EngineBuilder, EventReceiver, Extension, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{topics, Tool, ToolDefinition, ToolRegistry};
 use serde_json::{json, Map, Value};
@@ -29,7 +27,7 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 
 
-/// Tool registered by a sibling extension; it must survive a checkpoint restart as ordinary
+/// Tool registered by a sibling extension; it must survive a fresh restart as ordinary
 /// composition wiring.
 struct ProbeTool;
 
@@ -37,7 +35,7 @@ struct ProbeTool;
 impl Tool for ProbeTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "checkpoint_probe".to_string(),
+            name: "custom_probe".to_string(),
             description: "custom tool registered during startup".to_string(),
             parameters: Vec::new(),
             raw_json_schema: None,
@@ -54,17 +52,13 @@ impl Tool for ProbeTool {
     }
 }
 
-/// Minimal stateless sibling extension registering an unreserved custom tool during `init`.
+/// Minimal sibling extension registering an unreserved custom tool during `init`.
 struct CustomToolExtension;
 
 #[async_trait]
 impl Extension for CustomToolExtension {
     fn name(&self) -> &str {
-        "checkpoint_custom_tools"
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
+        "runtime_custom_tools"
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -72,16 +66,6 @@ impl Extension for CustomToolExtension {
             scope.get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
         registry.register(Arc::new(ProbeTool))
     }
-}
-
-fn attach_backend(engine: Engine, backend: &Arc<InMemoryCheckpointBackend>) -> Engine {
-    let concrete = Arc::clone(backend);
-    let service: Arc<dyn CheckpointBackend> = concrete;
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(service)
-        .expect("checkpoint backend service registers exactly once");
-    engine
 }
 
 fn configured_policy(
@@ -138,38 +122,29 @@ impl Tool for GatedLongTool {
 }
 
 #[tokio::test]
-async fn committed_generation_is_empty_and_restart_uses_the_current_configuration() {
+async fn restart_uses_the_current_configuration_and_preserves_custom_tools() {
     let temp = TempDir::new().expect("temp dir");
     let first_workspace = temp.path().join("first");
     let second_workspace = temp.path().join("second");
     std::fs::create_dir_all(&first_workspace).expect("first workspace");
     std::fs::create_dir_all(&second_workspace).expect("second workspace");
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
 
     let tool_runtime = rcode_tool_runtime::create_extension().expect("factory");
-    assert!(matches!(
-        tool_runtime.checkpoint_participation(),
-        CheckpointParticipation::Stateless
-    ));
-    let first = attach_backend(
-        EngineBuilder::new()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .with_initial_config(config_document(section_with(
-                &first_workspace,
-                json!({
-                    "default_timeout_ms": 1_100,
-                    "max_output_bytes": 2_048,
-                    "max_parallel_calls": 2
-                }),
-            )))
-            .register_arc(Arc::new(CustomToolExtension))
-            .expect("custom tool extension")
-            .register_arc(Arc::clone(&tool_runtime))
-            .expect("tool runtime extension")
-            .build()
-            .expect("first engine"),
-        &backend,
-    );
+    let first = EngineBuilder::new()
+        .with_initial_config(config_document(section_with(
+            &first_workspace,
+            json!({
+                "default_timeout_ms": 1_100,
+                "max_output_bytes": 2_048,
+                "max_parallel_calls": 2
+            }),
+        )))
+        .register_arc(Arc::new(CustomToolExtension))
+        .expect("custom tool extension")
+        .register_arc(Arc::clone(&tool_runtime))
+        .expect("tool runtime extension")
+        .build()
+        .expect("first engine");
 
     first.init().await.expect("first init");
     let first_root = first.root_scope();
@@ -187,7 +162,7 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "checkpoint_probe".to_string(),
+            "custom_probe".to_string(),
             "edit".to_string(),
             "read".to_string(),
             "shell".to_string(),
@@ -197,43 +172,27 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
 
     first_root.request_shutdown();
     first.run().await.expect("graceful first lifecycle");
-    assert_eq!(backend.latest_generation(), Some(1));
-    let data = backend
-        .load_latest()
-        .await
-        .expect("load committed generation")
-        .expect("committed generation exists");
-    assert_eq!(data.generation, 1);
-    assert!(
-        data.participants.is_empty(),
-        "tool_runtime (and the stateless root) must not serialize participant state: {:?}",
-        data.participants
-    );
 
     let second_tool_runtime = rcode_tool_runtime::create_extension().expect("factory");
-    let second = attach_backend(
-        EngineBuilder::new()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .with_initial_config(config_document(section_with(
-                &second_workspace,
-                json!({
-                    "default_timeout_ms": 2_200,
-                    "max_output_bytes": 512,
-                    "max_parallel_calls": 3,
-                    "enable_builtin_fs": false,
-                    "enable_builtin_subagent_tool": false
-                }),
-            )))
-            .register_arc(Arc::new(CustomToolExtension))
-            .expect("custom tool extension")
-            .register_arc(Arc::clone(&second_tool_runtime))
-            .expect("tool runtime extension")
-            .build()
-            .expect("second engine"),
-        &backend,
-    );
+    let second = EngineBuilder::new()
+        .with_initial_config(config_document(section_with(
+            &second_workspace,
+            json!({
+                "default_timeout_ms": 2_200,
+                "max_output_bytes": 512,
+                "max_parallel_calls": 3,
+                "enable_builtin_fs": false,
+                "enable_builtin_subagent_tool": false
+            }),
+        )))
+        .register_arc(Arc::new(CustomToolExtension))
+        .expect("custom tool extension")
+        .register_arc(Arc::clone(&second_tool_runtime))
+        .expect("tool runtime extension")
+        .build()
+        .expect("second engine");
 
-    second.init().await.expect("restored init");
+    second.init().await.expect("second init");
     let second_root = second.root_scope();
     let restored = workspace_policy(&second_root);
     assert_eq!(
@@ -253,10 +212,10 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "checkpoint_probe".to_string(),
+            "custom_probe".to_string(),
             "shell".to_string()
         ],
-        "visibility must follow the current enable flags, not the previous generation"
+        "visibility must follow the current enable flags, not the previous configuration"
     );
     assert!(registry.get("read").is_none());
     assert!(registry.is_registered("read"));
@@ -269,11 +228,11 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
     assert!(registry.is_reserved("resume_subagent"));
     assert!(!registry.is_registered("resume_subagent"));
     assert!(registry.get("resume_subagent").is_none());
-    assert!(registry.get("checkpoint_probe").is_some());
+    assert!(registry.get("custom_probe").is_some());
 
     let results = execute(
         &caller(&second_root),
-        vec![call("probe", "checkpoint_probe", json!({}))],
+        vec![call("probe", "custom_probe", json!({}))],
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
@@ -287,28 +246,22 @@ async fn quiesce_is_a_prompt_noop_after_run_exited_and_applies_no_deferred_reloa
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
 
     let tool_runtime = rcode_tool_runtime::create_extension().expect("factory");
     let coordinator = TestSourceCoordinator::default();
-    let engine = attach_backend(
-        EngineBuilder::new()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .with_initial_config(config_document(section(&workspace)))
-            .register_arc(Arc::clone(&tool_runtime))
-            .expect("tool runtime extension")
-            .register(coordinator.clone())
-            .expect("source coordinator")
-            .with_config_source_coordinator(SOURCE_COORDINATOR)
-            .build()
-            .expect("engine"),
-        &backend,
-    );
+    let engine = EngineBuilder::new()
+        .with_initial_config(config_document(section(&workspace)))
+        .register_arc(Arc::clone(&tool_runtime))
+        .expect("tool runtime extension")
+        .register(coordinator.clone())
+        .expect("source coordinator")
+        .with_config_source_coordinator(SOURCE_COORDINATOR)
+        .build()
+        .expect("engine");
     engine.init().await.expect("init");
     let root = engine.root_scope();
     root.request_shutdown();
     engine.run().await.expect("graceful lifecycle");
-    assert_eq!(backend.latest_generation(), Some(1));
 
     // A committed reload that the (already finished) `run` loop never applies. Quiesce must not
     // act as a deferred config-application path either.

@@ -13,9 +13,8 @@ use rcode_config_contract::{
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome,
-    ConfigReloadStatus, ConfigSnapshot, CoreError, CoreResult, Engine, EngineBuilder, Extension,
-    InMemoryCheckpointBackend, Scope,
+    ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigSnapshot,
+    CoreError, CoreResult, Engine, EngineBuilder, Extension, Scope,
 };
 use rcode_llm_providers::{
     create_extension, EnvSource, LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig,
@@ -111,12 +110,10 @@ fn environment() -> Arc<MapEnv> {
 fn build_test_engine(
     config: ConfigDocument,
     extensions: Vec<Arc<dyn Extension>>,
-    backend: &Arc<InMemoryCheckpointBackend>,
     config_source: &Arc<ConfigSourceFixture>,
 ) -> Engine {
     let config_source_extension: Arc<dyn Extension> = config_source.clone();
     let mut builder = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(config)
         .with_config_source_coordinator(ConfigSourceFixture::EXTENSION_NAME);
     builder = builder
@@ -127,13 +124,7 @@ fn build_test_engine(
             .register_arc(extension)
             .expect("register test extension");
     }
-    let engine = builder.build().expect("build isolated engine");
-    let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend");
-    engine
+    builder.build().expect("build isolated engine")
 }
 
 #[tokio::test]
@@ -1193,8 +1184,6 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
         reserved_b,
         false,
     )]));
-    let backend_a = Arc::new(InMemoryCheckpointBackend::new());
-    let backend_b = Arc::new(InMemoryCheckpointBackend::new());
     let source_a = Arc::new(ConfigSourceFixture::new());
     let source_b = Arc::new(ConfigSourceFixture::new());
     let engine_a = build_test_engine(
@@ -1203,7 +1192,6 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
             entry("openai", "http://127.0.0.1:9/v1"),
         )]),
         vec![extension_a, plugin_a],
-        &backend_a,
         &source_a,
     );
     let engine_b = build_test_engine(
@@ -1212,7 +1200,6 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
             entry("openai", "http://127.0.0.1:9/v1"),
         )]),
         vec![extension_b, plugin_b],
-        &backend_b,
         &source_b,
     );
 

@@ -15,7 +15,7 @@ mod config_tests;
 mod engine_tests;
 
 use std::sync::Arc;
-use rcode_core::{CheckpointParticipation, CoreError, CoreResult, Extension, QuiescePhase, Scope};
+use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope};
 use rcode_protocol::{BalanceService, ProviderDeclaration, ProviderRegistry, ProviderRouter};
 use scheduler::Balancer;
 
@@ -32,7 +32,6 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 impl Extension for BalancerExtension {
     fn name(&self) -> &str { NAME }
     fn after(&self) -> &[&str] { &["llm_providers"] }
-    fn checkpoint_participation(&self) -> CheckpointParticipation { CheckpointParticipation::Stateless }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         config_bindings::register(scope)?;

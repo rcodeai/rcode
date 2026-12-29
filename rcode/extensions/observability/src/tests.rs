@@ -7,21 +7,22 @@ use super::*;
 use crate::config::{LogFormat, ObservabilityConfig, NAMESPACE};
 use crate::metrics::{
     CollectorState, StoredAgent, StoredLatency, StoredSession, StoredTurnUsage,
+    STATS_SCHEMA_VERSION,
 };
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDiagnostic,
-    ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigSourceAuthority, ConfigStore,
-    ConfigValidationPayload, CoreError, EngineBuilder, EventEnvelope, EventReceiver, Extension,
-    HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
-    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigSourceAuthority,
+    ConfigStore, ConfigValidationPayload, CoreError, EngineBuilder, EventEnvelope, EventReceiver,
+    Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 
 use rcode_protocol::{
-    AgentId, AgentMetrics, ContextMode, DialogMessage, FinishReason, LlmErrorEvent,
-    LlmRequestSentEvent, LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent,
-    SessionId, SessionMeta, SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage,
-    ToolCallCompletedEvent, ToolCallResult, TurnCompletedEvent, TurnCompletionStatus, TurnId,
-    ToolFeedback,
+    AgentId, AgentMetrics, ContextMode, DataApplied, DataCommit, DataEntry, DataExpectation,
+    DataMutationOutcome, DataNamespace, DataRoots, DataScope, DataStore, DialogMessage,
+    FinishReason, LlmErrorEvent, LlmRequestSentEvent, LlmResponseCompletedEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionDataAccess, SessionDataCapability, SessionId, SessionMeta,
+    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
+    ToolCallResult, ToolFeedback, TurnCompletedEvent, TurnCompletionStatus, TurnId,
     TurnStartedEvent,
 };
 use rcode_config_contract::{
@@ -156,6 +157,7 @@ fn tool_result(call_id: &str, is_error: bool) -> ToolCallResult {
         output: "output".to_string(),
         is_error,
         truncated: false,
+        images: Vec::new(),
     }
 }
 
@@ -1820,12 +1822,12 @@ fn config_serde_roundtrips_and_defaults() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Checkpoint participation (`OBS-API-05`, `OBS-ACC-09`)
+// Graceful drain & local stats retention (`OBS-API-05`, `OBS-ACC-09`)
 // ---------------------------------------------------------------------------------------
 
-fn checkpoint_document() -> ConfigDocument {
+fn local_stats_document() -> ConfigDocument {
     document(json!({
-        "log_filter": "info,observability_checkpoint_secret=trace",
+        "log_filter": "info,observability_stats_secret=trace",
         "format": "compact",
         "log_file": null,
         "track_token_usage": true,
@@ -1834,23 +1836,317 @@ fn checkpoint_document() -> ConfigDocument {
     }))
 }
 
-fn checkpoint_participant(extension: &ObservabilityExtension) -> Arc<dyn CheckpointParticipant> {
-    match extension.checkpoint_participation() {
-        CheckpointParticipation::Participant(participant) => participant,
-        CheckpointParticipation::Stateless => {
-            panic!("observability must declare a checkpoint participant")
-        }
+#[derive(Clone)]
+struct SetCall {
+    scope: String,
+    namespace: String,
+    key: String,
+    expectation: String,
+    value: serde_json::Value,
+}
+
+enum SetFailure {
+    Error(String),
+    Conflict,
+    Unchanged,
+    DurabilityFailure(String),
+}
+
+#[derive(Default)]
+struct FakeStoreState {
+    activated: bool,
+    entries: std::collections::HashMap<(String, String, String), DataEntry>,
+    set_calls: Vec<SetCall>,
+    fail_get: Option<String>,
+    next_set_failure: Option<SetFailure>,
+    hang_set: bool,
+}
+
+struct FakeDataStore {
+    state: StdMutex<FakeStoreState>,
+}
+
+fn scope_name(scope: &DataScope) -> &'static str {
+    match scope {
+        DataScope::Shared => "shared",
+        DataScope::Local => "local",
     }
 }
 
-async fn quiesce_observers(extension: &ObservabilityExtension, root: &Scope) {
-    for phase in [
-        QuiescePhase::StopIngress,
-        QuiescePhase::DrainProducers,
-        QuiescePhase::DrainObservers,
-    ] {
-        extension.quiesce(root, phase).await.expect("quiesce phase");
+fn fake_store_key(
+    scope: &DataScope,
+    namespace: &DataNamespace,
+    key: &str,
+) -> (String, String, String) {
+    (
+        scope_name(scope).to_string(),
+        namespace.as_str().to_string(),
+        key.to_string(),
+    )
+}
+
+fn apply_fake_set(
+    state: &mut FakeStoreState,
+    key: (String, String, String),
+    value: serde_json::Value,
+) -> DataCommit {
+    let revision = state.entries.get(&key).map_or(1, |entry| entry.revision + 1);
+    let commit_entry = DataEntry { value: value.clone(), revision };
+    state.entries.insert(key, DataEntry { value, revision });
+    DataCommit { applied: DataApplied::Set(commit_entry) }
+}
+
+impl FakeDataStore {
+    fn activated(activated: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(FakeStoreState {
+                activated,
+                ..FakeStoreState::default()
+            }),
+        })
     }
+
+    fn fail_get(&self, message: &str) {
+        lock(&self.state).fail_get = Some(message.to_string());
+    }
+
+    fn fail_next_set(&self, failure: SetFailure) {
+        lock(&self.state).next_set_failure = Some(failure);
+    }
+
+    fn hang_set(&self) {
+        lock(&self.state).hang_set = true;
+    }
+
+    fn seed(&self, value: serde_json::Value) {
+        let mut state = lock(&self.state);
+        state.entries.insert(
+            (
+                "local".to_string(),
+                "observability.stats".to_string(),
+                "state".to_string(),
+            ),
+            DataEntry { value, revision: 7 },
+        );
+    }
+
+    fn stored(&self) -> Option<DataEntry> {
+        lock(&self.state)
+            .entries
+            .get(&(
+                "local".to_string(),
+                "observability.stats".to_string(),
+                "state".to_string(),
+            ))
+            .map(|entry| DataEntry {
+                value: entry.value.clone(),
+                revision: entry.revision,
+            })
+    }
+
+    fn set_calls(&self) -> Vec<SetCall> {
+        lock(&self.state).set_calls.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl DataStore for FakeDataStore {
+    fn roots(&self) -> CoreResult<DataRoots> {
+        if lock(&self.state).activated {
+            Ok(DataRoots {
+                shared: std::path::PathBuf::from("/fake/shared"),
+                local: std::path::PathBuf::from("/fake/local"),
+            })
+        } else {
+            Err(CoreError::External {
+                extension: "data_store".to_string(),
+                message: "data_store is not activated".to_string(),
+            })
+        }
+    }
+
+    async fn extension_dir(
+        &self,
+        _scope: DataScope,
+        _extension: &str,
+    ) -> CoreResult<std::path::PathBuf> {
+        Err(CoreError::External {
+            extension: "data_store".to_string(),
+            message: "extension_dir is unsupported by the fake".to_string(),
+        })
+    }
+
+    async fn get(
+        &self,
+        scope: DataScope,
+        namespace: &DataNamespace,
+        key: &str,
+    ) -> CoreResult<Option<DataEntry>> {
+        let state = lock(&self.state);
+        if let Some(message) = &state.fail_get {
+            return Err(CoreError::External {
+                extension: "data_store".to_string(),
+                message: message.clone(),
+            });
+        }
+        Ok(state
+            .entries
+            .get(&fake_store_key(&scope, namespace, key))
+            .map(|entry| DataEntry {
+                value: entry.value.clone(),
+                revision: entry.revision,
+            }))
+    }
+
+    async fn contains(
+        &self,
+        scope: DataScope,
+        namespace: &DataNamespace,
+        key: &str,
+    ) -> CoreResult<bool> {
+        Ok(lock(&self.state)
+            .entries
+            .contains_key(&fake_store_key(&scope, namespace, key)))
+    }
+
+    async fn keys(&self, scope: DataScope, namespace: &DataNamespace) -> CoreResult<Vec<String>> {
+        let scope = scope_name(&scope).to_string();
+        let namespace = namespace.as_str().to_string();
+        let mut keys: Vec<String> = lock(&self.state)
+            .entries
+            .keys()
+            .filter(|(entry_scope, entry_namespace, _)| {
+                *entry_scope == scope && *entry_namespace == namespace
+            })
+            .map(|(_, _, key)| key.clone())
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    async fn set(
+        &self,
+        scope: DataScope,
+        namespace: &DataNamespace,
+        key: &str,
+        expectation: DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<DataMutationOutcome> {
+        let expectation = match &expectation {
+            DataExpectation::Any => "any".to_string(),
+            DataExpectation::Absent => "absent".to_string(),
+            DataExpectation::Revision(revision) => format!("revision:{revision}"),
+        };
+        let store_key = fake_store_key(&scope, namespace, key);
+        let hang = {
+            let mut state = lock(&self.state);
+            state.set_calls.push(SetCall {
+                scope: scope_name(&scope).to_string(),
+                namespace: namespace.as_str().to_string(),
+                key: key.to_string(),
+                expectation,
+                value: value.clone(),
+            });
+            state.hang_set
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
+        let mut state = lock(&self.state);
+        match state.next_set_failure.take() {
+            Some(SetFailure::Error(message)) => Err(CoreError::External {
+                extension: "data_store".to_string(),
+                message,
+            }),
+            Some(SetFailure::Conflict) => Ok(DataMutationOutcome::Conflict {
+                current: state.entries.get(&store_key).map(|entry| DataEntry {
+                    value: entry.value.clone(),
+                    revision: entry.revision,
+                }),
+            }),
+            Some(SetFailure::Unchanged) => Ok(DataMutationOutcome::Unchanged),
+            Some(SetFailure::DurabilityFailure(message)) => {
+                let commit = apply_fake_set(&mut state, store_key, value);
+                Ok(DataMutationOutcome::CommittedDurabilityFailure {
+                    commit,
+                    source: CoreError::External {
+                        extension: "data_store".to_string(),
+                        message,
+                    },
+                })
+            }
+            None => Ok(DataMutationOutcome::Applied(apply_fake_set(
+                &mut state,
+                store_key,
+                value,
+            ))),
+        }
+    }
+
+    async fn remove(
+        &self,
+        scope: DataScope,
+        namespace: &DataNamespace,
+        key: &str,
+        _expectation: DataExpectation,
+    ) -> CoreResult<DataMutationOutcome> {
+        let store_key = fake_store_key(&scope, namespace, key);
+        if lock(&self.state).entries.remove(&store_key).is_some() {
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Removed,
+            }))
+        } else {
+            Ok(DataMutationOutcome::Unchanged)
+        }
+    }
+
+    async fn clear(
+        &self,
+        scope: DataScope,
+        namespace: &DataNamespace,
+    ) -> CoreResult<DataMutationOutcome> {
+        let scope = scope_name(&scope);
+        let namespace = namespace.as_str();
+        let mut state = lock(&self.state);
+        let before = state.entries.len();
+        state
+            .entries
+            .retain(|(entry_scope, entry_namespace, _), _| {
+                !(entry_scope == scope && entry_namespace == namespace)
+            });
+        let removed = before - state.entries.len();
+        if removed == 0 {
+            Ok(DataMutationOutcome::Unchanged)
+        } else {
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Cleared { removed },
+            }))
+        }
+    }
+
+    fn current_session_data(&self, _scope: &Scope) -> CoreResult<Arc<dyn SessionDataCapability>> {
+        Err(CoreError::External {
+            extension: "data_store".to_string(),
+            message: "session data is unsupported by the fake".to_string(),
+        })
+    }
+
+    async fn open_session_data(
+        &self,
+        _scope: &Scope,
+        _session_id: &SessionId,
+    ) -> CoreResult<Box<dyn SessionDataAccess>> {
+        Err(CoreError::External {
+            extension: "data_store".to_string(),
+            message: "session data is unsupported by the fake".to_string(),
+        })
+    }
+}
+
+async fn quiesce_observers(extension: &ObservabilityExtension, root: &Scope) -> CoreResult<()> {
+    extension.quiesce(root, QuiescePhase::StopIngress).await?;
+    extension.quiesce(root, QuiescePhase::DrainProducers).await?;
+    extension.quiesce(root, QuiescePhase::DrainObservers).await
 }
 
 async fn publish_turn_started(
@@ -1915,7 +2211,7 @@ async fn publish_session_created(root: &Scope, session_id: &SessionId) {
             SessionCreatedEvent {
                 meta: SessionMeta {
                     session_id: session_id.clone(),
-                    title: Some("checkpoint".to_string()),
+                    title: Some("stats".to_string()),
                     created_at_ms: 1,
                     directory: None,
                     tags: Vec::new(),
@@ -1939,7 +2235,7 @@ async fn publish_session_closed(root: &Scope, session_id: &SessionId) {
             None,
             SessionClosedEvent {
                 session_id: session_id.clone(),
-                reason: "checkpoint".to_string(),
+                reason: "stats".to_string(),
                 operation_id: None,
             },
         )
@@ -1948,10 +2244,14 @@ async fn publish_session_closed(root: &Scope, session_id: &SessionId) {
 }
 
 #[tokio::test]
-async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_state() {
-    let root = Scope::new_root(checkpoint_document());
+async fn local_stats_drain_persists_complete_state_and_startup_installs_it_wholesale() {
+    let store = FakeDataStore::activated(true);
+    let root = Scope::new_root(local_stats_document());
+    root.register_service::<dyn DataStore>(store.clone())
+        .expect("register data store service");
     let extension = Arc::new(ObservabilityExtension::isolated());
     init_and_activate(&extension, &root).await;
+    assert_eq!(extension.after(), &["config_loader", "data_store"][..]);
 
     let live = session("session-live");
     let live_agent = agent("agent-live");
@@ -1983,6 +2283,13 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
         .await
         .expect("agent.subagent.completed");
 
+    // StopIngress/DrainProducers must neither write nor apply queued events.
+    extension.quiesce(&root, QuiescePhase::StopIngress).await.expect("stop ingress");
+    extension.quiesce(&root, QuiescePhase::DrainProducers).await.expect("drain producers");
+    assert!(store.set_calls().is_empty(), "no write before DrainObservers");
+    assert_eq!(extension.metrics.global_snapshot(), AgentMetrics::default());
+    assert_eq!(extension.metrics.session_count(), 0);
+
     // A closed session fixture: rows cleared from the tree/turns but counters retained. Seeded
     // directly so the per-topic drain order cannot re-add rows after the close event.
     let closed = session("session-closed");
@@ -2001,22 +2308,34 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
     );
     publish_session_closed(&root, &closed).await;
 
-    // No `run` loop: every queued event must be applied by the DrainObservers phase itself.
-    quiesce_observers(&extension, &root).await;
+    // No `run` loop: every queued event must be applied by the DrainObservers phase itself and
+    // then committed exactly once to the local DataStore namespace.
+    extension.quiesce(&root, QuiescePhase::DrainObservers).await.expect("drain observers");
     assert_eq!(extension.metrics.global_snapshot().total_tool_calls, 2);
     assert_eq!(extension.metrics.global_snapshot().total_input_tokens, 14);
     assert_eq!(extension.metrics.session_count(), 2);
 
-    let participant = checkpoint_participant(&extension);
-    assert_eq!(participant.schema_version(), 1);
-    let payload = participant.capture(&root).await.expect("capture");
-    let text = std::str::from_utf8(&payload).expect("payload is utf8 json");
-    assert!(!text.contains("observability_checkpoint_secret"));
+    let calls = store.set_calls();
+    assert_eq!(calls.len(), 1, "exactly one retained local stats write");
+    assert_eq!(calls[0].scope, "local");
+    assert_eq!(calls[0].namespace, "observability.stats");
+    assert_eq!(calls[0].key, "state");
+    assert_eq!(calls[0].expectation, "any");
+
+    let stored = store.stored().expect("retained local stats entry");
+    assert_eq!(calls[0].value, stored.value);
+    let text = serde_json::to_string(&stored.value).expect("payload is json");
+    assert!(!text.contains("observability_stats_secret"));
     assert!(!text.contains("log_filter"));
     assert!(!text.contains("log_file"));
     assert!(!text.contains("track_token_usage"));
-
-    let captured: CollectorState = serde_json::from_slice(&payload).expect("decode payload");
+    assert_eq!(
+        stored.value,
+        serde_json::to_value(extension.metrics.capture_state()).expect("capture payload")
+    );
+    let captured: CollectorState =
+        serde_json::from_value(stored.value.clone()).expect("decode payload");
+    assert_eq!(captured.schema_version, STATS_SCHEMA_VERSION);
     assert_eq!(captured.sessions.len(), 2);
     assert_eq!(captured.global.total_turns, 1);
     assert_eq!(captured.global.total_input_tokens, 14);
@@ -2081,30 +2400,17 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
     assert_eq!(closed_row.tool_latency.count, 1);
     assert_eq!(closed_row.tool_latency.max_ms, 1_200);
 
-    // Deterministic bytes: an unchanged collector serializes identically.
-    let repeated = participant.capture(&root).await.expect("second capture");
-    assert_eq!(payload, repeated);
+    extension.shutdown(&root).await.expect("shutdown source");
+    assert_eq!(store.set_calls().len(), 1, "shutdown must not persist local stats");
 
-    // Two-phase restore into a fresh extension: prepare performs no live mutation.
-    let (restored_root, restored_authority) =
-        Scope::new_root_with_config_source(checkpoint_document());
+    // Startup reads the retained payload and installs it wholesale before observer processing.
+    let restored_root = Scope::new_root(local_stats_document());
+    restored_root
+        .register_service::<dyn DataStore>(store.clone())
+        .expect("register shared data store service");
     let restored = Arc::new(ObservabilityExtension::isolated());
     init_and_activate(&restored, &restored_root).await;
-    let restored_participant = checkpoint_participant(&restored);
-    let prepared = restored_participant
-        .prepare_restore(&restored_root, 1, &payload)
-        .await
-        .expect("prepare restore");
-    assert_eq!(
-        restored.metrics.global_snapshot(),
-        AgentMetrics::default(),
-        "prepare must not mutate live metrics"
-    );
-    restored_participant
-        .apply_restore(&restored_root, prepared)
-        .await
-        .expect("apply restore");
-
+    assert_eq!(store.set_calls().len(), 1, "startup read must not write");
     assert_eq!(restored.metrics.global_snapshot(), extension.metrics.global_snapshot());
     assert_eq!(restored.metrics.global_tool_latency(), extension.metrics.global_tool_latency());
     assert_eq!(restored.metrics.session_snapshot(&live), extension.metrics.session_snapshot(&live));
@@ -2165,36 +2471,11 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
         Some(TurnCompletionStatus::Completed)
     );
 
-    // A regular hot reload still works after restore: the filter applies live, the restore-time
-    // metrics are not recomputed, and no checkpoint path swaps the subscriber or sink.
-    let restored_run = {
-        let extension = Arc::clone(&restored);
-        let scope = restored_root.clone();
-        tokio::spawn(async move { extension.run(scope).await })
-    };
-    let mut candidate = restored_root.config().document().clone();
-    set_log_filter(&mut candidate, "debug");
-    let outcome = restored_authority
-        .propose_reload(&restored_root, candidate)
-        .await
-        .expect("post-restore reload");
-    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    assert_eq!(outcome.version, 2);
-    wait_until(|| restored.metrics.global_snapshot().config_reloads_succeeded == 1).await;
-    assert_eq!(restored.metrics.global_snapshot().total_input_tokens, 14);
-    assert_eq!(
-        restored.metrics.session_tool_latency(&live),
-        extension.metrics.session_tool_latency(&live)
-    );
-
-    restored_root.request_forced_shutdown();
-    restored_run.await.expect("restored run task").expect("restored run result");
-
-    extension.shutdown(&root).await.expect("shutdown source");
     restored.shutdown(&restored_root).await.expect("shutdown restored");
+    assert_eq!(store.set_calls().len(), 1, "shutdown must not persist local stats");
 }
 
-fn valid_checkpoint_state() -> CollectorState {
+fn valid_stats_state() -> CollectorState {
     let latency = || StoredLatency {
         count: 1,
         total_ms: 5,
@@ -2202,6 +2483,7 @@ fn valid_checkpoint_state() -> CollectorState {
         buckets: vec![1, 0, 0, 0, 0, 0, 0, 0],
     };
     CollectorState {
+        schema_version: STATS_SCHEMA_VERSION,
         global: AgentMetrics { total_tool_calls: 1, ..AgentMetrics::default() },
         global_tool_latency: latency(),
         sessions: vec![StoredSession {
@@ -2227,54 +2509,78 @@ fn valid_checkpoint_state() -> CollectorState {
     }
 }
 
-async fn reject_payload(
-    participant: &Arc<dyn CheckpointParticipant>,
-    root: &Scope,
-    schema_version: u32,
-    payload: &[u8],
-) {
-    let error = match participant.prepare_restore(root, schema_version, payload).await {
-        Ok(_) => panic!("payload must be rejected"),
-        Err(error) => error,
-    };
-    assert!(matches!(&error, CoreError::Checkpoint(_)));
-    let rendered = format!("{error:?}");
-    assert!(!rendered.contains("session-restore"));
-    assert!(!rendered.contains("agent-restore"));
+async fn activation_scope_with_store(
+    store: Arc<FakeDataStore>,
+) -> (Scope, ObservabilityExtension) {
+    let root = Scope::new_root(local_stats_document());
+    root.register_service::<dyn DataStore>(store)
+        .expect("register data store service");
+    let extension = ObservabilityExtension::isolated();
+    extension.init(&root).await.expect("init");
+    let (outcome, rejection) = validate_startup(&root).await;
+    assert!(
+        matches!(outcome, HookOutcome::Continue),
+        "startup validation rejected: {rejection:?}"
+    );
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup registry");
+    (root, extension)
 }
 
 #[tokio::test]
-async fn checkpoint_restore_fails_closed_on_unknown_malformed_or_inconsistent_payloads() {
-    let extension = ObservabilityExtension::isolated();
-    let participant = checkpoint_participant(&extension);
-    let root = Scope::new_root(ConfigDocument::new());
+async fn startup_retained_stats_fail_closed_on_read_or_invalid_payloads() {
+    let store = FakeDataStore::activated(true);
+    store.fail_get("simulated read failure");
+    let (root, extension) = activation_scope_with_store(Arc::clone(&store)).await;
+    let error = extension
+        .post_init(&root)
+        .await
+        .expect_err("read failure fails startup closed");
+    let rendered = format!("{error:?} {error}");
+    assert!(!rendered.contains("session-restore"));
+    assert!(!rendered.contains("agent-restore"));
+    assert_eq!(extension.metrics.global_snapshot(), AgentMetrics::default());
+    assert_eq!(extension.metrics.session_count(), 0);
+    assert!(store.set_calls().is_empty(), "failed startup must not write");
+    extension.shutdown(&root).await.expect("rollback shutdown");
 
-    let valid = serde_json::to_vec(&valid_checkpoint_state()).expect("encode valid state");
-    assert!(
-        participant.prepare_restore(&root, 1, &valid).await.is_ok(),
-        "the canonical version-1 payload must prepare"
-    );
+    let valid = serde_json::to_value(valid_stats_state()).expect("encode valid state");
+    let mut cases: Vec<(&str, serde_json::Value)> = Vec::new();
 
-    reject_payload(&participant, &root, 2, &valid).await;
-    reject_payload(&participant, &root, 1, b"not-json").await;
+    let mut unknown_version = valid.clone();
+    unknown_version["schema_version"] = json!(2);
+    cases.push(("unknown version", unknown_version));
 
-    let decoded: serde_json::Value = serde_json::from_slice(&valid).expect("valid json");
+    let mut missing_version = valid.clone();
+    missing_version
+        .as_object_mut()
+        .expect("state object")
+        .remove("schema_version");
+    cases.push(("missing version", missing_version));
 
-    let mut duplicate_session = decoded.clone();
+    cases.push(("malformed", json!("not-json")));
+
+    let mut missing_sessions = valid.clone();
+    missing_sessions
+        .as_object_mut()
+        .expect("state object")
+        .remove("sessions");
+    cases.push(("missing sessions", missing_sessions));
+
+    let mut unknown_field = valid.clone();
+    unknown_field["extra"] = json!(1);
+    cases.push(("unknown field", unknown_field));
+
+    let mut duplicate_session = valid.clone();
     {
         let rows = duplicate_session["sessions"].as_array_mut().expect("session rows");
         let row = rows[0].clone();
         rows.push(row);
     }
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&duplicate_session).expect("duplicate session payload"),
-    )
-    .await;
+    cases.push(("duplicate session", duplicate_session));
 
-    let mut duplicate_agent = decoded.clone();
+    let mut duplicate_agent = valid.clone();
     {
         let agents = duplicate_agent["sessions"][0]["agents"]
             .as_array_mut()
@@ -2282,15 +2588,9 @@ async fn checkpoint_restore_fails_closed_on_unknown_malformed_or_inconsistent_pa
         let row = agents[0].clone();
         agents.push(row);
     }
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&duplicate_agent).expect("duplicate agent payload"),
-    )
-    .await;
+    cases.push(("duplicate agent", duplicate_agent));
 
-    let mut duplicate_turn = decoded.clone();
+    let mut duplicate_turn = valid.clone();
     {
         let turns = duplicate_turn["sessions"][0]["turns"]
             .as_array_mut()
@@ -2298,91 +2598,169 @@ async fn checkpoint_restore_fails_closed_on_unknown_malformed_or_inconsistent_pa
         let row = turns[0].clone();
         turns.push(row);
     }
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&duplicate_turn).expect("duplicate turn payload"),
-    )
-    .await;
+    cases.push(("duplicate turn", duplicate_turn));
 
-    let mut wrong_bucket_count = decoded.clone();
+    let mut wrong_bucket_count = valid.clone();
     wrong_bucket_count["global_tool_latency"]["buckets"] = json!([0, 1, 0, 0, 0, 0, 0]);
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&wrong_bucket_count).expect("bucket layout payload"),
-    )
-    .await;
+    cases.push(("bucket layout", wrong_bucket_count));
 
-    let mut inconsistent_count = decoded.clone();
+    let mut inconsistent_count = valid.clone();
     inconsistent_count["global_tool_latency"]["count"] = json!(2);
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&inconsistent_count).expect("histogram count payload"),
-    )
-    .await;
+    cases.push(("histogram count", inconsistent_count));
 
-    let mut inconsistent_max = decoded.clone();
+    let mut inconsistent_max = valid.clone();
     inconsistent_max["sessions"][0]["tool_latency"]["max_ms"] = json!(6);
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&inconsistent_max).expect("histogram max payload"),
-    )
-    .await;
+    cases.push(("histogram max", inconsistent_max));
 
     // Bucket totals sum correctly and the max lies in its bucket, but the sample in bucket 6
     // alone implies a larger total than the summary claims.
-    let mut impossible_mix = decoded.clone();
+    let mut impossible_mix = valid.clone();
     impossible_mix["sessions"][0]["tool_latency"] = json!({
         "count": 2,
         "total_ms": 40_001,
         "max_ms": 40_000,
         "buckets": [0, 0, 0, 0, 0, 0, 1, 1],
     });
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&impossible_mix).expect("impossible histogram payload"),
-    )
-    .await;
+    cases.push(("impossible histogram", impossible_mix));
 
-    let mut inconsistent_turn = decoded.clone();
+    let mut inconsistent_turn = valid;
     inconsistent_turn["sessions"][0]["turns"][0]["added"]["input_tokens"] = json!(11);
-    reject_payload(
-        &participant,
-        &root,
-        1,
-        &serde_json::to_vec(&inconsistent_turn).expect("turn reconciliation payload"),
-    )
-    .await;
+    cases.push(("turn reconciliation", inconsistent_turn));
+
+    for (label, value) in cases {
+        let store = FakeDataStore::activated(true);
+        store.seed(value);
+        let (root, extension) = activation_scope_with_store(Arc::clone(&store)).await;
+        let error = extension.post_init(&root).await.expect_err(label);
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains("session-restore"), "{label}");
+        assert!(!rendered.contains("agent-restore"), "{label}");
+        assert_eq!(
+            extension.metrics.global_snapshot(),
+            AgentMetrics::default(),
+            "{label}"
+        );
+        assert_eq!(extension.metrics.session_count(), 0, "{label}");
+        assert!(store.set_calls().is_empty(), "{label}");
+        extension.shutdown(&root).await.expect("rollback shutdown");
+    }
 }
 
 #[tokio::test]
-async fn engine_checkpoint_drains_observers_before_capture_and_restores_before_run() {
-    let backend_inner = Arc::new(InMemoryCheckpointBackend::new());
-    let backend: Arc<dyn CheckpointBackend> = backend_inner.clone();
+async fn local_stats_write_failures_abort_quiesce_without_rollback_or_retry() {
+    let prior = serde_json::to_value(valid_stats_state()).expect("encode prior state");
+    let failures = [
+        ("core error", SetFailure::Error("simulated write failure".to_string())),
+        ("conflict", SetFailure::Conflict),
+        ("unchanged", SetFailure::Unchanged),
+        (
+            "durability failure",
+            SetFailure::DurabilityFailure("simulated sync failure".to_string()),
+        ),
+    ];
+    for (label, failure) in failures {
+        let durability_visible = matches!(&failure, SetFailure::DurabilityFailure(_));
+        let store = FakeDataStore::activated(true);
+        store.seed(prior.clone());
+        let root = Scope::new_root(local_stats_document());
+        root.register_service::<dyn DataStore>(store.clone())
+            .expect("register data store service");
+        let extension = Arc::new(ObservabilityExtension::isolated());
+        init_and_activate(&extension, &root).await;
+        assert_eq!(extension.metrics.global_snapshot().total_tool_calls, 1, "{label}");
+        extension.metrics.record_tool_completed(
+            TrackingConfig::default(),
+            &session("session-live"),
+            false,
+            9,
+        );
+        store.fail_next_set(failure);
+        let error = quiesce_observers(&extension, &root).await.expect_err(label);
+        assert!(!error.to_string().is_empty(), "{label}");
+        assert_eq!(store.set_calls().len(), 1, "{label}: no retry");
+        let stored = store.stored().expect("stored entry remains");
+        if durability_visible {
+            assert_ne!(stored.value, prior, "{label}: committed state stays visible");
+        } else {
+            assert_eq!(stored.value, prior, "{label}: prior snapshot preserved");
+        }
+        extension.shutdown(&root).await.expect("shutdown");
+    }
+}
 
+#[tokio::test]
+async fn cancelled_local_stats_write_leaves_the_previous_snapshot() {
+    let prior = serde_json::to_value(valid_stats_state()).expect("encode prior state");
+    let store = FakeDataStore::activated(true);
+    store.seed(prior.clone());
+    let root = Scope::new_root(local_stats_document());
+    root.register_service::<dyn DataStore>(store.clone())
+        .expect("register data store service");
+    let extension = Arc::new(ObservabilityExtension::isolated());
+    init_and_activate(&extension, &root).await;
+    extension.metrics.record_tool_completed(
+        TrackingConfig::default(),
+        &session("session-cancelled"),
+        false,
+        5,
+    );
+    store.hang_set();
+    let task_ext = Arc::clone(&extension);
+    let task_root = root.clone();
+    let task = tokio::spawn(async move { quiesce_observers(&task_ext, &task_root).await });
+    wait_until(|| !store.set_calls().is_empty()).await;
+    task.abort();
+    assert!(task.await.expect_err("quiesce task was aborted").is_cancelled());
+    assert_eq!(store.set_calls().len(), 1);
+    assert_eq!(store.stored().expect("prior entry").value, prior);
+    extension.shutdown(&root).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn local_stats_retention_requires_an_activated_data_store() {
+    let root = Scope::new_root(local_stats_document());
+    let extension = Arc::new(ObservabilityExtension::isolated());
+    init_and_activate(&extension, &root).await;
+    publish_session_created(&root, &session("session-absent")).await;
+    quiesce_observers(&extension, &root)
+        .await
+        .expect("graceful drain without a data store");
+    assert_eq!(extension.metrics.session_count(), 1);
+    extension.shutdown(&root).await.expect("shutdown absent");
+
+    let store = FakeDataStore::activated(false);
+    let root = Scope::new_root(local_stats_document());
+    root.register_service::<dyn DataStore>(store.clone())
+        .expect("register inactive data store service");
+    let extension = Arc::new(ObservabilityExtension::isolated());
+    init_and_activate(&extension, &root).await;
+    assert_eq!(extension.metrics.global_snapshot(), AgentMetrics::default());
+    publish_session_created(&root, &session("session-inactive")).await;
+    quiesce_observers(&extension, &root)
+        .await
+        .expect("graceful drain with an inactive data store");
+    assert_eq!(extension.metrics.session_count(), 1);
+    assert!(store.set_calls().is_empty(), "inactive store is never written");
+    extension.shutdown(&root).await.expect("shutdown inactive");
+}
+
+#[tokio::test]
+async fn engine_graceful_drain_persists_local_stats_and_restores_before_run() {
+    let store = FakeDataStore::activated(true);
     let source = Arc::new(ObservabilityExtension::isolated());
     let source_extension: Arc<dyn Extension> =
         Arc::clone(&source) as Arc<dyn Extension>;
     let engine = EngineBuilder::new()
-        .with_initial_config(document(valid_section()))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_initial_config(local_stats_document())
+        .with_drain_timeout(Duration::from_secs(5))
         .register_arc(source_extension)
         .expect("register observability")
         .build()
         .expect("build source engine");
     let source_root = engine.root_scope();
     source_root
-        .register_service::<dyn CheckpointBackend>(Arc::clone(&backend))
-        .expect("register in-memory backend");
+        .register_service::<dyn DataStore>(store.clone())
+        .expect("register shared data store");
     engine.init().await.expect("source init");
 
     let session_id = session("session-engine");
@@ -2394,23 +2772,20 @@ async fn engine_checkpoint_drains_observers_before_capture_and_restores_before_r
     publish_tool_completed(&source_root, &session_id, &agent_id, &turn_id, 25).await;
     publish_turn_completed(&source_root, &session_id, &agent_id, &turn_id, 10, 5).await;
 
-    // Graceful shutdown drives quiesce -> capture -> stage -> commit while the observer run
-    // task is live; queued events must be applied exactly once before capture.
+    // Graceful shutdown drains observers and commits one complete local stats payload while the
+    // observer run task is live; queued events must be applied exactly once before the commit.
     source_root.request_shutdown();
-    engine.run().await.expect("graceful checkpoint run");
-
-    assert_eq!(backend_inner.latest_generation(), Some(1));
-    let data = backend
-        .load_latest()
-        .await
-        .expect("load latest")
-        .expect("committed generation");
-    assert_eq!(data.generation, 1);
-    assert_eq!(data.participants.len(), 1);
-    assert_eq!(data.participants[0].participant_id, "observability");
-    assert_eq!(data.participants[0].schema_version, 1);
+    engine.run().await.expect("graceful drained run");
+    let calls = store.set_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].scope, "local");
+    assert_eq!(calls[0].namespace, "observability.stats");
+    assert_eq!(calls[0].key, "state");
+    assert_eq!(calls[0].expectation, "any");
+    let stored = store.stored().expect("committed local stats");
     let captured: CollectorState =
-        serde_json::from_slice(&data.participants[0].payload).expect("decode committed payload");
+        serde_json::from_value(stored.value).expect("decode committed payload");
+    assert_eq!(captured.schema_version, STATS_SCHEMA_VERSION);
     assert_eq!(captured.global.total_turns, 1);
     assert_eq!(captured.global.total_input_tokens, 10);
     assert_eq!(captured.global.total_tool_calls, 1);
@@ -2433,16 +2808,16 @@ async fn engine_checkpoint_drains_observers_before_capture_and_restores_before_r
             "track_tool_latency": false,
             "track_subagent_tree": false,
         })))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .register_arc(restored_extension)
         .expect("register restored observability")
         .build()
         .expect("build restored engine");
     restored_engine
         .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend)
-        .expect("register shared in-memory backend");
+        .register_service::<dyn DataStore>(store.clone())
+        .expect("register shared data store");
     restored_engine.init().await.expect("restore before run");
+    assert_eq!(store.set_calls().len(), 1, "startup restore reads without writing");
 
     let reader = restored_engine
         .root_scope()
@@ -2463,6 +2838,82 @@ async fn engine_checkpoint_drains_observers_before_capture_and_restores_before_r
     );
 
     restored_engine.shutdown().await.expect("restored shutdown");
+    assert_eq!(store.set_calls().len(), 1, "shutdown must not persist local stats");
+}
+
+#[tokio::test]
+async fn forced_teardown_skips_local_stats_persistence() {
+    let prior = serde_json::to_value(valid_stats_state()).expect("encode prior state");
+    let store = FakeDataStore::activated(true);
+    store.seed(prior.clone());
+    let extension = Arc::new(ObservabilityExtension::isolated());
+    let extension_dyn: Arc<dyn Extension> =
+        Arc::clone(&extension) as Arc<dyn Extension>;
+    let engine = EngineBuilder::new()
+        .with_initial_config(local_stats_document())
+        .register_arc(extension_dyn)
+        .expect("register observability")
+        .build()
+        .expect("build engine");
+    let root = engine.root_scope();
+    root.register_service::<dyn DataStore>(store.clone())
+        .expect("register data store");
+    engine.init().await.expect("init");
+    publish_tool_completed(
+        &root,
+        &session("session-forced"),
+        &agent("agent-forced"),
+        &turn("turn-forced"),
+        10,
+    )
+    .await;
+    root.request_forced_shutdown();
+    engine.run().await.expect("forced run");
+    assert!(
+        store.set_calls().is_empty(),
+        "forced teardown skips graceful local stats persistence"
+    );
+    assert_eq!(store.stored().expect("prior state remains").value, prior);
+}
+
+#[tokio::test]
+async fn engine_drain_timeout_skips_pending_local_stats_write() {
+    let prior = serde_json::to_value(valid_stats_state()).expect("encode prior state");
+    let store = FakeDataStore::activated(true);
+    store.seed(prior.clone());
+    store.hang_set();
+    let extension = Arc::new(ObservabilityExtension::isolated());
+    let extension_dyn: Arc<dyn Extension> =
+        Arc::clone(&extension) as Arc<dyn Extension>;
+    let engine = EngineBuilder::new()
+        .with_initial_config(local_stats_document())
+        .with_drain_timeout(Duration::from_millis(50))
+        .register_arc(extension_dyn)
+        .expect("register observability")
+        .build()
+        .expect("build engine");
+    let root = engine.root_scope();
+    root.register_service::<dyn DataStore>(store.clone())
+        .expect("register data store");
+    engine.init().await.expect("init");
+    publish_tool_completed(
+        &root,
+        &session("session-timeout"),
+        &agent("agent-timeout"),
+        &turn("turn-timeout"),
+        10,
+    )
+    .await;
+    root.request_shutdown();
+    let error = engine
+        .run()
+        .await
+        .expect_err("drain timeout is a run-phase error");
+    assert!(
+        matches!(&error, CoreError::Timeout { operation, .. } if operation == "graceful drain")
+    );
+    assert_eq!(store.set_calls().len(), 1);
+    assert_eq!(store.stored().expect("prior state remains").value, prior);
 }
 
 #[tokio::test]

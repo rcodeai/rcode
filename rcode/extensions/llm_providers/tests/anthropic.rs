@@ -13,7 +13,7 @@ use rcode_llm_providers::{
     AnthropicProvider, ApiKeySource, EnvSource, LlmProvidersExtension, ProviderSettings,
 };
 use rcode_protocol::{
-    native_continuation_prefix_bytes, DialogMessage, FinishReason, LlmProvider, LlmRequest,
+    native_continuation_replay_prefix_bytes, DialogMessage, FinishReason, LlmProvider, LlmRequest,
     LlmStreamEvent, NativeContinuationDialect, ParamType, ParameterSpec, PromptCacheContext,
     ProviderContinuation, ProviderRegistry, Role, ThinkingLevel, ToolCallRequest, ToolCallResult,
     ToolDefinition, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
@@ -328,6 +328,7 @@ fn request_with_prior_tool_exchange(max_retries: u32, native_scope: &str) -> Llm
             output: "prior contents".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         },
         4,
     ));
@@ -335,7 +336,7 @@ fn request_with_prior_tool_exchange(max_retries: u32, native_scope: &str) -> Llm
 }
 
 fn prefix_fingerprint(request: &LlmRequest, prefix_len: usize) -> String {
-    let bytes = native_continuation_prefix_bytes(request, prefix_len)
+    let bytes = native_continuation_replay_prefix_bytes(request, prefix_len)
         .expect("serialize continuation request prefix");
     let digest = Sha256::digest(bytes);
     let mut prefix = String::with_capacity(64);
@@ -364,6 +365,7 @@ fn followup_request(
             output: "tool output".to_string(),
             is_error,
             truncated: false,
+            images: Vec::new(),
         },
         next_timestamp,
     );
@@ -1847,6 +1849,7 @@ async fn settled_ordinary_tool_history_replays_without_native_metadata() {
             output: "ordinary tool output".to_string(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         },
         4,
     ));
@@ -1956,6 +1959,7 @@ async fn mailbox_notices_keep_position_in_native_and_settled_tool_history() {
             output: "native tool output".to_string(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         },
         6,
     ));
@@ -1986,6 +1990,7 @@ async fn mailbox_notices_keep_position_in_native_and_settled_tool_history() {
             output: "ordinary tool output".to_string(),
             is_error: false,
             truncated: false,
+            images: Vec::new(),
         },
         6,
     ));
@@ -3629,6 +3634,7 @@ async fn injection_anthropic_system_notice_does_not_close_active_native_suffix()
                 output: "tool output".to_string(),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             },
             3,
         ),
@@ -3659,6 +3665,44 @@ async fn injection_anthropic_system_notice_does_not_close_active_native_suffix()
         }
     }
     assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn anthropic_overflow_feedback_covers_http_stream_and_visible_progress() {
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    let stream_error = frame("error", json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}));
+    let server = MockServer::start(vec![
+        Reply::json_with_headers(400, json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}), Vec::new()),
+        Reply::json_with_headers(400, json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too longish"}}), Vec::new()),
+        Reply::sse(vec![
+            block_start(0, json!({"type":"text","text":"shown"})),
+            block_delta(0, json!({"type":"text_delta","text":" shown"})),
+            stream_error,
+        ]),
+    ]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    for expected in [true, false] {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(InvocationFailureFeedback::default());
+        scope.register_service(Arc::clone(&feedback)).unwrap();
+        assert!(provider.complete(&scope, &request(0)).await.is_err());
+        assert_eq!(feedback.take() == Some(ProviderFailure::ContextOverflow), expected);
+    }
+    let scope = Scope::new_root(ConfigDocument::new());
+    let feedback = Arc::new(InvocationFailureFeedback::default());
+    scope.register_service(Arc::clone(&feedback)).unwrap();
+    let mut stream = provider.stream(&scope, &request(0)).await.unwrap();
+    let mut visible = false;
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(LlmStreamEvent::TextDelta(text)) => visible |= text.contains("shown"),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(visible);
+    assert_eq!(feedback.take(), Some(ProviderFailure::ContextOverflow));
 }
 
 #[tokio::test]

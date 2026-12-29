@@ -253,6 +253,7 @@ fn history() -> Vec<DialogMessage> {
                 output: "prior contents".to_string(),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             },
             3,
         ),
@@ -2499,6 +2500,51 @@ async fn prompt_cache_chat_keeps_native_continuation_validation() {
         .is_err());
     assert_eq!(server.request_count(), 0);
     extension.shutdown(&scope).await.expect("shutdown extension");
+}
+
+#[tokio::test]
+async fn chat_overflow_feedback_is_preserved_after_visible_stream_progress() {
+    use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};
+    for (chat_protocol, body) in [
+        (Some("deepseek"), json!({"error": {"code": "context_length_exceeded"}})),
+        (Some("kimi"), json!({"error": {"code": "context_length_exceeded"}})),
+    ] {
+        let server = MockServer::start(vec![Reply::sse(vec![
+            frame(json!({"choices":[{"index":0,"delta":{"content":"shown"},"finish_reason":null}]})),
+            frame(body),
+        ])]).await;
+        let env = env();
+        let provider = provider_with_chat(&server, &env, chat_protocol, None);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(InvocationFailureFeedback::default());
+        scope.register_service(Arc::clone(&feedback)).unwrap();
+        let mut stream = provider.stream(&scope, &request(0)).await.unwrap();
+        let mut visible = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(LlmStreamEvent::TextDelta(text)) => visible |= text == "shown",
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(visible);
+        assert_eq!(feedback.take(), Some(ProviderFailure::ContextOverflow), "{chat_protocol:?}");
+    }
+    for (body, expected) in [
+        (json!({"error":{"code":"context_length_exceeded"}}), true),
+        (json!({"error":{"message":"context_length_exceeded without code"}}), false),
+        (json!({"error":{"code":"other","message":"context_length_exceeded"}}), false),
+        (json!({"error":{"code":"context_length_exceeded","padding":"x".repeat(9000)}}), false),
+    ] {
+        let server = MockServer::start(vec![Reply::json_with_headers(400, body, Vec::new())]).await;
+        let env = env();
+        let provider = provider(&server, &env);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let feedback = Arc::new(InvocationFailureFeedback::default());
+        scope.register_service(Arc::clone(&feedback)).unwrap();
+        assert!(provider.complete(&scope, &request(0)).await.is_err());
+        assert_eq!(feedback.take() == Some(ProviderFailure::ContextOverflow), expected);
+    }
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use rcode_protocol::{ProviderModelInfo, ThinkingLevel};
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Parses OpenAI-compatible model-list responses with an ID-only allowlist (`LLM-API-05`).
+/// Parses the safe OpenAI-compatible model-list fields (`LLM-API-05`).
 #[cfg(any(feature = "openai", feature = "openai-compat"))]
 pub(crate) fn parse_openai_model_list(provider_id: &str, bytes: &[u8]) -> CoreResult<Vec<ProviderModelInfo>> {
     let value = parse_json(provider_id, bytes)?;
@@ -141,7 +141,7 @@ fn parse_models(
         models.push(ProviderModelInfo {
             id: id.to_string(),
             display_name,
-            context_window: None,
+            context_window: object.get("context_window").and_then(Value::as_u64).filter(|value| *value > 0),
             max_output_tokens: None,
             thinking_levels,
             vision: None,
@@ -280,7 +280,7 @@ mod tests {
     use rcode_core::CoreError;
     #[cfg(any(feature = "openai", feature = "openai-compat"))]
     #[test]
-    fn openai_listing_projects_only_model_ids() {
+    fn openai_listing_projects_safe_model_fields() {
         let models = parse_openai_model_list(
             "openai",
             br#"{"data":[{"id":"gpt-example","display_name":"untrusted","context_window":1234,"tool_calling":true,"future_field":"ignored"}]}"#,
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gpt-example");
         assert_eq!(models[0].display_name, None);
-        assert_eq!(models[0].context_window, None);
+        assert_eq!(models[0].context_window, Some(1234));
         assert_eq!(models[0].max_output_tokens, None);
         assert_eq!(models[0].thinking_levels, None);
         assert_eq!(models[0].vision, None);
@@ -313,8 +313,17 @@ mod tests {
             ])
         );
         assert_eq!(models[0].display_name, None);
-        assert_eq!(models[0].context_window, None);
+        assert_eq!(models[0].context_window, Some(1234));
         assert_eq!(models[0].tool_calling, None);
+    }
+
+    // Spec: LLM-API-05
+    #[cfg(any(feature = "openai", feature = "openai-compat"))]
+    #[test]
+    fn listing_uses_only_positive_u64_context_windows() {
+        let models = parse_openai_model_list("openai", br#"{"data":[{"id":"valid","context_window":18446744073709551615},{"id":"missing"},{"id":"zero","context_window":0},{"id":"negative","context_window":-1},{"id":"float","context_window":1.5},{"id":"text","context_window":"42"},{"id":"overflow","context_window":18446744073709551616}]}"#).unwrap();
+        assert_eq!(models[0].context_window, Some(u64::MAX));
+        for model in &models[1..] { assert_eq!(model.context_window, None, "{}", model.id); }
     }
 
     #[cfg(feature = "anthropic")]

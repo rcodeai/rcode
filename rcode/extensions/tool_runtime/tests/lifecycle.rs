@@ -402,6 +402,7 @@ fn short_circuit_with_result<'a>(
             output: "blocked by hook".to_string(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         });
         Ok(HookOutcome::ShortCircuit)
     })

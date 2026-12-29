@@ -101,10 +101,10 @@ pub(super) async fn execute_unit(
     }
     authorized.revalidate()?;
     let provider = authorized.handle.provider();
-    let snapshot = provider.read(&authorized.request).await?;
+    let snapshot = provider.read(scope, &authorized.request).await?;
     let destination_snapshot = if let Some(request) = &authorized.destination {
         authorized.revalidate()?;
-        provider.read(request).await?
+        provider.read(scope, request).await?
     } else { None };
     let source_location = state.virtual_location(scope, authorized.handle.instance_id(), target.prefix, target.path, snapshot.as_ref().map(|s| s.version.clone()));
     let destination_location = destination_target.as_ref().map(|target| state.virtual_location(scope, authorized.handle.instance_id(), target.prefix, target.path, destination_snapshot.as_ref().map(|s| s.version.clone())));
@@ -122,7 +122,7 @@ pub(super) async fn execute_unit(
     for (value, access) in &additional {
         access.revalidate()?;
         let request = access.destination.as_ref().ok_or_else(|| policy::tool_error("virtual destination was not authorized"))?;
-        let snapshot = access.handle.provider().read(request).await?;
+        let snapshot = access.handle.provider().read(scope, request).await?;
         let other = parse_virtual_target(value)?.ok_or_else(|| policy::tool_error("invalid virtual edit destination"))?;
         let location = state.virtual_location(scope, access.handle.instance_id(), other.prefix, other.path, snapshot.as_ref().map(|s| s.version.clone()));
         source.insert(other.prefix, other.path, location.clone(), snapshot.clone());
@@ -188,7 +188,7 @@ pub(super) async fn execute_unit(
             if let Some(move_to) = &file.move_to { effects.attempted.push(move_to.display.clone()); }
         }
         let VirtualFileCommitResult { version, actual_text, content_withheld, feedback } =
-            provider.commit(&authorized.request, VirtualFileCommit { expected: expected(&snapshot), change }).await?;
+            provider.commit(scope, &authorized.request, VirtualFileCommit { expected: expected(&snapshot), change }).await?;
         commit_feedback = feedback;
         if content_withheld {
             effects.content_withheld = true;

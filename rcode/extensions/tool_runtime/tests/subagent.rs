@@ -686,7 +686,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .contains("openai/gpt-4.1:vendor-deliberate-v2"));
     assert_eq!(
         schema["properties"]["model"]["pattern"],
-        json!(r"^\s*[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+\s*$")
+        json!(r"^\s*(@[^\s/,:]+|[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+)\s*$")
     );
     assert_eq!(
         schema["properties"]["model"]["examples"],
@@ -745,6 +745,20 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         Some(vec!["read".to_string(), "write".to_string()])
     );
     assert_eq!(spec.max_iterations, Some(3));
+    let alias_result = execute(
+        &caller,
+        vec![call("custom-alias", "spawn_custom_subagent", json!({
+            "task": "delegate using a preset",
+            "name": "preset child",
+            "model": "@fast"
+        }))],
+    ).await;
+    assert!(!alias_result[0].is_error, "{}", alias_result[0].output);
+    let alias_spec = spawner.last_spec.lock().expect("last spec lock")
+        .clone().expect("spawner invoked");
+    assert_eq!(alias_spec.provider_override, None);
+    assert_eq!(alias_spec.model_override.as_deref(), Some("@fast"));
+    assert_eq!(alias_spec.thinking_level, None);
     let defaulted = execute(
         &caller,
         vec![call(

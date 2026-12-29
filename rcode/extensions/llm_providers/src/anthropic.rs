@@ -14,7 +14,7 @@ use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use crate::turn_injection::canonical_system_notice;
 use rcode_protocol::{
-    active_tool_history_start, native_continuation_prefix_bytes, DialogMessage, LlmEventStream,
+    active_tool_history_start, native_continuation_replay_prefix_bytes, DialogMessage, LlmEventStream,
     LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
     NativeContinuationCapability, NativeContinuationDialect, PromptCacheCandidate,
     PromptCacheContext, PromptCacheStreamCandidate, PromptCacheStrategy, Role, ThinkingLevel,
@@ -168,6 +168,7 @@ impl AnthropicProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmResponse, bool)> {
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
         let credential = self.wire.resolve_dispatch()?;
         let capability = self.native_binding.capability(&self.wire, &credential);
         let prepared =
@@ -201,6 +202,7 @@ impl AnthropicProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmEventStream, bool)> {
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
         let credential = self.wire.resolve_dispatch()?;
         let capability = self.native_binding.capability(&self.wire, &credential);
         let prepared =
@@ -359,6 +361,9 @@ fn request_body(
     capability: Option<&NativeContinuationCapability>,
     cache_control: bool,
 ) -> CoreResult<(Value, Option<NativeContinuationContext>)> {
+    if req.extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY) {
+        return Err(external("Anthropic Messages cannot replay native compaction"));
+    }
     let native_continuation = continuation_context(req, provider_id, capability)?;
     let (system, messages) = build_messages(req, provider_id, capability)?;
     let mut body = Map::new();
@@ -437,6 +442,7 @@ fn build_messages(
     let mut messages: Vec<(bool, Vec<Value>)> = Vec::new();
     let mut replayed_native_assistant = false;
     for (index, message) in req.messages.iter().enumerate() {
+        let images = crate::images::attachments(message)?;
         let mailbox_from = mailbox_source(message);
         let injection_notice = canonical_system_notice(message);
         let native_content = validate_native_message(
@@ -471,6 +477,7 @@ fn build_messages(
                 if native_content.is_none() {
                     push_text_block(&mut blocks, &message.content);
                 }
+                blocks.extend(images.iter().map(crate::images::anthropic_block));
             }
             Role::Assistant => {
                 if native_content.is_none() {
@@ -489,10 +496,18 @@ fn build_messages(
                 let tool_use_id = message.tool_call_id.as_deref().ok_or_else(|| {
                     external("anthropic request contains a tool result without tool_call_id")
                 })?;
+                let content = if images.is_empty() {
+                    Value::String(message.content.clone())
+                } else {
+                    let mut content = Vec::new();
+                    push_text_block(&mut content, &message.content);
+                    content.extend(images.iter().map(crate::images::anthropic_block));
+                    Value::Array(content)
+                };
                 blocks.push(json!({
                     "type": "tool_result",
                     "tool_use_id": tool_use_id,
-                    "content": message.content,
+                    "content": content,
                     "is_error": tool_result_is_error(message, provider_id)?,
                 }));
             }
@@ -571,7 +586,7 @@ fn prefix_fingerprint(
     prefix_len: usize,
     provider_id: &str,
 ) -> CoreResult<String> {
-    let bytes = native_continuation_prefix_bytes(req, prefix_len).map_err(|_| {
+    let bytes = native_continuation_replay_prefix_bytes(req, prefix_len).map_err(|_| {
         external(format!(
             "{provider_id} could not fingerprint the native continuation request prefix"
         ))
@@ -1228,6 +1243,7 @@ struct AnthropicAssembler {
     cache_creation_input_tokens: Option<u64>,
     extra: Map<String, Value>,
     completed: bool,
+    context_overflow: bool,
 }
 
 impl AnthropicAssembler {
@@ -1249,6 +1265,7 @@ impl AnthropicAssembler {
             cache_creation_input_tokens: None,
             extra: Map::new(),
             completed: false,
+            context_overflow: false,
         }
     }
 
@@ -1488,6 +1505,10 @@ fn content_block_index(provider_id: &str, value: &Value) -> CoreResult<u32> {
 }
 
 impl SseAssembler for AnthropicAssembler {
+    fn failure(&self) -> Option<rcode_protocol::ProviderFailure> {
+        self.context_overflow.then_some(rcode_protocol::ProviderFailure::ContextOverflow)
+    }
+
     fn handle(&mut self, event: SseEvent) -> CoreResult<Assembled> {
         let data = event.data.trim();
         if data.is_empty() {
@@ -1681,6 +1702,8 @@ impl SseAssembler for AnthropicAssembler {
                 return Ok(Assembled::completed(self.finish()?));
             }
             "error" => {
+                self.context_overflow = event.data.len() <= 8 * 1024
+                    && crate::transport::structured_context_overflow(&value, true);
                 return Err(external(format!(
                     "{} returned an upstream stream error",
                     self.provider_id
@@ -1761,6 +1784,31 @@ mod prompt_cache_tests {
             extra: Map::new(),
         }
     }
+    #[test]
+    fn image_inputs_use_anthropic_content_blocks() {
+        let mut req = request("model");
+        req.messages[0].extra.insert(rcode_protocol::IMAGE_ATTACHMENTS_KEY.to_string(), json!({
+            "version": 1, "images": [{"mime_type": "image/png", "data_base64": "YWJj"}]
+        }));
+        let call = rcode_protocol::ToolCallRequest { id: "call".into(), name: "read".into(), arguments: Map::new() };
+        req.messages.push(DialogMessage::assistant("", vec![call], 2));
+        let mut tool = DialogMessage::tool_result(&rcode_protocol::ToolCallResult {
+            call_id: "call".into(), name: "read".into(), output: "done".into(),
+            is_error: false, truncated: false, images: Vec::new(),
+        }, 3);
+        tool.extra.insert(rcode_protocol::IMAGE_ATTACHMENTS_KEY.into(), json!({
+            "version": 1, "images": [{"mime_type": "image/jpeg", "data_base64": "ZGVm"}]
+        }));
+        req.messages.push(tool);
+        req.messages.push(DialogMessage::user("continue", 4));
+        let (_, messages) = super::build_messages(&req, "anthropic", None).unwrap();
+        assert_eq!(messages[0]["content"][0]["text"], "question");
+        assert_eq!(messages[0]["content"][1]["source"]["media_type"], "image/png");
+        assert_eq!(messages[0]["content"][1]["source"]["data"], "YWJj");
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "call");
+        assert_eq!(messages[2]["content"][0]["content"][1]["source"]["data"], "ZGVm");
+    }
+
 
     #[test]
     fn prompt_cache_control_requires_exact_endpoint_and_documented_model() {

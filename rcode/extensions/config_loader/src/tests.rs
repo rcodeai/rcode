@@ -12,13 +12,11 @@ use super::{
     PresetDefaults, ShellCommandRunner,
 };
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument,
-    ConfigPath, ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader,
-    ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, Engine,
-    EngineBuilder, EventEnvelope, EventReceiver, Extension, HookOutcome,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, SourceContext,
-    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    BoxFuture, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadStatus,
+    ConfigReloadedEvent, ConfigReloader, ConfigResolutionContext, ConfigValidationPayload,
+    CoreError, CoreResult, Engine, EngineBuilder, EventEnvelope, EventReceiver, Extension,
+    HookOutcome, QuiescePhase, Scope, ScopeFilter, SourceContext, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigOverrides,
@@ -171,10 +169,6 @@ impl Extension for DemoPublicOwner {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -468,7 +462,6 @@ fn engine_with_config_loader_extensions(
     let loader: Arc<dyn Extension> = extension;
     let builder = EngineBuilder::new()
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
         .expect("register config loader extension");
@@ -479,14 +472,7 @@ fn engine_with_config_loader_extensions(
     } else {
         builder
     };
-    let engine = builder.build().expect("build config loader test engine");
-    let backend_service: Arc<dyn CheckpointBackend> =
-        Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend");
-    engine
+    builder.build().expect("build config loader test engine")
 }
 
 struct PanicObserverExtension {
@@ -503,10 +489,6 @@ impl Extension for PanicObserverExtension {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -566,10 +548,6 @@ impl Extension for ConflictingOverrideSource {
         &["config_loader"]
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn prepare_sources(&self, context: &mut SourceContext<'_>) -> CoreResult<()> {
         ConfigOverrides::stage(
             context,
@@ -595,9 +573,8 @@ fn engine_with_conflicting_override_sources(
         name: "conflict_owner_right",
         value: "right-private-value",
     });
-    let engine = EngineBuilder::new()
+    EngineBuilder::new()
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
         .expect("register config loader extension")
@@ -606,14 +583,7 @@ fn engine_with_conflicting_override_sources(
         .register_arc(right)
         .expect("register right conflict source")
         .build()
-        .expect("build conflicting override source engine");
-    let backend_service: Arc<dyn CheckpointBackend> =
-        Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend");
-    engine
+        .expect("build conflicting override source engine")
 }
 
 async fn init_harness_with_conflicting_override_sources(
@@ -647,10 +617,6 @@ impl Extension for EditorScenarioOwner {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -893,7 +859,6 @@ fn engine_with_editor_scenario_owner(
     let scenario_owner: Arc<dyn Extension> = Arc::new(EditorScenarioOwner);
     let engine = EngineBuilder::new()
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
         .expect("register config loader extension")
@@ -905,12 +870,6 @@ fn engine_with_editor_scenario_owner(
         .root_scope()
         .register_service::<EditorScenarioControl>(Arc::new(EditorScenarioControl::default()))
         .expect("register editor scenario control");
-    let backend_service: Arc<dyn CheckpointBackend> =
-        Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend");
     engine
 }
 
@@ -973,8 +932,8 @@ async fn start_run(harness: &Harness) -> JoinHandle<CoreResult<()>> {
 }
 
 async fn stop_run(harness: &Harness, task: JoinHandle<CoreResult<()>>) {
-    // These standalone harnesses have no `Engine` to drive graceful checkpoint preparation,
-    // so finish the run task the way `Engine` does after commit: work cancellation.
+    // These standalone harnesses have no `Engine` to drive graceful drain,
+    // so finish the run task through forced work cancellation.
     harness.scope.request_forced_shutdown();
     let result = tokio::time::timeout(Duration::from_secs(10), task)
         .await
@@ -1083,28 +1042,16 @@ fn scope_demo_value(scope: &Scope) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Isolated `Engine` composition with the mandatory explicit backend and root participation
-/// (`EXT-INV-06`, `CTR-INV-08`).
-fn engine_with(
-    extension: Arc<ConfigLoaderExtension>,
-    backend: Arc<InMemoryCheckpointBackend>,
-    initial: Value,
-) -> Engine {
+/// Isolated `Engine` composition for the graceful-drain tests (`EXT-INV-06`, `CTR-INV-08`).
+fn engine_with(extension: Arc<ConfigLoaderExtension>, initial: Value) -> Engine {
     let extension: Arc<dyn Extension> = extension;
-    let engine = EngineBuilder::new()
+    EngineBuilder::new()
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(extension)
         .expect("register config loader extension")
         .build()
-        .expect("build isolated engine");
-    let backend_service: Arc<dyn CheckpointBackend> = backend;
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend");
-    engine
+        .expect("build isolated engine")
 }
 
 /// Gate used by the quiescence tests to hold one admitted reload inside validation.
@@ -4531,11 +4478,11 @@ fn env_prefix_override_detection_is_prefix_relative() {
 }
 
 // ---------------------------------------------------------------------------------------
-// CFG-ACC-15: stateless checkpoint participation and graceful reload quiescence
+// CFG-ACC-15: graceful reload quiescence and fresh startup ownership
 // ---------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn stateless_generation_has_no_loader_payload_and_restore_uses_current_sources() {
+async fn fresh_restart_uses_current_sources_and_quiesce_after_run_is_prompt() {
     let directory_a = TempDir::new().expect("unique temporary directory");
     let path_a = directory_a.path().join("rcode.toml");
     write_file(&path_a, "[demo]\nvalue = \"from-a\"\n");
@@ -4543,7 +4490,6 @@ async fn stateless_generation_has_no_loader_payload_and_restore_uses_current_sou
     let path_b = directory_b.path().join("rcode.toml");
     write_file(&path_b, "[demo]\nvalue = \"from-b\"\n");
 
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let initial = json!({
         "config_loader": { "watch_enabled": false, "debounce_ms": 20 }
     });
@@ -4551,41 +4497,15 @@ async fn stateless_generation_has_no_loader_payload_and_restore_uses_current_sou
     let environment_a = MapEnvironment::new().with("RCODE_CONFIG", path_string(&path_a));
     let (_signal_a, signal_receiver_a) = mpsc::unbounded_channel();
     let extension_a = test_extension(environment_a, Some(signal_receiver_a));
-    assert!(
-        matches!(
-            extension_a.checkpoint_participation(),
-            CheckpointParticipation::Stateless
-        ),
-        "config_loader must declare Stateless participation"
-    );
-    let engine = engine_with(
-        Arc::clone(&extension_a),
-        Arc::clone(&backend),
-        initial.clone(),
-    );
+    let engine = engine_with(Arc::clone(&extension_a), initial.clone());
     engine.init().await.expect("initialize engine");
     let root = engine.root_scope();
     assert_eq!(scope_demo_value(&root).as_deref(), Some("from-a"));
 
     root.request_shutdown();
-    engine.run().await.expect("graceful shutdown commits a checkpoint");
-    assert_eq!(backend.latest_generation(), Some(1));
-    let committed = backend
-        .load_latest()
-        .await
-        .expect("load committed generation")
-        .expect("generation exists");
-    assert!(
-        committed.participants.is_empty(),
-        "a stateless composition must not emit participant payloads: {committed:?}"
-    );
-    assert!(
-        !committed
-            .participants
-            .iter()
-            .any(|participant| participant.participant_id == "config_loader"),
-        "config_loader must never contribute a snapshot"
-    );
+    engine.run().await.expect("graceful drain completes");
+    assert_eq!(root.config().version(), 1);
+    assert_eq!(scope_demo_value(&root).as_deref(), Some("from-a"));
 
     // Every phase after the run task returned `Ok` stays prompt and side-effect free.
     for phase in [
@@ -4605,24 +4525,21 @@ async fn stateless_generation_has_no_loader_payload_and_restore_uses_current_sou
         matches!(reloader.reload_now().await, Err(CoreError::Cancelled)),
         "a sealed loader rejects reloads even after shutdown"
     );
-    assert_eq!(backend.latest_generation(), Some(1));
     assert_eq!(root.config().version(), 1);
     assert_eq!(scope_demo_value(&root).as_deref(), Some("from-a"));
 
-    // A restart is an ordinary fresh startup: the prior effective document is not replayed
-    // and no configuration value travels through the generation.
+    // A restart is an ordinary fresh startup: the prior effective document is not replayed.
     let environment_b = MapEnvironment::new().with("RCODE_CONFIG", path_string(&path_b));
     let extension_b = test_extension(environment_b, None);
-    let engine_b = engine_with(extension_b, Arc::clone(&backend), initial);
-    engine_b.init().await.expect("restore finds no payload to apply");
+    let engine_b = engine_with(extension_b, initial);
+    engine_b.init().await.expect("fresh startup succeeds");
     let root_b = engine_b.root_scope();
     assert_eq!(
         scope_demo_value(&root_b).as_deref(),
         Some("from-b"),
-        "restore must not replay the previous process's effective document"
+        "restart must not replay the previous process's effective document"
     );
     assert_eq!(root_b.config().version(), 1);
-    assert_eq!(backend.latest_generation(), Some(1));
     engine_b.shutdown().await.expect("shutdown second engine");
 }
 

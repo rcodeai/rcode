@@ -30,6 +30,12 @@ impl Default for TrackingConfig {
 const BUCKET_LIMITS_MS: [u64; 7] = [10, 50, 100, 500, 1_000, 5_000, 30_000];
 const BUCKET_COUNT: usize = BUCKET_LIMITS_MS.len() + 1;
 
+/// Schema version of the retained local observability stats payload (`OBS-API-05`).
+///
+/// The version pins the histogram bucket layout and the `TurnUsage` reconciliation meaning;
+/// changing either requires a new schema.
+pub(crate) const STATS_SCHEMA_VERSION: u32 = 1;
+
 fn read<T>(table: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     table.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -202,7 +208,7 @@ impl AgentNode {
 /// authoritative target is `max(turn_total, observed_llm_usage)`; only the not-yet-added delta is
 /// applied to session/global totals. Aggregation is therefore commutative and never double
 /// counts regardless of dispatch order (`OBS-API-03`, `OBS-ACC-01`).
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct TurnUsage {
     observed: TokenUsage,
     total: Option<TokenUsage>,
@@ -256,11 +262,12 @@ pub(crate) struct SessionMetrics {
     turn_tokens: HashMap<(AgentId, TurnId), TurnUsage>,
 }
 
-/// Serialized form of [`LatencySummary`] for checkpoint schema version 1.
+/// Serialized form of [`LatencySummary`] for local stats schema version 1.
 ///
 /// The bucket vector is validated against the schema-pinned layout on restore; a wrong bucket
 /// count is rejected rather than reinterpreted (`OBS-API-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredLatency {
     pub(crate) count: u64,
     pub(crate) total_ms: u64,
@@ -335,8 +342,9 @@ impl StoredLatency {
     }
 }
 
-/// Serialized agent-tree row for checkpoint schema version 1.
+/// Serialized agent-tree row for local stats schema version 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredAgent {
     pub(crate) agent_id: AgentId,
     pub(crate) parent: Option<AgentId>,
@@ -346,11 +354,12 @@ pub(crate) struct StoredAgent {
     pub(crate) status: Option<TurnCompletionStatus>,
 }
 
-/// Serialized token-reconciliation row for checkpoint schema version 1 (`OBS-API-05`).
+/// Serialized token-reconciliation row for local stats schema version 1 (`OBS-API-05`).
 ///
 /// `observed`, `total`, and `added` are preserved verbatim so a turn whose LLM usage and turn
-/// completion straddle the checkpoint continues to reconcile to `max(total, observed)`.
+/// completion straddle a graceful shutdown continues to reconcile to `max(total, observed)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredTurnUsage {
     pub(crate) agent_id: AgentId,
     pub(crate) turn_id: TurnId,
@@ -359,8 +368,9 @@ pub(crate) struct StoredTurnUsage {
     pub(crate) added: TokenUsage,
 }
 
-/// Serialized per-session row for checkpoint schema version 1.
+/// Serialized per-session row for local stats schema version 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredSession {
     pub(crate) session_id: SessionId,
     pub(crate) metrics: AgentMetrics,
@@ -369,25 +379,28 @@ pub(crate) struct StoredSession {
     pub(crate) turns: Vec<StoredTurnUsage>,
 }
 
-/// Complete, deterministic checkpoint payload for the observability participant.
+/// Complete, deterministic versioned payload for the observability local stats snapshot.
 ///
 /// Rows, agents, and turn entries are sorted by their keys during capture, so an unchanged
-/// collector always yields equal bytes. It carries no log/config/sink state (`OBS-API-05`).
+/// collector always yields equal payload values. It carries no log/config/sink state
+/// (`OBS-API-05`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CollectorState {
+    pub(crate) schema_version: u32,
     pub(crate) global: AgentMetrics,
     pub(crate) global_tool_latency: StoredLatency,
     pub(crate) sessions: Vec<StoredSession>,
 }
 
-/// Validated, ready-to-install checkpoint state; no payload bytes are retained after preparation.
+/// Validated, ready-to-install retained state; no payload bytes are retained after validation.
 pub(crate) struct RestoredCollector {
     global: AgentMetrics,
     global_tool_latency: LatencySummary,
     sessions: HashMap<SessionId, SessionMetrics>,
 }
 
-/// Validates decoded checkpoint rows and rebuilds the live per-session table off to the side.
+/// Validates decoded retained rows and rebuilds the live per-session table off to the side.
 ///
 /// Fails closed on duplicate rows and inconsistent histogram/reconciliation values; performs no
 /// live mutation, I/O, logging, or error echo of payload contents (`OBS-API-05`).
@@ -477,7 +490,7 @@ impl MetricsCollector {
         }
     }
 
-    /// Captures the complete collector state for checkpoint schema version 1.
+    /// Captures the complete collector state for local stats schema version 1.
     ///
     /// Read-only and deterministic: session rows, agent rows, and turn entries are sorted by
     /// their keys, so an unchanged collector always produces an equal payload. Callers must have
@@ -528,6 +541,7 @@ impl MetricsCollector {
             .collect();
         rows.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
         CollectorState {
+            schema_version: STATS_SCHEMA_VERSION,
             global: self.global.snapshot(),
             global_tool_latency: StoredLatency::from_summary(
                 self.global.tool_latency.snapshot(),
@@ -536,7 +550,7 @@ impl MetricsCollector {
         }
     }
 
-    /// Installs prepared checkpoint state wholesale, without replaying any event.
+    /// Installs validated retained state wholesale, without replaying any event.
     ///
     /// Runs before any observer loop, so the global atomics and the replaced per-session table
     /// become visible together before admission opens (`OBS-API-05`).

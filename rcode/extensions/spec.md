@@ -8,16 +8,17 @@
 
 Defines the container rules for official first-party extensions under `extensions/`. Official extensions are decomposed into independent crates implementing all domain, storage, provider, tooling, configuration, frontend, and observability capabilities outside `rcode-core` (`DIR-INV-01`, `DIR-INV-02`, `ARCH-INV-01`).
 
-Checkpoint participation is part of the mandatory `rcode_core::Extension` contract for every child extension (`EXT-INV-07`, `CORE-API-09`): each one explicitly declares `Stateless` or supplies its `CheckpointParticipant`, contributes `quiesce` fences for every ingress, producer, internal-admission, or observer role it owns, and joins its own producer/publication futures before its `DrainProducers` returns.
+Graceful drain is part of the mandatory `rcode_core::Extension` contract for every child extension (`EXT-INV-07`, `CORE-API-09`): each extension implements `quiesce` for every ingress, producer, internal-admission, or observer role it owns, joins its own producer/publication futures before `DrainProducers` returns, seals remaining internal admission before draining owned observers in `DrainObservers`, and may perform owner-local persistence only in `quiesce` after its ordering obligations. No extension declares global lifecycle participation or provides a global capture/restore backend.
 
 ## Structure & Naming Conventions
 
 ```text
 extensions/
 ├── spec.md                   # This container specification
-├── checkpoint_support/       # Package: rcode-checkpoint-support
+├── data_store/               # Package: rcode-data-store (PROTO-API-15)
 ├── provider_command/         # Package: rcode-provider-command
 ├── config_command/           # Package: rcode-config-command
+├── context_management/       # Package: rcode-context-management (CTX-API-01)
 ├── vault/                    # Package: rcode-vault
 │   ├── Cargo.toml
 │   ├── spec.md
@@ -81,7 +82,7 @@ extensions/
 - **`EXT-INV-04` (Layered Contract Ownership & Hot-Reload Participation)**: Use `CTR-API-04` for independent feature contracts and `CTR-INV-11` for configuration and overrides.
 - **`EXT-INV-05` (Multi-Session & Scope Safety)**: Follow `CTR-INV-11` scope and observer rules.
 - **`EXT-INV-06` (Isolated Unit Testing)**: Apply the isolated testing requirements of `CTR-INV-07` and `CTR-INV-11`.
-- **`EXT-INV-07` (Checkpoint Participation, State Ownership & Graceful Quiescence)**: Apply `CTR-INV-08` and `CTR-INV-11` for participation, payload redaction, backend selection and quiescence.
+- **`EXT-INV-07` (Graceful Drain & State Ownership)**: Apply `CORE-API-09` and `CTR-INV-02` quiescence/ordering/joining rules and `CTR-INV-11` state ownership. Every extension owns its `quiesce` fences and optional owner-local persistence; shared global small data uses the composed Protocol `DataStore` service (`PROTO-API-15`) when available, and session small data uses `SessionStore` leases (`PROTO-API-06`).
 
 ## Exclusions (`MUST NOT`)
 
@@ -94,6 +95,6 @@ extensions/
 
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
-| `EXT-DEC-01` | 8 orthogonal official extension crates (`agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend_cli`, `frontend_daemon`, `observability`) | Legacy 3-crate layout (`cli_interface`, `dialog_llm`, `tool_executor`); single monolithic `extensions` crate | Eliminates hidden coupling between agent orchestration, wire protocols, storage, config hot reload, and UI frontends while letting presets link only what they need. |
+| `EXT-DEC-01` | Orthogonal official extension crates (for example, `agent_runtime`, `session_store`, `data_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend_cli`, `frontend_daemon`, `observability`) | Legacy 3-crate layout (`cli_interface`, `dialog_llm`, `tool_executor`); single monolithic `extensions` crate | Eliminates hidden coupling between agent orchestration, wire protocols, storage, config hot reload, and UI frontends while letting presets link only what they need. |
 | `EXT-DEC-02` | Require `[package.metadata.rcode]` + `create_extension()` factory on every official extension crate | Hardcoded registration lists in presets; `Default`-only constructors | Uniformly supports `rcode-build` compile-time auto-discovery and runtime config loading via `ConfigStore`. |
-| `EXT-DEC-03` | Declare `Stateless` for configuration/provider/policy-derived runtime resources and for live OS/RPC connection state, and restore only state that cannot be rebuilt from current configuration, external durable stores, or startup wiring; quiesce seals ingress before core captures anything | Checkpointing derived registries, policies, watchers, listeners, token buckets, timers, or in-flight work; conditional participation; relying on an implicit `Stateless` default | Keeps generations minimal and free of configuration values and application-managed credentials while preserving user-authored content verbatim, makes current configuration authoritative after restart, and prevents a stale or partially drained resource from being restored over newer external state. |
+| `EXT-DEC-03` | Own persistence is written when produced or committed through per-extension storage (`DataStore` global namespaces/paths, `SessionStore` session data, or explicit owned directories); graceful `quiesce` drains ingress, producers, and observers in core order and allows owner-local finalization only after ordering obligations, with no global lifecycle capture or restore | Global lifecycle participation, cross-extension capture/restore generations, or relying on `shutdown` for graceful persistence | Keeps each extension's data lifecycle independent and durable without stale restore over newer external state, while preserving deterministic graceful drain and destructive-cancellation boundaries (`CORE-API-09`, `CTR-INV-02`). |

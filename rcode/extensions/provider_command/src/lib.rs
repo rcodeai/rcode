@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Waker};
 use async_trait::async_trait;
-use rcode_core::{CheckpointParticipation, CoreError, CoreResult, Extension, Scope};
+use rcode_core::{CoreError, CoreResult, Extension, Scope};
 use rcode_protocol::{operation_message_kinds as kinds, topics, ActivityStatus, CallerCommand,
     CallerCommandResult, CommandAlternative, CommandArgCardinality as Cardinality, CommandArgKind,
     CommandArgSpec, CommandCaller, CommandCandidateSource, CommandContext, CommandGrammar,
@@ -28,7 +28,6 @@ struct ProviderCommandExtension { stop: Mutex<Option<oneshot::Sender<()>>> }
 #[async_trait]
 impl Extension for ProviderCommandExtension {
     fn name(&self) -> &str { SOURCE }
-    fn checkpoint_participation(&self) -> CheckpointParticipation { CheckpointParticipation::Stateless }
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         scope.get_or_init_service(|| Arc::new(ProviderAuthRegistry::default()));
         let root = Arc::new(scope.clone());

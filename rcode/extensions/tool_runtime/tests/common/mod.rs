@@ -8,9 +8,9 @@
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigReloadOutcome,
-    ConfigReloadStatus, ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult,
-    Extension, HookOutcome, Scope, ScopeId, HOOK_CONFIG_VALIDATE,
+    BoxFuture, ConfigDiagnostic, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus,
+    ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome,
+    Scope, ScopeId, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId, SessionMeta,
@@ -186,10 +186,6 @@ impl TestSourceCoordinator {
 impl Extension for TestSourceCoordinator {
     fn name(&self) -> &str {
         SOURCE_COORDINATOR
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {

@@ -1,6 +1,6 @@
 //! End-to-end initial provider activation (`BAL-ACC-01`).
 use std::sync::Arc;
-use rcode_core::{CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, CoreResult, Engine, EngineBuilder, Extension, InMemoryCheckpointBackend, Scope};
+use rcode_core::{ConfigDocument, CoreError, CoreResult, Engine, EngineBuilder, Extension, Scope};
 use rcode_config_contract::{ApplyTiming, BindingRegistry, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, OwnerDeclaration, PartialSection, PersistenceSensitivity, SectionAbsent, SectionNull, UnknownFields};
 use rcode_core::ConfigResolutionContext;
 use rcode_protocol::{LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelSpec, ProviderDeclaration, ProviderOwner, ProviderRegistry, RouteRequest, SessionId};
@@ -14,7 +14,6 @@ struct OtherConfigOwner;
 impl Extension for OtherConfigOwner {
     fn name(&self) -> &str { "other_config_fixture" }
     fn after(&self) -> &[&str] { &["llm_balancer"] }
-    fn checkpoint_participation(&self) -> CheckpointParticipation { CheckpointParticipation::Stateless }
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         const FIELD: FieldKey = FieldKey::new("enabled");
         const PATH: FieldPath = FieldPath::new(&["other_config_fixture", "enabled"]);
@@ -48,7 +47,6 @@ impl LlmProvider for PhysicalProvider {
 #[async_trait::async_trait]
 impl Extension for PhysicalOwner {
     fn name(&self) -> &str { "llm_providers" }
-    fn checkpoint_participation(&self) -> CheckpointParticipation { CheckpointParticipation::Stateless }
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
         let owner = registry.claim_owner("physical_fixture", ProviderDeclaration::fixed(vec!["physical".into()]))?;
@@ -64,16 +62,12 @@ impl Extension for PhysicalOwner {
 fn engine(section: serde_json::Value) -> Engine {
     let mut config = ConfigDocument::new();
     config.insert("llm_balancer".into(), section);
-    let engine = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+    EngineBuilder::new()
         .with_initial_config(config)
         .register(PhysicalOwner).unwrap()
         .register_arc(crate::create_extension().unwrap()).unwrap()
         .register(OtherConfigOwner).unwrap()
-        .build().unwrap();
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    engine.root_scope().register_service::<dyn CheckpointBackend>(backend).unwrap();
-    engine
+        .build().unwrap()
 }
 
 fn request(group: &str, model: &str) -> RouteRequest {

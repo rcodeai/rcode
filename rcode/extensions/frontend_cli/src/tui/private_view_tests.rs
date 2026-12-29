@@ -3352,6 +3352,7 @@ async fn cli_api_10_background_report_live_and_replay_frames_match_once() {
     assert!(!live_frame.contains("[system]"), "{live_frame}");
 
     let mut report_message = rcode_protocol::DialogMessage {
+        id: None,
         role: rcode_protocol::Role::System,
         content: "REPORT MODEL BODY".to_string(),
         tool_calls: Vec::new(),
@@ -3446,6 +3447,7 @@ async fn cli_api_10_failed_reference_replay_renders_header_reason_once() {
     presentation.revision = 1;
 
     let mut tool_message = rcode_protocol::DialogMessage {
+        id: None,
         role: rcode_protocol::Role::Tool,
         content: stored_error.clone(),
         tool_calls: Vec::new(),
@@ -6600,6 +6602,7 @@ fn indexed_replay_message(
         );
     }
     rcode_protocol::DialogMessage {
+        id: None,
         role,
         content: content.to_string(),
         tool_calls: Vec::new(),

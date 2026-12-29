@@ -5,10 +5,10 @@
 //! overrides, installs the initial snapshot through `ConfigSourceAuthority::replace_initial`, and
 //! drives native filesystem, `SIGHUP`, and programmatic reloads through the core two-phase
 //! transaction (`CFG-API-01..07`, `CFG-EXC-02..04`, `CTR-INV-04`, `CTR-INV-06`, `CTR-INV-07`).
-//! Configuration is startup-derived and never checkpointed; `StopIngress` seals watcher,
+//! Configuration is startup-derived and never persisted; `StopIngress` seals watcher,
 //! SIGHUP, and debounce ingress while manual reload and editor operations stay admitted through
 //! `DrainProducers`, and `DrainObservers` seals that gate and drains every previously admitted
-//! loader transaction before a graceful generation is captured (`CFG-API-07`, `CFG-DEC-07`).
+//! loader transaction before graceful drain completes (`CFG-API-07`, `CFG-DEC-07`).
 
 #![forbid(unsafe_code)]
 
@@ -32,7 +32,7 @@ mod tests;
 
 use async_trait::async_trait;
 use rcode_core::{
-    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
+    ConfigDiagnostic, ConfigDocument, ConfigPath,
     ConfigReloadFailedEvent, ConfigReloadOutcome, ConfigReloader, ConfigResolutionContext,
     ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, Extension,
     ConfigReloadStatus, HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope,
@@ -2287,11 +2287,6 @@ impl Extension for ConfigLoaderExtension {
 
     fn after(&self) -> &[&str] {
         &[]
-    }
-
-    // Spec: CFG-API-07, CFG-DEC-07
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     // Spec: CORE-API-02, CFG-API-10

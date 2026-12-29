@@ -3,9 +3,8 @@
 #![allow(dead_code)]
 
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, ConfigReloadOutcome, ConfigSourceAuthority,
-    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
-    HOOK_CONFIG_VALIDATE,
+    ConfigDocument, ConfigReloadOutcome, ConfigSourceAuthority, ConfigValidationPayload,
+    CoreError, CoreResult, Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
 use rcode_llm_providers::{EnvSource, LlmProvidersExtension};
 use rcode_protocol::{LlmProvider, ProviderDeclaration, ProviderOwner, ProviderRegistry};
@@ -111,10 +110,6 @@ impl Extension for ConfigSourceFixture {
         Self::EXTENSION_NAME
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
         let mut slot = self
             .authority
@@ -165,10 +160,6 @@ impl TestProviderPlugins {
 impl Extension for TestProviderPlugins {
     fn name(&self) -> &str {
         "test_provider_plugins"
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {

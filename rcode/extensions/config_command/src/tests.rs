@@ -9,8 +9,8 @@ use rcode_config_contract::{
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadOutcome,
-    ConfigReloadStatus, ConfigResolutionContext, CoreError, HookOutcome,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus,
+    ConfigResolutionContext, CoreError, HookOutcome,
 };
 use rcode_protocol::{
     command_input_policy, parse_command, CallerCommand, CommandCompletionContext,
@@ -191,10 +191,6 @@ fn extension_composes_the_command_without_loader_and_has_no_fallback_when_absent
 
     let extension = create_extension().unwrap();
     assert_eq!(extension.name(), "config_command");
-    assert!(matches!(
-        extension.checkpoint_participation(),
-        CheckpointParticipation::Stateless
-    ));
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
     block_on(extension.init(&scope)).unwrap();
     assert!(scope.service::<dyn ConfigEditor>().is_none());

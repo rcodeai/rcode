@@ -8,8 +8,8 @@ use rcode_protocol::{
     classify_command_name, command_input_policy, help_syntax, parse_command,
     CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
     CommandCandidateSource, CommandChoice, CommandGrammar, CommandHistory, CommandInputPolicy,
-    CommandInputs, CommandInvocation, CommandRegistry, CommandSpec, CommandSyntax,
-    RegisteredCommand,
+    CommandInputs, CommandInvocation, CommandOptionArity, CommandOptionSpec, CommandRegistry,
+    CommandSpec, CommandSyntax, RegisteredCommand,
 };
 use std::collections::HashSet;
 
@@ -271,10 +271,25 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
         vec![Vec::new()],
     );
     retry.input_policy.echo = false;
+    let mut attach = command_spec(
+        "/attach",
+        &[],
+        "stage an image or clear staged images for the focused session",
+        vec![vec![argument("path", CommandArgKind::Token, CommandArgCardinality::Required)], Vec::new()],
+    );
+    attach.grammar.alternatives[1].options.push(CommandOptionSpec {
+        name: "clear".to_string(),
+        long: "clear".to_string(),
+        short: None,
+        description: "Discard staged images".to_string(),
+        arity: CommandOptionArity::Flag,
+        repeatable: false,
+    });
     let mut specs = vec![
         session_command_spec(),
         subagent_command_spec(),
         tools_command_spec(),
+        attach,
         retry,
         command_spec(
             "/exit",
@@ -681,6 +696,28 @@ mod tests {
             .specs()
             .iter()
             .any(|spec| spec.name == "/thinking" && spec.summary != "shared thinking"));
+    }
+
+    #[test]
+    fn attachment_command_is_local_on_both_surfaces() {
+        for tui in [false, true] {
+            let view = command_view(None, tui);
+            assert!(view.is_local_spelling("/attach"));
+            let parsed = parse("/attach \"image file.png\"", view.specs()).unwrap();
+            match parsed {
+                Command::Invocation(invocation) => {
+                    assert_eq!(invocation.arguments[0].value, "image file.png");
+                }
+                _ => panic!("expected attachment command"),
+            }
+            let clear = parse("/attach --clear", view.specs()).unwrap();
+            match clear {
+                Command::Invocation(invocation) => {
+                    assert_eq!(invocation.options[0].name, "clear");
+                }
+                _ => panic!("expected clear command"),
+            }
+        }
     }
 
     #[test]

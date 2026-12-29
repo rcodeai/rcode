@@ -1171,7 +1171,7 @@ impl ToolRuntimeExecutor {
             Ok(HookOutcome::ShortCircuit) => {
                 // Short-circuiting replaces execution with the hook's outcome.
                 presentation.mark_hook_rewritten();
-                let result = before.short_circuit_result.take().unwrap_or_else(|| {
+                let mut result = before.short_circuit_result.take().unwrap_or_else(|| {
                     ToolCallResult {
                         call_id: before.call.id.clone(),
                         name: before.call.name.clone(),
@@ -1181,8 +1181,10 @@ impl ToolRuntimeExecutor {
                         ),
                         is_error: true,
                         truncated: false,
+                        images: Vec::new(),
                     }
                 });
+                result.images.clear();
                 let status = if result.is_error {
                     ToolPresentationStatus::Failed
                 } else {
@@ -1644,6 +1646,7 @@ impl ToolRuntimeExecutor {
         let mut preview = PreviewSubscription::new(&presentation);
         let preview_signal = Arc::clone(&preview.signal);
         let virtual_dispatch = Arc::new(AtomicBool::new(false));
+        let image_output = Arc::new(Mutex::new(Vec::new()));
         let execution_tool = Arc::clone(&tool);
         let executed = {
             let invocation = async move {
@@ -1684,7 +1687,7 @@ impl ToolRuntimeExecutor {
             };
             let timed = tokio::time::timeout(
                 Duration::from_millis(workspace_policy.default_timeout_ms),
-                virtual_output::track(Arc::clone(&virtual_dispatch), invocation),
+                virtual_output::track(Arc::clone(&virtual_dispatch), Arc::clone(&image_output), invocation),
             );
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
@@ -1804,6 +1807,7 @@ impl ToolRuntimeExecutor {
             output,
             is_error: false,
             truncated: false,
+            images: std::mem::take(&mut *image_output.lock().unwrap()),
         };
         if virtual_result && tool.preserve_output(&result.output) {
             result.is_error = tool.output_is_error(&result.output);
@@ -1826,6 +1830,11 @@ impl ToolRuntimeExecutor {
         // Compare before the post-hook cap so an expanded rewrite that is bounded back to the
         // original bytes still counts as an actual hook change.
         let after_rewritten = after.result != authoritative_result;
+        if after_rewritten || after.result.is_error {
+            after.result.images.clear();
+        } else {
+            after.result.images = authoritative_result.images.clone();
+        }
         if after_rewritten {
             presentation.mark_hook_rewritten();
         }
@@ -1933,6 +1942,7 @@ impl ToolRuntimeExecutor {
         let execution_presentation = presentation.clone();
         let invocation_scope = scope.clone();
         let virtual_dispatch = Arc::new(AtomicBool::new(false));
+        let image_output = Arc::new(Mutex::new(Vec::new()));
         let execution_tool = Arc::clone(&tool);
         let executed = {
             let invocation = async move {
@@ -1977,7 +1987,7 @@ impl ToolRuntimeExecutor {
                 }
             };
             let timed =
-                tokio::time::timeout(Duration::from_millis(default_timeout_ms), virtual_output::track(Arc::clone(&virtual_dispatch), invocation));
+                tokio::time::timeout(Duration::from_millis(default_timeout_ms), virtual_output::track(Arc::clone(&virtual_dispatch), Arc::clone(&image_output), invocation));
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
             pin_mut!(cancelled);
@@ -2048,6 +2058,7 @@ impl ToolRuntimeExecutor {
                     output,
                     is_error: false,
                     truncated: false,
+                    images: std::mem::take(&mut *image_output.lock().unwrap()),
                 };
                 if virtual_result && tool.preserve_output(&result.output) {
                     result.is_error = tool.output_is_error(&result.output);
@@ -2069,6 +2080,11 @@ impl ToolRuntimeExecutor {
                 // Compare before the post-hook cap so an expanded rewrite that is bounded back to
                 // the original bytes still counts as an actual hook change.
                 let after_rewritten = after.result != authoritative_result;
+                if after_rewritten || after.result.is_error {
+                    after.result.images.clear();
+                } else {
+                    after.result.images = authoritative_result.images.clone();
+                }
                 if after_rewritten {
                     presentation.mark_hook_rewritten();
                 }
@@ -2085,6 +2101,7 @@ impl ToolRuntimeExecutor {
                         output: message,
                         is_error: true,
                         truncated,
+                        images: Vec::new(),
                     };
                     (
                         result,
@@ -2141,6 +2158,7 @@ impl ToolRuntimeExecutor {
                     output: message,
                     is_error: true,
                     truncated,
+                    images: Vec::new(),
                 };
                 (result, ToolPresentationStatus::Failed, feedback)
             }
@@ -2163,6 +2181,7 @@ impl ToolRuntimeExecutor {
                     output: message,
                     is_error: true,
                     truncated,
+                    images: Vec::new(),
                 };
                 extra.finalize();
                 (result, status, ToolFeedback::Standard)
@@ -2300,6 +2319,7 @@ impl ToolRuntimeExecutor {
             output: message,
             is_error: true,
             truncated,
+            images: Vec::new(),
         };
         self.publish_completed(
             scope,
@@ -2351,6 +2371,7 @@ impl ToolRuntimeExecutor {
                         output: String::new(),
                         is_error: completed_event.result.is_error,
                         truncated: completed_event.result.truncated,
+                        images: Vec::new(),
                     },
                     duration_ms: completed_event.duration_ms,
                     feedback: completed_event.feedback,

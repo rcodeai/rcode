@@ -1,7 +1,8 @@
-//! `LLM-ACC-06` and `LLM-ACC-12`: stateless checkpoint participation, rebuild, and no-op quiescence.
+//! `LLM-ACC-06` and `LLM-ACC-12`: fresh startup rebuild, ephemeral prompt-cache state, and
+//! graceful quiescence.
 //!
-//! Every composition explicitly registers `InMemoryCheckpointBackend`, declares root
-//! `Stateless` participation, and owns its loopback servers, channels, and scopes (`CTR-INV-07`).
+//! Every composition is isolated, owns no durable payload, and owns its loopback servers,
+//! channels, and scopes (`CTR-INV-07`).
 
 #![cfg(feature = "openai")]
 
@@ -10,8 +11,7 @@ mod common;
 use common::{MapEnv, MockServer, Reply, TestProviderPlugins};
 use futures_util::StreamExt;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, CoreResult, Engine,
-    EngineBuilder, Extension, InMemoryCheckpointBackend, QuiescePhase, Scope,
+    ConfigDocument, CoreError, CoreResult, Engine, EngineBuilder, Extension, QuiescePhase, Scope,
 };
 use rcode_llm_providers::{ApiKeySource, LlmProvidersExtension, ProviderSettings};
 use rcode_protocol::{
@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-const ENV_SENTINEL: &str = "LLM_CHECKPOINT_TEST_KEY_7f1a";
+const ENV_SENTINEL: &str = "LLM_QUIESCE_TEST_KEY_7f1a";
 const SECRET_SENTINEL: &str = "sk-runtime-secret-sentinel-4d2c";
 const QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -159,26 +159,14 @@ fn make_extension(
     (concrete, erased)
 }
 
-fn build_engine(
-    config: ConfigDocument,
-    extensions: Vec<Arc<dyn Extension>>,
-    backend: &Arc<InMemoryCheckpointBackend>,
-) -> Engine {
-    let mut builder = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_initial_config(config);
+fn build_engine(config: ConfigDocument, extensions: Vec<Arc<dyn Extension>>) -> Engine {
+    let mut builder = EngineBuilder::new().with_initial_config(config);
     for extension in extensions {
         builder = builder
             .register_arc(extension)
             .expect("register test extension");
     }
-    let engine = builder.build().expect("build isolated engine");
-    let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend exactly once");
-    engine
+    builder.build().expect("build isolated engine")
 }
 
 fn request(provider: &str) -> LlmRequest {
@@ -213,18 +201,11 @@ async fn quiesce_all(extension: &LlmProvidersExtension, scope: &Scope) {
 }
 
 #[tokio::test]
-async fn declares_stateless_and_commits_no_llm_payload() {
+async fn graceful_drain_keeps_the_enabled_provider_registry() {
     let (_, extension) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
-    assert!(matches!(
-        extension.checkpoint_participation(),
-        CheckpointParticipation::Stateless
-    ));
-
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let engine = build_engine(
         document(json!({ "openai-main": provider_entry("http://127.0.0.1:9/v1") })),
         vec![extension],
-        &backend,
     );
     engine.init().await.expect("engine init");
     let registry = engine
@@ -234,37 +215,13 @@ async fn declares_stateless_and_commits_no_llm_payload() {
     assert_eq!(registry.list(), vec!["openai-main".to_string()]);
 
     engine.root_scope().request_shutdown();
-    engine.run().await.expect("graceful run commits a generation");
-
-    let generation = backend
-        .load_latest()
-        .await
-        .expect("read in-memory generation")
-        .expect("graceful run must commit a generation");
-    assert_eq!(generation.generation, 1);
-    assert!(
-        generation.participants.is_empty(),
-        "stateless extensions contribute no snapshot: {:?}",
-        generation.participants
-    );
-    let rendered = format!("{generation:?}");
-    for secret in [
-        "llm_providers",
-        "openai-main",
-        ENV_SENTINEL,
-        SECRET_SENTINEL,
-        "127.0.0.1:9",
-    ] {
-        assert!(
-            !rendered.contains(secret),
-            "checkpoint leaked provider material {secret}: {rendered}"
-        );
-    }
+    engine.run().await.expect("graceful drain completes");
+    assert_eq!(registry.list(), vec!["openai-main".to_string()]);
 }
 
 struct FakeProvider {
     id: String,
-    /// Runtime-supplied credentials live only in this process; checkpointing never sees them.
+    /// Runtime-supplied credentials live only in this process; nothing persists them.
     #[allow(dead_code)]
     settings: ProviderSettings,
 }
@@ -300,7 +257,6 @@ fn third_party_provider() -> Arc<dyn LlmProvider> {
 
 #[tokio::test]
 async fn restart_rebuilds_current_config_and_preserves_third_party_provider() {
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let env = Arc::new(MapEnv::new(&[(ENV_SENTINEL, SECRET_SENTINEL)]));
 
     let third_party = third_party_provider();
@@ -314,17 +270,13 @@ async fn restart_rebuilds_current_config_and_preserves_third_party_provider() {
     let first = build_engine(
         document(json!({ "retired": provider_entry("http://127.0.0.1:9/v1") })),
         vec![first_extension, Arc::clone(&third_party_extension)],
-        &backend,
     );
     first.init().await.expect("first engine init");
     first.root_scope().request_shutdown();
-    first
-        .run()
-        .await
-        .expect("first engine commits its stateless generation");
+    first.run().await.expect("first engine graceful drain");
 
     // Restart with a changed section and an environment that no longer supplies the configured
-    // key: restore must neither resurrect the previous provider nor resolve credentials.
+    // key: fresh startup must neither resurrect the previous provider nor resolve credentials.
     let second_extension: Arc<dyn Extension> = Arc::new(
         LlmProvidersExtension::with_env(Arc::new(MapEnv::default()))
             .expect("build restarted llm_providers extension"),
@@ -332,14 +284,13 @@ async fn restart_rebuilds_current_config_and_preserves_third_party_provider() {
     let second = build_engine(
         document(json!({ "added": provider_entry("http://127.0.0.1:9/v1") })),
         vec![second_extension, third_party_extension],
-        &backend,
     );
-    second.init().await.expect("restore from stateless generation");
+    second.init().await.expect("fresh second startup");
 
     let registry = second
         .root_scope()
         .require_service::<ProviderRegistry>()
-        .expect("registry exists after restore");
+        .expect("registry exists after fresh startup");
     assert_eq!(registry.list(), vec!["added".to_string(), "third-party".to_string()]);
     assert!(registry.get("retired").is_none());
     assert!(registry.get("added").is_some());
@@ -348,27 +299,15 @@ async fn restart_rebuilds_current_config_and_preserves_third_party_provider() {
         .expect("third-party provider must be untouched");
     assert!(Arc::ptr_eq(&surviving_third_party, &third_party));
 
-    let generation = backend
-        .load_latest()
-        .await
-        .expect("read in-memory generation")
-        .expect("generation remains committed");
-    assert!(generation.participants.is_empty());
-    let rendered = format!("{generation:?}");
-    assert!(!rendered.contains(SECRET_SENTINEL));
-    assert!(!rendered.contains("third-party"));
-
     second.shutdown().await.expect("second engine shutdown");
 }
 
 #[tokio::test]
 async fn quiesce_after_run_natural_exit_is_noop_and_keeps_registry() {
     let (extension, erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let engine = build_engine(
         document(json!({ "openai-main": provider_entry("http://127.0.0.1:9/v1") })),
         vec![erased.clone()],
-        &backend,
     );
     engine.init().await.expect("engine init");
 
@@ -421,21 +360,19 @@ async fn quiesce_does_not_cancel_in_flight_complete_or_stream() {
 
     let (complete_gate_tx, complete_gate_rx) = tokio::sync::oneshot::channel();
     let complete_server = MockServer::start(vec![Reply::json_staged(
-        r#"{"id":"resp_checkpoint_complete","object":"response","status":"completed","model":"test-model","output":["#.to_string(),
+        r#"{"id":"resp_quiesce_complete","object":"response","status":"completed","model":"test-model","output":["#.to_string(),
         complete_gate_rx,
-        r#"{"id":"msg_checkpoint_complete","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"complete-ok"}]}],"usage":{"input_tokens":11,"output_tokens":3}}"#.to_string(),
+        r#"{"id":"msg_quiesce_complete","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"complete-ok"}]}],"usage":{"input_tokens":11,"output_tokens":3}}"#.to_string(),
     )])
     .await;
 
     let (extension, erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let engine = build_engine(
         document(json!({
             "stream-provider": provider_entry(&stream_server.base_url()),
             "complete-provider": provider_entry(&complete_server.base_url()),
         })),
         vec![erased],
-        &backend,
     );
     engine.init().await.expect("engine init");
     let registry = engine
@@ -504,18 +441,16 @@ async fn quiesce_does_not_cancel_in_flight_complete_or_stream() {
 }
 
 #[tokio::test]
-async fn post_checkpoint_work_cancellation_aborts_stream() {
+async fn post_quiesce_work_cancellation_aborts_stream() {
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
     let head = response_text_stream_head("resp_cancel", "msg_cancel");
     let tail = response_text_stream_tail("resp_cancel", "msg_cancel");
     let server = MockServer::start(vec![Reply::sse_gated(head, gate_rx, tail)]).await;
 
     let (extension, erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let engine = build_engine(
         document(json!({ "stream-provider": provider_entry(&server.base_url()) })),
         vec![erased],
-        &backend,
     );
     engine.init().await.expect("engine init");
     let provider = engine
@@ -538,7 +473,7 @@ async fn post_checkpoint_work_cancellation_aborts_stream() {
     assert_eq!(first, LlmStreamEvent::TextDelta("first".to_string()));
 
     quiesce_all(&extension, &engine.root_scope()).await;
-    // Core's post-checkpoint work cancellation is the only thing that may abort the stream.
+    // Core's post-drain work cancellation is the only thing that may abort the stream.
     engine.root_scope().request_forced_shutdown();
     let cancelled = stream
         .next()
@@ -560,35 +495,33 @@ fn cache_provider_entry(base_url: &str, scope: &str) -> Value {
 
 fn completed_response() -> Value {
     json!({
-        "id": "resp_checkpoint",
+        "id": "resp_cache",
         "object": "response",
         "status": "completed",
         "model": "test-model",
         "output": [{
-            "id": "msg_checkpoint",
+            "id": "msg_cache",
             "type": "message",
             "status": "completed",
             "role": "assistant",
-            "content": [{"type": "output_text", "text": "checkpoint-cache-ok"}]
+            "content": [{"type": "output_text", "text": "cache-ok"}]
         }],
         "usage": {"input_tokens": 11, "output_tokens": 3}
     })
 }
 
 #[tokio::test]
-async fn prompt_cache_provider_config_and_call_context_are_not_checkpointed() {
+async fn prompt_cache_runtime_state_does_not_survive_restart() {
     let first_server = MockServer::start(vec![Reply::json(completed_response())]).await;
     let (_, first_erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
     let first = build_engine(
         document(json!({
             "openai-main": cache_provider_entry(
                 &format!("{}/v1", first_server.base_url()),
-                "checkpoint-cache-scope-before"
+                "cache-scope-before"
             )
         })),
         vec![first_erased],
-        &backend,
     );
     first.init().await.expect("first engine init");
     let first_scope = first.root_scope();
@@ -623,28 +556,14 @@ async fn prompt_cache_provider_config_and_call_context_are_not_checkpointed() {
         .complete_with_cache(&first_scope, &first_request, &cache)
         .await
         .expect("cache-aware provider call");
-    assert_eq!(response.response.message.content, "checkpoint-cache-ok");
+    assert_eq!(response.response.message.content, "cache-ok");
     assert!(response.candidate.is_none());
     let first_request = first_server.requests().pop().expect("captured first request");
     assert!(first_request.json().get("prompt_cache_key").is_none());
     assert!(first_request.json().get("prompt_cache_options").is_none());
 
     first.root_scope().request_shutdown();
-    first.run().await.expect("first engine commits stateless generation");
-    let generation = backend
-        .load_latest()
-        .await
-        .expect("read in-memory generation")
-        .expect("generation is committed");
-    assert!(generation.participants.is_empty());
-    let rendered = format!("{generation:?}");
-    for cache_material in [
-        "checkpoint-cache-scope-before",
-        binding_digest.as_str(),
-        affinity.as_str(),
-    ] {
-        assert!(!rendered.contains(cache_material));
-    }
+    first.run().await.expect("first engine graceful drain");
 
     let second_server = MockServer::start(vec![Reply::json(completed_response())]).await;
     let (_, second_erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
@@ -652,13 +571,12 @@ async fn prompt_cache_provider_config_and_call_context_are_not_checkpointed() {
         document(json!({
             "openai-current": cache_provider_entry(
                 &format!("{}/v1", second_server.base_url()),
-                "checkpoint-cache-scope-after"
+                "cache-scope-after"
             )
         })),
         vec![second_erased],
-        &backend,
     );
-    second.init().await.expect("restore rebuilds current config");
+    second.init().await.expect("fresh restart rebuilds current config");
     let second_scope = second.root_scope();
     let registry = second_scope
         .require_service::<ProviderRegistry>()
@@ -675,10 +593,7 @@ async fn prompt_cache_provider_config_and_call_context_are_not_checkpointed() {
         .complete_with_cache(&second_scope, &second_request, &cold_cache)
         .await
         .expect("restored cache-aware provider call");
-    assert_eq!(
-        restored_response.response.message.content,
-        "checkpoint-cache-ok"
-    );
+    assert_eq!(restored_response.response.message.content, "cache-ok");
     assert!(restored_response.candidate.is_none());
     let restored_request = second_server
         .requests()

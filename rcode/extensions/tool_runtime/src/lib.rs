@@ -31,8 +31,8 @@ use async_trait::async_trait;
 use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{
-    CheckpointParticipation, ConfigResolutionContext, CoreError, CoreResult, Extension,
-    QuiescePhase, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
+    ConfigResolutionContext, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
+    TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
     keys, ApprovalBroker, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation,
@@ -257,15 +257,6 @@ impl Extension for ToolRuntimeExtension {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    /// The trusted root policy, built-in visibility, live limits, retained reservations, and
-    /// registry/executor wiring are all rebuilt from the current configuration and composition
-    /// during startup; no tool state enters a checkpoint generation.
-    ///
-    /// Spec: TOOL-API-05, TOOL-DEC-05, CORE-API-09
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     /// Owns no external ingress, independent producer loop, or read-only observer.

@@ -4,7 +4,7 @@
 //! Spec: CLI-API-03..04, CLI-API-09, CLI-ACC-01..03, CLI-ACC-05..12
 
 use crate::bus::{session_generation_fence, BusEvent, EventStreams, SequencedBusEvent};
-use crate::checkpoint::DrainControl;
+use crate::drain::DrainControl;
 use crate::bindings::CliBindings;
 use crate::commands::{parse, Command};
 use crate::display::{llm_error_notice, turn_error_notice};
@@ -18,7 +18,7 @@ use crate::history::History;
 use crate::local_state::LocalState;
 use crate::state::{lock, new_turn_id, CliState, RetryHandoff};
 #[cfg(feature = "tui")]
-use crate::status::project_tui_status;
+use crate::status::project_tui_status_with_context;
 use crate::surface::{
     AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OutputKind,
     PrivateNoticeKind, SessionNoticeOrigin, Surface, UiView,
@@ -51,6 +51,7 @@ use rcode_protocol::{
     SubagentSummary, SubagentView, TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
+use rcode_protocol::{ImageInput, TurnAdmissionObserver};
 use rcode_protocol::{CommandFeedback, OperationSource};
 use rcode_protocol::ApprovalOwner;
 use rcode_protocol::operation_message_kinds;
@@ -62,6 +63,7 @@ use std::future::Future;
 #[cfg(feature = "tui")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncReadExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{oneshot, watch};
 #[cfg(feature = "tui")]
@@ -84,6 +86,159 @@ type ScopedAnswerKey = (
 #[cfg(feature = "tui")]
 type ScopedAnswerTurnKey = (SessionId, AgentId, TurnId, ScopeId, Option<ScopeId>, Option<ScopeId>);
 type ChildTerminalKey = (SessionId, ScopeId);
+
+type StagedImages = Arc<Mutex<HashMap<SessionId, Vec<(u64, ImageInput)>>>>;
+const MAX_STAGED_IMAGES: usize = 32;
+const MAX_STAGED_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn has_attachment_capacity(staged: &StagedImages, session: &SessionId) -> bool {
+    lock(staged).get(session).map_or(true, |images| images.len() < MAX_STAGED_IMAGES)
+}
+
+async fn read_staged_image(path: &str) -> CoreResult<Arc<[u8]>> {
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STAGED_IMAGE_BYTES + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > MAX_STAGED_IMAGE_BYTES {
+        return Err(CoreError::LimitExceeded {
+            resource: "attachment bytes".to_string(),
+            limit: MAX_STAGED_IMAGE_BYTES as usize,
+        });
+    }
+    Ok(bytes.into())
+}
+
+struct ImageAdmission {
+    staged: StagedImages,
+    session_id: SessionId,
+    turn_id: TurnId,
+    ids: HashSet<u64>,
+}
+
+impl TurnAdmissionObserver for ImageAdmission {
+    fn accepted(&self, session_id: &SessionId, turn_id: &TurnId) {
+        if session_id != &self.session_id || turn_id != &self.turn_id {
+            return;
+        }
+        let mut staged = lock(&self.staged);
+        if let Some(images) = staged.get_mut(session_id) {
+            images.retain(|(id, _)| !self.ids.contains(id));
+            if images.is_empty() {
+                staged.remove(session_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn image_admission_consumes_only_the_matching_batch() {
+    let session = SessionId::new("one");
+    let other = SessionId::new("two");
+    let turn = TurnId::new("turn");
+    let image = || ImageInput::Bytes { mime_type: None, bytes: vec![1].into() };
+    let staged = Arc::new(Mutex::new(HashMap::from([
+        (session.clone(), vec![(1, image()), (2, image()), (3, image())]),
+        (other.clone(), vec![(4, image())]),
+    ])));
+    let observer = ImageAdmission {
+        staged: Arc::clone(&staged),
+        session_id: session.clone(),
+        turn_id: turn.clone(),
+        ids: HashSet::from([1, 2]),
+    };
+    observer.accepted(&other, &turn);
+    observer.accepted(&session, &TurnId::new("other"));
+    assert_eq!(lock(&staged)[&session].len(), 3);
+    observer.accepted(&session, &turn);
+    assert_eq!(lock(&staged)[&session][0].0, 3);
+    assert_eq!(lock(&staged)[&other].len(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn staged_image_read_rejects_oversize_files() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(MAX_STAGED_IMAGE_BYTES + 1).unwrap();
+    let error = read_staged_image(file.path().to_str().unwrap()).await.unwrap_err();
+    assert!(matches!(error, CoreError::LimitExceeded { .. }));
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_capacity_is_session_scoped() {
+    let session = SessionId::new("full");
+    let other = SessionId::new("other");
+    let image = ImageInput::Bytes { mime_type: None, bytes: vec![1].into() };
+    let staged = Arc::new(Mutex::new(HashMap::from([(
+        session.clone(),
+        (0..MAX_STAGED_IMAGES as u64).map(|id| (id, image.clone())).collect(),
+    )])));
+    assert!(!has_attachment_capacity(&staged, &session));
+    assert!(has_attachment_capacity(&staged, &other));
+    lock(&staged).get_mut(&session).unwrap().pop();
+    assert!(has_attachment_capacity(&staged, &session));
+}
+
+// Spec: CLI-API-03, PROTO-API-05
+fn resolve_cli_selection(session: &SessionMeta, selection: &str) -> CoreResult<Vec<ModelSpec>> {
+    if !selection.starts_with('@') {
+        return ModelSpec::parse(selection).map(|model| vec![model]);
+    }
+    let value = session.extra.get(session_metadata_keys::SESSION_SETTINGS)
+        .and_then(|settings| settings.get("agent_runtime.model_presets"))
+        .cloned()
+        .ok_or_else(|| CoreError::Config("session model presets are unavailable".to_string()))?;
+    let presets = serde_json::from_value(value)
+        .map_err(|_| CoreError::Config("invalid session model presets".to_string()))?;
+    rcode_protocol::ModelPresets::new(presets)?.resolve(selection)
+}
+
+fn resolve_cli_list(session: &SessionMeta, raw: &str) -> CoreResult<Vec<ModelSpec>> {
+    if !raw.split(',').any(|value| value.trim().starts_with('@')) {
+        return ModelSpec::parse_list(raw);
+    }
+    let mut result = Vec::new();
+    for selection in raw.split(',') {
+        for model in resolve_cli_selection(session, selection.trim())? {
+            if !result.contains(&model) {
+                result.push(model);
+            }
+        }
+    }
+    if let Some(primary) = session.metadata.get(session_metadata_keys::MODEL)
+        .and_then(|raw| ModelSpec::parse(raw).ok())
+    {
+        result.retain(|model| model != &primary);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn cli_model_presets_use_frozen_session_settings() {
+    let mut extra = serde_json::Map::new();
+    extra.insert(session_metadata_keys::SESSION_SETTINGS.to_string(), serde_json::json!({
+        "agent_runtime.model_presets": {
+            "fast": ["p/a:default", "p/b:high"],
+            "backup": ["p/b:high", "p/c:none"]
+        }
+    }));
+    let session = SessionMeta {
+        session_id: SessionId::new("session"),
+        title: None,
+        directory: None,
+        created_at_ms: 0,
+        tags: Vec::new(),
+        metadata: BTreeMap::from([(session_metadata_keys::MODEL.to_string(), "p/b:high".to_string())]),
+        extra,
+    };
+    let models = resolve_cli_list(&session, "@fast,@backup").unwrap();
+    assert_eq!(models.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        vec!["p/a:default", "p/c:none"]);
+    assert!(resolve_cli_selection(&session, "@missing").is_err());
+}
+
 
 #[derive(Clone, Copy)]
 struct AnswerScopeContext {
@@ -405,6 +560,7 @@ struct RetryOutcome {
     live_scope: Option<ScopeId>,
     event_floor: Option<u64>,
     result: CoreResult<()>,
+    is_retry: bool,
 }
 
 /// Attempts to cancel the exact CLI-issued retry turn through the controller.
@@ -917,6 +1073,8 @@ struct SummaryHydrationKey {
     session_id: SessionId,
     top_template: Vec<String>,
     bottom_template: Vec<String>,
+    summary: bool,
+    context: bool,
 }
 
 #[cfg(feature = "tui")]
@@ -925,6 +1083,8 @@ struct SummaryHydrationResult {
     generation: u64,
     key: SummaryHydrationKey,
     summary: Option<TurnMetricsSummary>,
+    context: Option<rcode_protocol::ContextStatus>,
+    complete: bool,
 }
 
 #[cfg(feature = "tui")]
@@ -943,6 +1103,7 @@ struct SummaryHydrationCache {
     generation: u64,
     key: SummaryHydrationKey,
     summary: Option<TurnMetricsSummary>,
+    context: Option<rcode_protocol::ContextStatus>,
 }
 
 #[cfg(feature = "tui")]
@@ -970,6 +1131,7 @@ type LiveSessionCountHydrationFuture =
 #[cfg(feature = "tui")]
 async fn run_summary_hydration_worker(
     controller: Option<Arc<dyn SessionController>>,
+    scope: Scope,
     mut requests: watch::Receiver<SummaryHydrationCommand>,
     results: watch::Sender<Option<SummaryHydrationResult>>,
 ) {
@@ -985,22 +1147,43 @@ async fn run_summary_hydration_worker(
             SummaryHydrationCommand::Stop => return,
             SummaryHydrationCommand::Load { generation, key } => {
                 let session_id = key.session_id.clone();
+                let needs_summary = key.summary;
+                let needs_context = key.context;
+                let partial_key = key.clone();
                 let query = async {
-                    match controller.as_ref() {
-                        Some(controller) => {
-                            match controller.load_turn_metrics_summary(&session_id).await {
+                    let context = if needs_context {
+                        if let Some(runtime) = scope.service::<dyn rcode_protocol::ContextRuntime>() {
+                            runtime.status(&scope, &session_id, &root_agent_id(&session_id)).await.ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if needs_context && needs_summary {
+                        results.send_replace(Some(SummaryHydrationResult {
+                            generation,
+                            key: partial_key.clone(),
+                            summary: None,
+                            context: context.clone(),
+                            complete: false,
+                        }));
+                    }
+                    let summary = if needs_summary {
+                        match controller.as_ref() {
+                            Some(controller) => match controller.load_turn_metrics_summary(&session_id).await {
                                 Ok(summary) => summary,
                                 Err(error) => {
-                                    tracing::debug!(
-                                        error = %error.diagnostic(),
-                                        "unable to load TUI turn metrics summary"
-                                    );
+                                    tracing::debug!(error = %error.diagnostic(), "unable to load TUI turn metrics summary");
                                     None
                                 }
-                            }
+                            },
+                            None => None,
                         }
-                        None => None,
-                    }
+                    } else {
+                        None
+                    };
+                    (summary, context)
                 };
                 tokio::pin!(query);
                 tokio::select! {
@@ -1011,11 +1194,13 @@ async fn run_summary_hydration_worker(
                         }
                         command = requests.borrow_and_update().clone();
                     }
-                    summary = &mut query => {
+                    (summary, context) = &mut query => {
                         results.send_replace(Some(SummaryHydrationResult {
                             generation,
                             key,
                             summary,
+                            context,
+                            complete: true,
                         }));
                         if requests.changed().await.is_err() {
                             return;
@@ -1151,6 +1336,8 @@ pub(crate) struct Ui {
     session_event_floor: HashMap<SessionId, u64>,
     /// Submission envelope fence for output without a live scope binding.
     session_turn_submission_fences: HashMap<SessionId, u64>,
+    staged_images: StagedImages,
+    next_image_id: u64,
     /// Parent agent observed for an unbound active turn, anchoring subagent notices.
     unbound_turn_agents: HashMap<SessionId, AgentId>,
     child_agents: HashMap<SessionId, HashSet<AgentId>>,
@@ -1527,6 +1714,8 @@ impl Ui {
             reconciled_injection_ids: HashMap::new(),
             deferred_history_replay: HashSet::new(),
             session_turn_submission_fences: HashMap::new(),
+            staged_images: Arc::new(Mutex::new(HashMap::new())),
+            next_image_id: 0,
             unbound_turn_agents: HashMap::new(),
             child_agents: HashMap::new(),
             tool_presentations: HashMap::new(),
@@ -1644,7 +1833,7 @@ impl Ui {
             let controller = self.scope.service::<dyn SessionController>();
             self.summary_hydration_worker
                 .spawn(run_summary_hydration_worker(
-                    controller, request_rx, result_tx,
+                    controller, self.scope.clone(), request_rx, result_tx,
                 ));
         }
         #[cfg(feature = "tui")]
@@ -1821,8 +2010,8 @@ impl Ui {
             match step {
                 Step::Cancelled => break,
                 Step::IngressClosed => {
-                    // Checkpoint preparation sealed external input; the loop keeps rendering
-                    // admitted events until the root cancellation arrives (`CLI-API-05`).
+                    // StopIngress sealed external input; the loop keeps rendering admitted
+                    // events until the root cancellation arrives (`CLI-API-05`).
                     ingress_open = false;
                     self.disconnect_approvals().await?;
                 }
@@ -1866,7 +2055,7 @@ impl Ui {
                     if result.generation == self.summary_hydration_generation
                         && self.summary_hydration_key.as_ref() == Some(&result.key)
                     {
-                        self.summary_hydration_pending = false;
+                        self.summary_hydration_pending = !result.complete;
                     }
                     self.accept_summary_hydration(result);
                     self.sync()?;
@@ -2844,20 +3033,12 @@ impl Ui {
     }
 
     async fn initialize_history(&mut self) -> CoreResult<()> {
-        let (configured, already_initialized) = {
-            let state = lock(&self.state);
-            (state.config.cli.history_file.clone(), state.history_initialized)
-        };
-        if already_initialized {
-            // A checkpoint restore already seeded the active in-memory sink; startup must not
-            // re-load or replace it (`CLI-API-05`).
-            return Ok(());
-        }
-        {
+        let configured = {
             let mut state = lock(&self.state);
-            state.history_initialized = true;
+            let configured = state.config.cli.history_file.clone();
             state.history_last_configured = configured.clone();
-        }
+            configured
+        };
         match configured {
             Some(path) => match History::load_with_registry(
                 &path,
@@ -2887,15 +3068,14 @@ impl Ui {
     /// Applies the effective history switch exactly once per committed path change
     /// (`CLI-API-04`). Never retries a failed path automatically.
     async fn apply_history_change(&mut self) -> CoreResult<()> {
-        let (initialized, configured, last_configured) = {
+        let (configured, last_configured) = {
             let state = lock(&self.state);
             (
-                state.history_initialized,
                 state.config.cli.history_file.clone(),
                 state.history_last_configured.clone(),
             )
         };
-        if !initialized || configured == last_configured {
+        if configured == last_configured {
             return Ok(());
         }
         // StopIngress suspends new config-driven switches; an already-admitted switch is joined
@@ -2910,15 +3090,14 @@ impl Ui {
 
     /// Applies the history switch while the caller holds its producer permit.
     async fn apply_history_change_admitted(&mut self) -> Option<HistoryFailure> {
-        let (initialized, configured, last_configured) = {
+        let (configured, last_configured) = {
             let state = lock(&self.state);
             (
-                state.history_initialized,
                 state.config.cli.history_file.clone(),
                 state.history_last_configured.clone(),
             )
         };
-        if !initialized || configured == last_configured {
+        if configured == last_configured {
             return None;
         }
 
@@ -3047,12 +3226,14 @@ impl Ui {
                 }
             }
         }
-        let summary = state.focused.is_some() && demand.turn_metrics_summary;
+        let summary = state.focused.is_some() && (demand.turn_metrics_summary || demand.context);
         if summary {
             let key = SummaryHydrationKey {
                 session_id: state.focused.as_ref().expect("summary demand requires focus").clone(),
                 top_template: top_template.clone(),
                 bottom_template: bottom_template.clone(),
+                summary: demand.turn_metrics_summary,
+                context: demand.context,
             };
             if self.summary_hydration_key.as_ref() != Some(&key) {
                 self.invalidate_summary_hydration();
@@ -3176,6 +3357,7 @@ impl Ui {
             generation: result.generation,
             key: result.key,
             summary: result.summary,
+            context: result.context,
         });
     }
 
@@ -3328,7 +3510,12 @@ impl Ui {
                 cache.generation == self.live_session_count_generation
                     && self.live_session_count_demanded
             }).and_then(|cache| cache.count);
-            project_tui_status(&mut status_items, &state, summary, live_session_count);
+            let context = self.summary_hydration_cache.as_ref().filter(|cache| {
+                cache.generation == self.summary_hydration_generation
+                    && self.summary_hydration_key.as_ref() == Some(&cache.key)
+                    && state.focused.as_ref() == Some(&cache.key.session_id)
+            }).and_then(|cache| cache.context.as_ref());
+            project_tui_status_with_context(&mut status_items, &state, summary, live_session_count, context);
         }
         let view = UiView {
             #[cfg(feature = "tui")]
@@ -3861,6 +4048,7 @@ impl Ui {
     /// Drops session-scoped transient state for a retired live generation.
     fn forget_session_answers(&mut self, session_id: &SessionId) {
         self.session_turn_submission_fences.remove(session_id);
+        lock(&self.staged_images).remove(session_id);
         self.unbound_turn_agents.remove(session_id);
         self.streamed_answers.retain(|key| &key.0 != session_id);
         self.rendered_answers.retain(|key| &key.0 != session_id);
@@ -6139,6 +6327,11 @@ impl Ui {
                         .await?;
                     }
                 }
+                #[cfg(feature = "tui")]
+                if payload.session_id.as_ref().is_some_and(|id| self.is_focused(id))
+                {
+                    self.refresh_summary_hydration();
+                }
                 #[cfg(not(feature = "tui"))]
                 let _ = status_scope_id;
                 if payload.key.as_deref() == Some("session_state") {
@@ -7420,7 +7613,7 @@ impl Ui {
                 None if invocation.arguments.is_empty() => CommandKind::Query,
                 None => CommandKind::Action,
             },
-            "/exit" | "/thinking" | "/toolresult" | "/new" | "/retry" => CommandKind::Action,
+            "/exit" | "/thinking" | "/toolresult" | "/new" | "/retry" | "/attach" => CommandKind::Action,
 
             _ => CommandKind::Query,
         }
@@ -8466,6 +8659,41 @@ impl Ui {
         invocation: CommandInvocation,
         kind: CommandKind,
     ) -> CoreResult<LineOutcome> {
+        if invocation.command_name == "/attach" {
+            let session_id = lock(&self.state).focused.clone();
+            if let Some(session_id) = session_id.filter(|id| {
+                !self.stored_only_sessions.contains(id) && self.is_known_session(id)
+            }) {
+                if invocation.options.iter().any(|option| option.name == "clear") {
+                    lock(&self.staged_images).remove(&session_id);
+                    self.notice("staged images cleared").await?;
+                } else if let Some(path) = command_argument(&invocation, "path") {
+                    if !has_attachment_capacity(&self.staged_images, &session_id) {
+                        self.notice("attachment limit reached").await?;
+                    } else {
+                        match read_staged_image(path).await {
+                            Ok(bytes) => {
+                                let id = self.next_image_id;
+                                self.next_image_id = self.next_image_id.checked_add(1)
+                                    .expect("attachment identity exhausted");
+                                lock(&self.staged_images).entry(session_id).or_default()
+                                    .push((id, ImageInput::Bytes { mime_type: None, bytes }));
+                                self.notice("image staged").await?;
+                            }
+                            Err(error) => {
+                                self.notice(&format!("failed to read attachment: {error}")).await?;
+                            }
+                        }
+                    }
+                } else {
+                    self.notice("usage: /attach <path> or /attach --clear").await?;
+                }
+            } else {
+                self.notice("no focused live session").await?;
+            }
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        }
         if invocation.command_name == "/retry" {
             debug_assert_eq!(kind, CommandKind::Action);
             return self.dispatch_retry_command().await;
@@ -8708,6 +8936,7 @@ impl Ui {
                 live_scope,
                 event_floor,
                 result,
+                is_retry: true,
             });
         });
         self.finish_command().await?;
@@ -8807,7 +9036,8 @@ impl Ui {
         }
         let message = match error {
             CoreError::Cancelled => "turn cancelled.".to_string(),
-            error => format!("failed to retry turn: {error}"),
+            error if outcome.is_retry => format!("failed to retry turn: {error}"),
+            error => format!("failed to submit turn: {error}"),
         };
         if self.retry_outcome_incarnation_is_current(
             &outcome.session_id,
@@ -9144,10 +9374,44 @@ impl Ui {
         lock(&self.state)
             .active_turns
             .insert(session_id.clone(), turn_id.clone());
+        let staged = lock(&self.staged_images).get(&session_id).cloned().unwrap_or_default();
+        if !staged.is_empty() {
+            let Some(controller) = self.scope.service::<dyn SessionController>() else {
+                lock(&self.state).active_turns.remove(&session_id);
+                self.active_operations.remove(&operation_id);
+                drop(permit);
+                self.notice("failed to submit turn: session controller unavailable").await?;
+                return self.finish_command().await;
+            };
+            let observer = ImageAdmission {
+                staged: Arc::clone(&self.staged_images),
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                ids: staged.iter().map(|(id, _)| *id).collect(),
+            };
+            let images = staged.into_iter().map(|(_, image)| image).collect();
+            let operation = OperationContext::new(operation_id.clone()).with_source(self.operation_source);
+            let live_scope = self.live_session_scopes.get(&session_id).map(|live| live.scope_id);
+            let event_floor = self.session_event_floor.get(&session_id).copied();
+            self.retry_in_flight += 1;
+            let completion = self.retry_completion_tx.clone();
+            tokio::spawn(async move {
+                let result = controller.submit_turn_and_wait(
+                    operation, &session_id, turn_id.clone(), input, images,
+                    FRONTEND_SOURCE.to_string(), Some(Arc::new(observer)),
+                ).await.map(|_| ());
+                drop(permit);
+                let _ = completion.send(RetryOutcome {
+                    session_id, turn_id, operation_id, live_scope, event_floor, result, is_retry: false,
+                });
+            });
+            return self.sync();
+        }
         let payload = TurnSubmittedEvent {
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
             input,
+            images: Vec::new(),
             source_frontend: FRONTEND_SOURCE.to_string(),
             source: self.operation_source,
             operation_id: Some(operation_id.clone()),
@@ -9224,7 +9488,7 @@ impl Ui {
             self.pending_focus_operation = None;
         }
         drop(permit);
-        let _direct_result = result?;
+        let _ = result?;
         Ok(lock(&self.state).focused.clone())
     }
 
@@ -9267,7 +9531,7 @@ impl Ui {
         if self.pending_focus_operation.as_ref() == Some(&operation_id) {
             self.pending_focus_operation = None;
         }
-        let _result = result?;
+        let _ = result?;
         self.finish_command().await
     }
 
@@ -9538,7 +9802,7 @@ impl Ui {
                     "clear" => ModelFieldPatch::Set(Vec::new()),
                     "reset" => ModelFieldPatch::Clear,
                     _ => {
-                        let fallback_specs = match ModelSpec::parse_list(raw_fallbacks) {
+                        let fallback_specs = match resolve_cli_list(&session, raw_fallbacks) {
                             Ok(specs) => specs,
                             Err(error) => {
                                 if let Some(operation) = operation.take() {
@@ -9567,8 +9831,8 @@ impl Ui {
                 };
             }
             ("model", primary_raw) => {
-                let primary = match ModelSpec::parse(primary_raw) {
-                    Ok(spec) => spec,
+                let mut primary_candidates = match resolve_cli_selection(&session, primary_raw) {
+                    Ok(specs) => specs,
                     Err(error) => {
                         if let Some(operation) = operation.take() {
                             let message =
@@ -9591,10 +9855,19 @@ impl Ui {
                         return Ok(());
                     }
                 };
-                let mut fallback_specs = Vec::new();
+                let primary = primary_candidates.remove(0);
+                let mut fallback_specs = primary_candidates;
                 for raw_fallback in arguments.iter().skip(1).map(|argument| argument.value.as_str()) {
-                    match ModelSpec::parse(raw_fallback) {
-                        Ok(spec) => fallback_specs.push(spec),
+                    match resolve_cli_selection(&session, raw_fallback) {
+                        Ok(specs) => {
+                            for spec in specs {
+                                if !primary_raw.starts_with('@') && !raw_fallback.starts_with('@')
+                                    || (spec != primary && !fallback_specs.contains(&spec))
+                                {
+                                    fallback_specs.push(spec);
+                                }
+                            }
+                        }
                         Err(error) => {
                             if let Some(operation) = operation.take() {
                                 let message =
@@ -9618,8 +9891,23 @@ impl Ui {
                         }
                     }
                 }
+                if primary_raw.starts_with('@')
+                    || arguments.iter().skip(1).any(|argument| argument.value.starts_with('@'))
+                {
+                    let mut unique = Vec::new();
+                    for spec in fallback_specs {
+                        if spec != primary && !unique.contains(&spec) {
+                            unique.push(spec);
+                        }
+                    }
+                    fallback_specs = unique;
+                }
                 patch.primary = ModelFieldPatch::Set(primary);
-                patch.fallbacks = ModelFieldPatch::Set(fallback_specs);
+                patch.fallbacks = if primary_raw.starts_with('@') && arguments.len() == 1 {
+                    ModelFieldPatch::Prepend(fallback_specs)
+                } else {
+                    ModelFieldPatch::Set(fallback_specs)
+                };
             }
             _ => unreachable!("the local /model grammar names all accepted argument forms"),
         };
@@ -9933,7 +10221,7 @@ mod tool_animation_tests {
 }
 
 #[cfg(test)]
-mod checkpoint_tests {
+mod drain_tests {
     use super::*;
     use rcode_core::{ConfigDocument, ScopeFilter};
     use std::time::Duration;
@@ -10486,7 +10774,9 @@ mod transcript_isolation_tests {
             _session_id: &SessionId,
             _turn_id: TurnId,
             _input: String,
+            _images: Vec<ImageInput>,
             _source_frontend: String,
+            _admission: Option<Arc<dyn TurnAdmissionObserver>>,
         ) -> CoreResult<rcode_protocol::OperationResult<rcode_protocol::TurnCompletedEvent>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
@@ -14018,7 +14308,9 @@ mod thinking_tests {
             _session_id: &SessionId,
             _turn_id: TurnId,
             _input: String,
+            _images: Vec<ImageInput>,
             _source_frontend: String,
+            _admission: Option<Arc<dyn TurnAdmissionObserver>>,
         ) -> CoreResult<rcode_protocol::OperationResult<TurnCompletedEvent>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
@@ -16127,6 +16419,265 @@ mod thinking_tests {
         assert!(selected.record.intervals.is_empty());
         assert_eq!(selected.record.totals.completed_responses, 1);
         assert_eq!(selected.record.status, TurnCompletionStatus::Completed);
+    }
+}
+
+#[cfg(test)]
+mod operation_label_tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::OperationMessage;
+
+    type RecordedWrite = (OutputKind, String, usize);
+
+    struct RecordingSurface {
+        #[cfg(feature = "tui")]
+        tui: bool,
+        writes: Arc<Mutex<Vec<RecordedWrite>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Surface for RecordingSurface {
+        fn accepts_input_while_busy(&self) -> bool {
+            true
+        }
+
+        async fn write(
+            &mut self,
+            _kind: OutputKind,
+            _content: &str,
+            _stream_chunk: bool,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn write_operation(
+            &mut self,
+            kind: OutputKind,
+            content: &str,
+            _stream_chunk: bool,
+            _notification_kind: &'static str,
+            _status: ActivityStatus,
+            prefix_len: usize,
+        ) -> CoreResult<()> {
+            self.writes
+                .lock()
+                .expect("recorded writes lock")
+                .push((kind, content.to_string(), prefix_len));
+            Ok(())
+        }
+
+        async fn finish_stream(&mut self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+            std::future::pending().await
+        }
+
+        fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
+            Ok(())
+        }
+
+        #[cfg(feature = "tui")]
+        fn supports_status_bar(&self) -> bool {
+            self.tui
+        }
+    }
+
+    fn new_ui(_tui: bool) -> (Ui, Arc<Mutex<Vec<RecordedWrite>>>) {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let surface = RecordingSurface {
+            #[cfg(feature = "tui")]
+            tui: _tui,
+            writes: Arc::clone(&writes),
+        };
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let ui = Ui::new(
+            scope,
+            Arc::new(Mutex::new(CliState::default())),
+            Arc::new(DrainControl::new()),
+            Box::new(surface),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        (ui, writes)
+    }
+
+    const COMPACT_FAILURE_BODY: &str = "Failed to compact context: native compaction is unavailable for manual requests; incremental summary needs more completed conversation history";
+    const SESSION_FAILURE_BODY: &str = "Failed to create session: session directory '/work/missing' cannot be accessed: No such file or directory (os error 2)";
+
+    // Spec: CLI-API-06, CLI-ACC-22
+    #[tokio::test]
+    async fn self_compact_and_session_failures_render_exact_label_body_and_byte_prefix_len() {
+        let (mut plain_ui, plain_writes) = new_ui(false);
+        assert_eq!(plain_ui.operation_source.kind(), "plain");
+
+        let compact = OperationMessage::background(
+            plain_ui.operation_source,
+            ActivityStatus::Failed,
+            rcode_protocol::operation_message_kinds::CONTEXT_COMPACT,
+            COMPACT_FAILURE_BODY.to_string(),
+        );
+        assert!(!compact.content.starts_with('['));
+        assert_eq!(compact.content, COMPACT_FAILURE_BODY);
+        assert!(plain_ui
+            .render_operation_message(&compact)
+            .await
+            .expect("compact failure renders"));
+
+        let session = OperationMessage::background(
+            plain_ui.operation_source,
+            ActivityStatus::Failed,
+            rcode_protocol::operation_message_kinds::SESSION_CREATE,
+            SESSION_FAILURE_BODY.to_string(),
+        );
+        assert!(!session.content.starts_with('['));
+        assert!(plain_ui
+            .render_operation_message(&session)
+            .await
+            .expect("session failure renders"));
+
+        {
+            let recorded = plain_writes.lock().expect("recorded writes lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[0],
+                (
+                    OutputKind::Error,
+                    format!("[you · cli] {COMPACT_FAILURE_BODY}"),
+                    "[you · cli]".len(),
+                )
+            );
+            assert_eq!(
+                recorded[1],
+                (
+                    OutputKind::Error,
+                    format!("[you · cli] {SESSION_FAILURE_BODY}"),
+                    "[you · cli]".len(),
+                )
+            );
+        }
+
+        #[cfg(feature = "tui")]
+        {
+            let (mut tui_ui, tui_writes) = new_ui(true);
+            assert_eq!(tui_ui.operation_source.kind(), "tui");
+            let compact_tui = OperationMessage::background(
+                tui_ui.operation_source,
+                ActivityStatus::Failed,
+                rcode_protocol::operation_message_kinds::CONTEXT_COMPACT,
+                COMPACT_FAILURE_BODY.to_string(),
+            );
+            let session_tui = OperationMessage::background(
+                tui_ui.operation_source,
+                ActivityStatus::Failed,
+                rcode_protocol::operation_message_kinds::SESSION_CREATE,
+                SESSION_FAILURE_BODY.to_string(),
+            );
+            tui_ui
+                .render_operation_message(&compact_tui)
+                .await
+                .expect("TUI compact failure renders");
+            tui_ui
+                .render_operation_message(&session_tui)
+                .await
+                .expect("TUI session failure renders");
+            let recorded = tui_writes.lock().expect("TUI recorded writes lock");
+            assert_eq!(
+                *recorded,
+                vec![
+                    (
+                        OutputKind::Error,
+                        format!("[you · tui] {COMPACT_FAILURE_BODY}"),
+                        "[you · tui]".len(),
+                    ),
+                    (
+                        OutputKind::Error,
+                        format!("[you · tui] {SESSION_FAILURE_BODY}"),
+                        "[you · tui]".len(),
+                    ),
+                ]
+            );
+        }
+    }
+
+    // Spec: CLI-API-06, CLI-ACC-22
+    #[tokio::test]
+    async fn operation_message_label_table_and_output_kinds_match_local_renderer_policy() {
+        let (mut ui, writes) = new_ui(false);
+        let other_plain = OperationSource::cli(false);
+        let other_tui = OperationSource::cli(true);
+        let rpc = OperationSource::rpc();
+        assert_ne!(other_plain, ui.operation_source);
+        let identity_of = |source: OperationSource| {
+            let id = source.to_string();
+            id.split_once(':').map(|(_, rest)| rest.to_string()).unwrap_or_default()
+        };
+
+        let cases = [
+            (ui.operation_source, "[you · cli]".to_string()),
+            (other_plain, format!("[cli #{}]", identity_of(other_plain))),
+            (other_tui, format!("[tui #{}]", identity_of(other_tui))),
+            (rpc, format!("[rpc #{}]", identity_of(rpc))),
+            (OperationSource::Watcher, "[file watcher]".to_string()),
+            (OperationSource::Signal, "[signal]".to_string()),
+            (OperationSource::Internal, "[internal]".to_string()),
+        ];
+
+        for (source, expected_label) in cases {
+            assert_eq!(ui.operation_message_source_label(source), expected_label);
+            let message = OperationMessage::background(
+                source,
+                ActivityStatus::Succeeded,
+                rcode_protocol::operation_message_kinds::CONFIG_RELOAD,
+                "safe summary".to_string(),
+            );
+            ui.render_operation_message(&message)
+                .await
+                .expect("operation message renders");
+            let last = writes
+                .lock()
+                .expect("recorded writes lock")
+                .last()
+                .cloned()
+                .expect("write recorded");
+            assert_eq!(last.0, OutputKind::Notice);
+            assert_eq!(last.1, format!("{expected_label} safe summary"));
+            assert_eq!(last.2, expected_label.len());
+        }
+
+        for (status, expected_kind) in [
+            (ActivityStatus::Failed, OutputKind::Error),
+            (ActivityStatus::Cancelled, OutputKind::Error),
+            (ActivityStatus::Succeeded, OutputKind::Notice),
+            (ActivityStatus::NoOp, OutputKind::Notice),
+            (ActivityStatus::Partial, OutputKind::Notice),
+        ] {
+            let message = OperationMessage::background(
+                OperationSource::Signal,
+                status,
+                rcode_protocol::operation_message_kinds::CONTEXT_COMPACT,
+                "Context operation cancelled".to_string(),
+            );
+            ui.render_operation_message(&message)
+                .await
+                .expect("status message renders");
+            let last = writes
+                .lock()
+                .expect("recorded writes lock")
+                .last()
+                .cloned()
+                .expect("write recorded");
+            assert_eq!(last.0, expected_kind);
+            assert_eq!(last.1, "[signal] Context operation cancelled");
+            assert_eq!(last.2, "[signal]".len());
+        }
     }
 }
 

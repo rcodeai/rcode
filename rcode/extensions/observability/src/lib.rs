@@ -6,15 +6,15 @@
 //!
 //! Observability never blocks or alters business execution (`DIR-INV-02`, `OBS-EXC-01`), never
 //! writes to stdout (`OBS-EXC-02`), never logs secrets (`OBS-EXC-03`), and has zero sibling
-//! extension dependencies (`OBS-EXC-04`). It participates in graceful checkpoints by draining
-//! its read-only observer receivers before capture and restoring metrics wholesale without
-//! replaying events (`OBS-API-05`, `OBS-EXC-05`).
+//! extension dependencies (`OBS-EXC-04`). On graceful drain it drains its read-only observer
+//! receivers and then retains the complete metrics state through the optional Protocol
+//! `DataStore` service; startup installs that state wholesale without replaying events
+//! (`OBS-API-05`, `OBS-EXC-05`).
 //!
-//! Spec: OBS-API-01..05, OBS-EXC-01..05, OBS-ACC-01..09
+//! Spec: OBS-API-01..05, OBS-EXC-01..05, OBS-ACC-01..12
 
 #![forbid(unsafe_code)]
 
-mod checkpoint;
 mod bindings;
 mod config;
 mod logging;
@@ -22,22 +22,25 @@ mod metrics;
 
 pub use config::{LogFormat, ObservabilityConfig};
 
-use crate::checkpoint::MetricsParticipant;
 use crate::config::{
     diagnose_invalid_section, format_comparator, log_file_comparator, system_home,
     FORMAT_COMPARATOR_ID, LOG_FILE_COMPARATOR_ID, NAMESPACE,
 };
 use crate::logging::{install_subscriber, open_writer, LiveConfig, SharedWriter};
-use crate::metrics::{MetricsCollector, TrackingConfig};
+use crate::metrics::{
+    prepare_collector_state, CollectorState, MetricsCollector, TrackingConfig,
+    STATS_SCHEMA_VERSION,
+};
 use rcode_config_contract::{BindingGraph, BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    CheckpointParticipant, CheckpointParticipation, ConfigDiagnostic, ConfigPath,
-    ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult,
-    EventEnvelope, EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
-    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
+    ConfigDiagnostic, ConfigPath, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload,
+    CoreError, CoreResult, EventEnvelope, EventReceiver, Extension, HookOutcome, QuiescePhase,
+    Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::topics;
-use rcode_protocol::MetricsReader;
+use rcode_protocol::{
+    DataExpectation, DataMutationOutcome, DataNamespace, DataScope, DataStore, MetricsReader,
+};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -173,9 +176,9 @@ where
     })
 }
 
-/// Shared observer-receiver set polled by `run` and by checkpoint quiescence.
+/// Shared observer-receiver set polled by `run` and by graceful observer drain.
 ///
-/// Observer receivers are shared between the running drain loop and checkpoint quiescence.
+/// Observer receivers are shared between the running drain loop and `DrainObservers` quiescence.
 /// Both poll the same futures only while holding the state lock, so no event handler can run
 /// twice and `drain_to_empty` sees exactly the events queued before its boundary.
 pub(crate) struct ObserverDrains {
@@ -291,11 +294,6 @@ impl ObserverDrains {
             waker.wake();
         }
     }
-
-    /// True once [`Self::drain_to_empty`] completed the capture boundary.
-    pub(crate) fn is_fenced(&self) -> bool {
-        lock(&self.state).fenced
-    }
 }
 
 /// Verifies the whole composition before validating one exact candidate (`CQC-API-01`).
@@ -344,6 +342,90 @@ fn validation_outcome(
     Ok(HookOutcome::Continue)
 }
 
+/// Local stats namespace and key (`OBS-API-05`, `PROTO-API-15`).
+const STATS_NAMESPACE: &str = "observability.stats";
+const STATS_KEY: &str = "state";
+
+/// Value-free observability local-stats error; never carries payload contents.
+fn retention_error(message: &'static str) -> CoreError {
+    CoreError::External {
+        extension: "observability".to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn stats_namespace() -> CoreResult<DataNamespace> {
+    DataNamespace::parse(STATS_NAMESPACE)
+        .map_err(|_| retention_error("observability stats namespace is invalid"))
+}
+
+/// The canonical root `DataStore` service when present and activated (`OBS-API-05`).
+fn active_data_store(scope: &Scope) -> Option<Arc<dyn DataStore>> {
+    let store = scope.service::<dyn DataStore>()?;
+    store.roots().ok()?;
+    Some(store)
+}
+
+/// Installs a retained local stats payload wholesale before observer processing.
+///
+/// A missing service, inactive service, or missing key leaves metrics empty. Read, decode,
+/// version, and consistency failures fail closed with a value-free error and no partial seed
+/// (`OBS-API-05`, `OBS-EXC-05`).
+async fn load_retained_stats(scope: &Scope, metrics: &MetricsCollector) -> CoreResult<()> {
+    let Some(store) = active_data_store(scope) else {
+        return Ok(());
+    };
+    let namespace = stats_namespace()?;
+    let Some(entry) = store
+        .get(DataScope::Local, &namespace, STATS_KEY)
+        .await?
+    else {
+        return Ok(());
+    };
+    let state: CollectorState = serde_json::from_value(entry.value)
+        .map_err(|_| retention_error("retained observability stats payload is malformed"))?;
+    if state.schema_version != STATS_SCHEMA_VERSION {
+        return Err(retention_error(
+            "retained observability stats schema version is unsupported",
+        ));
+    }
+    let restored = prepare_collector_state(state).map_err(retention_error)?;
+    metrics.apply_restored(restored);
+    Ok(())
+}
+
+/// Commits the complete metrics state to the local DataStore namespace after observer drain.
+///
+/// Only `DataMutationOutcome::Applied` succeeds; every failure or non-applied outcome aborts
+/// graceful drain without rollback or retry (`OBS-API-05`, `OBS-ACC-09`).
+async fn store_retained_stats(scope: &Scope, metrics: &MetricsCollector) -> CoreResult<()> {
+    let Some(store) = active_data_store(scope) else {
+        return Ok(());
+    };
+    let namespace = stats_namespace()?;
+    let value = serde_json::to_value(metrics.capture_state())
+        .map_err(|_| retention_error("observability stats payload could not be encoded"))?;
+    let outcome = store
+        .set(
+            DataScope::Local,
+            &namespace,
+            STATS_KEY,
+            DataExpectation::Any,
+            value,
+        )
+        .await?;
+    match outcome {
+        DataMutationOutcome::Applied(_) => Ok(()),
+        DataMutationOutcome::CommittedDurabilityFailure { source, .. } => Err(source),
+        DataMutationOutcome::Conflict { .. } => Err(retention_error(
+            "observability local stats write conflicted",
+        )),
+        DataMutationOutcome::Unchanged => Err(retention_error(
+            "observability local stats write was not applied",
+        )),
+    }
+}
+
 /// Declares the output settings that only take effect at init/restart (`OBS-API-04`).
 ///
 /// Must run during startup, before core freezes the registry. `format`/`log_file` are not applied
@@ -372,7 +454,6 @@ fn declare_restart_required_paths(scope: &Scope) -> CoreResult<()> {
 pub struct ObservabilityExtension {
     metrics: Arc<MetricsCollector>,
     drains: Arc<ObserverDrains>,
-    checkpoint: Arc<dyn CheckpointParticipant>,
     pending_drains: Mutex<Option<Vec<EventDrain>>>,
     writer: Mutex<Option<SharedWriter>>,
     live: Arc<Mutex<Option<LiveConfig>>>,
@@ -387,14 +468,9 @@ impl ObservabilityExtension {
     fn new() -> Self {
         let metrics = Arc::new(MetricsCollector::new());
         let drains = Arc::new(ObserverDrains::new());
-        let checkpoint: Arc<dyn CheckpointParticipant> = Arc::new(MetricsParticipant::new(
-            Arc::clone(&metrics),
-            Arc::clone(&drains),
-        ));
         Self {
             metrics,
             drains,
-            checkpoint,
             pending_drains: Mutex::new(None),
             writer: Mutex::new(None),
             live: Arc::new(Mutex::new(None)),
@@ -754,20 +830,13 @@ impl Extension for ObservabilityExtension {
     }
 
     /// Observability has no hard prerequisites; it only wants deterministic ordering after the
-    /// configuration loader (`OBS-API-01`).
+    /// configuration loader and the optional data store (`OBS-API-01`).
     fn depends_on(&self) -> &[&str] {
         &[]
     }
 
     fn after(&self) -> &[&str] {
-        &["config_loader"]
-    }
-
-    /// Sample the declared participation once; the returned Arc is fixed for the engine lifetime.
-    ///
-    /// Spec: OBS-API-01, OBS-API-05
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Participant(Arc::clone(&self.checkpoint))
+        &["config_loader", "data_store"]
     }
 
     /// Spec: OBS-API-01, OBS-API-02, OBS-ACC-03
@@ -790,7 +859,8 @@ impl Extension for ObservabilityExtension {
         Ok(())
     }
 
-    /// Activates the validated effective output configuration before restore (`OBS-API-01`).
+    /// Activates the validated effective output configuration and installs retained local stats
+    /// before observer processing (`OBS-API-01`, `OBS-API-05`).
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
         let owner_bindings = lock(&self.owner_bindings)
             .clone()
@@ -827,6 +897,8 @@ impl Extension for ObservabilityExtension {
             );
         }
 
+        load_retained_stats(scope, &self.metrics).await?;
+
         tracing::info!(
             global_subscriber = has_subscriber,
             "observability extension initialization complete"
@@ -850,14 +922,15 @@ impl Extension for ObservabilityExtension {
 
     /// Observability owns no ingress or producers; only the observer drain is meaningful.
     ///
-    /// `DrainObservers` runs every queued event exactly once and then fences the collector, so
-    /// capture observes a complete state and nothing can mutate it afterwards (`OBS-API-05`).
-    async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+    /// `DrainObservers` runs every queued event exactly once, fences the collector, and then
+    /// commits the complete metrics state to the optional local DataStore namespace
+    /// (`OBS-API-05`).
+    async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         match phase {
             QuiescePhase::StopIngress | QuiescePhase::DrainProducers => Ok(()),
             QuiescePhase::DrainObservers => {
                 self.drains.drain_to_empty();
-                Ok(())
+                store_retained_stats(scope, &self.metrics).await
             }
         }
     }

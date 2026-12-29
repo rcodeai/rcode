@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileOperation,
-    ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, ContextManager, FileOperation,
+    ImageInput, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
     ToolPresentationHints, ToolResultDisplay, VirtualFileChange, VirtualFileCommit,
     VirtualFileExpected, VirtualFileFeedback, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
     parse_virtual_target, validate_tool_description,
@@ -644,13 +644,13 @@ impl ReadDefinitionCache {
         Self {
             plain: ToolDefinition {
                 name: "read".to_string(),
-                description: "Read a UTF-8 text file inside the workspace".to_string(),
+                description: "Read a UTF-8 text file or PNG, JPEG, or WebP image inside the workspace".to_string(),
                 parameters: parameters(),
                 raw_json_schema: None,
             },
             hashline: ToolDefinition {
                 name: "read".to_string(),
-                description: "Read a UTF-8 text file inside the workspace; hashline mode returns snapshot tags and numbered lines".to_string(),
+                description: "Read a UTF-8 text file or PNG, JPEG, or WebP image inside the workspace; hashline mode returns snapshot tags and numbered lines for text".to_string(),
                 parameters: parameters(),
                 raw_json_schema: None,
             },
@@ -883,7 +883,7 @@ impl ReadFileTool {
                             Err(error) => Err(error),
                             Ok(authorized) => match authorized.revalidate() {
                                 Err(error) => Err(error),
-                                Ok(()) => match authorized.handle.provider().read(&authorized.request).await {
+                                Ok(()) => match authorized.handle.provider().read(scope, &authorized.request).await {
                                     Err(error) => Err(error),
                                     Ok(None) => Err(policy::tool_error("virtual file not found")),
                                     Ok(Some(snapshot)) => {
@@ -930,33 +930,38 @@ impl ReadFileTool {
         let target = authorized.resolved_path.clone();
         let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
 
-        let file = authorized.open_checked().await?;
+        let mut file = authorized.open_checked().await?;
         let cap = workspace_policy.max_output_bytes;
         let observed_len = file.metadata().await.ok().map(|metadata| metadata.len());
-        let bytes = if hashline_mode {
-            // Hashline tags cover the complete normalized file; the executor bounds display.
-            let capacity = observed_len
-                .map(|len| usize::try_from(len).unwrap_or(usize::MAX).min(1 << 20))
-                .unwrap_or(0);
-            let mut bytes = Vec::with_capacity(capacity);
-            file.take(u64::MAX)
-                .read_to_end(&mut bytes)
-                .await
+        let mut prefix = [0u8; 12];
+        let mut prefix_len = 0;
+        while prefix_len < prefix.len() {
+            let count = file.read(&mut prefix[prefix_len..]).await
                 .map_err(|error| policy::io_error("read file", &target, error))?;
-            bytes
-        } else {
-            let read_limit = cap.saturating_add(4);
-            let capacity = observed_len
-                .map(|len| usize::try_from(len).unwrap_or(usize::MAX).min(read_limit))
-                .unwrap_or(0);
-            let mut bytes = Vec::with_capacity(capacity);
-            let mut limited = file.take(u64::try_from(read_limit).unwrap_or(u64::MAX));
-            limited
-                .read_to_end(&mut bytes)
-                .await
+            if count == 0 { break; }
+            prefix_len += count;
+        }
+        let head = &prefix[..prefix_len];
+        let image = head.starts_with(b"\x89PNG\r\n\x1a\n")
+            || head.starts_with(b"\xff\xd8\xff")
+            || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"));
+        if image {
+            let manager = scope.service::<dyn ContextManager>()
+                .ok_or(CoreError::ServiceMissing("ContextManager"))?;
+            let mut bytes = head.to_vec();
+            file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes).await
                 .map_err(|error| policy::io_error("read file", &target, error))?;
-            bytes
-        };
+            let images = manager.normalize_images(&[ImageInput::Bytes { mime_type: None, bytes: bytes.into() }])?;
+            virtual_output::set_images(images)?;
+            return Ok(format!("Image: {}", target.display()));
+        }
+        let read_limit = if hashline_mode { usize::MAX } else { cap.saturating_add(4) };
+        let mut bytes = head[..head.len().min(read_limit)].to_vec();
+        if bytes.len() < read_limit {
+            file.take(u64::try_from(read_limit - bytes.len()).unwrap_or(u64::MAX))
+                .read_to_end(&mut bytes).await
+                .map_err(|error| policy::io_error("read file", &target, error))?;
+        }
         let output = if hashline_mode {
             decode_text(bytes, usize::MAX)?
         } else {
@@ -1283,13 +1288,14 @@ async fn write_virtual(
         scope, policy, FileOperation::Write, path, None, call_id, description,
     ).await?;
     authorized.revalidate()?;
-    let snapshot = authorized.handle.provider().read(&authorized.request).await?;
+    let snapshot = authorized.handle.provider().read(scope, &authorized.request).await?;
     let expected = match snapshot {
         Some(snapshot) => VirtualFileExpected::Version(snapshot.version),
         None => VirtualFileExpected::Missing,
     };
     authorized.revalidate()?;
     let committed = authorized.handle.provider().commit(
+        scope,
         &authorized.request,
         VirtualFileCommit {
             expected,

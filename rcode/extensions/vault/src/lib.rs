@@ -2,8 +2,8 @@
 //!
 //! The extension registers a lazy `Vault` capability during `init`; database and
 //! custody access are admitted only by consumer operations after validation and run
-//! on owned blocking workers. The extension is stateless for checkpointing because
-//! durable state belongs to the vault store, not to checkpoint payloads.
+//! on owned blocking workers. The extension owns no global snapshot or payload; durable
+//! state belongs to the vault store.
 
 #![deny(unsafe_code)]
 
@@ -30,8 +30,8 @@ use rcode_config_contract::{
     BindingRegistry, ConfigPresentationPayload, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    CheckpointParticipation, ConfigPath, ConfigResolutionContext, ConfigStore, CoreError,
-    CoreResult, Extension, HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
+    ConfigPath, ConfigResolutionContext, ConfigStore, CoreError, CoreResult, Extension,
+    HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
 };
 use rcode_vault_contract::{Vault, VaultError, VaultFuture, VaultKey, VaultValue};
 use std::path::PathBuf;
@@ -135,10 +135,6 @@ impl Extension for VaultExtension {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {

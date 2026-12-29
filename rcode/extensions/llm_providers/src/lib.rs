@@ -16,6 +16,8 @@ mod catalog;
 mod commands;
 mod usage;
 mod config_bindings;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+mod images;
 #[cfg(feature = "openai-compat")]
 mod openai;
 #[cfg(any(feature = "openai", feature = "openai-compat"))]
@@ -50,7 +52,7 @@ use catalog::{BuiltinDiscoveryHandle, CatalogProducer, CatalogProviderBinding};
 use config::{diagnose_invalid_section, validate_config};
 use rcode_config_contract::{BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigReloadedEvent, ConfigSnapshot,
+    BoxFuture, ConfigDiagnostic, ConfigReloadedEvent, ConfigSnapshot,
     ConfigValidationPayload, CoreError, CoreResult, EventReceiver, Extension, HookOutcome,
     QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
@@ -979,10 +981,6 @@ impl Extension for LlmProvidersExtension {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {

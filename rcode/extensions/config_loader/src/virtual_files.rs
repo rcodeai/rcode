@@ -350,7 +350,7 @@ impl ConfigVirtualFileProvider {
 
 #[async_trait::async_trait]
 impl VirtualFileProvider for ConfigVirtualFileProvider {
-    async fn read(&self, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+    async fn read(&self, _scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
         let (core, scope) = self.session()?;
         let (permit, transaction) = editor::enter_locked_transaction(&core, &scope)
             .await
@@ -432,6 +432,7 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
 
     async fn commit(
         &self,
+        _scope: &Scope,
         request: &VirtualFileRequest,
         commit: VirtualFileCommit,
     ) -> CoreResult<VirtualFileCommitResult> {

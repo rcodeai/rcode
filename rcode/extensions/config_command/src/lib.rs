@@ -13,7 +13,7 @@ mod tests;
 use async_trait::async_trait;
 use rcode_command_contract::config_command_spec;
 use rcode_config_contract::{ConfigEditor, SaveConfirmation, SaveOutcome};
-use rcode_core::{CheckpointParticipation, CoreResult, Extension, Scope};
+use rcode_core::{CoreResult, Extension, Scope};
 use rcode_protocol::{
     CallerCommand, CallerCommandResult, CommandCaller, CommandConfirmation, CommandContext,
     CommandHistory, CommandInputContext, CommandInputSource, CommandInvocation, CommandOutput, CommandRawSyntaxSource,
@@ -30,10 +30,6 @@ struct ConfigCommandExtension;
 impl Extension for ConfigCommandExtension {
     fn name(&self) -> &str {
         EXTENSION_NAME
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {

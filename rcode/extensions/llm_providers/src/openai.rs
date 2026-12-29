@@ -16,7 +16,7 @@ use crate::transport::{
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
+    native_continuation_replay_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
     LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse, NativeContinuationCapability,
     NativeContinuationDialect, PromptCacheCandidate, PromptCacheContext,
     PromptCacheStreamCandidate, PromptCacheStrategy, ProviderContinuation, Role, ThinkingLevel,
@@ -140,6 +140,7 @@ impl OpenAiCompatProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmResponse, bool)> {
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
         let credential = self.wire.resolve_dispatch()?;
         let capability = self
             .native_binding
@@ -182,6 +183,7 @@ impl OpenAiCompatProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmEventStream, bool)> {
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
         let credential = self.wire.resolve_dispatch()?;
         let capability = self
             .native_binding
@@ -353,6 +355,9 @@ fn prepare_request_body(
     chat_protocol: ChatProtocol,
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<PreparedRequest> {
+    if req.extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY) {
+        return Err(external("Chat Completions cannot replay native compaction"));
+    }
     let has_native_state = req
         .messages
         .iter()
@@ -394,7 +399,12 @@ fn prepare_request_body(
     if let Some(system_prompt) = &req.system_prompt {
         messages.push(json!({"role": "system", "content": system_prompt}));
     }
+    let mut tool_images = Vec::new();
     for (index, message) in req.messages.iter().enumerate() {
+        if message.role != Role::Tool && !tool_images.is_empty() {
+            messages.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
+        }
+        let images = crate::images::attachments(message)?;
         let native_payload = match message.extra.get(PROVIDER_CONTINUATION_KEY) {
             None => None,
             Some(value) => {
@@ -445,6 +455,17 @@ fn prepare_request_body(
             native_payload,
             !req.tools.is_empty(),
         )?);
+        if message.role == Role::Tool && !images.is_empty() {
+            tool_images.push(json!({"type": "text", "text": format!("Images from tool call {}", message.tool_call_id.as_deref().unwrap_or(""))}));
+            tool_images.extend(images.iter().map(|image| json!({"type": "image_url", "image_url": {"url": crate::images::data_url(image)}})));
+        } else if message.role == Role::User && !images.is_empty() {
+            let mut content = vec![json!({"type": "text", "text": message.content})];
+            content.extend(images.iter().map(|image| json!({"type": "image_url", "image_url": {"url": crate::images::data_url(image)}})));
+            messages.last_mut().unwrap()["content"] = Value::Array(content);
+        }
+    }
+    if !tool_images.is_empty() {
+        messages.push(json!({"role": "user", "content": tool_images}));
     }
 
     let mut body = Map::new();
@@ -502,7 +523,7 @@ fn native_prefix_fingerprint(
     prefix_len: usize,
     provider_id: &str,
 ) -> CoreResult<String> {
-    let bytes = native_continuation_prefix_bytes(req, prefix_len).map_err(|_| {
+    let bytes = native_continuation_replay_prefix_bytes(req, prefix_len).map_err(|_| {
         external(format!(
             "{provider_id} could not serialize native continuation request prefix"
         ))
@@ -1166,6 +1187,7 @@ struct OpenAiAssembler {
     usage: TokenUsage,
     extra: Map<String, Value>,
     completed: bool,
+    context_overflow: bool,
 }
 
 
@@ -1190,6 +1212,7 @@ impl OpenAiAssembler {
             usage: TokenUsage::default(),
             extra: Map::new(),
             completed: false,
+            context_overflow: false,
         }
     }
 
@@ -1309,6 +1332,10 @@ impl OpenAiAssembler {
 
 
 impl SseAssembler for OpenAiAssembler {
+    fn failure(&self) -> Option<rcode_protocol::ProviderFailure> {
+        self.context_overflow.then_some(rcode_protocol::ProviderFailure::ContextOverflow)
+    }
+
     fn handle(&mut self, event: SseEvent) -> CoreResult<Assembled> {
         let data = event.data.trim();
         if data == "[DONE]" {
@@ -1328,10 +1355,19 @@ impl SseAssembler for OpenAiAssembler {
             ))
         })?;
         if value.get("error").is_some() {
+            self.context_overflow = event.data.len() <= 8 * 1024
+                && crate::transport::structured_context_overflow(&value, false);
             return Err(external(format!(
                 "{} reported an upstream stream error",
                 self.provider_id
             )));
+        }
+        if self.chat_protocol == ChatProtocol::Deepseek
+            && value.get("choices").is_none()
+            && crate::transport::structured_context_overflow(&value, false)
+        {
+            self.context_overflow = event.data.len() <= 8 * 1024;
+            return Err(external(format!("{} reported an upstream stream error", self.provider_id)));
         }
         let chunk: ChatChunk = serde_json::from_value(value).map_err(|error| {
             external(format!(
@@ -1518,6 +1554,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn image_inputs_follow_paired_tool_results() {
+        use rcode_protocol::{DialogMessage, LlmRequest, ToolCallRequest, ToolCallResult, IMAGE_ATTACHMENTS_KEY};
+        let mut user = DialogMessage::user("look", 1);
+        user.extra.insert(IMAGE_ATTACHMENTS_KEY.into(), json!({"version": 1, "images": [
+            {"mime_type": "image/png", "data_base64": "YWJj"}
+        ]}));
+        let call = ToolCallRequest { id: "call".into(), name: "read".into(), arguments: Default::default() };
+        let mut result = DialogMessage::tool_result(&ToolCallResult {
+            call_id: "call".into(), name: "read".into(), output: "done".into(),
+            is_error: false, truncated: false, images: Vec::new(),
+        }, 3);
+        result.extra.insert(IMAGE_ATTACHMENTS_KEY.into(), json!({"version": 1, "images": [
+            {"mime_type": "image/jpeg", "data_base64": "ZGVm"}
+        ]}));
+        let req = LlmRequest {
+            provider: "test".into(), model: "model".into(), system_prompt: None,
+            messages: vec![user, DialogMessage::assistant("", vec![call], 2), result],
+            tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
+            streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
+        };
+        let body = super::prepare_request_body(&req, false, "test", ChatProtocol::Generic, None).unwrap().body;
+        assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], "data:image/png;base64,YWJj");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call");
+        assert_eq!(body["messages"][3]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,ZGVm");
+    }
+
+    #[test]
     fn tool_argument_snapshots_and_fragments_assemble() {
         let mut assembler =
             OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None, None);
@@ -1642,7 +1705,7 @@ mod model_listing_tests {
 
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "chat-model");
-        assert_eq!(models[0].context_window, None);
+        assert_eq!(models[0].context_window, Some(128000));
         assert_eq!(models[0].vision, None);
         assert_eq!(models[0].tool_calling, None);
 

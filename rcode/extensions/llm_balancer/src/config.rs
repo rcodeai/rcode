@@ -26,6 +26,9 @@ pub(crate) struct Group {
     /// Per-alias model mapping rules from member pattern to upstream model ID.
     #[serde(default)]
     pub models: BTreeMap<String, BTreeMap<String, String>>,
+    /// Explicit context window in tokens for models exposed by this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// Failover triggers, cooldown duration, and quota-threshold rules.
     #[serde(default)]
     pub failover: Failover,
@@ -75,7 +78,7 @@ pub(crate) fn parse_section(section: Option<&serde_json::Value>) -> CoreResult<C
         None => Config::default(),
     };
     for (id, group) in &config.providers {
-        if !valid(id) || id.chars().any(|c| c == '*' || c == '?') || group.members.is_empty() || group.strategy != "least_sessions" || group.members.iter().chain(&group.exclude).any(|p| !valid(p)) || group.failover.http_status.iter().any(|s| !(400..=599).contains(s)) { return Err(invalid()); }
+        if !valid(id) || id.chars().any(|c| c == '*' || c == '?') || group.members.is_empty() || group.strategy != "least_sessions" || group.context_window == Some(0) || group.members.iter().chain(&group.exclude).any(|p| !valid(p)) || group.failover.http_status.iter().any(|s| !(400..=599).contains(s)) { return Err(invalid()); }
         for (alias, mappings) in &group.models {
             if !valid(alias) || mappings.is_empty() || mappings.iter().any(|(p,m)| !valid(p) || !valid(m)) { return Err(invalid()); }
         }
@@ -152,12 +155,21 @@ mod tests {
     }
     #[test]
     fn alias_ranking_and_conflict() {
-        let mut group = Group { members: vec!["*".into()], exclude: vec![], strategy: strategy(), models: BTreeMap::new(), failover: Failover::default() };
+        let mut group = Group { members: vec!["*".into()], exclude: vec![], strategy: strategy(), models: BTreeMap::new(), context_window: None, failover: Failover::default() };
         group.models.insert("logical".into(), BTreeMap::from([("a*".into(), "one".into()), ("*a".into(), "two".into())]));
         assert!(model(&group, "logical", "aa").is_err());
         group.models.get_mut("logical").unwrap().insert("aa".into(), "exact".into());
         assert_eq!(model(&group, "logical", "aa").unwrap(), Some("exact"));
         assert_eq!(model(&group, "other", "aa").unwrap(), Some("other"));
         assert_eq!(model(&group, "logical", "zz").unwrap(), None);
+    }
+    // Spec: BAL-API-01, BAL-ACC-06
+    #[test]
+    fn group_context_window_must_be_positive() {
+        for value in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("100")] {
+            assert!(parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": value}}}))).is_err());
+        }
+        let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": 100}}}))).unwrap();
+        assert_eq!(parsed.providers["g"].context_window, Some(100));
     }
 }

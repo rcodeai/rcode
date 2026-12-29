@@ -24,7 +24,7 @@ use rcode_protocol::{
     CommandCandidateSource, CommandKind, CommandOptionArity, CommandRegistry, CommandTerminal,
     BalanceService, FrontendPresentationEvent, InjectionRequest,
     InjectionRole, InjectionTarget, LlmResponseChunkEvent, LlmResponseCompletedEvent,
-    MetricsReader, ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec,
+    ImageAttachment, ImageInput, MetricsReader, ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelPresets,
     OperationContext, OperationId, OperationIdIssuer, OperationMessage, OperationReloader,
     OperationResult, OperationSource, ProviderModelInfo, ProviderRegistry,
     RegisteredCommand, AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent,
@@ -1303,7 +1303,7 @@ struct CloseParams { session_id: SessionId, #[serde(default)] reason: Option<Str
 struct DeleteParams { session_id: SessionId, confirm: bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SubmitParams { session_id: SessionId, input: String }
+struct SubmitParams { session_id: SessionId, input: String, #[serde(default)] images: Vec<ImageAttachment> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryParams { session_id: SessionId }
@@ -1510,6 +1510,12 @@ async fn dispatch(
         "command.list" | "command.complete" | "approval.subscribe" | "approval.unsubscribe") {
         return Ok(Value::Null);
     }
+    if matches!(method.as_str(), "command.execute" | "status.top.get" | "status.bottom.get") {
+        if let Some(runtime) = scope.service::<dyn rcode_protocol::ContextRuntime>() {
+            runtime.bind_frontend(root_scope, scope).map_err(|_| fixed_value_error())?;
+        }
+    }
+
 
     match method.as_str() {
         "approval.subscribe" => {
@@ -1708,20 +1714,65 @@ async fn dispatch(
         }
         "session.update_model" => {
             let UpdateModelParams { session_id, model, fallbacks } = fixed_params(params)?;
+            let controller = session_controller(scope)?;
+            let uses_alias = model.as_ref().and_then(|value| value.as_ref()).is_some_and(|value| value.starts_with('@'))
+                || fallbacks.as_ref().and_then(|value| value.as_ref())
+                    .is_some_and(|values| values.iter().any(|value| value.starts_with('@')));
+            let aliases = if uses_alias {
+                let sessions = controller.list_active_sessions().await.map_err(|_| RpcError::internal())?;
+                let session = sessions.into_iter().find(|session| session.session_id == session_id)
+                    .ok_or_else(RpcError::invalid_params)?;
+                session.extra.get(rcode_protocol::session_metadata_keys::SESSION_SETTINGS)
+                    .and_then(|settings| settings.get("agent_runtime.model_presets"))
+                    .cloned().map(serde_json::from_value)
+                    .transpose().map_err(|_| RpcError::invalid_params())?
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            let presets = ModelPresets::new(aliases).map_err(|_| RpcError::invalid_params())?;
+            let mut tail = Vec::new();
+            let mut aliased = false;
             let primary = match model {
                 None => ModelFieldPatch::Preserve,
                 Some(None) => ModelFieldPatch::Clear,
-                Some(Some(model)) => ModelFieldPatch::Set(ModelSpec::parse(&model).map_err(|_| RpcError::invalid_params())?),
-            };
-            let fallbacks = match fallbacks {
-                None => ModelFieldPatch::Preserve,
-                Some(None) => ModelFieldPatch::Clear,
-                Some(Some(values)) => {
-                    let parsed = values.iter().map(|value| ModelSpec::parse(value).map_err(|_| RpcError::invalid_params())).collect::<Result<Vec<_>, _>>()?;
-                    ModelFieldPatch::Set(parsed)
+                Some(Some(model)) => {
+                    aliased = model.starts_with('@');
+                    let mut resolved = presets.resolve(&model).map_err(|_| RpcError::invalid_params())?.into_iter();
+                    let first = resolved.next().expect("model selection is nonempty");
+                    tail.extend(resolved);
+                    ModelFieldPatch::Set(first)
                 }
             };
-            let controller = session_controller(scope)?;
+            let fallbacks = match fallbacks {
+                None if !tail.is_empty() => ModelFieldPatch::Prepend(tail),
+                None => ModelFieldPatch::Preserve,
+                Some(None) if !tail.is_empty() => ModelFieldPatch::PrependReset(tail),
+                Some(None) => ModelFieldPatch::Clear,
+                Some(Some(values)) => {
+                    for value in values {
+                        aliased |= value.starts_with('@');
+                        tail.extend(presets.resolve(&value).map_err(|_| RpcError::invalid_params())?);
+                    }
+                    if aliased {
+                        let mut unique = Vec::new();
+                        for target in tail {
+                            if !matches!(&primary, ModelFieldPatch::Set(model) if *model == target)
+                                && !unique.contains(&target)
+                            {
+                                unique.push(target);
+                            }
+                        }
+                        if matches!(&primary, ModelFieldPatch::Set(_)) {
+                            ModelFieldPatch::Set(unique)
+                        } else {
+                            ModelFieldPatch::SetResolved(unique)
+                        }
+                    } else {
+                        ModelFieldPatch::Set(tail)
+                    }
+                }
+            };
             let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.patch_session_model(operation, &session_id, SessionModelPatch { primary, fallbacks }).await {
                 Ok(result) => {
@@ -1760,11 +1811,11 @@ async fn dispatch(
 }
 "model.refresh" => model_catalog_refresh(scope, root_scope, state.source, params).await,
         "turn.submit" => {
-            let SubmitParams { session_id, input } = fixed_params(params)?;
+            let SubmitParams { session_id, input, images } = fixed_params(params)?;
             let controller = session_controller(scope)?;
             let (operation_id, operation) = operation_context(scope, state.source)?;
             let turn_id = next_turn_id();
-            match controller.submit_turn_and_wait(operation, &session_id, turn_id, input, SOURCE_FRONTEND.to_string()).await {
+            match controller.submit_turn_and_wait(operation, &session_id, turn_id, input, images.into_iter().map(ImageInput::Inline).collect(), SOURCE_FRONTEND.to_string(), None).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
             }

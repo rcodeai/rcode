@@ -21,12 +21,10 @@ rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-# Approved exact-byte history fingerprints (`CLI-API-05`).
-sha2 = { workspace = true }
 # UUIDv4 generated turn IDs (`CLI-API-03`).
 uuid = { workspace = true }
 # `select!` comes from the "macros" feature (rcode-core enables it for every preset).
-tokio = { workspace = true, features = ["io-std", "io-util", "sync", "macros"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "sync", "macros"] }
 tracing = { workspace = true }
 ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }

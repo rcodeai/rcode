@@ -5,8 +5,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::future::Future;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-use rcode_protocol::{ToolCallResult, VirtualFileFeedback};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use rcode_protocol::{ImageAttachment, ToolCallResult, VirtualFileFeedback};
+use rcode_core::CoreResult;
 
 /// Reserved provider display-extra key recording trusted actual virtual-aware file-tool dispatch.
 ///
@@ -186,14 +187,20 @@ struct Envelope {
 
 tokio::task_local! {
     static VIRTUAL_DISPATCH: Arc<AtomicBool>;
+    static IMAGE_OUTPUT: Arc<Mutex<Vec<ImageAttachment>>>;
+}
+
+pub(crate) fn set_images(images: Vec<ImageAttachment>) -> CoreResult<()> {
+    IMAGE_OUTPUT.try_with(|output| *output.lock().unwrap() = images)
+        .map_err(|_| rcode_core::CoreError::Config("image read requires a tool executor".into()))
 }
 
 pub(crate) fn mark_virtual_dispatch() {
     let _ = VIRTUAL_DISPATCH.try_with(|marked| marked.store(true, Ordering::Relaxed));
 }
 
-pub(crate) async fn track<F: Future>(marked: Arc<AtomicBool>, future: F) -> F::Output {
-    VIRTUAL_DISPATCH.scope(marked, future).await
+pub(crate) async fn track<F: Future>(marked: Arc<AtomicBool>, images: Arc<Mutex<Vec<ImageAttachment>>>, future: F) -> F::Output {
+    VIRTUAL_DISPATCH.scope(marked, IMAGE_OUTPUT.scope(images, future)).await
 }
 
 fn status(results: &[TargetResult]) -> &'static str {
@@ -326,6 +333,7 @@ pub(crate) fn settle_result(original: &ToolCallResult, replacement: &ToolCallRes
         name: original.name.clone(),
         is_error: is_error(&output),
         truncated: is_truncated(&output),
+        images: original.images.clone(),
         output,
     }, replaced)
 }
@@ -444,6 +452,7 @@ mod tests {
         let original = ToolCallResult {
             call_id: "original-id".into(), name: "edit".into(),
             output: envelope(vec![failed], usize::MAX), is_error: true, truncated: false,
+            images: Vec::new(),
         };
         let mut replacement = original.clone();
         replacement.call_id = "other-id".into();

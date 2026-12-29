@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    CoreResult, Engine, EngineBuilder, Extension, InMemoryCheckpointBackend, Scope, ScopeFilter,
+    ConfigDocument, ConfigPath, ConfigReloadStatus, CoreResult, Engine, EngineBuilder, Extension,
+    Scope, ScopeFilter,
 };
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, CommandRegistry, OperationContext,
@@ -28,10 +28,6 @@ impl Extension for DeclareRestartPath {
 
     fn after(&self) -> &[&str] {
         &["config_loader"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -78,7 +74,6 @@ fn build_engine(initial_config: ConfigDocument, restart_path: Option<ConfigPath>
     let loader = rcode_config_loader::create_extension().expect("extension factory");
     let mut builder = EngineBuilder::new()
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(initial_config)
         .register_arc(loader)
         .expect("register config loader extension");
@@ -87,13 +82,7 @@ fn build_engine(initial_config: ConfigDocument, restart_path: Option<ConfigPath>
             .register(DeclareRestartPath { path })
             .expect("register restart path declarer");
     }
-    let engine = builder.build().expect("build isolated engine");
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend)
-        .expect("register in-memory checkpoint backend");
-    engine
+    builder.build().expect("build isolated engine")
 }
 
 async fn init_engine(

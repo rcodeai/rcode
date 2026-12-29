@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use crate::system::SystemStore;
 use crate::VaultExtension;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    ConfigValidationPayload, CoreError, CoreResult, EngineBuilder, Extension, HookOutcome,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigValidationPayload, CoreError,
+    CoreResult, EngineBuilder, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus};
 use rcode_vault_contract::{Vault, VaultError};
@@ -24,12 +24,9 @@ async fn init_registers_lazy_root_service_without_storage_access() {
     let engine = EngineBuilder::new()
         .register(VaultExtension::new(Some(home.path().to_path_buf())))
         .expect("register vault")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build engine");
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
     let root = engine.root_scope();
-    root.register_service(backend).expect("register test checkpoint backend");
 
     assert!(root.service::<dyn Vault>().is_none());
     engine.init().await.expect("initialize engine");
@@ -156,12 +153,9 @@ async fn consumer_can_use_vault_during_post_init_after_all_init_registrations() 
         .expect("register vault")
         .register(PostInitConsumer)
         .expect("register consumer")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build engine");
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
     let root = engine.root_scope();
-    root.register_service(backend).expect("register test checkpoint backend");
     let mut messages = root
         .event_bus()
         .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::Exact(root.id()))
@@ -576,10 +570,6 @@ struct PostInitConsumer;
 impl Extension for PostInitConsumer {
     fn name(&self) -> &str {
         "vault_post_init_consumer"
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {

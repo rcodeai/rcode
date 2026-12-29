@@ -13,7 +13,7 @@ use rcode_protocol::{
     SessionCloseOutcome,
     SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
     SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
-    SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
+    SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
     SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent, StoreDeleteOutcome,
     StoreModelPatchOutcome,
     TurnCancelOutcome,
@@ -194,6 +194,7 @@ fn apply_test_model_patch(
                 changed = true;
             }
         }
+        ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_) => return Err(CoreError::Config("invalid primary patch".to_string())),
     }
     match patch.fallbacks {
         ModelFieldPatch::Preserve => {}
@@ -222,6 +223,35 @@ fn apply_test_model_patch(
                     session_metadata_keys::MODEL_FALLBACKS.to_string(),
                     ModelSpec::format_list(&fallbacks),
                 );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::Prepend(mut fallbacks) => {
+            if let Some(raw) = metadata.get(session_metadata_keys::MODEL_FALLBACKS) {
+                for model in ModelSpec::parse_list(raw)? {
+                    if !fallbacks.contains(&model) {
+                        fallbacks.push(model);
+                    }
+                }
+            }
+            let value = ModelSpec::format_list(&fallbacks);
+            changed |= metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value.clone()).as_ref() != Some(&value);
+        }
+        ModelFieldPatch::PrependReset(fallbacks) => {
+            let value = ModelSpec::format_list(&fallbacks);
+            changed |= metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value.clone()).as_ref() != Some(&value);
+        }
+        ModelFieldPatch::SetResolved(fallbacks) => {
+            let current = SessionModelConfig::from_metadata(metadata)?;
+            let mut unique = Vec::new();
+            for model in fallbacks {
+                if current.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                    unique.push(model);
+                }
+            }
+            let raw = ModelSpec::format_list(&unique);
+            if metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&raw) {
+                metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), raw);
                 changed = true;
             }
         }
@@ -758,7 +788,9 @@ impl SessionController for TestController {
         session_id: &SessionId,
         _turn_id: TurnId,
         _input: String,
+        _images: Vec<rcode_protocol::ImageInput>,
         _source_frontend: String,
+        _admission: Option<Arc<dyn rcode_protocol::TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<rcode_protocol::TurnCompletedEvent>> {
         complete_test_operation(
             &self.scope,

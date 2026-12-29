@@ -84,7 +84,17 @@ pub(crate) async fn read(
     } else {
         None
     };
-    if demand.turn_metrics_summary || demand.live_session_count {
+    let context = if demand.context {
+        if let Some(runtime) = scope.service::<dyn rcode_protocol::ContextRuntime>() {
+            let agent_id = rcode_protocol::AgentId::new(format!("{}.agent-0", session_id.0));
+            runtime.status(scope, session_id, &agent_id).await.ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if demand.turn_metrics_summary || demand.live_session_count || demand.context {
         ensure_same_scope(&*controller, session_id, status.scope_id).await?;
     }
     let live_session_count = active_sessions.as_ref().map(|sessions| sessions.len());
@@ -95,6 +105,7 @@ pub(crate) async fn read(
         config.version(),
         summary.as_ref(),
         live_session_count,
+        context.as_ref(),
         demand,
     );
     let mut values = BTreeMap::new();
@@ -303,6 +314,7 @@ fn display_input<'a>(
     config_version: u64,
     summary: Option<&'a TurnMetricsSummary>,
     live_session_count: Option<usize>,
+    context: Option<&'a rcode_protocol::ContextStatus>,
     demand: StatusValueDemand,
 ) -> StatusDisplayInput<'a> {
     StatusDisplayInput {
@@ -341,6 +353,7 @@ fn display_input<'a>(
         } else {
             None
         },
+        context,
     }
 }
 

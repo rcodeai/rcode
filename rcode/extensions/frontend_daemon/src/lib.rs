@@ -21,11 +21,11 @@ mod config_bindings;
 mod tests;
 
 use rcode_core::{
-    BoxFuture, ByteSizeResolver, CheckpointParticipation, ConfigDiagnostic, ConfigDocument,
-    ConfigPath, ConfigReloadedEvent, ConfigResolutionContext, ConfigSnapshot,
-    ConfigValidationPayload, ConfigValueErrorKind, CoreError, CoreResult, DurationResolver,
-    DurationUnit, EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
-    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    BoxFuture, ByteSizeResolver, ConfigDiagnostic, ConfigDocument, ConfigPath,
+    ConfigReloadedEvent, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload,
+    ConfigValueErrorKind, CoreError, CoreResult, DurationResolver, DurationUnit, EventReceiver,
+    Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{OperationIdIssuer, TurnId};
 use serde::{Deserialize, Serialize};
@@ -809,7 +809,7 @@ pub(crate) fn resolve_config(
     parse_daemon_section(Some(section), context)
 }
 
-/// Durable graceful-ingress latch and admitted-work accounting for checkpoint preparation
+/// Durable graceful-ingress latch and admitted-work accounting for graceful drain
 /// (`DMN-API-05`, `CORE-API-09`).
 ///
 /// `quiesce(StopIngress)` closes the latch once and it never reopens, so a later hot reload of
@@ -1111,17 +1111,7 @@ impl Extension for FrontendDaemonExtension {
     }
 
     fn after(&self) -> &[&str] {
-        &["config_loader", "agent_runtime"]
-    }
-
-    // Spec: DMN-API-05, CORE-API-09, EXT-INV-07. Every daemon-owned resource is live OS/RPC
-    // state or configuration-derived wiring: accepted stream handles, connection permits and
-    // counts, partial frames, request handlers and response writers, token buckets and session
-    // subscriptions, lifecycle/status notification buffers, scheduler generations/timers, the bound
-    // listener, `bound_endpoint()`, and the observer-refreshed config cache. A committed
-    // generation therefore carries no `[frontend.daemon]` payload.
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
+        &["config_loader", "agent_runtime", "llm_balancer"]
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -1227,8 +1217,8 @@ impl Extension for FrontendDaemonExtension {
             extension: EXTENSION_NAME.to_string(),
             message: "run called before post_init completed".to_string(),
         })?;
-        // Spec: DMN-API-05. Application-level admission begins only here, after core restore.
-        // Publish the scheduler-stop acknowledgement slot before sampling the latch, so a
+        // Spec: DMN-API-05. Application-level admission begins only here, after `init` returned
+        // `Initialized`. Publish the scheduler-stop acknowledgement slot before sampling the latch, so a
         // concurrent `DrainProducers` either observes a scheduler that may still spawn and
         // waits for its stop, or observes a sealed latch and no scheduler at all.
         let stop_tx = self.inner.install_scheduler_stop();
@@ -1263,8 +1253,8 @@ impl Extension for FrontendDaemonExtension {
 
     // Spec: DMN-API-05, CORE-API-09. The daemon owns external ingress (accepts, frame reads,
     // schedule triggers) and admitted request producers, so every phase is explicit and none
-    // serializes state. A fatal/forced cancellation never reaches this hook, so no capture,
-    // admission, or drain is attempted on that path.
+    // serializes state. A fatal/forced cancellation never reaches this hook, so no admission or
+    // drain is attempted on that path.
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         let ingress = self.inner.ingress();
         match phase {

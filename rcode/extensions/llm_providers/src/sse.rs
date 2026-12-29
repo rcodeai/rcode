@@ -223,6 +223,11 @@ fn stamp_request_output_duration(
 pub(crate) trait SseAssembler: Send {
     fn handle(&mut self, event: SseEvent) -> CoreResult<Assembled>;
 
+    /// Typed failure for the most recent failed event, if the dialect recognizes one.
+    fn failure(&self) -> Option<rcode_protocol::ProviderFailure> {
+        None
+    }
+
     /// Strict assemblers defer their terminal response until the full HTTP body reaches EOF.
     fn requires_eof(&self) -> bool {
         false
@@ -323,7 +328,7 @@ impl<A: SseAssembler> StreamDriver<A> {
             }
             if let Some(error) = self.pending_error.take() {
                 if let Some(feedback) = self.scope.service::<rcode_protocol::InvocationFailureFeedback>() {
-                    let failure = feedback.take().unwrap_or_else(|| match &error {
+                    let failure = self.assembler.failure().or_else(|| feedback.take()).unwrap_or_else(|| match &error {
                         CoreError::Timeout { .. } => rcode_protocol::ProviderFailure::Timeout,
                         CoreError::Cancelled => rcode_protocol::ProviderFailure::Cancelled,
                         _ => rcode_protocol::ProviderFailure::Other,

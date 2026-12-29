@@ -12,10 +12,10 @@
 mod approval;
 mod bus;
 mod bindings;
-mod checkpoint;
 mod commands;
 mod display;
 mod config;
+mod drain;
 mod history;
 mod io;
 #[cfg(feature = "tui")]
@@ -37,21 +37,20 @@ pub use config::TuiKeybindings;
 pub use io::CliIo;
 
 use crate::bus::EventStreams;
-use crate::checkpoint::{DrainControl, HistoryCheckpointParticipant};
 use crate::bindings::CliBindings;
 use crate::config::{
     read_section, system_home, ResolvedFrontendConfig, CLI_OWNER, CONFIG_NAMESPACE,
 };
+use crate::drain::DrainControl;
 use crate::plain::PlainSurface;
 use crate::runtime::Ui;
 use crate::state::{lock, CliState};
 use crate::surface::Surface;
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigResolutionContext,
-    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome,
-    InterruptSignalPayload, QuiescePhase, Scope, StateKey, HOOK_CONFIG_VALIDATE,
-    HOOK_SIGNAL_INTERRUPT,
+    BoxFuture, ConfigDiagnostic, ConfigResolutionContext, ConfigValidationPayload, CoreError,
+    CoreResult, Extension, HookOutcome, InterruptSignalPayload, QuiescePhase, Scope, StateKey,
+    HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::{
     ApprovalBroker, ApprovalOwner, OperationContext, OperationIdIssuer, SessionController,
@@ -77,7 +76,6 @@ const INTERRUPT_STATE: StateKey<Arc<Mutex<CliState>>> =
 /// Spec: CLI-API-01
 pub struct FrontendCliExtension {
     state: Arc<Mutex<CliState>>,
-    participant: Arc<HistoryCheckpointParticipant>,
     control: Arc<DrainControl>,
     resolution: Arc<ConfigResolutionContext>,
     io: Arc<Mutex<Option<CliIo>>>,
@@ -92,14 +90,8 @@ impl FrontendCliExtension {
         let state = Arc::new(Mutex::new(CliState::default()));
         let resolution = Arc::new(ConfigResolutionContext::new(system_home()));
         let io = Arc::new(Mutex::new(None));
-        let participant = Arc::new(HistoryCheckpointParticipant::new(
-            Arc::clone(&state),
-            Arc::clone(&resolution),
-            Arc::clone(&io),
-        ));
         Self {
             state,
-            participant,
             control: Arc::new(DrainControl::new()),
             resolution,
             io,
@@ -125,11 +117,6 @@ impl FrontendCliExtension {
     pub(crate) fn with_home(home: Option<std::path::PathBuf>) -> Self {
         let mut extension = Self::new();
         extension.resolution = Arc::new(ConfigResolutionContext::new(home));
-        extension.participant = Arc::new(HistoryCheckpointParticipant::new(
-            Arc::clone(&extension.state),
-            Arc::clone(&extension.resolution),
-            Arc::clone(&extension.io),
-        ));
         extension
     }
 }
@@ -161,12 +148,6 @@ impl Extension for FrontendCliExtension {
     }
 
     // Spec: CLI-API-05, CORE-API-09
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        let participant: Arc<dyn rcode_core::CheckpointParticipant> = self.participant.clone();
-        CheckpointParticipation::Participant(participant)
-    }
-
-    // Spec: CLI-API-05
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         match phase {
             QuiescePhase::StopIngress => self.control.stop_ingress(),
@@ -216,8 +197,8 @@ impl Extension for FrontendCliExtension {
             extension: EXTENSION_NAME.to_string(),
             message: "run() called before successful init()".to_string(),
         })?;
-        let selected = self.participant.selected_surface_plan();
         let injected = lock(&self.io).take();
+        let selected = plan_surface(injected.is_some(), stdio_terminal_available);
         let surface: Box<dyn Surface> = match (selected, injected) {
             // Injected streams are always deterministic plain surfaces; they never probe or
             // touch process stdin/stdout, including in TUI builds (`CLI-ACC-07`).
@@ -293,18 +274,6 @@ where
     } else {
         plan_stdio_surface(terminal_available)
     }
-}
-
-fn cached_surface_plan<F>(
-    cache: &Mutex<Option<SurfacePlan>>,
-    injected: bool,
-    terminal_available: F,
-) -> SurfacePlan
-where
-    F: FnOnce() -> bool,
-{
-    let mut cache = lock(cache);
-    *cache.get_or_insert_with(|| plan_surface(injected, terminal_available))
 }
 
 #[cfg(feature = "tui")]
@@ -470,13 +439,8 @@ mod tests {
 
     #[test]
     fn injected_streams_use_plain_without_probing_process_stdio() {
-        let cache = Mutex::new(None);
         assert_eq!(
-            cached_surface_plan(&cache, true, || panic!("injected IO must not probe a terminal")),
-            SurfacePlan::InjectedPlain
-        );
-        assert_eq!(
-            cached_surface_plan(&cache, false, || panic!("cached plan must not probe a terminal")),
+            plan_surface(true, || panic!("injected IO must not probe a terminal")),
             SurfacePlan::InjectedPlain
         );
     }

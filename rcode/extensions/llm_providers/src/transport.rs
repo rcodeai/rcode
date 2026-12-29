@@ -172,6 +172,7 @@ struct UpstreamErrorDetail {
 struct ErrorBodyDiagnostics {
     hint: Option<&'static str>,
     detail: Option<UpstreamErrorDetail>,
+    context_overflow: bool,
 }
 
 impl WireFailure {
@@ -272,6 +273,7 @@ pub(crate) struct WireClient {
     env: Arc<dyn EnvSource>,
     usage_key: Arc<NativeKey>,
     prompt_cache: Option<PromptCacheConfig>,
+    context_overflow: bool,
 }
 
 impl fmt::Debug for WireClient {
@@ -357,7 +359,14 @@ impl WireClient {
             env,
             usage_key: NativeKey::ephemeral()?,
             prompt_cache: None,
+            context_overflow: true,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_context_overflow(mut self, enabled: bool) -> Self {
+        self.context_overflow = enabled;
+        self
     }
 
     pub(crate) fn provider_id(&self) -> &str {
@@ -682,7 +691,7 @@ impl WireClient {
             .with_deadline("completion", timeout_ms, async {
                 let mut retries = 0;
                 loop {
-                    match self
+                    let attempt = self
                         .attempt_parsed(
                             credential,
                             automatic,
@@ -692,8 +701,12 @@ impl WireClient {
                             redirect_mode,
                             &parse,
                         )
-                        .await
-                    {
+                        .await;
+                    let attempt = match attempt {
+                        Err(failure) if self.context_overflow => Err(self.inspect_failure(scope, failure, req, body, timeout_ms, operation_started).await),
+                        other => other,
+                    };
+                    match attempt {
                         Ok(value) => return Ok(Ok(value)),
                         Err(failure) if failure.retryable && retries < max_retries && !route_matches(scope, &failure.kind) => {
                             retries += 1;
@@ -747,7 +760,7 @@ impl WireClient {
             .with_deadline("stream", timeout_ms, async {
                 let mut retries = 0;
                 loop {
-                    match self
+                    let attempt = self
                         .attempt_response(
                             credential,
                             automatic,
@@ -758,8 +771,12 @@ impl WireClient {
                             redirect_mode,
                             true,
                         )
-                        .await
-                    {
+                        .await;
+                    let attempt = match attempt {
+                        Err(failure) if self.context_overflow => Err(self.inspect_failure(scope, failure, req, body, timeout_ms, operation_started).await),
+                        other => other,
+                    };
+                    match attempt {
                         Ok((response, Some(dispatched_at))) => {
                             return Ok(Ok((response, dispatched_at)));
                         }
@@ -883,9 +900,20 @@ impl WireClient {
             .await?;
         let response_url_matches = self.cache_response_matches(&response);
         match cancel_or(scope, response.bytes()).await {
-            Ok(Ok(bytes)) => parse(&bytes)
-                .map(|value| (value, response_url_matches))
-                .map_err(WireFailure::fatal),
+            Ok(Ok(bytes)) => match parse(&bytes) {
+                Ok(value) => Ok((value, response_url_matches)),
+                Err(error) => {
+                    let mut failure = WireFailure::fatal(error);
+                    if bytes.len() <= ERROR_BODY_LIMIT {
+                        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                            if structured_context_overflow(&value, matches!(self.auth, AuthStyle::XApiKey)) {
+                                failure.kind = rcode_protocol::ProviderFailure::ContextOverflow;
+                            }
+                        }
+                    }
+                    Err(failure)
+                }
+            },
             Ok(Err(error)) => Err(self.network_failure(error)),
             Err(failure) => Err(failure),
         }
@@ -902,10 +930,18 @@ impl WireClient {
         redirect_mode: RedirectMode,
         capture_dispatch_at: bool,
     ) -> Result<(Response, Option<Instant>), WireFailure> {
+        let mut compact_endpoint = None;
+        if operation == "Responses compact" {
+            let mut endpoint = self.endpoint.clone();
+            endpoint.path_segments_mut().map_err(|_| WireFailure::fatal(external(
+                "Responses compact endpoint is not hierarchical",
+            )))?.pop_if_empty().push("compact");
+            compact_endpoint = Some(endpoint);
+        }
         let request = self
             .request(
                 Method::POST,
-                &self.endpoint,
+                compact_endpoint.as_ref().unwrap_or(&self.endpoint),
                 Some(body),
                 redirect_mode,
                 automatic,
@@ -976,14 +1012,22 @@ impl WireClient {
             }
             None => true,
         };
-        if !redirect_free || response.url() != &self.endpoint {
+        let endpoint_matches = if operation == "Responses compact" {
+            let mut endpoint = self.endpoint.clone();
+            endpoint.path_segments_mut().expect("configured provider URL is hierarchical")
+                .pop_if_empty().push("compact");
+            response.url() == &endpoint
+        } else {
+            response.url() == &self.endpoint
+        };
+        if !redirect_free || !endpoint_matches {
             if let Some(feedback) = &feedback { feedback.record_dispatch_identity(None); }
         }
         response
             .extensions_mut()
             .insert(ResponseRedirectProvenance { redirect_free });
         if let Some((service, identity, epoch)) = usage_observation {
-            if response.url() == &self.endpoint && redirect_free && self.usage_identity().as_ref() == Some(&identity) {
+            if endpoint_matches && redirect_free && self.usage_identity().as_ref() == Some(&identity) {
                 let limits = crate::usage::observe_headers(response.headers());
                 if !limits.is_empty() {
                     service.observe(&self.provider_id, &identity, epoch, observed_at_ms, observed_at, limits);
@@ -1202,16 +1246,31 @@ impl WireClient {
         timeout_ms: Option<u64>,
         operation_started: tokio::time::Instant,
     ) -> CoreError {
-        let kind = failure.kind.clone();
-        let result = async {
-        let WireFailure {
-            error,
-            diagnostic_response,
-            ..
-        } = failure;
-        let Some(diagnostic) = diagnostic_response else {
-            return error;
+        let failure = self.inspect_failure(scope, failure, request, request_body, timeout_ms, operation_started).await;
+        if matches!(&failure.error, CoreError::Cancelled | CoreError::Timeout { .. }) {
+            record_core_failure(scope, &failure.error);
+        } else {
+            record_failure(scope, failure.kind);
+        }
+        failure.error
+    }
+
+    async fn inspect_failure(
+        &self,
+        scope: &Scope,
+        mut failure: WireFailure,
+        request: &LlmRequest,
+        request_body: &Value,
+        timeout_ms: Option<u64>,
+        operation_started: tokio::time::Instant,
+    ) -> WireFailure {
+        let Some(diagnostic) = failure.diagnostic_response.take() else {
+            return failure;
         };
+        let mut overflow = false;
+        let error = failure.error;
+        let result = async {
+        // Diagnostic response bodies are consumed once, before any retry decision.
         let DiagnosticResponse {
             status,
             response,
@@ -1243,6 +1302,7 @@ impl WireClient {
             .await
         {
             Ok(Some(diagnostics)) => {
+                overflow = diagnostics.context_overflow;
                 if scope.cancellation().is_cancelled() {
                     return CoreError::Cancelled;
                 }
@@ -1275,12 +1335,15 @@ impl WireClient {
             Err(error) => error,
         }
         }.await;
-        if matches!(&result, CoreError::Cancelled | CoreError::Timeout { .. }) {
-            record_core_failure(scope, &result);
-        } else {
-            record_failure(scope, kind);
+        failure.error = result;
+        if matches!(&failure.error, CoreError::Cancelled | CoreError::Timeout { .. }) {
+            failure.retryable = false;
         }
-        result
+        if overflow && !matches!(&failure.error, CoreError::Cancelled | CoreError::Timeout { .. }) {
+            failure.kind = rcode_protocol::ProviderFailure::ContextOverflow;
+            failure.retryable = false;
+        }
+        failure
     }
 
     async fn error_body_diagnostics(
@@ -1361,6 +1424,7 @@ impl WireClient {
                             endpoint,
                             scope,
                             deadline,
+                            self.context_overflow,
                         );
                     }
                     Err(_) => return Ok(None),
@@ -1469,10 +1533,27 @@ fn upstream_error_message(value: &Value) -> Option<&str> {
     .find(|message| !message.trim().is_empty())
 }
 
-fn fallback_diagnostics(hint: Option<&'static str>) -> Option<ErrorBodyDiagnostics> {
-    hint.map(|hint| ErrorBodyDiagnostics {
-        hint: Some(hint),
-        detail: None,
+fn fallback_diagnostics(hint: Option<&'static str>, context_overflow: bool) -> Option<ErrorBodyDiagnostics> {
+    if hint.is_some() || context_overflow {
+        Some(ErrorBodyDiagnostics { hint, detail: None, context_overflow })
+    } else {
+        None
+    }
+}
+
+/// Classifies only provider-defined structured context-window failures (`LLM-API-03`).
+pub(crate) fn structured_context_overflow(value: &Value, anthropic: bool) -> bool {
+    let error = value.get("error")
+        .or_else(|| value.get("response").filter(|response| response.get("status").and_then(Value::as_str) == Some("failed"))
+            .and_then(|response| response.get("error")));
+    let direct = value.get("type").and_then(Value::as_str) == Some("error")
+        && value.get("code").and_then(Value::as_str) == Some("context_length_exceeded");
+    direct || error.is_some_and(|error| {
+        error.get("code").and_then(Value::as_str) == Some("context_length_exceeded")
+            || (anthropic && error.get("type").and_then(Value::as_str) == Some("invalid_request_error")
+                && error.get("message").and_then(Value::as_str).is_some_and(|message| {
+                    message == "prompt is too long" || message.starts_with("prompt is too long:")
+                }))
     })
 }
 
@@ -1538,6 +1619,7 @@ fn error_body_diagnostics(
     endpoint: &Url,
     scope: &Scope,
     deadline: tokio::time::Instant,
+    classify_context_overflow: bool,
 ) -> CoreResult<Option<ErrorBodyDiagnostics>> {
     if scope.cancellation().is_cancelled() {
         return Err(CoreError::Cancelled);
@@ -1560,6 +1642,8 @@ fn error_body_diagnostics(
     }
     let error = value.get("error");
     let hint = error.and_then(|error| error_body_hint(status, error));
+    let context_overflow = classify_context_overflow
+        && structured_context_overflow(&value, matches!(auth, AuthStyle::XApiKey));
     let code = error
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
@@ -1584,13 +1668,13 @@ fn error_body_diagnostics(
     if let Some(message) = upstream_error_message(&value) {
         let message = match redactor.redact(message)? {
             Some(message) => message,
-            None => return Ok(fallback_diagnostics(hint)),
+            None => return Ok(fallback_diagnostics(hint, context_overflow)),
         };
         if scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Ok(fallback_diagnostics(hint));
+            return Ok(fallback_diagnostics(hint, context_overflow));
         }
         let code = redactor.safe_allowlisted(code)?;
         let error_type = redactor.safe_allowlisted(error_type)?;
@@ -1598,10 +1682,11 @@ fn error_body_diagnostics(
             return Err(CoreError::Cancelled);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Ok(fallback_diagnostics(hint));
+            return Ok(fallback_diagnostics(hint, context_overflow));
         }
         return Ok(Some(ErrorBodyDiagnostics {
             hint,
+            context_overflow,
             detail: Some(UpstreamErrorDetail {
                 message: Some(message),
                 code,
@@ -1615,13 +1700,14 @@ fn error_body_diagnostics(
         return Err(CoreError::Cancelled);
     }
     if tokio::time::Instant::now() >= deadline {
-        return Ok(fallback_diagnostics(hint));
+        return Ok(fallback_diagnostics(hint, context_overflow));
     }
     if code.is_none() && error_type.is_none() {
-        return Ok(fallback_diagnostics(hint));
+        return Ok(fallback_diagnostics(hint, context_overflow));
     }
     Ok(Some(ErrorBodyDiagnostics {
         hint,
+        context_overflow,
         detail: Some(UpstreamErrorDetail {
             message: None,
             code,
@@ -2547,6 +2633,70 @@ mod prompt_cache_tests {
             new_redirect_disabled_client().expect("build redirect-disabled test client"),
         );
         wire
+    }
+
+    // Spec: LLM-API-03, LLM-ACC-18
+    #[tokio::test]
+    async fn context_overflow_precedes_retry_for_complete_and_stream_acquisition() {
+        for stream in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" { break; }
+                }
+                let body = br#"{"error":{"code":"context_length_exceeded"}}"#;
+                let mut socket = reader.into_inner();
+                socket.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            });
+            let wire = loopback_wire(&format!("http://{address}/v1")).with_context_overflow(true);
+            let scope = Scope::new_root(ConfigDocument::new());
+            let feedback = Arc::new(rcode_protocol::InvocationFailureFeedback::default());
+            scope.register_service(feedback.clone()).unwrap();
+            let mut req = request();
+            req.max_retries = Some(1);
+            let credential = dispatch(&wire);
+            let result = if stream {
+                wire.send_stream_with_redirect_mode(&credential, false, &scope, &req, &json!({}), "Responses", RedirectMode::Normal).await.map(|_| ())
+            } else {
+                wire.send_json_with_redirect_mode(&credential, false, &scope, &req, &json!({}), "Responses", RedirectMode::Normal, |_| Ok(())).await.map(|_| ())
+            };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("429"));
+            assert!(!error.contains("context_length_exceeded"));
+            assert_eq!(feedback.take(), Some(rcode_protocol::ProviderFailure::ContextOverflow));
+            server.await.unwrap();
+        }
+    }
+
+    // Spec: LLM-API-03, LLM-ACC-18
+    #[test]
+    fn overflow_requires_exact_structured_code_and_enabled_dialect() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request();
+        let body = json!({});
+        let headers = HeaderMap::new();
+        let endpoint = Url::parse("https://example.test/v1/responses").unwrap();
+        for (input, enabled, expected) in [
+            (r#"{"error":{"code":"context_length_exceeded"}}"#, true, true),
+            (r#"{"error":{"code":"context_length_exceeded"}}"#, false, false),
+            (r#"{"error":{"message":"context_length_exceeded"}}"#, true, false),
+            (r#"{"error":{"code":"other"}}"#, true, false),
+            (r#"{"code":"context_length_exceeded"}"#, true, false),
+            (r#"{"error":{"code":"context_length_exceeded"}"#, true, false),
+        ] {
+            let result = error_body_diagnostics(
+                StatusCode::BAD_REQUEST, input.as_bytes(), &req, &body, None, None,
+                &headers, None, AuthStyle::Bearer, &endpoint, &scope,
+                tokio::time::Instant::now() + Duration::from_secs(1), enabled,
+            ).unwrap();
+            assert_eq!(result.is_some_and(|value| value.context_overflow), expected);
+        }
     }
 
 

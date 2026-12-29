@@ -17,6 +17,7 @@ const GROUPS: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
     ("exclude", MemberSelection::Array(&MemberSelection::Scalar)),
     ("strategy", MemberSelection::Scalar),
     ("models", MemberSelection::Map(&MemberSelection::Map(&MemberSelection::Scalar))),
+    ("context_window", MemberSelection::Scalar),
     ("failover", MemberSelection::Fields(&[
         ("http_status", MemberSelection::Array(&MemberSelection::Scalar)),
         ("network_error", MemberSelection::Scalar),
@@ -51,6 +52,7 @@ const GROUP_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
                 key: MapKeySyntax { non_empty: true, rule: Some("model alias without control characters") },
                 value: MAPPINGS, key_completion: MapKeyCompletion::None, rule: None,
             }) },
+            ObjectFieldSyntax { name: "context_window", required: false, syntax: InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None }) },
             ObjectFieldSyntax { name: "failover", required: false, syntax: InputSyntax::Object(&ObjectSyntax {
                 unknown_fields: UnknownFields::Reject, rule: None,
                 fields: &[
@@ -161,6 +163,8 @@ mod syntax_tests {
         let InputSyntax::Map(root) = syntax else { panic!("expected map") };
         assert_eq!(root.key_completion, MapKeyCompletion::ConfiguredIds);
         let InputSyntax::Object(group) = root.value else { panic!("expected group") };
+        let InputSyntax::Integer(window) = group.fields.iter().find(|field| field.name == "context_window").unwrap().syntax else { panic!("expected context window") };
+        assert_eq!(window.min, Some(1));
         let InputSyntax::Map(aliases) = group.fields.iter().find(|field| field.name == "models").unwrap().syntax else { panic!("expected aliases") };
         assert_eq!(aliases.key_completion, MapKeyCompletion::None);
         let InputSyntax::Map(mappings) = aliases.value else { panic!("expected mappings") };

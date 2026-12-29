@@ -129,6 +129,7 @@ pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope, publish
                     session_id: SessionId::new(trigger.session_id.clone()),
                     turn_id: next_turn_id(),
                     input: trigger.prompt.clone(),
+                    images: Vec::new(),
                     source_frontend: SOURCE_FRONTEND.to_string(),
                     source: OperationSource::Internal,
                     operation_id: Some(operation_id),

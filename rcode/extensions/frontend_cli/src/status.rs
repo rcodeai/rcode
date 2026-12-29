@@ -7,12 +7,23 @@ use rcode_protocol::{
 use std::collections::BTreeMap;
 
 
-/// Keeps the shared registry untouched while projecting focused, ID-free TUI values.
-pub(crate) fn project_tui_status(
+#[cfg(test)]
+fn project_tui_status(
     items: &mut BTreeMap<String, String>,
     state: &CliState,
     summary: Option<&TurnMetricsSummary>,
     live_session_count: Option<usize>,
+) {
+    project_tui_status_with_context(items, state, summary, live_session_count, None);
+}
+
+/// Keeps the shared registry untouched while projecting focused, ID-free TUI values.
+pub(crate) fn project_tui_status_with_context(
+    items: &mut BTreeMap<String, String>,
+    state: &CliState,
+    summary: Option<&TurnMetricsSummary>,
+    live_session_count: Option<usize>,
+    context: Option<&rcode_protocol::ContextStatus>,
 ) {
     let focused_meta = state.focused.as_ref().and_then(|focused| {
         state.sessions.iter().find(|meta| &meta.session_id == focused)
@@ -35,6 +46,7 @@ pub(crate) fn project_tui_status(
         background_busy_count: None,
         summary,
         live_session_count,
+        context,
     };
 
     for declaration in status_variable_declarations() {
@@ -68,6 +80,33 @@ mod tests {
             metadata: BTreeMap::new(),
             extra: serde_json::Map::new(),
         }
+    }
+
+    #[test]
+    fn context_status_uses_focused_measured_window_ctx_acc_02() {
+        let mut state = CliState::default();
+        state.focused = Some(SessionId::new("session"));
+        let mut context = rcode_protocol::ContextStatus {
+            observation: Some(rcode_protocol::ContextObservation {
+                model: rcode_protocol::ModelSpec {
+                    provider: "provider".into(),
+                    model: "model".into(),
+                    thinking_level: None,
+                },
+                input_tokens: Some(20),
+                output_tokens: Some(5),
+                context_window: Some(100),
+            }),
+            used_tokens: Some(25),
+            input_budget: Some(85),
+        };
+        let mut items = BTreeMap::new();
+        project_tui_status_with_context(&mut items, &state, None, None, Some(&context));
+        assert_eq!(items.get("context").map(String::as_str), Some("25/100"));
+        items.clear();
+        context.used_tokens = None;
+        project_tui_status_with_context(&mut items, &state, None, None, Some(&context));
+        assert!(!items.contains_key("context"));
     }
 
     #[test]

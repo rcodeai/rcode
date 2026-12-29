@@ -5,7 +5,7 @@ mod common;
 use async_trait::async_trait;
 use common::{call, caller, config_document, execute, init, initialized, section_with};
 use omp_edit::store::file_hash;
-use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
+use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter, ScopeId};
 use rcode_protocol::{
     hooks, topics, ToolResultHookPayload,
     keys, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId, BgTaskInvocation, BgTaskOwner,
@@ -29,6 +29,7 @@ use tempfile::TempDir;
 struct ProviderState {
     files: HashMap<String, (String, u64)>,
     requests: Vec<VirtualFileRequest>,
+    scopes: Vec<ScopeId>,
     commits: Vec<VirtualFileCommit>,
     conflict_once: bool,
     snapshot_feedback: HashMap<String, VirtualFileFeedback>,
@@ -108,8 +109,9 @@ fn matches_expected(expected: &VirtualFileExpected, value: Option<&(String, u64)
 
 #[async_trait]
 impl VirtualFileProvider for TextProvider {
-    async fn read(&self, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+    async fn read(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
         let mut state = self.0.lock().unwrap();
+        state.scopes.push(scope.id());
         state.requests.push(request.clone());
         Ok(state.files.get(&request.path).map(|(text, version)| VirtualFileSnapshot {
             text: text.clone(),
@@ -118,8 +120,9 @@ impl VirtualFileProvider for TextProvider {
         }))
     }
 
-    async fn commit(&self, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+    async fn commit(&self, scope: &Scope, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
         let mut state = self.0.lock().unwrap();
+        state.scopes.push(scope.id());
         state.requests.push(request.clone());
         if state.conflict_once {
             state.conflict_once = false;
@@ -201,6 +204,18 @@ async fn fixture(rules: Value) -> (TempDir, Scope, Arc<TextProvider>) {
 
 async fn run(scope: &Scope, name: &str, args: Value) -> ToolCallResult {
     execute(scope, vec![call("call-1", name, args)]).await.remove(0)
+}
+
+#[tokio::test]
+async fn virtual_provider_receives_invocation_scope_for_reads_and_commits() {
+    let (_temp, root, provider) = fixture(json!([{"path":"mem://*", "action":"allow"}])).await;
+    let caller = caller(&root);
+    let write = run(&caller, "write", json!({"path":"mem://item", "content":"hello"})).await;
+    assert!(!write.is_error, "{}", write.output);
+    let read = run(&caller, "read", json!({"path":"mem://item"})).await;
+    assert!(!read.is_error, "{}", read.output);
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.scopes, vec![caller.id(), caller.id(), caller.id()]);
 }
 
 struct OwnedRun {

@@ -430,6 +430,7 @@ fn inspected_dialog(message: &rcode_protocol::SubagentMessage) -> rcode_protocol
     ) && valid_presentation(message.presentation.as_ref()).is_some()
     {
         return rcode_protocol::DialogMessage {
+            id: None,
             role: message.role,
             content: String::new(),
             tool_calls: Vec::new(),

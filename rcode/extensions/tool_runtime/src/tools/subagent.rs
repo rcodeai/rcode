@@ -34,7 +34,7 @@ const SYSTEM_PROMPT_ARGUMENT: &str = "system_prompt";
 const MAX_ITERATIONS_ARGUMENT: &str = "max_iterations";
 const NONBLANK_PATTERN: &str = r"\S";
 const MODEL_TARGET_PATTERN: &str =
-    r"^\s*[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+\s*$";
+    r"^\s*(@[^\s/,:]+|[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+)\s*$";
 const MODEL_TARGET_EXAMPLES: [&str; 4] = [
     "openai/gpt-4.1:high",
     "openai/gpt-4.1:default",
@@ -322,14 +322,14 @@ impl SpawnCustomSubagentTool {
         let name = nonblank_string_argument(&arguments, NAME_ARGUMENT)?.to_string();
         let system_prompt_override =
             optional_string_argument(&arguments, SYSTEM_PROMPT_ARGUMENT)?.map(str::to_owned);
-        let model = optional_string_argument(&arguments, MODEL_ARGUMENT)?
-            .map(ModelSpec::parse)
-            .transpose()
-            .map_err(|error| policy::tool_error(error.to_string()))?;
-        let (provider_override, model_override, thinking_level) = match model {
-            // Some provider/model plus no level is an explicit :default/:auto override. Keep
-            // that distinct from an omitted model so Agent can clear inherited thinking.
-            Some(model) => (Some(model.provider), Some(model.model), model.thinking_level),
+        let selection = optional_string_argument(&arguments, MODEL_ARGUMENT)?;
+        let (provider_override, model_override, thinking_level) = match selection {
+            Some(value) if value.starts_with('@') => (None, Some(value.to_owned()), None),
+            Some(value) => {
+                let model = ModelSpec::parse(value)
+                    .map_err(|error| policy::tool_error(error.to_string()))?;
+                (Some(model.provider), Some(model.model), model.thinking_level)
+            }
             None => (None, None, None),
         };
         let max_iterations = max_iterations_argument(&arguments)?;
@@ -375,7 +375,7 @@ impl Tool for SpawnCustomSubagentTool {
             name_parameter(),
             parameter(
                 MODEL_ARGUMENT,
-                "Optional model override in provider/model:thinking_level format (suffix required), e.g. openai/gpt-4.1:high, openai/gpt-4.1:default, openai/gpt-4.1:auto, or a provider-native level such as openai/gpt-4.1:vendor-deliberate-v2",
+                "Optional model override as @preset or provider/model:thinking_level (suffix required), e.g. openai/gpt-4.1:high or openai/gpt-4.1:vendor-deliberate-v2",
                 ParamType::String,
                 false,
                 None,

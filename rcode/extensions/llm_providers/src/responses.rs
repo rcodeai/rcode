@@ -24,8 +24,8 @@ use rcode_protocol::{
     NativeContinuationDialect, PromptCacheBinding, PromptCacheCandidate, PromptCacheContext,
     PromptCacheStrategy, PromptCacheStreamApproval, PromptCacheStreamCandidate,
     ProviderContinuation, Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest,
-    PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
-    ProviderModelInfo,
+    NativeCompaction, PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    ProviderModelInfo, NATIVE_COMPACTION_KEY,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -158,14 +158,16 @@ impl ResponsesProvider {
         req: &LlmRequest,
         cache: Option<&PromptCacheContext>,
     ) -> CoreResult<(LlmResponse, Option<PromptCacheCandidate>)> {
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
         let credential = self.wire.resolve_dispatch()?;
         let capability = self.binding.capability(&self.wire, &credential);
         let PreparedResponsesRequest {
-            body,
+            mut body,
             continuation,
             candidate,
             redirect_mode,
         } = self.prepare_request(req, false, cache, &capability)?;
+        apply_native_compaction(scope, self.wire.provider_id(), self.dialect, req, &capability, &credential, &mut body)?;
         let provider_id = self.wire.provider_id();
         let dialect = self.dialect;
         let (response, cache_response_matches) = self
@@ -211,14 +213,16 @@ impl ResponsesProvider {
         req: &LlmRequest,
         cache: Option<&PromptCacheContext>,
     ) -> CoreResult<(LlmEventStream, Option<PromptCacheStreamCandidate>)> {
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
         let credential = self.wire.resolve_dispatch()?;
         let capability = self.binding.capability(&self.wire, &credential);
         let PreparedResponsesRequest {
-            body,
+            mut body,
             continuation,
             candidate,
             redirect_mode,
         } = self.prepare_request(req, true, cache, &capability)?;
+        apply_native_compaction(scope, self.wire.provider_id(), self.dialect, req, &capability, &credential, &mut body)?;
         let idle_timeout_ms = self.wire.effective_streaming_timeout_ms(req);
         let (response, dispatched_at, request_deadline) = self
             .wire
@@ -298,6 +302,62 @@ impl LlmProvider for ResponsesProvider {
     // rather than hoisting them into instructions.
     fn positional_system_injection(&self) -> bool {
         true
+    }
+
+    // Spec: PROTO-API-05, PROTO-API-14, LLM-API-03.
+    async fn compact_native(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<Option<NativeCompaction>> {
+        if self.dialect != ResponsesDialect::Openai {
+            return Ok(None);
+        }
+        crate::images::validate_vision(scope, req, self.wire.provider_id())?;
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self.binding.capability(&self.wire, &credential);
+        if req.provider != self.wire.provider_id() || capability.dialect != NativeContinuationDialect::OpenaiResponses {
+            return Err(external("native compaction does not match the physical provider"));
+        }
+        let (mut effective, _) = request_body(
+            self.wire.provider_id(), self.dialect, req, false, Some(&capability),
+        )?;
+        apply_native_compaction(scope, self.wire.provider_id(), self.dialect, req, &capability, &credential, &mut effective)?;
+        let input = effective.as_object_mut().and_then(|body| body.remove("input"))
+            .ok_or_else(|| external("Responses compact input is malformed"))?;
+        let mut body = Map::new();
+        body.insert("model".into(), Value::String(req.model.clone()));
+        body.insert("input".into(), input);
+        if let Some(instructions) = &req.system_prompt {
+            body.insert("instructions".into(), Value::String(instructions.clone()));
+        }
+        let prefix = native_prefix_hash(self.wire.provider_id(), req, req.messages.len())?;
+        let (payload, _) = self.wire.send_json_with_redirect_mode(
+            &credential, true, scope, req, &Value::Object(body),
+            "Responses compact", RedirectMode::Disabled,
+            |bytes| {
+                let value: Value = serde_json::from_slice(bytes)
+                    .map_err(|_| external("Responses compact returned invalid JSON"))?;
+                if value.get("object").and_then(Value::as_str) != Some("response.compaction")
+                    || value.get("id").and_then(Value::as_str).is_none_or(str::is_empty)
+                    || value.get("created_at").and_then(Value::as_u64).is_none()
+                {
+                    return Err(external("Responses compact returned an incomplete response"));
+                }
+                let output = value.get("output").and_then(Value::as_array)
+                    .filter(|items| !items.is_empty())
+                    .ok_or_else(|| external("Responses compact returned an incomplete output"))?;
+                if !output.iter().all(|item| item.get("type").and_then(Value::as_str).is_some_and(|kind| !kind.is_empty()))
+                    || !output.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("compaction")
+                        && item.get("encrypted_content").and_then(Value::as_str).is_some_and(|content| !content.is_empty()))
+                {
+                    return Err(external("Responses compact returned malformed output"));
+                }
+                let payload = Value::Array(output.clone());
+                credential.validate_native_payload(&payload)?;
+                Ok(payload)
+            },
+        ).await?;
+        Ok(Some(NativeCompaction {
+            version: 1, provider: self.wire.provider_id().to_string(), model: req.model.clone(),
+            dialect: capability.dialect, scope: capability.scope, source_prefix: prefix, payload,
+        }))
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
@@ -534,12 +594,69 @@ fn request_body(
                 model: req.model.clone(),
                 dialect: capability.dialect,
                 scope: capability.scope.clone(),
-                prefix: native_prefix_hash(provider_id, req, req.messages.len())?,
+                prefix: native_replay_prefix_hash(provider_id, req, req.messages.len())?,
             })
         }
         None => None,
     };
     Ok((Value::Object(body), continuation))
+}
+
+// Spec: PROTO-API-14, LLM-API-03. Only an invocation-scoped runtime binding authorizes replay.
+fn apply_native_compaction(
+    scope: &Scope,
+    provider_id: &str,
+    dialect: ResponsesDialect,
+    req: &LlmRequest,
+    capability: &NativeContinuationCapability,
+    credential: &DispatchCredential,
+    body: &mut Value,
+) -> CoreResult<()> {
+    let Some(raw) = req.extra.get(NATIVE_COMPACTION_KEY) else { return Ok(()); };
+    let native: NativeCompaction = serde_json::from_value(raw.clone())
+        .map_err(|_| external("malformed native compaction"))?;
+    let binding = scope.service::<rcode_protocol::NativeCompactionBinding>()
+        .ok_or_else(|| external("native compaction lacks a trusted invocation binding"))?;
+    if binding.0 != native || dialect != ResponsesDialect::Openai
+        || native.version != 1 || native.provider != provider_id || req.provider != provider_id
+        || native.model != req.model || native.dialect != capability.dialect
+        || native.scope != capability.scope || !is_lowercase_sha256(&native.source_prefix)
+    {
+        return Err(external("native compaction does not match the physical invocation"));
+    }
+    let items = native.payload.as_array().filter(|items| !items.is_empty())
+        .ok_or_else(|| external("native compaction contains malformed output"))?;
+    if !items.iter().all(|item| item.get("type").and_then(Value::as_str).is_some_and(|kind| !kind.is_empty()))
+        || !items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("compaction")
+            && item.get("encrypted_content").and_then(Value::as_str).is_some_and(|content| !content.is_empty()))
+    {
+        return Err(external("native compaction contains malformed output"));
+    }
+    credential.validate_native_payload(&native.payload)?;
+    let boundary = compaction_boundary(provider_id, req, &native)?;
+    let mut prefix = req.clone();
+    prefix.messages.truncate(boundary);
+    // Retain the layer while constructing the prefix so covered native entries are skipped.
+    let prefix_input = build_input(provider_id, dialect, &prefix, Some(capability))?;
+    let input = body.get_mut("input").and_then(Value::as_array_mut)
+        .ok_or_else(|| external("Responses input is malformed"))?;
+    if !input.starts_with(&prefix_input) {
+        return Err(external("native compaction splits an input boundary"));
+    }
+    input.splice(..prefix_input.len(), items.iter().cloned());
+    Ok(())
+}
+
+fn compaction_boundary(provider_id: &str, req: &LlmRequest, native: &NativeCompaction) -> CoreResult<usize> {
+    let mut boundary = None;
+    for index in 1..=req.messages.len() {
+        if native_prefix_hash(provider_id, req, index)? == native.source_prefix {
+            if boundary.replace(index).is_some() {
+                return Err(external("native compaction has an ambiguous source boundary"));
+            }
+        }
+    }
+    boundary.ok_or_else(|| external("native compaction source prefix does not match"))
 }
 
 fn build_input(
@@ -548,11 +665,21 @@ fn build_input(
     req: &LlmRequest,
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<Vec<Value>> {
+    let covered = req.extra.get(NATIVE_COMPACTION_KEY).map(|raw| {
+        let native: NativeCompaction = serde_json::from_value(raw.clone())
+            .map_err(|_| external("malformed native compaction"))?;
+        compaction_boundary(provider_id, req, &native)
+    }).transpose()?.unwrap_or(0);
     let mut input = Vec::with_capacity(req.messages.len());
     let mut pending_calls: HashMap<String, ()> = HashMap::new();
     let mut seen_call_ids = HashSet::new();
+    let mut tool_images = Vec::new();
 
     for (message_index, message) in req.messages.iter().enumerate() {
+        if message.role != Role::Tool && !tool_images.is_empty() {
+            input.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
+        }
+        let images = crate::images::attachments(message)?;
         if !pending_calls.is_empty() && message.role != Role::Tool {
             return Err(external(format!(
                 "{provider_id} received a new conversation message before all assistant tool calls had results"
@@ -579,10 +706,14 @@ fn build_input(
                         role_name(message.role)
                     )));
                 }
-                input.push(json!({
-                    "role": role_name(message.role),
-                    "content": message.content,
-                }));
+                let content = if images.is_empty() {
+                    Value::String(message.content.clone())
+                } else {
+                    let mut blocks = vec![json!({"type": "input_text", "text": message.content})];
+                    blocks.extend(images.iter().map(|image| json!({"type": "input_image", "image_url": crate::images::data_url(image)})));
+                    Value::Array(blocks)
+                };
+                input.push(json!({"role": role_name(message.role), "content": content}));
             }
             Role::Assistant => {
                 if message.tool_call_id.is_some() {
@@ -590,7 +721,7 @@ fn build_input(
                         "{provider_id} received tool_call_id on an assistant message"
                     )));
                 }
-                let native_items = if message.extra.contains_key(PROVIDER_CONTINUATION_KEY) {
+                let native_items = if message_index >= covered && message.extra.contains_key(PROVIDER_CONTINUATION_KEY) {
                     Some(validate_continuation(
                         provider_id,
                         dialect,
@@ -654,8 +785,15 @@ fn build_input(
                     "call_id": call_id,
                     "output": message.content,
                 }));
+                if !images.is_empty() {
+                    tool_images.push(json!({"type": "input_text", "text": format!("Images from tool call {call_id}")}));
+                    tool_images.extend(images.iter().map(|image| json!({"type": "input_image", "image_url": crate::images::data_url(image)})));
+                }
             }
         }
+    }
+    if !tool_images.is_empty() {
+        input.push(json!({"role": "user", "content": tool_images}));
     }
     if !pending_calls.is_empty() {
         return Err(external(format!(
@@ -767,7 +905,7 @@ fn validate_continuation(
             "{provider_id} received native continuation with an invalid prefix fingerprint"
         )));
     }
-    let expected_prefix = native_prefix_hash(provider_id, req, message_index)?;
+    let expected_prefix = native_replay_prefix_hash(provider_id, req, message_index)?;
     if continuation.prefix != expected_prefix {
         return Err(external(format!(
             "{provider_id} received native continuation with a stale request-prefix fingerprint"
@@ -792,6 +930,13 @@ fn native_prefix_hash(provider_id: &str, req: &LlmRequest, prefix_len: usize) ->
         external(format!(
             "{provider_id} could not fingerprint native continuation request prefix: {error:?}"
         ))
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn native_replay_prefix_hash(provider_id: &str, req: &LlmRequest, prefix_len: usize) -> CoreResult<String> {
+    let bytes = rcode_protocol::native_continuation_replay_prefix_bytes(req, prefix_len).map_err(|error| {
+        external(format!("{provider_id} could not fingerprint native replay prefix: {error:?}"))
     })?;
     Ok(sha256_hex(&bytes))
 }
@@ -1272,6 +1417,9 @@ fn parse_terminal_response(
             "{provider_id} returned a non-object Responses terminal payload"
         )));
     }
+    if crate::transport::structured_context_overflow(&response, false) {
+        return Err(external(format!("{provider_id} Responses response reported context overflow")));
+    }
     let status = required_string(provider_id, &response, "status", "Responses terminal payload")?;
     if let Some(expected) = expected_status {
         if status != expected {
@@ -1640,6 +1788,7 @@ struct ResponsesAssembler {
     terminal_response: Option<LlmResponse>,
     terminal_completed: bool,
     sentinel_seen: bool,
+    context_overflow: bool,
     approval: Option<PromptCacheStreamApproval>,
 }
 
@@ -1669,6 +1818,7 @@ impl ResponsesAssembler {
             terminal_response: None,
             terminal_completed: false,
             sentinel_seen: false,
+            context_overflow: false,
             approval,
         }
     }
@@ -2826,6 +2976,10 @@ impl ResponsesAssembler {
 }
 
 impl SseAssembler for ResponsesAssembler {
+    fn failure(&self) -> Option<rcode_protocol::ProviderFailure> {
+        self.context_overflow.then_some(rcode_protocol::ProviderFailure::ContextOverflow)
+    }
+
     fn requires_eof(&self) -> bool {
         true
     }
@@ -2884,7 +3038,14 @@ impl SseAssembler for ResponsesAssembler {
                 self.provider_id
             ))
         })?;
+        if event.data.len() > 8 * 1024 {
+            self.context_overflow = false;
+        }
         if value.get("error").is_some() {
+            self.context_overflow = event.data.len() <= 8 * 1024
+                && event.event.as_deref().is_none_or(|kind| kind == "error")
+                && value.get("type").is_none_or(|kind| kind.as_str() == Some("error"))
+                && crate::transport::structured_context_overflow(&value, false);
             return Err(external(format!(
                 "{} returned a Responses stream error",
                 self.provider_id
@@ -2892,6 +3053,8 @@ impl SseAssembler for ResponsesAssembler {
         }
         let kind = self.event_kind(&event, &value)?;
         if kind == "error" {
+            self.context_overflow = event.data.len() <= 8 * 1024
+                && crate::transport::structured_context_overflow(&value, false);
             return Err(external(format!(
                 "{} returned a Responses stream error",
                 self.provider_id
@@ -2969,6 +3132,12 @@ impl SseAssembler for ResponsesAssembler {
                     "response.incomplete" => "incomplete",
                     _ => "failed",
                 };
+                self.context_overflow = kind == "response.failed"
+                    && event.data.len() <= 8 * 1024
+                    && response.get("status").and_then(Value::as_str) == Some("failed")
+                    && response.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+                    && response.get("output").and_then(Value::as_array).is_some()
+                    && crate::transport::structured_context_overflow(&value, false);
                 let mut parsed = parse_terminal_response(
                     &self.provider_id,
                     self.dialect,
@@ -3126,6 +3295,28 @@ mod prompt_cache_tests {
             extra: Map::new(),
         }
     }
+    #[test]
+    fn image_inputs_preserve_tool_pairing() {
+        let mut user = DialogMessage::user("look", 1);
+        user.extra.insert(rcode_protocol::IMAGE_ATTACHMENTS_KEY.to_string(), json!({
+            "version": 1, "images": [{"mime_type": "image/png", "data_base64": "YWJj"}]
+        }));
+        let mut tool = DialogMessage::tool_result(&rcode_protocol::ToolCallResult {
+            call_id: "call".into(), name: "read".into(), output: "done".into(),
+            is_error: false, truncated: false, images: Vec::new(),
+        }, 3);
+        tool.extra.insert(rcode_protocol::IMAGE_ATTACHMENTS_KEY.to_string(), json!({
+            "version": 1, "images": [{"mime_type": "image/jpeg", "data_base64": "ZGVm"}]
+        }));
+        let call = rcode_protocol::ToolCallRequest { id: "call".into(), name: "read".into(), arguments: Map::new() };
+        let req = request("model", vec![user, DialogMessage::assistant("", vec![call], 2), tool]);
+        let input = super::build_input(PROVIDER_ID, super::ResponsesDialect::Openai, &req, None).unwrap();
+        assert_eq!(input[0]["content"][1]["image_url"], "data:image/png;base64,YWJj");
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], "call");
+        assert_eq!(input[3]["content"][1]["image_url"], "data:image/jpeg;base64,ZGVm");
+    }
+
 
     fn record(candidate: &PromptCacheCandidate) -> SessionPromptCache {
         SessionPromptCache {

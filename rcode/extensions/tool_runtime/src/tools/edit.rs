@@ -475,6 +475,7 @@ mod virtual_presentation_tests {
             output: "{\"status\":\"partial\",\"results\":[{\"path\":\"mem://a\",\"status\":\"success\",\"output\":\"ok\",\"error\":null,\"truncated\":false},{\"path\":\"mem://b\",\"status\":\"failure\",\"output\":null,\"error\":\"denied\",\"truncated\":false}]}".into(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         };
         let markdown = render_edit_display(&result, Some(extra.as_object().unwrap()), false)
             .expect("partial virtual edit renders confirmed diff");
@@ -495,6 +496,7 @@ mod virtual_presentation_tests {
             output: "{\"status\":\"failure\",\"results\":[{\"path\":\"mem://a\",\"status\":\"failure\",\"output\":null,\"error\":\"denied\",\"truncated\":false}]}".into(),
             is_error: true,
             truncated: false,
+            images: Vec::new(),
         };
         let markdown = render_edit_display(&result, Some(&extra), false)
             .expect("disk failure retains fenced error body");

@@ -210,6 +210,13 @@ impl ProviderRouter for Balancer {
         let primary = request.preferences.iter().find(|p| p.group == *id && p.model.is_none());
         let primary_in_group = primary.is_some_and(|p| members.iter().any(|(id, _)| id == &p.member));
         let generation = registry.generation();
+        let effective_window = if group.context_window.is_some() {
+            group.context_window
+        } else {
+            let snapshot = registry.model_catalog_snapshot();
+            let member_ids: Vec<_> = members.iter().map(|(id, _)| id.clone()).collect();
+            catalog::route_window(group, &member_ids, &snapshot, logical_model)
+        };
         let mut candidates = Vec::new();
         for (member, provider) in members {
             if !request.physical_candidates.contains(&member) || request.excluded_members.contains(&member) { continue; }
@@ -237,9 +244,10 @@ impl ProviderRouter for Balancer {
         let key = (request.session_id.clone(), id.clone(), preference_model);
         state.next = state.next.checked_add(1).ok_or_else(unavailable)?; let token = state.next;
         state.reservations.insert(token, Reservation { key, member: member.clone(), logical_model: logical_model.clone() });
-        Ok(RouteSelection { physical_provider: member.clone(), physical_model: model, thinking_level: request.logical.thinking_level.clone(), outcome: RouteOutcome { group_id: id.clone(), member_id: member, model: logical_model.clone(), generation, activation_identity: activation(&provider), account_identity: provider.usage_identity(), revision: generation }, retry_policy: retry(group), cooldown_secs: group.failover.cooldown_secs, respect_retry_after: group.failover.respect_retry_after, preference, reservation: token })
+        Ok(RouteSelection { physical_provider: member.clone(), physical_model: model, thinking_level: request.logical.thinking_level.clone(), effective_window, outcome: RouteOutcome { group_id: id.clone(), member_id: member, model: logical_model.clone(), generation, activation_identity: activation(&provider), account_identity: provider.usage_identity(), revision: generation }, retry_policy: retry(group), cooldown_secs: group.failover.cooldown_secs, respect_retry_after: group.failover.respect_retry_after, preference, reservation: token })
     }
     fn feedback(&self, selection: &RouteSelection, failure: &ProviderFailure, dispatch_identity: Option<&str>) -> RouteFeedback {
+        if matches!(failure, ProviderFailure::ContextOverflow) { return RouteFeedback::OrdinaryRetry; }
         if !selection.retry_policy.matches(failure) { return RouteFeedback::OrdinaryRetry; }
         let outcome = &selection.outcome;
         let Some(identity) = dispatch_identity else { return RouteFeedback::Failover; };
@@ -333,6 +341,26 @@ mod tests {
         root.register_service(Arc::clone(&registry)).unwrap();
         let balancer = Balancer::new(root.config_store().clone(), Arc::downgrade(&registry));
         (root, balancer, a)
+    }
+
+    // Spec: BAL-API-02, BAL-ACC-07
+    #[tokio::test]
+    async fn unlisted_pass_through_carries_group_window() {
+        let mut document = ConfigDocument::new();
+        document.insert("llm_balancer".into(), serde_json::json!({
+            "providers": { "group": { "members": ["a"], "context_window": 12345 } }
+        }));
+        let root = Scope::new_root(document);
+        let registry = Arc::new(ProviderRegistry::new(&root));
+        let owner = registry.claim_owner("test", ProviderDeclaration::fixed(vec!["a".into()])).unwrap();
+        registry.publish_initial().unwrap();
+        let provider = Arc::new(TestProvider { id: "a", identity: Mutex::new("account".into()) });
+        owner.replace_all(registry.generation(), vec![provider]).unwrap();
+        let balancer = Balancer::new(root.config_store().clone(), Arc::downgrade(&registry));
+        let selection = balancer.resolve(&root, &request("session", "not-in-catalog")).await.unwrap();
+        assert_eq!(selection.physical_model, "not-in-catalog");
+        assert_eq!(selection.effective_window, Some(12345));
+        balancer.settle(&selection, None);
     }
 
     fn request(session: &str, model: &str) -> RouteRequest {
@@ -442,6 +470,7 @@ mod tests {
         let first = balancer.resolve(&root, &only_a).await.unwrap();
         balancer.settle(&first, Some(1));
         assert_eq!(balancer.feedback(&first, &ProviderFailure::Cancelled, Some("new")), RouteFeedback::OrdinaryRetry);
+        assert_eq!(balancer.feedback(&first, &ProviderFailure::ContextOverflow, Some("new")), RouteFeedback::OrdinaryRetry);
         assert_eq!(balancer.feedback(&first, &ProviderFailure::Http { status: 429, retry_after: None }, Some("new")), RouteFeedback::Failover);
         assert!(balancer.resolve(&root, &only_a).await.is_err());
         let alternate = balancer.resolve(&root, &request("other", "regular")).await.unwrap();

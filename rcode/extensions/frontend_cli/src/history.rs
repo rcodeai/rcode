@@ -1,7 +1,7 @@
 //! Bounded, file-backed interactive input history (`CLI-API-04`, `CLI-API-06`, `CLI-ACC-03`).
 
 use rcode_core::Scope;
-use rcode_protocol::{CommandHistory, CommandInputs, CommandRegistry};
+use rcode_protocol::{CommandHistory, CommandRegistry};
 #[cfg(test)]
 use rcode_protocol::CommandSpec;
 use std::borrow::Cow;
@@ -106,39 +106,10 @@ impl History {
         &self.entries
     }
 
-    /// Read-only view used by checkpoint capture and durable persistence.
+    /// Read-only view used for durable persistence.
+    #[cfg(test)]
     pub(crate) fn persistent_entries(&self) -> &[Arc<str>] {
         &self.persistent_entries
-    }
-
-    /// Installs checkpoint entries that remain eligible for the current durable sink.
-    #[cfg(test)]
-    pub(crate) fn from_entries(entries: Vec<String>, commands: &[CommandSpec]) -> Self {
-        let mut history = Self::default();
-        for entry in entries {
-            let eligibility = crate::commands::history_policy_for_specs(&entry, commands);
-            if eligibility == CommandHistory::Persistent {
-                history.push(&entry, eligibility);
-            }
-        }
-        history
-    }
-
-    /// Installs checkpoint entries through the current effective command snapshot.
-    pub(crate) fn from_entries_with_inputs(
-        entries: Vec<String>,
-        command_view: &crate::commands::CommandView,
-        command_inputs: &CommandInputs,
-    ) -> Self {
-        let mut history = Self::default();
-        for entry in entries {
-            let eligibility =
-                crate::commands::history_eligibility(&entry, command_view, command_inputs);
-            if eligibility == CommandHistory::Persistent {
-                history.push(&entry, eligibility);
-            }
-        }
-        history
     }
 
     /// Records one eligible entry, trimming ordinary prompts while preserving raw slash commands.
@@ -228,8 +199,8 @@ impl History {
             contents.push('\n');
         }
         let (temporary, mut file) = create_temporary(parent, file_name)?;
-        // One write for the complete persisted form. The shared escaping helper keeps this
-        // byte-for-byte aligned with checkpoint fingerprinting (`CLI-API-05`, `CLI-API-06`).
+        // One write for the complete persisted form using the shared escaped-entry helper
+        // (`CLI-API-06`).
         let written = file.write_all(contents.as_bytes());
         drop(file);
         if let Err(error) = written {
@@ -251,10 +222,8 @@ fn append_bounded(entries: &mut Vec<Arc<str>>, entry: Arc<str>) {
     entries.push(entry);
 }
 
-/// Visits the encoded slices of one entry and returns its encoded byte length. Sharing this
-/// helper keeps file persistence and checkpoint fingerprints in the same canonical form
-/// (`CLI-API-05`, `CLI-API-06`).
-pub(crate) fn for_each_encoded_part(entry: &str, mut visit: impl FnMut(&str)) -> usize {
+/// Visits the encoded slices of one entry and returns its encoded byte length (`CLI-API-06`).
+fn for_each_encoded_part(entry: &str, mut visit: impl FnMut(&str)) -> usize {
     let mut encoded_len = 0usize;
     let mut plain_start = 0usize;
     for (index, character) in entry.char_indices() {
@@ -445,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_command_bytes_survive_recall_file_and_checkpoint_import() {
+    fn raw_command_bytes_survive_recall_and_file_persistence() {
         let input = "  /help path\\ ";
         let mut help = descriptor(
             "/help",
@@ -475,10 +444,6 @@ mod tests {
         let loaded = History::load(&path, &commands).expect("history loads");
         assert_eq!(text(loaded.entries()), vec![input]);
         assert_eq!(text(loaded.persistent_entries()), vec![input]);
-
-        let restored = History::from_entries(vec![input.to_string()], &commands);
-        assert_eq!(text(restored.entries()), vec![input]);
-        assert_eq!(text(restored.persistent_entries()), vec![input]);
     }
 
     #[test]
@@ -583,32 +548,6 @@ mod tests {
         let loaded = History::load(&path, &commands).expect("history loads");
         assert_eq!(text(loaded.entries()), vec!["\"/omit\""]);
         assert_eq!(text(loaded.persistent_entries()), vec!["\"/omit\""]);
-    }
-
-    #[test]
-    fn checkpoint_import_filters_and_bounds_durable_entries() {
-        let commands = [descriptor(
-            "/omit",
-            policy(CommandHistory::None, false),
-            None,
-        )];
-        let entries = (0..MAX_ENTRIES + 1)
-            .map(|index| {
-                if index == 0 {
-                    "/omit".to_string()
-                } else {
-                    format!("entry-{index}")
-                }
-            })
-            .collect();
-
-        let history = History::from_entries(entries, &commands);
-        assert_eq!(history.entries().len(), MAX_ENTRIES);
-        assert_eq!(
-            history.entries().first().map(|entry| entry.as_ref()),
-            Some("entry-1")
-        );
-        assert_eq!(history.persistent_entries().len(), MAX_ENTRIES);
     }
 
     #[test]

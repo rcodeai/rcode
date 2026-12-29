@@ -11959,6 +11959,7 @@ mod tests {
             );
         }
         rcode_protocol::DialogMessage {
+            id: None,
             role,
             content: content.to_string(),
             tool_calls: Vec::new(),
@@ -14600,6 +14601,7 @@ mod tests {
             1,
         );
         let mut message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "persisted result".to_string(),
             tool_calls: Vec::new(),
@@ -14703,6 +14705,7 @@ mod tests {
             1,
         );
         let mut message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "persisted result".to_string(),
             tool_calls: Vec::new(),
@@ -14818,6 +14821,7 @@ mod tests {
             },
         ];
         let mut tool_one_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "one".to_string(),
             tool_calls: Vec::new(),
@@ -14838,6 +14842,7 @@ mod tests {
         );
         tool_one.write_metadata(&mut tool_one_message);
         let mut tool_two_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "two".to_string(),
             tool_calls: Vec::new(),
@@ -14989,6 +14994,7 @@ mod tests {
             1,
         );
         let mut retry_tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "retry tool result".to_string(),
             tool_calls: Vec::new(),
@@ -15114,6 +15120,7 @@ mod tests {
             TurnDisplayAnchorKind::ExecutionInput,
         );
         let mut tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "result".to_string(),
             tool_calls: Vec::new(),
@@ -16287,6 +16294,7 @@ mod tests {
         );
         replayed.hook_rewritten = true;
         let mut tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "raw content hidden in transcript".to_string(),
             tool_calls: Vec::new(),
@@ -16962,6 +16970,7 @@ mod tests {
             Some("raw content hidden in transcript"),
         );
         let mut tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "raw content hidden in transcript".to_string(),
             tool_calls: Vec::new(),
@@ -17114,6 +17123,7 @@ mod tests {
             Some("raw replay content"),
         );
         let mut message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "raw replay content".to_string(),
             tool_calls: Vec::new(),
@@ -17131,6 +17141,7 @@ mod tests {
         child_presentation.parent_execution_id = Some("execution-replay".to_string());
         child_presentation.content = Some("child-only body".to_string());
         let mut child_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "child-only body".to_string(),
             tool_calls: Vec::new(),
@@ -17529,6 +17540,7 @@ mod tests {
         );
         replayed.summary = reason.to_string();
         let mut tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: reason.to_string(),
             tool_calls: Vec::new(),
@@ -17598,6 +17610,7 @@ mod tests {
         );
         replayed.summary = "failed".to_string();
         let mut tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: error.to_string(),
             tool_calls: Vec::new(),
@@ -17831,6 +17844,7 @@ mod tests {
             None,
         );
         let mut message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: String::new(),
             tool_calls: Vec::new(),
@@ -18904,6 +18918,7 @@ mod tests {
             Some("stale durable result"),
         );
         let mut durable_tool_message = rcode_protocol::DialogMessage {
+            id: None,
             role: rcode_protocol::Role::Tool,
             content: "stale durable result".to_string(),
             tool_calls: Vec::new(),
@@ -22574,6 +22589,7 @@ mod tests {
                 2,
             ),
             rcode_protocol::DialogMessage {
+                id: None,
                 role: rcode_protocol::Role::Tool,
                 content: "tool output".to_string(),
                 tool_calls: Vec::new(),
@@ -22763,6 +22779,7 @@ mod tests {
                 "first idea",
             ),
             rcode_protocol::DialogMessage {
+                id: None,
                 role: rcode_protocol::Role::Tool,
                 content: "lookup output".to_string(),
                 tool_calls: Vec::new(),

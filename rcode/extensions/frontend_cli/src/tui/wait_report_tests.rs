@@ -127,6 +127,7 @@ fn succeeded_header(title: &str, name: &str) -> String {
 
 fn system_report_message(value: &ToolPresentation) -> DialogMessage {
     let mut message = DialogMessage {
+        id: None,
         role: Role::System,
         content: "report".to_string(),
         tool_calls: Vec::new(),
@@ -140,6 +141,7 @@ fn system_report_message(value: &ToolPresentation) -> DialogMessage {
 
 fn tool_message(value: &ToolPresentation, call_id: &str) -> DialogMessage {
     let mut message = DialogMessage {
+        id: None,
         role: Role::Tool,
         content: "wait result".to_string(),
         tool_calls: Vec::new(),

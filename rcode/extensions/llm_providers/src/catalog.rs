@@ -1880,10 +1880,10 @@ mod tests {
             .await
             .expect("initial cache refresh");
 
-        let registry = Arc::clone(&fixture.registry);
+        let producer = Arc::clone(&fixture.catalog);
         let scope = fixture.root.clone();
         let aggregate = tokio::spawn(async move {
-            registry.refresh_model_catalog(&scope, None).await
+            producer.refresh(&scope, None).await
         });
         entered.notified().await;
 

@@ -292,10 +292,6 @@ impl Extension for VirtualFilesOwner {
         &["config_loader"]
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let registry = scope.require_service::<BindingRegistry>()?;
         let restart = RestartDeclaration {
@@ -441,7 +437,6 @@ fn vf_engine(
     let loader: Arc<dyn Extension> = extension;
     let mut builder = EngineBuilder::new()
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
         .expect("register config loader extension");
@@ -455,13 +450,7 @@ fn vf_engine(
             .register_arc(extra)
             .expect("register extra test extension");
     }
-    let engine = builder.build().expect("build virtual files engine");
-    let backend_service: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register in-memory checkpoint backend");
-    engine
+    builder.build().expect("build virtual files engine")
 }
 
 async fn vf_harness_with(
@@ -531,14 +520,36 @@ async fn vf_default_harness() -> (TempDir, VirtualFilesHarness) {
     (directory, harness)
 }
 
-fn vf_provider(scope: &Scope) -> Arc<dyn VirtualFileProvider> {
-    scope
-        .require_service::<VirtualFileRegistry>()
-        .expect("canonical root VirtualFileRegistry registered")
-        .get("config")
-        .expect("config provider registered")
-        .provider()
-        .clone()
+struct ScopedVirtualFileProvider {
+    provider: Arc<dyn VirtualFileProvider>,
+    scope: Scope,
+}
+
+impl ScopedVirtualFileProvider {
+    async fn read(&self, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+        self.provider.read(&self.scope, request).await
+    }
+
+    async fn commit(&self, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+        self.provider.commit(&self.scope, request, commit).await
+    }
+
+    async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
+        self.provider.default_action(request).await
+    }
+}
+
+fn vf_provider(scope: &Scope) -> Arc<ScopedVirtualFileProvider> {
+    Arc::new(ScopedVirtualFileProvider {
+        provider: scope
+            .require_service::<VirtualFileRegistry>()
+            .expect("canonical root VirtualFileRegistry registered")
+            .get("config")
+            .expect("config provider registered")
+            .provider()
+            .clone(),
+        scope: scope.clone(),
+    })
 }
 
 fn vf_request(intent: FileOperation, path: &str) -> VirtualFileRequest {
@@ -567,7 +578,7 @@ fn vf_request(intent: FileOperation, path: &str) -> VirtualFileRequest {
 }
 
 async fn vf_read(
-    provider: &Arc<dyn VirtualFileProvider>,
+    provider: &Arc<ScopedVirtualFileProvider>,
     intent: FileOperation,
     path: &str,
 ) -> CoreResult<Option<VirtualFileSnapshot>> {
@@ -575,7 +586,7 @@ async fn vf_read(
 }
 
 async fn vf_read_ok(
-    provider: &Arc<dyn VirtualFileProvider>,
+    provider: &Arc<ScopedVirtualFileProvider>,
     intent: FileOperation,
     path: &str,
 ) -> VirtualFileSnapshot {
@@ -586,7 +597,7 @@ async fn vf_read_ok(
 }
 
 async fn vf_commit(
-    provider: &Arc<dyn VirtualFileProvider>,
+    provider: &Arc<ScopedVirtualFileProvider>,
     intent: FileOperation,
     path: &str,
     expected: VirtualFileExpected,
@@ -601,7 +612,7 @@ async fn vf_commit(
 }
 
 async fn vf_put(
-    provider: &Arc<dyn VirtualFileProvider>,
+    provider: &Arc<ScopedVirtualFileProvider>,
     intent: FileOperation,
     path: &str,
     expected: VirtualFileExpected,
@@ -618,7 +629,7 @@ async fn vf_put(
 }
 
 async fn vf_default_action(
-    provider: &Arc<dyn VirtualFileProvider>,
+    provider: &Arc<ScopedVirtualFileProvider>,
     intent: FileOperation,
     path: &str,
 ) -> FileAction {
@@ -778,11 +789,12 @@ struct DummyVirtualFileProvider;
 
 #[async_trait]
 impl VirtualFileProvider for DummyVirtualFileProvider {
-    async fn read(&self, _request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+    async fn read(&self, _scope: &Scope, _request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
         Ok(None)
     }
     async fn commit(
         &self,
+        _scope: &Scope,
         _request: &VirtualFileRequest,
         _commit: VirtualFileCommit,
     ) -> CoreResult<VirtualFileCommitResult> {
@@ -799,9 +811,6 @@ struct NoopExtension;
 impl Extension for NoopExtension {
     fn name(&self) -> &str {
         "virtual_files_noop"
-    }
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
     async fn init(&self, _scope: &Scope) -> CoreResult<()> {
         Ok(())
@@ -2336,7 +2345,7 @@ async fn virtual_files_registration_lifecycle_and_failure_cleanup() {
         Arc::ptr_eq(preinstalled, &resolved),
         "config_loader reuses the root VirtualFileRegistry instead of replacing it"
     );
-    let first_provider = resolved.get("config").expect("config registered").provider().clone();
+    let first_provider = vf_provider(&vh.harness.scope);
     assert_eq!(
         vf_read_ok(&first_provider, FileOperation::Read, "values/demo.value").await.text,
         "\"file value\""
@@ -2347,7 +2356,6 @@ async fn virtual_files_registration_lifecycle_and_failure_cleanup() {
 
     let noop: Arc<dyn Extension> = Arc::new(NoopExtension);
     let no_loader_engine = EngineBuilder::new()
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(json!({})))
         .register_arc(noop)
         .expect("register noop extension")
@@ -2358,11 +2366,6 @@ async fn virtual_files_registration_lifecycle_and_failure_cleanup() {
         .root_scope()
         .register_service::<VirtualFileRegistry>(Arc::clone(&registry))
         .expect("register root virtual file registry");
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    no_loader_engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(backend)
-        .expect("register minimal backend");
     no_loader_engine.init().await.expect("minimal engine initializes");
     assert!(
         registry.get("config").is_none(),
@@ -2419,7 +2422,7 @@ async fn virtual_files_registration_lifecycle_and_failure_cleanup() {
     assert!(
         retained
             .provider()
-            .read(&vf_request(FileOperation::Read, "groups/"))
+            .read(&engine.root_scope(), &vf_request(FileOperation::Read, "groups/"))
             .await
             .expect("dummy provider still callable")
             .is_none(),

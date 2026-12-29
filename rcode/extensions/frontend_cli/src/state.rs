@@ -2,7 +2,7 @@
 //!
 //! Spec: CLI-API-03, CLI-ACC-01, CLI-ACC-02
 
-use crate::checkpoint::AdmittedProducer;
+use crate::drain::AdmittedProducer;
 use crate::config::ResolvedFrontendConfig;
 use crate::history::History;
 use rcode_protocol::{SessionId, SessionMeta, TurnId};
@@ -42,9 +42,6 @@ pub(crate) struct CliState {
     pub(crate) history: History,
     /// Active history persistence sink; `None` disables writes (`CLI-API-04`).
     pub(crate) history_path: Option<PathBuf>,
-    /// Whether startup history initialization or a checkpoint restore already seeded the
-    /// in-memory sink (`CLI-API-04`, `CLI-API-05`).
-    pub(crate) history_initialized: bool,
     /// Last configured `history_file` observed by the switch path (`CLI-API-04`).
     pub(crate) history_last_configured: Option<PathBuf>,
     /// CLI-originated retries awaiting controller acknowledgement or direct settlement.
@@ -63,7 +60,6 @@ impl Default for CliState {
             busy: HashSet::new(),
             history: History::default(),
             history_path: None,
-            history_initialized: false,
             history_last_configured: None,
             retry_handoffs: HashMap::new(),
         }
