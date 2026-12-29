@@ -1,0 +1,21 @@
+[package]
+name = "rcode-context-management"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Scoped context management and image normalization"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-command-contract = { path = "../../contracts/command" }
+rcode-config-contract = { path = "../../contracts/config" }
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../contracts/protocol" }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

@@ -1,0 +1,236 @@
+// Spec: CTX-API-06, CTX-ACC-05
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader, Limits};
+use rcode_core::{CoreError, CoreResult};
+use rcode_protocol::{ImageAttachment, ImageInput};
+
+const MAX_IMAGES: usize = 32;
+const MAX_INPUT: usize = 32 * 1024 * 1024;
+const MAX_PIXELS: u64 = 64_000_000;
+const MAX_IMAGE: usize = 4 * 1024 * 1024;
+const MAX_TOTAL: usize = 8 * 1024 * 1024;
+
+fn invalid(message: &str) -> CoreError {
+    CoreError::Config(format!("image normalization: {message}"))
+}
+
+fn limit(resource: &str, limit: usize) -> CoreError {
+    CoreError::LimitExceeded { resource: resource.to_owned(), limit }
+}
+
+// Reject animation before decoding: the image decoders otherwise expose only a first frame.
+fn reject_animation(bytes: &[u8], format: ImageFormat) -> CoreResult<()> {
+    match format {
+        ImageFormat::Png => {
+            let mut pos = 8usize;
+            while let Some(header) = bytes.get(pos..pos.saturating_add(8)) {
+                let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+                if &header[4..8] == b"acTL" {
+                    return Err(invalid("animated PNG images are not supported"));
+                }
+                pos = pos.checked_add(12).and_then(|n| n.checked_add(size))
+                    .ok_or_else(|| invalid("invalid PNG chunk length"))?;
+                if pos > bytes.len() { return Err(invalid("invalid PNG chunk length")); }
+                if &header[4..8] == b"IEND" { break; }
+            }
+        }
+        ImageFormat::WebP => {
+            let mut pos = 12usize;
+            while let Some(header) = bytes.get(pos..pos.saturating_add(8)) {
+                let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                if &header[..4] == b"ANIM" || &header[..4] == b"ANMF"
+                    || (&header[..4] == b"VP8X" && bytes.get(pos + 8).is_some_and(|b| b & 2 != 0)) {
+                    return Err(invalid("animated WebP images are not supported"));
+                }
+                pos = pos.checked_add(8).and_then(|n| n.checked_add(size))
+                    .and_then(|n| n.checked_add(size & 1))
+                    .ok_or_else(|| invalid("invalid WebP chunk length"))?;
+                if pos > bytes.len() { return Err(invalid("invalid WebP chunk length")); }
+            }
+        }
+        ImageFormat::Jpeg => {
+            // MPF identifies multi-picture JPEG, which a single-image decoder would flatten.
+            let mut pos = 2usize;
+            while bytes.get(pos) == Some(&0xff) {
+                while bytes.get(pos) == Some(&0xff) { pos += 1; }
+                let Some(&marker) = bytes.get(pos) else { break };
+                pos += 1;
+                if marker == 0xda || marker == 0xd9 { break; }
+                if marker == 0x01 || (0xd0..=0xd7).contains(&marker) { continue; }
+                let Some(length) = bytes.get(pos..pos + 2) else { break };
+                let length = u16::from_be_bytes([length[0], length[1]]) as usize;
+                if length < 2 || pos + length > bytes.len() { break; }
+                if marker == 0xe2 && bytes.get(pos + 2..pos + 6) == Some(b"MPF\0") {
+                    return Err(invalid("multi-picture JPEG images are not supported"));
+                }
+                pos += length;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+struct BoundedWriter { inner: Cursor<Vec<u8>>, max: usize }
+impl Write for BoundedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.inner.position().saturating_add(buf.len() as u64) > self.max as u64 {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "encoded image exceeds limit"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+}
+impl Seek for BoundedWriter {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.inner.seek(pos) }
+}
+
+fn normalize_one(bytes: &[u8], claimed: Option<&str>, budget: usize) -> CoreResult<(String, Option<Vec<u8>>)> {
+    if bytes.len() > MAX_INPUT { return Err(limit("image input bytes", MAX_INPUT)); }
+    let format = image::guess_format(bytes).map_err(|_| invalid("unsupported or unrecognized image format"))?;
+    let mime = match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::WebP => "image/webp",
+        _ => return Err(invalid("only PNG, JPEG and WebP images are supported")),
+    };
+    if claimed.is_some_and(|claim| claim != mime) { return Err(invalid("image MIME does not match its format")); }
+    reject_animation(bytes, format)?;
+    let reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let (width, height) = reader.into_dimensions().map_err(|_| invalid("invalid image dimensions"))?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(limit("image pixels", MAX_PIXELS as usize));
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    reader.limits(limits);
+    let mut image = reader.decode().map_err(|_| invalid("invalid or unsupported image data"))?;
+    if bytes.len() <= budget { return Ok((mime.to_owned(), None)); }
+    loop {
+        let mut output = BoundedWriter { inner: Cursor::new(Vec::new()), max: budget };
+        if image.write_to(&mut output, format).is_ok() {
+            return Ok((mime.to_owned(), Some(output.inner.into_inner())));
+        }
+        let w = image.width();
+        let h = image.height();
+        if w == 1 && h == 1 { return Err(invalid("image cannot be encoded within output limits")); }
+        let next_w = ((u64::from(w) * 3 / 4) as u32).max(1);
+        let next_h = ((u64::from(h) * 3 / 4) as u32).max(1);
+        image = DynamicImage::resize_exact(&image, next_w, next_h, FilterType::Triangle);
+    }
+}
+
+pub(crate) fn normalize_images(images: &[ImageInput]) -> CoreResult<Vec<ImageAttachment>> {
+    if images.len() > MAX_IMAGES { return Err(limit("images per message", MAX_IMAGES)); }
+    let mut encoded = Vec::with_capacity(images.len());
+    let mut total = 0usize;
+    for input in images {
+        let (bytes, mime) = match input {
+            ImageInput::Bytes { mime_type, bytes } => (std::borrow::Cow::Borrowed(bytes.as_ref()), mime_type.as_deref()),
+            ImageInput::Inline(image) => {
+                if image.data_base64.len() > ((MAX_INPUT + 2) / 3) * 4 {
+                    return Err(limit("image input bytes", MAX_INPUT));
+                }
+                let bytes = STANDARD.decode(&image.data_base64).map_err(|_| invalid("invalid padded base64 image data"))?;
+                (std::borrow::Cow::Owned(bytes), Some(image.mime_type.as_str()))
+            }
+        };
+        let (mime, normalized) = normalize_one(&bytes, mime, MAX_IMAGE)?;
+        let bytes = normalized.map_or(bytes, std::borrow::Cow::Owned);
+        total += bytes.len();
+        encoded.push((mime, bytes));
+    }
+    if total > MAX_TOTAL {
+        let budget = MAX_TOTAL / encoded.len();
+        for (mime, bytes) in &mut encoded {
+            if bytes.len() > budget {
+                if let Some(normalized) = normalize_one(bytes, Some(mime), budget)?.1 {
+                    *bytes = std::borrow::Cow::Owned(normalized);
+                }
+            }
+        }
+    }
+    Ok(encoded.into_iter().map(|(mime_type, bytes)| ImageAttachment {
+        mime_type, data_base64: STANDARD.encode(bytes.as_ref()),
+    }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+
+    fn fixture(format: ImageFormat, width: u32, height: u32) -> Vec<u8> {
+        let mut state = 1u32;
+        let image = ImageBuffer::from_fn(width, height, |_, _| {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            };
+            Rgb([next(), next(), next()])
+        });
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image).write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn formats_inputs_and_validation() {
+        for (format, mime) in [(ImageFormat::Png, "image/png"), (ImageFormat::Jpeg, "image/jpeg"), (ImageFormat::WebP, "image/webp")] {
+            let bytes = fixture(format, 4, 3);
+            let inputs = [
+                ImageInput::Bytes { mime_type: None, bytes: bytes.clone().into() },
+                ImageInput::Inline(ImageAttachment { mime_type: mime.into(), data_base64: STANDARD.encode(&bytes) }),
+            ];
+            let result = normalize_images(&inputs).unwrap();
+            assert_eq!(result.len(), 2);
+            for output in result {
+                assert_eq!(output.mime_type, mime);
+                assert_eq!(STANDARD.decode(output.data_base64).unwrap(), bytes);
+            }
+            assert!(normalize_images(&[ImageInput::Bytes { mime_type: Some("image/wrong".into()), bytes: bytes.into() }]).is_err());
+        }
+        assert!(normalize_images(&[ImageInput::Inline(ImageAttachment { mime_type: "image/png".into(), data_base64: "%%%".into() })]).is_err());
+        assert!(normalize_images(&[ImageInput::Bytes { mime_type: None, bytes: b"not an image".as_slice().into() }]).is_err());
+        assert!(normalize_images(&vec![ImageInput::Bytes { mime_type: None, bytes: Vec::new().into() }; MAX_IMAGES + 1]).is_err());
+        assert!(normalize_images(&[ImageInput::Bytes { mime_type: None, bytes: vec![0; MAX_INPUT + 1].into() }]).is_err());
+    }
+
+    #[test]
+    fn rejects_animation_and_malformed_images_atomically() {
+        let good = fixture(ImageFormat::Png, 2, 2);
+        let mut animated = good.clone();
+        animated.splice(8..8, [0, 0, 0, 0, b'a', b'c', b'T', b'L', 0, 0, 0, 0]);
+        let inputs = [
+            ImageInput::Bytes { mime_type: None, bytes: good.clone().into() },
+            ImageInput::Bytes { mime_type: None, bytes: animated.into() },
+        ];
+        assert!(normalize_images(&inputs).is_err());
+        assert!(normalize_images(&[ImageInput::Bytes { mime_type: None, bytes: good[..20].into() }]).is_err());
+        let mut webp = fixture(ImageFormat::WebP, 2, 2);
+        webp.splice(12..12, [b'A', b'N', b'I', b'M', 0, 0, 0, 0]);
+        assert!(normalize_images(&[ImageInput::Bytes { mime_type: None, bytes: webp.into() }]).is_err());
+    }
+
+    #[test]
+    fn oversized_images_are_complete_and_aggregate_bounded() {
+        let bytes = fixture(ImageFormat::Png, 1600, 1200);
+        assert!(bytes.len() > MAX_IMAGE);
+        let input = ImageInput::Bytes { mime_type: None, bytes: bytes.into() };
+        let result = normalize_images(&[input.clone(), input.clone(), input]).unwrap();
+        let mut total = 0;
+        for output in result {
+            let bytes = STANDARD.decode(output.data_base64).unwrap();
+            total += bytes.len();
+            assert!(bytes.len() <= MAX_IMAGE);
+            let image = image::load_from_memory(&bytes).unwrap();
+            assert!(image.width() <= 1600 && image.height() <= 1200);
+        }
+        assert!(total <= MAX_TOTAL);
+    }
+}
