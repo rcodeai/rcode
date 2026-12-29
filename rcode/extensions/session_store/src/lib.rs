@@ -21,7 +21,6 @@
 
 #![forbid(unsafe_code)]
 
-mod checkpoint;
 mod config_bindings;
 mod common;
 mod home;
@@ -30,6 +29,7 @@ mod jsonl;
 mod locks;
 mod memory;
 mod runtime;
+mod session_data;
 #[cfg(test)]
 mod tests;
 
@@ -42,7 +42,7 @@ use crate::runtime::{validate_config, validate_config_diagnostic, StoreRuntime};
 use async_trait::async_trait;
 use rcode_config_contract::CONFIG_CONTRACT_PRESENTATION;
 use rcode_core::{
-    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadedEvent,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadedEvent,
     ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope,
     EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
     HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
@@ -67,12 +67,6 @@ const EXTENSION_NAME: &str = "session_store";
 const BACKEND_COMPARATOR_ID: &str = "session_store.backend";
 const DATA_DIR_COMPARATOR_ID: &str = "session_store.data_dir";
 
-/// Structural checkpoint payload schema version (`STR-API-06`).
-///
-/// Version `2` adds the session turn journal and child registrations; version `3` adds
-/// per-agent recovery records. Restore explicitly accepts legacy v1/v2 data.
-// Spec: STR-API-06
-pub const SESSION_STORE_CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 
 /// Storage backend selector (`STR-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,13 +180,6 @@ impl Extension for SessionStoreExtension {
         &["config_loader"]
     }
 
-    /// Structural checkpoint participation (`STR-API-06`, `CORE-API-09`): the participant
-    /// always exists and emits exactly one snapshot, including the empty live set.
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Participant(Arc::new(
-            checkpoint::SessionStoreCheckpointParticipant::new(Arc::clone(&self.inner)),
-        ))
-    }
 
     /// Registers validation/restart declarations, the reload receiver, and a stable service
     /// facade before startup validation. Backend activation is deferred to `post_init`
@@ -248,8 +235,7 @@ impl Extension for SessionStoreExtension {
         Ok(())
     }
 
-    /// Opens the validated effective backend after startup validation and restart freeze,
-    /// before checkpoint restore (`STR-API-01`, `STR-API-06`).
+    /// Opens the validated effective backend after startup validation and restart freeze.
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
         if self.inner.sealed.load(Ordering::Acquire) {
             return Err(sealed_service_error());
@@ -372,10 +358,7 @@ impl Extension for SessionStoreExtension {
         }
     }
 
-    /// Graceful checkpoint quiescence (`STR-API-06`): the store has no external ingress and no
-    /// derived observer state, so only `DrainProducers` acts by flushing residual writer state.
-    /// It never cancels turns, destroys restorable state, or emits close events.
-    // Spec: STR-API-06
+    /// Flushes residual writer state during producer drain.
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         match phase {
             QuiescePhase::StopIngress | QuiescePhase::DrainObservers => Ok(()),
@@ -687,6 +670,15 @@ impl SessionStore for SessionStoreFacade {
         self.backend()?.patch_session_model(session_id, patch).await
     }
 
+    async fn patch_session_metadata_and_model(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, Option<String>>,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        self.backend()?.patch_session_metadata_and_model(session_id, metadata, patch).await
+    }
+
     async fn initialize_session_settings(
         &self,
         session_id: &SessionId,
@@ -703,6 +695,10 @@ impl SessionStore for SessionStoreFacade {
 
     async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
         self.backend()?.lease_session(session_id).await
+    }
+
+    async fn try_lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
+        self.backend()?.try_lease_session(session_id).await
     }
 }
 /// Backend dispatch that validates identifiers once so both backends expose identical
@@ -784,6 +780,20 @@ impl SessionStore for BackendStore {
     }
 
     // Spec: PROTO-API-06, STR-API-05
+    async fn patch_session_metadata_and_model(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, Option<String>>,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        id::validate_session_id(session_id)?;
+        match self {
+            Self::Memory(store) => store.patch_session_metadata_and_model(session_id, metadata, patch).await,
+            Self::Jsonl(store) => store.patch_session_metadata_and_model(session_id, metadata, patch).await,
+        }
+    }
+
+    // Spec: PROTO-API-06, STR-API-05
     async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
         id::validate_session_id(session_id)?;
         match self {
@@ -813,6 +823,14 @@ impl SessionStore for BackendStore {
         match self {
             Self::Memory(store) => store.lease_session(session_id).await,
             Self::Jsonl(store) => store.lease_session(session_id).await,
+        }
+    }
+
+    async fn try_lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
+        id::validate_session_id(session_id)?;
+        match self {
+            Self::Memory(store) => store.try_lease_session(session_id).await,
+            Self::Jsonl(store) => store.try_lease_session(session_id).await,
         }
     }
 }

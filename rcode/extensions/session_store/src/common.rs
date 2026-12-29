@@ -1,13 +1,13 @@
 //! Backend-agnostic helpers shared by the memory and JSONL stores (`STR-API-03`).
+pub(crate) use crate::session_data::SessionDataFileV1;
 
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{
-    agent_history_binding_bytes, session_metadata_keys, validate_agent_recovery_record, AgentId,
-    AgentRecovery, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, SessionId,
+    session_metadata_keys, validate_agent_recovery_record, AgentId,
+    AgentRecovery, ChildConversation, ModelFieldPatch, ModelSpec, SessionId,
     SessionMeta, SessionModelPatch, SessionSettingsInitializer,
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 
 /// Stable error for message operations on a session that was never created (or was deleted).
@@ -31,6 +31,32 @@ pub(crate) fn data_error(message: impl Into<String>) -> CoreError {
     CoreError::External { extension: "session_store".to_string(), message: message.into() }
 }
 
+pub(crate) fn validate_stored_blob(blob: &rcode_protocol::AgentBlob) -> CoreResult<()> {
+    if blob.revision == 0 {
+        return Err(data_error("agent blob revision must be nonzero"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_blob_update(
+    current: Option<&rcode_protocol::AgentBlob>,
+    expected: Option<u64>,
+    blob: &rcode_protocol::AgentBlob,
+) -> CoreResult<()> {
+    if current.map(|value| value.revision) != expected {
+        return Err(data_error("agent blob revision conflict"));
+    }
+    let revision = match expected {
+        None => 1,
+        Some(value) => value.checked_add(1)
+            .ok_or_else(|| data_error("agent blob revision overflow"))?,
+    };
+    if blob.revision != revision {
+        return Err(data_error("invalid agent blob revision"));
+    }
+    Ok(())
+}
+
 /// Validates one per-agent recovery record for the bound session and requested agent
 /// (`PROTO-API-06`, `STR-API-03`). Validation is structural only; phases never grant authority.
 pub(crate) fn validate_recovery_record(
@@ -48,35 +74,6 @@ pub(crate) fn invalidate_restored_recovery(recovery: AgentRecovery) -> AgentReco
     recovery.with_invalidated_retry_freshness()
 }
 
-/// Reports whether `record` exactly binds the supplied committed agent history
-/// (`PROTO-API-06`).
-pub(crate) fn recovery_binds_history(record: &AgentRecovery, messages: &[DialogMessage]) -> bool {
-    let Ok(bytes) = agent_history_binding_bytes(messages) else {
-        return false;
-    };
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest.iter().copied() {
-        use std::fmt::Write;
-        if write!(&mut hex, "{byte:02x}").is_err() {
-            return false;
-        }
-    }
-    record.history_binding.matches_history(messages, &hex)
-}
-
-/// Reports whether `current` is valid monotonic non-rollback progress from `captured` for the
-/// same session and agent (`STR-API-06`).
-pub(crate) fn recovery_is_monotonic_progress(
-    captured: &AgentRecovery,
-    current: &AgentRecovery,
-) -> bool {
-    captured.validate().is_ok()
-        && current.validate().is_ok()
-        && captured.session_id == current.session_id
-        && captured.agent_id == current.agent_id
-        && current.validate_progress_from(captured).is_ok()
-}
 /// Compares the immutable identity fields of a child registration.
 ///
 /// Resume time is updated only through the lease's explicit resume operation.
@@ -145,8 +142,18 @@ pub(crate) fn patch_session_model_meta(
     meta: &mut SessionMeta,
     patch: &SessionModelPatch,
 ) -> CoreResult<bool> {
+    if matches!(&patch.primary, ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_))
+        || matches!(&patch.fallbacks, ModelFieldPatch::PrependReset(_))
+    {
+        return Err(data_error("unsupported session model patch"));
+    }
+    if matches!(&patch.fallbacks, ModelFieldPatch::SetResolved(_))
+        && !matches!(&patch.primary, ModelFieldPatch::Preserve)
+    {
+        return Err(data_error("unsupported session model patch"));
+    }
     let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
-        || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
+        || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_) | ModelFieldPatch::Prepend(_) | ModelFieldPatch::SetResolved(_));
     if requires_validation && !model_metadata_is_valid(meta) {
         return Err(data_error("stored session contains invalid model metadata"));
     }
@@ -178,6 +185,7 @@ pub(crate) fn patch_session_model_meta(
                 changed = true;
             }
         }
+        ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_) => unreachable!(),
     }
 
     match &patch.fallbacks {
@@ -207,8 +215,74 @@ pub(crate) fn patch_session_model_meta(
                 changed = true;
             }
         }
+        ModelFieldPatch::Prepend(models) => {
+            let current = rcode_protocol::SessionModelConfig::from_metadata(&meta.metadata)
+                .map_err(|_| data_error("stored session contains invalid model metadata"))?;
+            let mut merged = Vec::with_capacity(models.len() + current.fallbacks.len());
+            for model in models.iter().chain(&current.fallbacks) {
+                if current.primary.as_ref() != Some(model) && !merged.contains(model) {
+                    merged.push(model.clone());
+                }
+            }
+            if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS)
+                || merged != current.fallbacks
+            {
+                meta.metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&merged),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetResolved(models) => {
+            let current = rcode_protocol::SessionModelConfig::from_metadata(&meta.metadata)
+                .map_err(|_| data_error("stored session contains invalid model metadata"))?;
+            let mut resolved = Vec::with_capacity(models.len());
+            for model in models {
+                if current.primary.as_ref() != Some(model) && !resolved.contains(model) {
+                    resolved.push(model.clone());
+                }
+            }
+            if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS)
+                || resolved != current.fallbacks
+            {
+                meta.metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&resolved),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::PrependReset(_) => unreachable!(),
     }
 
+    Ok(changed)
+}
+
+/// Applies non-model metadata and a model patch together on a private candidate.
+// Spec: PROTO-API-06, STR-API-05
+pub(crate) fn patch_session_metadata_and_model_meta(
+    meta: &mut SessionMeta,
+    metadata: std::collections::BTreeMap<String, Option<String>>,
+    patch: &SessionModelPatch,
+) -> CoreResult<bool> {
+    if metadata.contains_key(session_metadata_keys::MODEL)
+        || metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS)
+    {
+        return Err(data_error("model metadata must use the model patch"));
+    }
+    let mut changed = patch_session_model_meta(meta, patch)?;
+    for (key, value) in metadata {
+        match value {
+            Some(value) => {
+                if meta.metadata.get(&key) != Some(&value) {
+                    meta.metadata.insert(key, value);
+                    changed = true;
+                }
+            }
+            None => changed |= meta.metadata.remove(&key).is_some(),
+        }
+    }
     Ok(changed)
 }
 

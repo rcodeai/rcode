@@ -12,6 +12,7 @@
 //!         ├── meta.json
 //!         ├── turns.jsonl
 //!         ├── children.jsonl
+//!         ├── session_data.jsonl # incremental session data
 //!         ├── prompt-cache.json  # optional cache metadata
 //!         └── agents/
 //!             ├── <agent_id>.jsonl
@@ -25,6 +26,7 @@
 //!     ├── meta.json
 //!     ├── turns.jsonl
 //!     ├── children.jsonl
+//!     ├── session_data.jsonl # incremental session data
 //!     ├── prompt-cache.json  # optional cache metadata
 //!     └── agents/
 //!         ├── <agent_id>.jsonl
@@ -57,7 +59,7 @@
 
 use crate::common::{
     child_name_conflicts, child_registration_matches, data_error, duplicate_session,
-    initialize_session_settings_meta, model_metadata_is_valid, patch_session_model_meta, released,
+    initialize_session_settings_meta, model_metadata_is_valid, patch_session_metadata_and_model_meta, released,
     released_lease, sort_sessions, unknown_session, validate_recovery_record,
 };
 use crate::id;
@@ -68,8 +70,9 @@ use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState, MAX_PROMPT_CACHE_BYTES,
 };
 use rcode_protocol::{
-    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage,
-    MessageAppendReceipt, SessionId, SessionLease, SessionMeta, SessionModelPatch,
+    child_history_prefix, AgentBlob, AgentId, AgentRecovery, ChildConversation, DialogMessage,
+    DataApplied, DataEntry, DataExpectation, DataMutationOutcome, DataNamespace, MessageAppendReceipt,
+    SessionDataOwner, SessionId, SessionLease, SessionMeta, SessionModelPatch,
     SessionSettingsInitializer, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
     TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     TURN_METRICS_PAGE_MAX_LIMIT,
@@ -78,7 +81,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, OwnedMutexGuard, RwLock};
@@ -334,6 +337,15 @@ impl JsonlSessionStore {
         let lock_file = self.acquire_kernel_lock(&lock_path).await?;
         let gate = shared_session_gate(lock_path);
         let gate = gate.lock_owned().await;
+        self.lease_with_hold(session_id, lock_file, gate).await
+    }
+
+    async fn lease_with_hold(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        lock_file: std::fs::File,
+        gate: OwnedMutexGuard<()>,
+    ) -> CoreResult<JsonlSessionLease> {
         let hold = Arc::new(JsonlLeaseHold {
             lock_file,
             _gate: gate,
@@ -361,8 +373,7 @@ impl JsonlSessionStore {
         }
     }
 
-    /// Standalone acquisition used by `load_session`/`delete_session` and checkpoint capture:
-    /// a missing session is the store's identity error (`PROTO-API-06`, `STR-API-06`).
+    /// Standalone acquisition used by existing-session operations.
     pub(crate) async fn existing_lease(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -459,6 +470,30 @@ impl JsonlSessionStore {
         Ok(lease)
     }
 
+    /// Acquires an existing session only if neither cooperating lock is currently held.
+    pub(crate) async fn try_lease_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn SessionLease>> {
+        id::validate_session_id(session_id)?;
+        let lock_path = self.lock_path(session_id);
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true).write(true).create(true).open(&lock_path)
+            .map_err(|error| data_error(format!("failed to open session lease lock {}: {error}", lock_path.display())))?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(data_error("session is busy")),
+            Err(error) => return Err(data_error(format!("failed to lock session lease file {}: {error}", lock_path.display()))),
+        }
+        let gate = shared_session_gate(lock_path).try_lock_owned()
+            .map_err(|_| data_error("session is busy"))?;
+        let lease = self.lease_with_hold(session_id, lock_file, gate).await?;
+        if lease.validated_meta.is_none() {
+            return released(Err(unknown_session(session_id)), lease.release().await);
+        }
+        Ok(Arc::new(lease))
+    }
+
     /// Standalone leased metadata read (`PROTO-API-06`, `STR-API-05`).
     pub(crate) async fn load_session(
         self: &Arc<Self>,
@@ -530,12 +565,22 @@ impl JsonlSessionStore {
         session_id: &SessionId,
         patch: SessionModelPatch,
     ) -> CoreResult<StoreModelPatchOutcome> {
+        self.patch_session_metadata_and_model(session_id, BTreeMap::new(), patch).await
+    }
+
+    // Spec: PROTO-API-06, STR-API-05
+    pub(crate) async fn patch_session_metadata_and_model(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, Option<String>>,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
         let lease = self.existing_lease(session_id).await?;
         let mut meta = lease
             .validated_meta
             .clone()
             .expect("existing lease carries validated session metadata");
-        let changed = match patch_session_model_meta(&mut meta, &patch) {
+        let changed = match patch_session_metadata_and_model_meta(&mut meta, metadata, &patch) {
             Ok(changed) => changed,
             Err(error) => return released(Err(error), lease.release().await),
         };
@@ -794,36 +839,257 @@ where
     })?
 }
 
-/// Exact leased state of one JSONL session for checkpoint capture/preflight (`STR-API-06`).
-///
-/// Turn metrics preserve append order; child registrations, agents, and files are sorted
-/// ascending by child `AgentId`, `AgentId`, and relative path respectively. File lengths and
-/// SHA-256 digests cover the exact on-disk bytes read under the lease.
-// Spec: STR-API-06
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedJsonlSession {
-    pub(crate) meta: SessionMeta,
-    pub(crate) agents: Vec<CapturedJsonlAgent>,
-    pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
-    pub(crate) child_conversations: Vec<ChildConversation>,
-    /// Sorted ascending by `AgentId` and unique (`STR-API-06`).
-    pub(crate) recovery_records: Vec<(AgentId, AgentRecovery)>,
-    pub(crate) files: Vec<CapturedJsonlFile>,
-    /// Exact bytes for every managed file in `files`, sorted by relative path (`STR-API-06`).
-    pub(crate) file_bytes: Vec<(String, Vec<u8>)>,
+// The caller owns the cancellation half until the future completes. The blocking transaction
+// atomically claims publication; after that claim it must finish the durability barrier.
+struct PublicationCancel(Arc<AtomicU8>);
+
+impl Drop for PublicationCancel {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedJsonlAgent {
-    pub(crate) agent_id: AgentId,
-    pub(crate) messages: Vec<DialogMessage>,
+async fn run_cancellable_blocking<T, F>(operation: LeaseOperation, transaction: F) -> CoreResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicU8) -> CoreResult<T> + Send + 'static,
+{
+    let state = Arc::new(AtomicU8::new(0));
+    let cancel = PublicationCancel(Arc::clone(&state));
+    let result = run_blocking(operation, move || transaction(&state)).await;
+    drop(cancel);
+    result
 }
 
+fn publish_data_sync(path: &Path, encoded: &[u8], state: &AtomicU8) -> CoreResult<Option<CoreError>> {
+    publish_data_sync_with(path, encoded, state, sync_append_transaction_parent_directory_sync)
+}
+
+fn publish_data_sync_with(
+    path: &Path,
+    encoded: &[u8],
+    state: &AtomicU8,
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> CoreResult<Option<CoreError>> {
+    let (temporary, mut file) = loop {
+        if state.load(Ordering::Acquire) == 2 {
+            return Err(CoreError::Cancelled);
+        }
+        let temporary = temporary_path(path);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let result = (|| -> CoreResult<Option<CoreError>> {
+        file.write_all(encoded)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| CoreError::Cancelled)?;
+        std::fs::rename(&temporary, path)?;
+        Ok(sync_parent(path).err().map(CoreError::from))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DataJournalOwner {
+    Session,
+    Agent(String),
+}
+
+impl DataJournalOwner {
+    fn from_owner(owner: &SessionDataOwner) -> Self {
+        match owner {
+            SessionDataOwner::Session => Self::Session,
+            SessionDataOwner::Agent(agent) => Self::Agent(agent.0.clone()),
+        }
+    }
+
+    fn owner(&self) -> SessionDataOwner {
+        match self {
+            Self::Session => SessionDataOwner::Session,
+            Self::Agent(agent) => SessionDataOwner::Agent(AgentId::new(agent)),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum DataJournalOperation {
+    Set { key: String, revision: u64, value: serde_json::Value },
+    Remove { key: String },
+    Clear,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataJournalRecord {
+    version: u32,
+    owner: DataJournalOwner,
+    namespace: String,
+    op: DataJournalOperation,
+}
+
+impl DataJournalRecord {
+    fn apply(self, data: &mut crate::common::SessionDataFileV1) -> CoreResult<()> {
+        if self.version != 1 {
+            return Err(data_error("unsupported session data journal version"));
+        }
+        let owner = self.owner.owner();
+        let namespace = DataNamespace::parse(&self.namespace)
+            .map_err(|_| data_error("invalid session data journal namespace"))?;
+        match &self.op {
+            DataJournalOperation::Set { key, revision, value } => {
+                let outcome = data.prepare_set(&owner, &namespace, key, DataExpectation::Any, value)?;
+                if !matches!(&outcome, DataMutationOutcome::Applied(commit)
+                    if matches!(&commit.applied, DataApplied::Set(entry) if entry.revision == *revision)) {
+                    return Err(data_error("invalid session data journal revision"));
+                }
+            }
+            DataJournalOperation::Remove { key } => {
+                if !matches!(data.prepare_remove(&owner, &namespace, key, DataExpectation::Any)?,
+                    DataMutationOutcome::Applied(_)) {
+                    return Err(data_error("invalid session data journal removal"));
+                }
+            }
+            DataJournalOperation::Clear => {
+                if !matches!(data.prepare_clear(&owner, &namespace)?, DataMutationOutcome::Applied(_)) {
+                    return Err(data_error("invalid session data journal clear"));
+                }
+            }
+        }
+        self.apply_prepared(data)
+    }
+
+    fn apply_prepared(self, data: &mut crate::common::SessionDataFileV1) -> CoreResult<()> {
+        let owner = self.owner.owner();
+        let namespace = DataNamespace::parse(&self.namespace)
+            .map_err(|_| data_error("invalid session data journal namespace"))?;
+        match self.op {
+            DataJournalOperation::Set { key, revision, value } =>
+                data.apply_prepared_set(&owner, &namespace, &key, DataEntry { revision, value }),
+            DataJournalOperation::Remove { key } =>
+                data.apply_prepared_remove(&owner, &namespace, &key),
+            DataJournalOperation::Clear => data.apply_prepared_clear(&owner, &namespace),
+        }
+    }
+}
+
+struct SessionDataIndex {
+    data: crate::common::SessionDataFileV1,
+    complete_len: u64,
+}
+
+fn read_session_data_sync(path: &Path) -> CoreResult<SessionDataIndex> {
+    let mut index = SessionDataIndex { data: Default::default(), complete_len: 0 };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(index),
+        Err(error) => return Err(error.into()),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 { break; }
+        if line.last() != Some(&b'\n') { break; }
+        let record: DataJournalRecord = serde_json::from_slice(&line)
+            .map_err(|_| data_error("invalid session data journal record"))?;
+        record.apply(&mut index.data)?;
+        index.complete_len = index.complete_len.checked_add(line.len() as u64)
+            .ok_or_else(|| data_error("session data journal length overflow"))?;
+    }
+    Ok(index)
+}
+
+enum DataMutation {
+    Set { owner: SessionDataOwner, namespace: DataNamespace, key: String, expectation: DataExpectation, value: serde_json::Value },
+    Remove { owner: SessionDataOwner, namespace: DataNamespace, key: String, expectation: DataExpectation },
+    Clear { owner: SessionDataOwner, namespace: DataNamespace },
+}
+
+impl DataMutation {
+    fn prepare(self, data: &crate::common::SessionDataFileV1) -> CoreResult<(DataMutationOutcome, Option<DataJournalRecord>)> {
+        let (owner, namespace, outcome, op) = match self {
+            Self::Set { owner, namespace, key, expectation, value } => {
+                let outcome = data.prepare_set(&owner, &namespace, &key, expectation, &value)?;
+                let revision = match &outcome {
+                    DataMutationOutcome::Applied(commit) => match &commit.applied {
+                        DataApplied::Set(entry) => entry.revision,
+                        _ => return Err(data_error("invalid session data mutation")),
+                    },
+                    _ => 0,
+                };
+                (owner, namespace, outcome, DataJournalOperation::Set { key, revision, value })
+            }
+            Self::Remove { owner, namespace, key, expectation } => {
+                let outcome = data.prepare_remove(&owner, &namespace, &key, expectation)?;
+                (owner, namespace, outcome, DataJournalOperation::Remove { key })
+            }
+            Self::Clear { owner, namespace } => {
+                let outcome = data.prepare_clear(&owner, &namespace)?;
+                (owner, namespace, outcome, DataJournalOperation::Clear)
+            }
+        };
+        let record = if matches!(outcome, DataMutationOutcome::Applied(_)) {
+            Some(DataJournalRecord { version: 1, owner: DataJournalOwner::from_owner(&owner), namespace: namespace.as_str().to_owned(), op })
+        } else {
+            None
+        };
+        Ok((outcome, record))
+    }
+}
+
+fn append_session_data_sync(
+    path: &Path,
+    index: &mut SessionDataIndex,
+    mutation: DataMutation,
+    state: &AtomicU8,
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> CoreResult<DataMutationOutcome> {
+    let (outcome, record) = mutation.prepare(&index.data)?;
+    let Some(record) = record else { return Ok(outcome); };
+    let DataMutationOutcome::Applied(commit) = outcome else {
+        return Err(data_error("invalid session data mutation"));
+    };
+    let mut encoded = serde_json::to_vec(&record).map_err(|_| data_error("failed to encode session data record"))?;
+    encoded.push(b'\n');
+    state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| CoreError::Cancelled)?;
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).open(path)?;
+    let length = file.metadata()?.len();
+    if length < index.complete_len {
+        return Err(data_error("session data journal was truncated"));
+    }
+    if length > index.complete_len {
+        file.set_len(index.complete_len)?;
+    }
+    file.seek(SeekFrom::Start(index.complete_len))?;
+    file.write_all(&encoded)?;
+    index.complete_len += encoded.len() as u64;
+    record.apply_prepared(&mut index.data)?;
+    let durability = file.flush().and_then(|_| file.sync_all()).and_then(|_| sync_parent(path));
+    match durability {
+        Ok(()) => Ok(DataMutationOutcome::Applied(commit)),
+        Err(source) => Ok(DataMutationOutcome::CommittedDurabilityFailure { commit, source: source.into() }),
+    }
+}
+
+
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedJsonlFile {
-    pub(crate) relative_path: String,
-    pub(crate) byte_len: u64,
-    pub(crate) sha256: [u8; 32],
+struct JournalFingerprint {
+    byte_len: u64,
+    sha256: [u8; 32],
 }
 
 /// Session-bound JSONL lease (`PROTO-API-06`, `STR-API-05`).
@@ -835,6 +1101,7 @@ pub(crate) struct JsonlSessionLease {
     journal_lock: Arc<tokio::sync::Mutex<()>>,
     cache_update_lock: Arc<tokio::sync::Mutex<()>>,
     route_metadata_lock: Arc<tokio::sync::Mutex<()>>,
+    data_lock: Arc<tokio::sync::Mutex<Option<SessionDataIndex>>>,
     #[cfg(test)]
     cache_lock_waiting: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 
@@ -859,9 +1126,35 @@ impl JsonlSessionLease {
             journal_lock: Arc::new(tokio::sync::Mutex::new(())),
             cache_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             route_metadata_lock: Arc::new(tokio::sync::Mutex::new(())),
+            data_lock: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(test)]
             cache_lock_waiting: std::sync::Mutex::new(None),
         }
+    }
+
+    async fn read_data<T, F>(&self, read: F) -> CoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&crate::common::SessionDataFileV1) -> CoreResult<T> + Send + 'static,
+    {
+        let operation = self.begin_operation().await?;
+        let mut guard = Arc::clone(&self.data_lock).lock_owned().await;
+        let path = self.store.layout.session_dir(&self.session_id).join("session_data.jsonl");
+        run_blocking(operation, move || {
+            if guard.is_none() { *guard = Some(read_session_data_sync(&path)?); }
+            read(&guard.as_ref().expect("initialized session data").data)
+        }).await
+    }
+
+    async fn mutate_data(&self, mutation: DataMutation) -> CoreResult<DataMutationOutcome> {
+        let operation = self.begin_operation().await?;
+        let mut guard = Arc::clone(&self.data_lock).lock_owned().await;
+        let path = self.store.layout.session_dir(&self.session_id).join("session_data.jsonl");
+        run_cancellable_blocking(operation, move |state| {
+            if guard.is_none() { *guard = Some(read_session_data_sync(&path)?); }
+            let index = guard.as_mut().expect("initialized session data");
+            append_session_data_sync(&path, index, mutation, state, sync_append_transaction_parent_directory_sync)
+        }).await
     }
 
     #[cfg(test)]
@@ -957,6 +1250,7 @@ impl JsonlSessionLease {
                 target_marker.clone(),
             ])
             .await?;
+            let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
             if source_key == target_key {
                 let context_lock = store.context_locks.lock(&source_key);
                 let context_guard = context_lock.lock_owned().await;
@@ -972,6 +1266,7 @@ impl JsonlSessionLease {
                 #[cfg(test)]
                 let pause = store.test_pause();
                 return run_blocking(operation, move || {
+                    let _journal_guard = journal_guard;
                     let _context_guard = context_guard;
                     #[cfg(test)]
                     let replaced = replace_folded_history_sync(
@@ -1013,6 +1308,7 @@ impl JsonlSessionLease {
                     continue;
                 }
                 return run_blocking(operation, move || {
+                    let _journal_guard = journal_guard;
                     let _source_guard = source_guard;
                     let _target_guard = target_guard;
                     #[cfg(test)]
@@ -1032,6 +1328,7 @@ impl JsonlSessionLease {
                     continue;
                 }
                 return run_blocking(operation, move || {
+                    let _journal_guard = journal_guard;
                     let _target_guard = target_guard;
                     let _source_guard = source_guard;
                     #[cfg(test)]
@@ -1083,29 +1380,6 @@ impl JsonlSessionLease {
         .await
     }
 
-    /// Reads and fingerprints the complete authoritative session state under this lease
-    /// (`STR-API-06`). Read-only: no metadata, history, or lock file content is modified.
-    // Spec: STR-API-06
-    pub(crate) async fn capture_checkpoint(&self) -> CoreResult<CapturedJsonlSession> {
-        let operation = self.begin_operation().await?;
-        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
-        let session_id = self.session_id.clone();
-        let meta_path = self.store.meta_path(&session_id);
-        let agents_dir = self.store.agents_dir(&session_id);
-        let turn_metrics_path = self.store.turn_metrics_path(&session_id);
-        let child_conversations_path = self.store.child_conversations_path(&session_id);
-        run_blocking(operation, move || {
-            let _journal_guard = journal_guard;
-            capture_checkpoint_sync(
-                &session_id,
-                &meta_path,
-                &agents_dir,
-                &turn_metrics_path,
-                &child_conversations_path,
-            )
-        })
-        .await
-    }
 }
 
 #[async_trait::async_trait]
@@ -1227,6 +1501,101 @@ impl SessionLease for JsonlSessionLease {
             })
             .await;
         }
+    }
+
+    async fn load_agent_blob(&self, agent_id: &AgentId, namespace: &str) -> CoreResult<Option<AgentBlob>> {
+        id::validate_agent_id(agent_id)?;
+        let store = Arc::clone(&self.store);
+        let lock = store.context_locks.lock(&self.context_key(agent_id));
+        let marker = store.named_admission_marker_path(&self.session_id, agent_id);
+        let path = blob_path(&store.agents_dir(&self.session_id), agent_id);
+        let agent_id = agent_id.clone();
+        let namespace = namespace.to_owned();
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker)).await?;
+            let guard = Arc::clone(&lock).lock_owned().await;
+            if marker_exists(&marker)? {
+                drop(guard);
+                continue;
+            }
+            return run_blocking(operation, move || {
+                let _guard = guard;
+                Ok(read_blobs_sync(&path, &agent_id)?.remove(&namespace))
+            }).await;
+        }
+    }
+
+    async fn save_agent_blob(&self, agent_id: &AgentId, namespace: &str, expected_revision: Option<u64>, blob: &AgentBlob) -> CoreResult<bool> {
+        id::validate_agent_id(agent_id)?;
+        let store = Arc::clone(&self.store);
+        let lock = store.context_locks.lock(&self.context_key(agent_id));
+        let marker = store.named_admission_marker_path(&self.session_id, agent_id);
+        let agents_dir = store.agents_dir(&self.session_id);
+        let path = blob_path(&agents_dir, agent_id);
+        let agent_id = agent_id.clone();
+        let namespace = namespace.to_owned();
+        let blob = blob.clone();
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker)).await?;
+            let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+            let guard = Arc::clone(&lock).lock_owned().await;
+            if marker_exists(&marker)? {
+                drop(guard);
+                continue;
+            }
+            return run_cancellable_blocking(operation, move |state| {
+                let _journal_guard = journal_guard;
+                let _guard = guard;
+                let mut blobs = read_blobs_sync(&path, &agent_id)?;
+                crate::common::validate_blob_update(blobs.get(&namespace), expected_revision, &blob)?;
+                blobs.insert(namespace, blob);
+                let encoded = encode_blobs(&agent_id, &blobs)?;
+                std::fs::create_dir_all(&agents_dir)?;
+                if let Some(error) = publish_data_sync(&path, &encoded, state)? {
+                    return Err(error);
+                }
+                Ok(true)
+            }).await;
+        }
+    }
+
+    async fn data_get(&self, owner: &SessionDataOwner, namespace: &DataNamespace, key: &str) -> CoreResult<Option<DataEntry>> {
+        let owner = owner.clone();
+        let namespace = namespace.clone();
+        let key = key.to_owned();
+        self.read_data(move |data| data.get(&owner, &namespace, &key)).await
+    }
+
+    async fn data_contains(&self, owner: &SessionDataOwner, namespace: &DataNamespace, key: &str) -> CoreResult<bool> {
+        self.data_get(owner, namespace, key).await.map(|value| value.is_some())
+    }
+
+    async fn data_keys(&self, owner: &SessionDataOwner, namespace: &DataNamespace) -> CoreResult<Vec<String>> {
+        let owner = owner.clone();
+        let namespace = namespace.clone();
+        self.read_data(move |data| data.keys(&owner, &namespace)).await
+    }
+
+    async fn data_set(&self, owner: &SessionDataOwner, namespace: &DataNamespace, key: &str, expectation: DataExpectation, value: serde_json::Value) -> CoreResult<DataMutationOutcome> {
+        let owner = owner.clone();
+        let namespace = namespace.clone();
+        let key = key.to_owned();
+        self.mutate_data(DataMutation::Set { owner, namespace, key, expectation, value }).await
+    }
+
+    async fn data_remove(&self, owner: &SessionDataOwner, namespace: &DataNamespace, key: &str, expectation: DataExpectation) -> CoreResult<DataMutationOutcome> {
+        let owner = owner.clone();
+        let namespace = namespace.clone();
+        let key = key.to_owned();
+        self.mutate_data(DataMutation::Remove { owner, namespace, key, expectation }).await
+    }
+
+    async fn data_clear(&self, owner: &SessionDataOwner, namespace: &DataNamespace) -> CoreResult<DataMutationOutcome> {
+        let owner = owner.clone();
+        let namespace = namespace.clone();
+        self.mutate_data(DataMutation::Clear { owner, namespace }).await
     }
 
     async fn fork_messages(
@@ -1874,6 +2243,66 @@ impl SessionLease for JsonlSessionLease {
 
 
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAgentBlobs {
+    agent_id: AgentId,
+    blobs: BTreeMap<String, AgentBlob>,
+}
+
+fn blob_path(agents_dir: &Path, agent_id: &AgentId) -> PathBuf {
+    agents_dir.join(format!("{}.blobs.json", agent_id.0))
+}
+
+fn decode_blobs(encoded: &[u8], agent_id: &AgentId) -> CoreResult<BTreeMap<String, AgentBlob>> {
+    let stored: StoredAgentBlobs = serde_json::from_slice(encoded)
+        .map_err(|_| data_error("invalid agent blob envelope"))?;
+    if stored.agent_id != *agent_id {
+        return Err(data_error("invalid agent blob envelope"));
+    }
+    for blob in stored.blobs.values() {
+        crate::common::validate_stored_blob(blob)?;
+    }
+    Ok(stored.blobs)
+}
+
+fn read_blobs_sync(path: &Path, agent_id: &AgentId) -> CoreResult<BTreeMap<String, AgentBlob>> {
+    match std::fs::read(path) {
+        Ok(encoded) => decode_blobs(&encoded, agent_id),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn encode_blobs(agent_id: &AgentId, blobs: &BTreeMap<String, AgentBlob>) -> CoreResult<Vec<u8>> {
+    serde_json::to_vec(&StoredAgentBlobs { agent_id: agent_id.clone(), blobs: blobs.clone() })
+        .map_err(|_| data_error("failed to encode agent blobs"))
+}
+fn read_optional_file(path: &Path) -> CoreResult<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn blob_backup_path(marker_path: &Path) -> PathBuf {
+    let mut path = marker_path.as_os_str().to_os_string();
+    path.push(".blobs.backup");
+    PathBuf::from(path)
+}
+fn write_fork_blobs(path: &Path, encoded: &[u8], is_empty: bool) -> CoreResult<()> {
+    if is_empty {
+        remove_file_if_exists(path)?;
+    } else {
+        write_atomic_restore_sync(path, encoded, true)?;
+    }
+    sync_append_transaction_parent_directory_sync(path)?;
+    Ok(())
+}
+
+
+
 fn validate_prompt_cache_records(records: &[SessionPromptCache]) -> CoreResult<()> {
     if records.is_empty() {
         return Ok(());
@@ -2059,8 +2488,7 @@ enum RecoveryDurability {
     Verified,
 }
 
-/// Store-local JSONL recovery sidecar envelope. The checkpoint payload and protocol contract
-/// continue to carry the inner `AgentRecovery` (`STR-API-03`, `STR-API-06`).
+/// Store-local JSONL recovery sidecar envelope (`STR-API-03`).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAgentRecovery {
@@ -2096,6 +2524,7 @@ fn decode_stored_agent_recovery(
 
 /// Decodes the protocol-visible recovery record from either the current typed sidecar envelope
 /// or a legacy raw `AgentRecovery` (`STR-API-03`, `STR-API-06`).
+#[cfg(test)]
 pub(crate) fn decode_agent_recovery_record(encoded: &[u8]) -> CoreResult<AgentRecovery> {
     decode_stored_agent_recovery(encoded).map(|(recovery, _)| recovery)
 }
@@ -2236,164 +2665,6 @@ fn read_messages_contents_sync(path: &Path) -> CoreResult<Vec<DialogMessage>> {
     decode_messages(&encoded, path)
 }
 
-/// Reads the exact durable session state under the held lease (`STR-API-06`).
-///
-/// The managed set is `meta.json`, every valid `agents/<agent_id>.jsonl` and
-/// `agents/<agent_id>.recovery.json` entry, and `turns.jsonl` or `children.jsonl` when present.
-/// Other entries under `agents/` are ignored. Every captured file is fingerprinted over the
-/// exact bytes parsed here; corrupt histories, recovery records, journals, or registrations are
-/// errors and are never repaired.
-fn capture_checkpoint_sync(
-    session_id: &SessionId,
-    meta_path: &Path,
-    agents_dir: &Path,
-    turn_metrics_path: &Path,
-    child_conversations_path: &Path,
-) -> CoreResult<CapturedJsonlSession> {
-    if let Some(session_dir) = child_conversations_path.parent() {
-        ensure_no_named_admission_pending_sync(session_dir)?;
-    }
-    let meta_bytes = match std::fs::read(meta_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(unknown_session(session_id))
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let meta = serde_json::from_slice::<SessionMeta>(&meta_bytes).map_err(|error| {
-        data_error(format!("failed to decode {}: {error}", meta_path.display()))
-    })?;
-    if meta.session_id != *session_id {
-        return Err(data_error(format!(
-            "session metadata in {} does not match session '{}'",
-            meta_path.display(),
-            session_id.0
-        )));
-    }
-
-    let mut agents = Vec::new();
-    let mut recovery_records = Vec::new();
-    let mut turn_metrics = Vec::new();
-    let mut files = vec![checkpoint_file("meta.json".to_string(), &meta_bytes)];
-    let mut file_bytes = vec![("meta.json".to_string(), meta_bytes)];
-    match std::fs::read_dir(agents_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                let file_name = entry.file_name();
-                let Some(file_name) = file_name.to_str() else {
-                    continue;
-                };
-                if file_name.ends_with(".jsonl.pending") {
-                    let agent_name = file_name
-                        .strip_suffix(".jsonl.pending")
-                        .expect("suffix checked above");
-                    let agent_id = AgentId::new(agent_name);
-                    id::validate_agent_id(&agent_id).map_err(|_| {
-                        data_error(format!(
-                            "invalid pending history marker in {}: {:?}",
-                            agents_dir.display(),
-                            file_name
-                        ))
-                    })?;
-                    return Err(data_error(format!(
-                        "agent history {}.jsonl: append transaction is pending",
-                        agent_name
-                    )));
-                }
-                if let Some(agent_name) = file_name.strip_suffix(".recovery.json") {
-                    let agent_id = AgentId::new(agent_name);
-                    id::validate_agent_id(&agent_id).map_err(|_| {
-                        data_error(format!(
-                            "invalid recovery file name in {}: {:?}",
-                            agents_dir.display(),
-                            file_name
-                        ))
-                    })?;
-                    let path = entry.path();
-                    let encoded = std::fs::read(&path).map_err(|error| {
-                        data_error(format!("failed to read {}: {error}", path.display()))
-                    })?;
-                    let record = decode_agent_recovery_record(&encoded)?;
-                    validate_recovery_record(session_id, &agent_id, &record)?;
-                    let relative = format!("agents/{agent_name}.recovery.json");
-                    files.push(checkpoint_file(relative.clone(), &encoded));
-                    file_bytes.push((relative, encoded));
-                    recovery_records.push((agent_id, record));
-                    continue;
-                }
-                let Some(agent_name) = file_name.strip_suffix(".jsonl") else {
-                    continue;
-                };
-                let agent_id = AgentId::new(agent_name);
-                id::validate_agent_id(&agent_id).map_err(|_| {
-                    data_error(format!(
-                        "invalid agent file name in {}: {:?}",
-                        agents_dir.display(),
-                        file_name
-                    ))
-                })?;
-                let path = entry.path();
-                ensure_no_history_pending(&path)?;
-                let encoded = std::fs::read(&path).map_err(|error| {
-                    data_error(format!("failed to read {}: {error}", path.display()))
-                })?;
-                let messages = decode_messages(&encoded, &path)?;
-                let relative = format!("agents/{agent_name}.jsonl");
-                files.push(checkpoint_file(relative.clone(), &encoded));
-                file_bytes.push((relative, encoded));
-                agents.push(CapturedJsonlAgent { agent_id, messages });
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let journal = scan_turn_metrics_sync(turn_metrics_path, true, |record| {
-        turn_metrics.push(record);
-        Ok(())
-    })?;
-    if let Some(file) = journal.fingerprint {
-        let encoded = std::fs::read(turn_metrics_path).map_err(|error| {
-            data_error(format!("failed to read {}: {error}", turn_metrics_path.display()))
-        })?;
-        file_bytes.push((file.relative_path.clone(), encoded));
-        files.push(file);
-    }
-    let mut child_conversations = Vec::new();
-    if let Some(file) = scan_child_conversations_sync(
-        child_conversations_path,
-        true,
-        |conversation| {
-            child_conversations.push(conversation);
-            Ok(())
-        },
-    )? {
-        let encoded = std::fs::read(child_conversations_path).map_err(|error| {
-            data_error(format!(
-                "failed to read {}: {error}",
-                child_conversations_path.display()
-            ))
-        })?;
-        file_bytes.push((file.relative_path.clone(), encoded));
-        files.push(file);
-    }
-    agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
-    recovery_records.sort_by(|left, right| left.0 .0.cmp(&right.0 .0));
-    child_conversations.sort_by(|left, right| {
-        left.child_agent_id.0.cmp(&right.child_agent_id.0)
-    });
-    files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    file_bytes.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(CapturedJsonlSession {
-        meta,
-        agents,
-        turn_metrics,
-        child_conversations,
-        recovery_records,
-        files,
-        file_bytes,
-    })
-}
 
 const CHILD_CONVERSATIONS_PENDING_FILE: &str = ".children.jsonl.pending";
 
@@ -2410,7 +2681,7 @@ fn scan_child_conversations_sync<F>(
     path: &Path,
     fingerprint: bool,
     observe: F,
-) -> CoreResult<Option<CapturedJsonlFile>>
+) -> CoreResult<Option<JournalFingerprint>>
 where
     F: FnMut(ChildConversation) -> CoreResult<()>,
 {
@@ -2422,7 +2693,7 @@ fn scan_child_conversations_contents_sync<F>(
     path: &Path,
     fingerprint: bool,
     mut observe: F,
-) -> CoreResult<Option<CapturedJsonlFile>>
+) -> CoreResult<Option<JournalFingerprint>>
 where
     F: FnMut(ChildConversation) -> CoreResult<()>,
 {
@@ -2487,8 +2758,7 @@ where
         observe(conversation)?;
     }
 
-    Ok(digest.map(|digest| CapturedJsonlFile {
-        relative_path: "children.jsonl".to_string(),
+    Ok(digest.map(|digest| JournalFingerprint {
         byte_len,
         sha256: digest.finalize().into(),
     }))
@@ -2635,6 +2905,10 @@ struct NamedAdmissionPending {
     child_agent_id: AgentId,
     original_target: Option<NamedAdmissionFileState>,
     original_children: Option<NamedAdmissionFileState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_blobs: Option<NamedAdmissionFileState>,
+    #[serde(default)]
+    history_only: bool,
 }
 
 fn named_admission_marker_path(session_dir: &Path, agent_id: &AgentId) -> PathBuf {
@@ -2686,12 +2960,6 @@ fn pending_named_admission_marker_paths(session_dir: &Path) -> CoreResult<Vec<Pa
     Ok(markers)
 }
 
-fn ensure_no_named_admission_pending_sync(session_dir: &Path) -> CoreResult<()> {
-    if !pending_named_admission_marker_paths(session_dir)?.is_empty() {
-        return Err(data_error("named child admission is pending"));
-    }
-    Ok(())
-}
 
 fn resolve_pending_named_admissions_sync(session_dir: &Path, fsync: bool) -> CoreResult<()> {
     for marker_path in pending_named_admission_marker_paths(session_dir)? {
@@ -2865,6 +3133,9 @@ fn cleanup_named_admission_marker_sync(
             ));
         }
     }
+    if pending.version == 2 {
+        let _ = remove_file_if_exists(&blob_backup_path(marker_path));
+    }
     let _ = remove_file_if_exists(backup_path);
     Ok(())
 }
@@ -2883,7 +3154,8 @@ fn rollback_named_admission_sync(
     let pending = serde_json::from_slice::<NamedAdmissionPending>(&encoded).map_err(|_| {
         data_error("named child admission: pending marker is malformed")
     })?;
-    if pending.version != 1 {
+    let fsync = fsync || pending.version == 2;
+    if pending.version != 1 && pending.version != 2 {
         return Err(data_error(
             "named child admission: pending marker version is unsupported",
         ));
@@ -2904,17 +3176,19 @@ fn rollback_named_admission_sync(
     let target_path = session_dir
         .join("agents")
         .join(format!("{}.jsonl", pending.child_agent_id.0));
-    restore_children_registry_sync(
-        &children_path,
-        pending.original_children.as_ref(),
-        fsync,
-    )?;
+    if !pending.history_only {
+        restore_children_registry_sync(&children_path, pending.original_children.as_ref(), fsync)?;
+    }
     restore_named_target_history_sync(
         &target_path,
         &backup_path,
         pending.original_target.as_ref(),
         fsync,
     )?;
+    if pending.version == 2 {
+        let path = blob_path(&session_dir.join("agents"), &pending.child_agent_id);
+        restore_named_target_history_sync(&path, &blob_backup_path(marker_path), pending.original_blobs.as_ref(), fsync)?;
+    }
     #[cfg(test)]
     let cleanup = cleanup_named_admission_marker_sync(
         marker_path,
@@ -2946,6 +3220,8 @@ pub(crate) fn write_interrupted_named_admission_for_test(
         child_agent_id: child_agent_id.clone(),
         original_target: original_target.map(NamedAdmissionFileState::from_bytes),
         original_children: original_children.map(NamedAdmissionFileState::from_bytes),
+        original_blobs: None,
+        history_only: false,
     };
     write_named_admission_marker_sync(&marker_path, &pending, false)?;
     Ok(marker_path)
@@ -3039,6 +3315,8 @@ fn register_named_child_sync(
             append_child_conversation_sync(children_path, encoded_registration, conversation, fsync);
         return appended;
     };
+    // A recoverable generation requires durable rollback evidence regardless of hot append policy.
+    let fsync = true;
 
     let source_path = agents_dir.join(format!("{}.jsonl", source_agent.0));
     let target_path = agents_dir.join(format!("{}.jsonl", conversation.child_agent_id.0));
@@ -3083,6 +3361,14 @@ fn register_named_child_sync(
     });
     let marker_path = named_admission_marker_path(session_dir, &conversation.child_agent_id);
     let backup_path = named_admission_backup_path_from_marker(&marker_path)?;
+    let source_blobs = read_blobs_sync(&blob_path(agents_dir, source_agent), source_agent)?;
+    let target_blob_path = blob_path(agents_dir, &conversation.child_agent_id);
+    let original_blobs = read_optional_file(&target_blob_path)?;
+    if let Some(bytes) = &original_blobs {
+        decode_blobs(bytes, &conversation.child_agent_id)?;
+    }
+    let encoded_blobs = encode_blobs(&conversation.child_agent_id, &source_blobs)?;
+    let blob_backup = blob_backup_path(&marker_path);
     std::fs::create_dir_all(agents_dir)?;
     remove_file_if_exists(&backup_path)?;
     if let Some(bytes) = original_target_bytes.as_deref() {
@@ -3092,17 +3378,25 @@ fn register_named_child_sync(
         let backed_up = write_atomic_sync(&backup_path, bytes, fsync);
         backed_up?;
     }
+    remove_file_if_exists(&blob_backup)?;
+    if let Some(bytes) = &original_blobs {
+        write_atomic_restore_sync(&blob_backup, bytes, true)?;
+        sync_append_transaction_parent_directory_sync(&blob_backup)?;
+    }
     let pending = NamedAdmissionPending {
-        version: 1,
+        version: 2,
         child_agent_id: conversation.child_agent_id.clone(),
         original_target,
         original_children: original_children_state,
+        original_blobs: original_blobs.as_deref().map(NamedAdmissionFileState::from_bytes),
+        history_only: false,
     };
     if let Err(error) = write_named_admission_marker_sync(&marker_path, &pending, fsync) {
         let _ = remove_file_if_exists(&backup_path);
         return Err(error);
     }
     let outcome = (|| -> CoreResult<()> {
+        write_fork_blobs(&target_blob_path, &encoded_blobs, source_blobs.is_empty())?;
         #[cfg(test)]
         write_atomic_sync(&target_path, &encoded_target, fsync, pause)?;
         #[cfg(not(test))]
@@ -3172,7 +3466,7 @@ fn register_named_child_sync(
 
 #[derive(Default)]
 struct TurnMetricsScan {
-    fingerprint: Option<CapturedJsonlFile>,
+    fingerprint: Option<JournalFingerprint>,
 }
 
 const TURN_METRICS_PENDING_FILE: &str = ".turns.jsonl.pending";
@@ -3316,12 +3610,12 @@ fn append_journal_record_sync<F>(
     state_name: &str,
     encoded: &[u8],
     fsync: bool,
-    original: Option<CapturedJsonlFile>,
+    original: Option<JournalFingerprint>,
     scan_contents: F,
     #[cfg(test)] failure: Option<TurnMetricsAppendFailure>,
 ) -> CoreResult<bool>
 where
-    F: Fn(&Path) -> CoreResult<Option<CapturedJsonlFile>>,
+    F: Fn(&Path) -> CoreResult<Option<JournalFingerprint>>,
 {
     create_journal_pending_sync(path, pending_file, journal_name, fsync)?;
     let write_result = (|| -> std::io::Result<()> {
@@ -3410,19 +3704,19 @@ where
 fn rollback_journal_sync<F>(
     path: &Path,
     journal_name: &str,
-    original: Option<&CapturedJsonlFile>,
+    original: Option<&JournalFingerprint>,
     fsync: bool,
     scan_contents: &F,
     #[cfg(test)] failure: bool,
 ) -> bool
 where
-    F: Fn(&Path) -> CoreResult<Option<CapturedJsonlFile>>,
+    F: Fn(&Path) -> CoreResult<Option<JournalFingerprint>>,
 {
     #[cfg(test)]
     if failure {
         return false;
     }
-    let rollback = (|| -> CoreResult<Option<CapturedJsonlFile>> {
+    let rollback = (|| -> CoreResult<Option<JournalFingerprint>> {
         match original {
             Some(original) => {
                 let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
@@ -3525,8 +3819,7 @@ where
         observe(record)?;
     }
 
-    let fingerprint = digest.map(|digest| CapturedJsonlFile {
-        relative_path: "turns.jsonl".to_string(),
+    let fingerprint = digest.map(|digest| JournalFingerprint {
         byte_len,
         sha256: digest.finalize().into(),
     });
@@ -3824,10 +4117,6 @@ mod turn_metrics_append_tests {
 }
 
 
-fn checkpoint_file(relative_path: String, bytes: &[u8]) -> CapturedJsonlFile {
-    let sha256: [u8; 32] = Sha256::digest(bytes).into();
-    CapturedJsonlFile { relative_path, byte_len: bytes.len() as u64, sha256 }
-}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4005,15 +4294,68 @@ fn replace_history_contents_sync(
                 .map_err(data_error)?
         }
     };
-    if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let agents_dir = target_path.parent().ok_or_else(|| data_error("invalid history path"))?;
+    let session_dir = agents_dir.parent().ok_or_else(|| data_error("invalid agents path"))?;
+    let source_name = source_path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".jsonl")).ok_or_else(|| data_error("invalid history path"))?;
+    let target_name = target_path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".jsonl")).ok_or_else(|| data_error("invalid history path"))?;
+    let source_id = AgentId::new(source_name);
+    let target_id = AgentId::new(target_name);
+    let source_blobs = read_blobs_sync(&blob_path(agents_dir, &source_id), &source_id)?;
+    let target_blobs = blob_path(agents_dir, &target_id);
+    let old_history = read_optional_file(target_path)?;
+    let old_blobs = read_optional_file(&target_blobs)?;
+    if let Some(bytes) = &old_blobs {
+        decode_blobs(bytes, &target_id)?;
     }
     let encoded = serialize_messages(retained)?;
-    #[cfg(test)]
-    let replaced = write_atomic_sync(target_path, &encoded, fsync, pause);
-    #[cfg(not(test))]
-    let replaced = write_atomic_sync(target_path, &encoded, fsync);
-    replaced
+    let encoded_blobs = encode_blobs(&target_id, &source_blobs)?;
+    std::fs::create_dir_all(agents_dir)?;
+    let marker = named_admission_marker_path(session_dir, &target_id);
+    let backup = named_admission_backup_path_from_marker(&marker)?;
+    let blob_backup = blob_backup_path(&marker);
+    remove_file_if_exists(&backup)?;
+    remove_file_if_exists(&blob_backup)?;
+    if let Some(bytes) = &old_history {
+        write_atomic_restore_sync(&backup, bytes, true)?;
+    }
+    if let Some(bytes) = &old_blobs {
+        write_atomic_restore_sync(&blob_backup, bytes, true)?;
+    }
+    sync_append_transaction_parent_directory_sync(&marker)?;
+    let pending = NamedAdmissionPending {
+        version: 2,
+        child_agent_id: target_id,
+        original_target: old_history.as_deref().map(NamedAdmissionFileState::from_bytes),
+        original_children: None,
+        original_blobs: old_blobs.as_deref().map(NamedAdmissionFileState::from_bytes),
+        history_only: true,
+    };
+    write_named_admission_marker_sync(&marker, &pending, true)?;
+    let result = (|| -> CoreResult<()> {
+        write_fork_blobs(&target_blobs, &encoded_blobs, source_blobs.is_empty())?;
+        #[cfg(test)]
+        write_atomic_sync(target_path, &encoded, true, pause)?;
+        #[cfg(not(test))]
+        write_atomic_sync(target_path, &encoded, true)?;
+        sync_append_transaction_parent_directory_sync(target_path)?;
+        #[cfg(test)]
+        cleanup_named_admission_marker_sync(&marker, &backup, &pending, true, Some(pause))?;
+        #[cfg(not(test))]
+        cleanup_named_admission_marker_sync(&marker, &backup, &pending, true)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        #[cfg(test)]
+        let rollback = rollback_named_admission_sync(session_dir, &marker, true, Some(pause));
+        #[cfg(not(test))]
+        let rollback = rollback_named_admission_sync(session_dir, &marker, true);
+        rollback.map_err(|_| data_error("fork failed; state unresolved"))?;
+        return Err(error);
+    }
+    let _ = fsync;
+    Ok(())
 }
 
 /// Validates the final stored record before opening a fresh append handle and reports whether
@@ -4133,6 +4475,498 @@ impl TestPause {
 
     fn fail_cleanup_directory_sync(&self) -> bool {
         self.gate.as_ref().is_some_and(|gate| gate.cleanup_directory_sync_should_fail())
+    }
+}
+
+#[cfg(test)]
+mod agent_blob_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_publication_preserves_committed_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.json");
+        std::fs::write(&path, b"old").unwrap();
+        let state = Arc::new(AtomicU8::new(0));
+        drop(PublicationCancel(Arc::clone(&state)));
+        assert!(matches!(publish_data_sync(&path, b"new", &state), Err(CoreError::Cancelled)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let state = Arc::new(AtomicU8::new(0));
+        let cancellation = PublicationCancel(Arc::clone(&state));
+        assert!(publish_data_sync(&path, b"new", &state).unwrap().is_none());
+        drop(cancellation);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let state = AtomicU8::new(0);
+        let failure = publish_data_sync_with(&path, b"committed", &state, |_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        }).unwrap();
+        assert!(failure.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"committed");
+    }
+
+    #[test]
+    fn journal_commit_cancellation_and_durability_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_data.jsonl");
+        let owner = SessionDataOwner::Session;
+        let namespace = DataNamespace::parse("test.data").unwrap();
+        let mutation = || DataMutation::Set {
+            owner: owner.clone(), namespace: namespace.clone(), key: "key".to_owned(),
+            expectation: DataExpectation::Absent, value: serde_json::json!("value"),
+        };
+        let mut index = read_session_data_sync(&path).unwrap();
+        assert!(matches!(
+            append_session_data_sync(&path, &mut index, mutation(), &AtomicU8::new(2), |_| Ok(())),
+            Err(CoreError::Cancelled)
+        ));
+        assert!(!path.exists());
+        let outcome = append_session_data_sync(&path, &mut index, mutation(), &AtomicU8::new(0), |_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        }).unwrap();
+        assert!(matches!(outcome, DataMutationOutcome::CommittedDurabilityFailure { .. }));
+        assert_eq!(index.data.get(&owner, &namespace, "key").unwrap().unwrap().value, serde_json::json!("value"));
+        let reopened = read_session_data_sync(&path).unwrap();
+        assert_eq!(reopened.data.get(&owner, &namespace, "key").unwrap().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn journal_commit_finishes_after_caller_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_data.jsonl");
+        let worker_path = path.clone();
+        let state = Arc::new(AtomicU8::new(0));
+        let cancel = PublicationCancel(Arc::clone(&state));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            let mut index = read_session_data_sync(&worker_path).unwrap();
+            let mutation = DataMutation::Set {
+                owner: SessionDataOwner::Session,
+                namespace: DataNamespace::parse("test.data").unwrap(),
+                key: "key".to_owned(),
+                expectation: DataExpectation::Absent,
+                value: serde_json::Value::Null,
+            };
+            append_session_data_sync(&worker_path, &mut index, mutation, &worker_state, |_| {
+                entered_tx.send(()).map_err(std::io::Error::other)?;
+                release_rx.recv_timeout(Duration::from_secs(5)).map_err(std::io::Error::other)?;
+                Ok(())
+            }).unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(cancel);
+        release_tx.send(()).unwrap();
+        assert!(matches!(worker.join().unwrap(), DataMutationOutcome::Applied(_)));
+        let index = read_session_data_sync(&path).unwrap();
+        assert!(index.data.get(&SessionDataOwner::Session, &DataNamespace::parse("test.data").unwrap(), "key").unwrap().is_some());
+    }
+
+
+    #[tokio::test]
+    async fn blob_revision_cas_survives_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::SessionStoreConfig {
+            backend: crate::StoreBackend::Jsonl,
+            data_dir: Some(temp.path().to_path_buf()),
+            fsync_on_append: false,
+        };
+        let runtime = Arc::new(StoreRuntime::new(
+            &config,
+            Arc::new(rcode_core::ConfigResolutionContext::new(None)),
+        ).unwrap());
+        let store = Arc::new(JsonlSessionStore::open(Arc::clone(&runtime)).await.unwrap());
+        let session = SessionId::new("blob-cas");
+        store.create_session(SessionMeta {
+            session_id: session.clone(),
+            title: None,
+            created_at_ms: 0,
+            directory: None,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: Default::default(),
+        }).await.unwrap();
+        let agent = AgentId::new("agent");
+        let lease = store.lease_session(&session).await.unwrap();
+        assert!(matches!(store.try_lease_session(&session).await,
+            Err(CoreError::External { extension, message }) if extension == "session_store" && message == "session is busy"));
+        let first = AgentBlob { version: 0, revision: 1, payload: vec![0, 255] };
+        assert!(lease.save_agent_blob(&agent, "a/b", None, &first).await.unwrap());
+        assert!(lease.save_agent_blob(&agent, "a/b", None, &first).await.is_err());
+        let next = AgentBlob { revision: 2, ..first.clone() };
+        assert!(lease.save_agent_blob(&agent, "a/b", Some(1), &next).await.unwrap());
+        assert!(lease.save_agent_blob(&agent, "a/b", Some(1), &next).await.is_err());
+        let owner = SessionDataOwner::Session;
+        let namespace = DataNamespace::parse("test.data").unwrap();
+        let value = serde_json::Value::Null;
+        assert!(matches!(lease.data_set(&owner, &namespace, "key", DataExpectation::Absent, value.clone()).await.unwrap(), DataMutationOutcome::Applied(_)));
+        let data_path = store.layout.session_dir(&session).join("session_data.jsonl");
+        let prefix = std::fs::read(&data_path).unwrap();
+        assert!(matches!(lease.data_set(&owner, &namespace, "key", DataExpectation::Absent, value).await.unwrap(), DataMutationOutcome::Conflict { .. }));
+        assert_eq!(std::fs::read(&data_path).unwrap(), prefix);
+        assert_eq!(lease.data_get(&owner, &namespace, "key").await.unwrap().unwrap().revision, 1);
+        assert!(matches!(lease.data_set(&owner, &namespace, "key", DataExpectation::Revision(1), serde_json::json!({"next": true})).await.unwrap(), DataMutationOutcome::Applied(_)));
+        let updated = std::fs::read(&data_path).unwrap();
+        assert!(updated.starts_with(&prefix));
+        assert!(updated.len() > prefix.len());
+        let prefix = updated;
+        lease.release().await.unwrap();
+        drop(lease);
+        drop(store);
+        std::fs::OpenOptions::new().append(true).open(&data_path).unwrap().write_all(b"{\"partial\"").unwrap();
+        let torn = std::fs::read(&data_path).unwrap();
+        let reopened = Arc::new(JsonlSessionStore::open(runtime).await.unwrap());
+        let available = reopened.try_lease_session(&session).await.unwrap();
+        available.release().await.unwrap();
+        let lease = reopened.lease_session(&session).await.unwrap();
+        assert_eq!(lease.load_agent_blob(&agent, "a/b").await.unwrap(), Some(next));
+        assert_eq!(lease.load_agent_blob(&agent, "other").await.unwrap(), None);
+        assert!(lease.data_contains(&owner, &namespace, "key").await.unwrap());
+        assert_eq!(std::fs::read(&data_path).unwrap(), torn);
+        assert!(matches!(lease.data_clear(&owner, &namespace).await.unwrap(), DataMutationOutcome::Applied(_)));
+        let committed = std::fs::read(&data_path).unwrap();
+        assert!(committed.starts_with(&prefix));
+        assert_ne!(committed, torn);
+        assert!(committed.ends_with(b"\n"));
+        assert!(!lease.data_contains(&owner, &namespace, "key").await.unwrap());
+        lease.release().await.unwrap();
+    }
+
+    #[test]
+    fn session_data_replay_rejects_complete_corruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_data.jsonl");
+        let record = DataJournalRecord {
+            version: 1,
+            owner: DataJournalOwner::Session,
+            namespace: "test.data".to_owned(),
+            op: DataJournalOperation::Set { key: "key".to_owned(), revision: 1, value: serde_json::Value::Null },
+        };
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        bytes.extend_from_slice(b"\ninvalid\n");
+        bytes.extend_from_slice(&serde_json::to_vec(&record).unwrap());
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_session_data_sync(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn journal_remove_then_recreate_resets_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_data.jsonl");
+        let mut index = read_session_data_sync(&path).unwrap();
+        let owner = SessionDataOwner::Session;
+        let namespace = DataNamespace::parse("test.data").unwrap();
+        let set = || DataMutation::Set {
+            owner: owner.clone(), namespace: namespace.clone(), key: "key".to_owned(),
+            expectation: DataExpectation::Absent, value: serde_json::Value::Null,
+        };
+        assert!(matches!(append_session_data_sync(&path, &mut index, set(), &AtomicU8::new(0), |_| Ok(())).unwrap(), DataMutationOutcome::Applied(_)));
+        let remove = DataMutation::Remove { owner: owner.clone(), namespace: namespace.clone(), key: "key".to_owned(), expectation: DataExpectation::Revision(1) };
+        assert!(matches!(append_session_data_sync(&path, &mut index, remove, &AtomicU8::new(0), |_| Ok(())).unwrap(), DataMutationOutcome::Applied(_)));
+        assert!(matches!(append_session_data_sync(&path, &mut index, set(), &AtomicU8::new(0), |_| Ok(())).unwrap(), DataMutationOutcome::Applied(_)));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 3);
+        let reopened = read_session_data_sync(&path).unwrap();
+        assert_eq!(reopened.data.get(&owner, &namespace, "key").unwrap().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn fork_copies_opaque_blobs_and_clears_stale_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let agents = temp.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let source = AgentId::new("source");
+        let target = AgentId::new("target");
+        let blob = AgentBlob { version: 77, revision: 9, payload: vec![0, 255, 1] };
+        let blobs = BTreeMap::from([("arbitrary/namespace".to_string(), blob.clone())]);
+        std::fs::write(blob_path(&agents, &source), encode_blobs(&source, &blobs).unwrap()).unwrap();
+        let source_history = agents.join("source.jsonl");
+        let target_history = agents.join("target.jsonl");
+        replace_history_sync(&source_history, &target_history, false, ForkHistory::Exact, &TestPause { gate: None }).unwrap();
+        assert_eq!(read_blobs_sync(&blob_path(&agents, &target), &target).unwrap(), blobs);
+        std::fs::remove_file(blob_path(&agents, &source)).unwrap();
+        replace_history_sync(&source_history, &target_history, false, ForkHistory::Exact, &TestPause { gate: None }).unwrap();
+        assert!(!blob_path(&agents, &target).exists());
+    }
+
+    #[test]
+    fn interrupted_fork_restores_both_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let agents = temp.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let agent = AgentId::new("target");
+        let history = agents.join("target.jsonl");
+        let blobs = blob_path(&agents, &agent);
+        let old_history = b"old history";
+        let old_blobs = b"old blobs";
+        let marker = named_admission_marker_path(temp.path(), &agent);
+        let backup = named_admission_backup_path_from_marker(&marker).unwrap();
+        std::fs::write(&backup, old_history).unwrap();
+        std::fs::write(blob_backup_path(&marker), old_blobs).unwrap();
+        std::fs::write(&history, b"new history").unwrap();
+        std::fs::write(&blobs, b"new blobs").unwrap();
+        let pending = NamedAdmissionPending {
+            version: 2,
+            child_agent_id: agent,
+            original_target: Some(NamedAdmissionFileState::from_bytes(old_history)),
+            original_children: None,
+            original_blobs: Some(NamedAdmissionFileState::from_bytes(old_blobs)),
+            history_only: true,
+        };
+        write_named_admission_marker_sync(&marker, &pending, true).unwrap();
+        rollback_named_admission_sync(temp.path(), &marker, false, None).unwrap();
+        assert_eq!(std::fs::read(history).unwrap(), old_history);
+        assert_eq!(std::fs::read(blobs).unwrap(), old_blobs);
+        assert!(!marker.exists());
+    }
+
+    async fn open_data_lease_store(temp: &Path, session: &SessionId) -> Arc<JsonlSessionStore> {
+        let config = crate::SessionStoreConfig {
+            backend: crate::StoreBackend::Jsonl,
+            data_dir: Some(temp.to_path_buf()),
+            fsync_on_append: false,
+        };
+        let runtime = Arc::new(StoreRuntime::new(
+            &config,
+            Arc::new(rcode_core::ConfigResolutionContext::new(None)),
+        ).unwrap());
+        let store = Arc::new(JsonlSessionStore::open(runtime).await.unwrap());
+        store.create_session(SessionMeta {
+            session_id: session.clone(),
+            title: None,
+            created_at_ms: 0,
+            directory: None,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: Default::default(),
+        }).await.unwrap();
+        store
+    }
+
+    fn assert_applied_set(outcome: &DataMutationOutcome, value: &serde_json::Value, revision: u64) {
+        assert!(
+            matches!(outcome, DataMutationOutcome::Applied(commit)
+                if commit.applied == DataApplied::Set(DataEntry { value: value.clone(), revision })),
+            "expected applied set revision {revision}, got {outcome:?}"
+        );
+    }
+
+    fn assert_journal_complete_on_disk(path: &Path) -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(!bytes.is_empty() && bytes.ends_with(b"\n"));
+        let index = read_session_data_sync(path).unwrap();
+        assert_eq!(index.complete_len as usize, bytes.len());
+        bytes
+    }
+
+    #[tokio::test]
+    async fn lease_data_set_remove_set_durable_before_ack_and_exact_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = SessionId::new("data-lease-e2e");
+        let store = open_data_lease_store(temp.path(), &session).await;
+        let runtime = Arc::clone(&store.runtime);
+        let data_path = store.layout.session_dir(&session).join("session_data.jsonl");
+
+        let session_owner = SessionDataOwner::Session;
+        let agent_owner = SessionDataOwner::Agent(AgentId::new("worker"));
+        let ns_a = DataNamespace::parse("test.alpha").unwrap();
+        let ns_b = DataNamespace::parse("test.beta").unwrap();
+
+        let lease = store.lease_session(&session).await.unwrap();
+        assert!(!data_path.exists());
+
+        // `append_session_data_sync` runs flush + file sync_all + parent directory sync before
+        // returning Applied; each ack below is checked against raw bytes on disk (bypassing the
+        // lease's cached index) before any further lease read.
+        let out = lease.data_set(&session_owner, &ns_a, "k1", DataExpectation::Absent, serde_json::json!({"v": 1})).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!({"v": 1}), 1);
+        assert_journal_complete_on_disk(&data_path);
+
+        let out = lease.data_set(&agent_owner, &ns_a, "k1", DataExpectation::Absent, serde_json::json!([1, 2, 3])).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!([1, 2, 3]), 1);
+        assert_journal_complete_on_disk(&data_path);
+
+        let out = lease.data_set(&session_owner, &ns_b, "k2", DataExpectation::Absent, serde_json::json!("beta-1")).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!("beta-1"), 1);
+        assert_journal_complete_on_disk(&data_path);
+
+        let out = lease.data_set(&session_owner, &ns_a, "k1", DataExpectation::Revision(1), serde_json::json!({"v": 2})).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!({"v": 2}), 2);
+        assert_journal_complete_on_disk(&data_path);
+
+        let out = lease.data_remove(&session_owner, &ns_a, "k1", DataExpectation::Revision(2)).await.unwrap();
+        assert!(matches!(out, DataMutationOutcome::Applied(commit) if commit.applied == DataApplied::Removed));
+        assert_journal_complete_on_disk(&data_path);
+        assert_eq!(lease.data_get(&session_owner, &ns_a, "k1").await.unwrap(), None);
+
+        // Non-applying outcomes must not append to the journal.
+        let before = std::fs::read(&data_path).unwrap();
+        let out = lease.data_remove(&session_owner, &ns_a, "k1", DataExpectation::Absent).await.unwrap();
+        assert!(matches!(out, DataMutationOutcome::Unchanged));
+        let out = lease.data_set(&session_owner, &ns_b, "k2", DataExpectation::Revision(99), serde_json::json!("nope")).await.unwrap();
+        assert!(matches!(out, DataMutationOutcome::Conflict { current: Some(entry) }
+            if entry.revision == 1 && entry.value == serde_json::json!("beta-1")));
+        assert_eq!(std::fs::read(&data_path).unwrap(), before);
+
+        // Remove-then-recreate resets revision to 1; subsequent set advances from there.
+        let out = lease.data_set(&session_owner, &ns_a, "k1", DataExpectation::Absent, serde_json::json!({"v": 3})).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!({"v": 3}), 1);
+        let out = lease.data_set(&session_owner, &ns_a, "k1", DataExpectation::Revision(1), serde_json::json!({"v": 4})).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!({"v": 4}), 2);
+        assert_journal_complete_on_disk(&data_path);
+
+        let out = lease.data_set(&session_owner, &ns_a, "null-key", DataExpectation::Any, serde_json::Value::Null).await.unwrap();
+        assert_applied_set(&out, &serde_json::Value::Null, 1);
+
+        let out = lease.data_set(&agent_owner, &ns_b, "tmp", DataExpectation::Absent, serde_json::json!("x")).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!("x"), 1);
+        let out = lease.data_clear(&agent_owner, &ns_b).await.unwrap();
+        assert!(matches!(out, DataMutationOutcome::Applied(commit) if commit.applied == DataApplied::Cleared { removed: 1 }));
+        let out = lease.data_set(&agent_owner, &ns_b, "tmp", DataExpectation::Absent, serde_json::json!("after-clear")).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!("after-clear"), 1);
+
+        let expected_journal = assert_journal_complete_on_disk(&data_path);
+        lease.release().await.unwrap();
+        drop(lease);
+        drop(store);
+
+        let reopened = Arc::new(JsonlSessionStore::open(runtime).await.unwrap());
+        let lease = reopened.lease_session(&session).await.unwrap();
+        assert_eq!(
+            lease.data_get(&session_owner, &ns_a, "k1").await.unwrap(),
+            Some(DataEntry { value: serde_json::json!({"v": 4}), revision: 2 })
+        );
+        assert!(lease.data_contains(&session_owner, &ns_a, "null-key").await.unwrap());
+        assert_eq!(
+            lease.data_get(&session_owner, &ns_a, "null-key").await.unwrap(),
+            Some(DataEntry { value: serde_json::Value::Null, revision: 1 })
+        );
+        assert_eq!(lease.data_get(&session_owner, &ns_a, "missing").await.unwrap(), None);
+        assert_eq!(
+            lease.data_get(&session_owner, &ns_b, "k2").await.unwrap(),
+            Some(DataEntry { value: serde_json::json!("beta-1"), revision: 1 })
+        );
+        assert_eq!(
+            lease.data_get(&agent_owner, &ns_a, "k1").await.unwrap(),
+            Some(DataEntry { value: serde_json::json!([1, 2, 3]), revision: 1 })
+        );
+        assert_eq!(lease.data_get(&agent_owner, &ns_a, "null-key").await.unwrap(), None);
+        assert_eq!(
+            lease.data_get(&agent_owner, &ns_b, "tmp").await.unwrap(),
+            Some(DataEntry { value: serde_json::json!("after-clear"), revision: 1 })
+        );
+        assert_eq!(lease.data_keys(&session_owner, &ns_a).await.unwrap(), vec!["k1", "null-key"]);
+        assert_eq!(lease.data_keys(&session_owner, &ns_b).await.unwrap(), vec!["k2"]);
+        assert_eq!(lease.data_keys(&agent_owner, &ns_a).await.unwrap(), vec!["k1"]);
+        assert_eq!(lease.data_keys(&agent_owner, &ns_b).await.unwrap(), vec!["tmp"]);
+        assert_eq!(std::fs::read(&data_path).unwrap(), expected_journal);
+
+        let out = lease.data_set(&session_owner, &ns_a, "k1", DataExpectation::Revision(2), serde_json::json!({"v": 5})).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!({"v": 5}), 3);
+        let extended = assert_journal_complete_on_disk(&data_path);
+        assert!(extended.starts_with(&expected_journal));
+        assert!(extended.len() > expected_journal.len());
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_data_cancellation_and_failures_preserve_durable_acknowledgements() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = SessionId::new("data-lease-cancel");
+        let store = open_data_lease_store(temp.path(), &session).await;
+        let runtime = Arc::clone(&store.runtime);
+        let data_path = store.layout.session_dir(&session).join("session_data.jsonl");
+
+        let owner = SessionDataOwner::Session;
+        let ns = DataNamespace::parse("test.cancel").unwrap();
+        let lease = store.lease_session(&session).await.unwrap();
+
+        let out = lease.data_set(&owner, &ns, "base", DataExpectation::Absent, serde_json::json!({"v": 0})).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!({"v": 0}), 1);
+        let base_journal = assert_journal_complete_on_disk(&data_path);
+
+        // Pre-publication cancellation appends nothing and leaves the lease cache untouched.
+        let mut external_index = read_session_data_sync(&data_path).unwrap();
+        let cancelled = append_session_data_sync(
+            &data_path,
+            &mut external_index,
+            DataMutation::Set {
+                owner: owner.clone(),
+                namespace: ns.clone(),
+                key: "cancelled-pre".to_owned(),
+                expectation: DataExpectation::Absent,
+                value: serde_json::json!(true),
+            },
+            &AtomicU8::new(2),
+            sync_append_transaction_parent_directory_sync,
+        );
+        assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+        assert_eq!(std::fs::read(&data_path).unwrap(), base_journal);
+        assert_eq!(lease.data_get(&owner, &ns, "cancelled-pre").await.unwrap(), None);
+
+        // Failed validation and CAS conflicts return without consuming revisions or bytes.
+        let oversized = serde_json::json!("x".repeat(1024 * 1024 + 1));
+        assert!(lease.data_set(&owner, &ns, "too-big", DataExpectation::Absent, oversized).await.is_err());
+        let conflict = lease.data_set(&owner, &ns, "base", DataExpectation::Revision(99), serde_json::json!(1)).await.unwrap();
+        assert!(matches!(conflict, DataMutationOutcome::Conflict { .. }));
+        assert_eq!(std::fs::read(&data_path).unwrap(), base_journal);
+        let out = lease.data_set(&owner, &ns, "after-failures", DataExpectation::Absent, serde_json::json!("ok")).await.unwrap();
+        assert_applied_set(&out, &serde_json::json!("ok"), 1);
+
+        // Cancel in-flight lease writes at arbitrary points, then release the lease: release
+        // waits for every blocking closure that already claimed publication to finish its
+        // write + fsync, so no background write can survive past release.
+        let mut handles = Vec::new();
+        for i in 0..12usize {
+            let lease_ref = Arc::clone(&lease);
+            let ns = ns.clone();
+            let value = serde_json::json!({"idx": i, "pad": "y".repeat(64 * 1024)});
+            handles.push(tokio::spawn(async move {
+                let key = format!("k{i}");
+                let _ = lease_ref.data_set(&SessionDataOwner::Session, &ns, &key, DataExpectation::Absent, value).await;
+            }));
+        }
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        lease.release().await.unwrap();
+        drop(lease);
+        drop(store);
+
+        assert_journal_complete_on_disk(&data_path);
+
+        let reopened = Arc::new(JsonlSessionStore::open(runtime).await.unwrap());
+        let lease = reopened.lease_session(&session).await.unwrap();
+        assert_eq!(
+            lease.data_get(&owner, &ns, "base").await.unwrap(),
+            Some(DataEntry { value: serde_json::json!({"v": 0}), revision: 1 })
+        );
+        assert_eq!(
+            lease.data_get(&owner, &ns, "after-failures").await.unwrap(),
+            Some(DataEntry { value: serde_json::json!("ok"), revision: 1 })
+        );
+        assert_eq!(lease.data_get(&owner, &ns, "cancelled-pre").await.unwrap(), None);
+        assert_eq!(lease.data_get(&owner, &ns, "too-big").await.unwrap(), None);
+
+        let mut expected_keys = vec!["after-failures".to_owned(), "base".to_owned()];
+        for i in 0..12usize {
+            let key = format!("k{i}");
+            if let Some(entry) = lease.data_get(&owner, &ns, &key).await.unwrap() {
+                // Either the caller was cancelled before publication (None above), or the
+                // claimed write completed durably with its exact full payload and revision 1.
+                assert_eq!(entry.revision, 1);
+                assert_eq!(entry.value, serde_json::json!({"idx": i, "pad": "y".repeat(64 * 1024)}));
+                expected_keys.push(key);
+            }
+        }
+        expected_keys.sort();
+        assert_eq!(lease.data_keys(&owner, &ns).await.unwrap(), expected_keys);
+        lease.release().await.unwrap();
     }
 }
 

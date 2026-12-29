@@ -1,0 +1,25 @@
+[package]
+name = "rcode-data-store"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Shared/local data roots, helper extension directories, and cross-process atomic durable namespaced small data"
+
+[dependencies]
+rcode-config-contract = { path = "../../contracts/config" }
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../contracts/protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+# Test-only dependencies: `tokio` (`macros`, `rt-multi-thread`) for deterministic async tests and
+# `tempfile` for unique per-test temporary directories (`CTR-INV-07`). No sibling extension crates.
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tempfile = { workspace = true }
+
+# Spec: BLD-API-01
+[package.metadata.rcode]
+entry = "create_extension"

@@ -6,18 +6,15 @@
 //! synchronize; readiness and release are explicit pipe messages.
 
 use rcode_core::{
-    CheckpointParticipant, CheckpointParticipation, ConfigDocument, CoreError, CoreResult,
+    ConfigDocument, CoreError, CoreResult,
     Extension, Scope,
 };
 use rcode_protocol::{
-    AgentId, DialogMessage, ModelFieldPatch, ModelSpec, OperationContext, OperationResult,
-    SessionCloseOutcome, SessionController, SessionDeleteOutcome, SessionId, SessionMeta,
-    SessionModelConfig, SessionModelPatch, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
-    TurnCancelOutcome, TurnCompletedEvent, TurnId, TurnMetricsSummary,
+    AgentId, DialogMessage, ModelFieldPatch, ModelSpec, SessionId, SessionMeta,
+    SessionModelConfig, SessionModelPatch, SessionStore, StoreDeleteOutcome,
 };
 use rcode_session_store::SessionStoreExtension;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
@@ -65,104 +62,6 @@ async fn open_store(data_dir: &Path) -> (Scope, Arc<dyn SessionStore>) {
     (scope, store)
 }
 
-/// Minimal liveness source for checkpoint capture. The child never uses it; only the parent
-/// selects the session whose lease the child holds.
-struct SingleSessionController {
-    meta: SessionMeta,
-}
-
-fn controller_error() -> CoreError {
-    CoreError::Checkpoint("test SessionController method is unused".to_string())
-}
-
-#[async_trait::async_trait]
-impl SessionController for SingleSessionController {
-    async fn create_session(
-        &self,
-        _operation: OperationContext,
-        _title: Option<String>,
-        _tags: Vec<String>,
-        _metadata: BTreeMap<String, String>,
-        _directory: Option<std::path::PathBuf>,
-        _role: Option<String>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
-        Err(controller_error())
-    }
-
-    async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
-        Ok(vec![self.meta.clone()])
-    }
-
-    async fn attach_session(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
-        Err(controller_error())
-    }
-
-    async fn close_session(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-        _reason: String,
-    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
-        Err(controller_error())
-    }
-
-    async fn delete_session_confirmed(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
-        Err(controller_error())
-    }
-
-    async fn update_session_metadata(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-        _metadata: BTreeMap<String, Option<String>>,
-    ) -> CoreResult<OperationResult<SessionMeta>> {
-        Err(controller_error())
-    }
-
-    async fn patch_session_model(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-        _patch: SessionModelPatch,
-    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
-        Err(controller_error())
-    }
-
-    async fn cancel_turn(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-        _turn_id: Option<&TurnId>,
-    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
-        Err(controller_error())
-    }
-
-    async fn submit_turn_and_wait(
-        &self,
-        _operation: OperationContext,
-        _session_id: &SessionId,
-        _turn_id: TurnId,
-        _input: String,
-        _source_frontend: String,
-    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
-        Err(controller_error())
-    }
-
-    async fn load_turn_metrics_summary(
-        &self,
-        _session_id: &SessionId,
-    ) -> CoreResult<Option<TurnMetricsSummary>> {
-        Ok(None)
-    }
-}
 
 fn meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
     SessionMeta {
@@ -500,111 +399,6 @@ async fn jsonl_cross_process_cancelled_waiter_keeps_child_holder() {
     must_complete(acquired.release()).await.expect("release acquired");
 }
 
-/// A real child process holds the selected session lease, so checkpoint capture must block
-/// until that child releases. The parent polls exactly once, releases through the existing
-/// stdin pipe, then completes capture and verifies the snapshot and lease cleanup
-/// (`STR-ACC-13`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_cross_process_checkpoint_capture_waits_for_child_lease() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let data_dir = temp.path().join("store");
-    let (scope, extension, store) = open_extension(&data_dir).await;
-    let session = SessionId::new("cross-process-checkpoint");
-    let agent = AgentId::new("main");
-    let session_meta = meta(&session, 1);
-    store
-        .create_session(session_meta.clone())
-        .await
-        .expect("create checkpoint session");
-
-    let lease = must_complete(store.lease_session(&session))
-        .await
-        .expect("lease for pre-capture history");
-    lease
-        .append_message(&agent, DialogMessage::user("pre-capture", 2))
-        .await
-        .expect("append pre-capture history");
-    must_complete(lease.release()).await.expect("release pre-capture lease");
-
-    let controller: Arc<dyn SessionController> = Arc::new(SingleSessionController {
-        meta: session_meta.clone(),
-    });
-    scope
-        .register_service::<dyn SessionController>(controller)
-        .expect("register checkpoint controller");
-    let participant: Arc<dyn CheckpointParticipant> = match extension.checkpoint_participation() {
-        CheckpointParticipation::Participant(participant) => participant,
-        CheckpointParticipation::Stateless => {
-            panic!("session_store must declare a stateful checkpoint participant")
-        }
-    };
-
-    let mut child = ChildHolder::spawn(&data_dir, &session);
-    let mut stdout = child.take_stdout();
-    child.wait_until_ready(&mut stdout);
-
-    let mut capture = Box::pin(participant.capture(&scope));
-    assert_pending(
-        &mut capture,
-        "checkpoint capture while the child holds the selected lease",
-    )
-    .await;
-
-    child.release();
-    child.wait_success();
-    let payload = must_complete(capture)
-        .await
-        .expect("checkpoint capture after child release");
-
-    let payload: Value = serde_json::from_slice(&payload).expect("checkpoint payload JSON");
-    assert_eq!(payload["backend"].as_str(), Some("jsonl"));
-    let sessions = payload["sessions"].as_array().expect("sessions array");
-    assert_eq!(sessions.len(), 1);
-    let snapshot = &sessions[0];
-    let captured_meta: SessionMeta =
-        serde_json::from_value(snapshot["meta"].clone()).expect("captured metadata");
-    assert_eq!(captured_meta, session_meta);
-    let agents = snapshot["agents"].as_array().expect("agents array");
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0]["agent_id"].as_str(), Some("main"));
-    let messages = agents[0]["messages"].as_array().expect("messages array");
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["content"].as_str(), Some("pre-capture"));
-
-    let files = snapshot["files"].as_array().expect("files array");
-    assert_eq!(
-        files
-            .iter()
-            .map(|file| file["relative_path"].as_str().expect("relative path"))
-            .collect::<Vec<_>>(),
-        vec!["agents/main.jsonl", "meta.json"]
-    );
-    let session_root = data_dir.join("sessions").join(session.0.as_str());
-    for file in files {
-        let relative = file["relative_path"].as_str().expect("relative path");
-        let bytes = std::fs::read(session_root.join(relative)).expect("read captured file");
-        assert_eq!(
-            file["byte_len"].as_u64(),
-            Some(bytes.len() as u64),
-            "byte length for {relative}"
-        );
-        let expected: [u8; 32] =
-            serde_json::from_value(file["sha256"].clone()).expect("sha256 array");
-        let actual: [u8; 32] = Sha256::digest(&bytes).into();
-        assert_eq!(expected, actual, "digest for {relative}");
-    }
-
-    // Capture released the selected lease, so the parent can reacquire and release it.
-    let probe = must_complete(store.lease_session(&session))
-        .await
-        .expect("lease after completed checkpoint capture");
-    let history = probe.load_messages(&agent).await.expect("load after capture");
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].content, "pre-capture");
-    must_complete(probe.release())
-        .await
-        .expect("release probe after capture");
-}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
     let temp = tempfile::tempdir().expect("temp dir");

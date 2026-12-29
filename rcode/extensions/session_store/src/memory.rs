@@ -12,7 +12,7 @@
 
 use crate::common::{
     child_name_conflicts, data_error, duplicate_session, initialize_session_settings_meta,
-    model_metadata_is_valid, patch_session_model_meta, released, released_lease, sort_sessions,
+    model_metadata_is_valid, patch_session_metadata_and_model_meta, released, released_lease, sort_sessions,
     unknown_session, validate_recovery_record,
 };
 use crate::id;
@@ -38,28 +38,6 @@ pub(crate) struct MemorySessionStore {
     session_gates: KeyedLocks<SessionId>,
 }
 
-/// Complete checkpointed state of one in-memory session (`STR-API-06`).
-///
-/// The metadata is authoritative, agent histories preserve their exact order, and turn metrics
-/// and child registrations are independent session-owned state.
-// Spec: STR-API-06
-pub(crate) struct MemorySessionState {
-    pub(crate) meta: SessionMeta,
-    /// Sorted ascending by `AgentId` and unique.
-    pub(crate) agents: Vec<MemoryAgentState>,
-    pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
-    /// Sorted ascending by child `AgentId` and unique.
-    pub(crate) child_conversations: Vec<ChildConversation>,
-    /// Sorted ascending by `AgentId` and unique (`STR-API-03`, `STR-API-06`).
-    pub(crate) recovery_records: Vec<(AgentId, AgentRecovery)>,
-}
-
-/// One agent context inside a [`MemorySessionState`] (`STR-API-06`).
-// Spec: STR-API-06
-pub(crate) struct MemoryAgentState {
-    pub(crate) agent_id: AgentId,
-    pub(crate) messages: Vec<DialogMessage>,
-}
 
 struct MemorySession {
     meta: Mutex<SessionMeta>,
@@ -68,6 +46,8 @@ struct MemorySession {
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
     recovery: Mutex<HashMap<AgentId, AgentRecovery>>,
     prompt_cache: Mutex<SessionPromptCacheState>,
+    blobs: Mutex<HashMap<AgentId, BTreeMap<String, rcode_protocol::AgentBlob>>>,
+    data: Mutex<crate::common::SessionDataFileV1>,
 }
 
 impl MemorySession {
@@ -78,74 +58,17 @@ impl MemorySession {
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
             recovery: Mutex::new(HashMap::new()),
+            blobs: Mutex::new(HashMap::new()),
+            data: Mutex::new(crate::common::SessionDataFileV1::default()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         }
     }
 
-    fn from_state(state: MemorySessionState) -> Self {
-        let mut contexts = HashMap::with_capacity(state.agents.len());
-        for agent in state.agents {
-            contexts.insert(agent.agent_id, Arc::new(Mutex::new(agent.messages)));
-        }
-        let child_conversations = state
-            .child_conversations
-            .into_iter()
-            .map(|conversation| (conversation.child_agent_id.clone(), conversation))
-            .collect();
-        // Restored process-local recovery records preserve effective settings, inbox state and
-        // shared-artifact references, but restored freshness can never authorize retry.
-        let recovery = state
-            .recovery_records
-            .into_iter()
-            .map(|(agent_id, record)| {
-                (agent_id, crate::common::invalidate_restored_recovery(record))
-            })
-            .collect();
-        Self {
-            meta: Mutex::new(state.meta),
-            contexts: Mutex::new(contexts),
-            turn_metrics: Mutex::new(state.turn_metrics),
-            child_conversations: Mutex::new(child_conversations),
-            recovery: Mutex::new(recovery),
-            prompt_cache: Mutex::new(SessionPromptCacheState::default()),
-        }
-    }
 
     fn meta(&self) -> SessionMeta {
         crate::locks::lock_or_recover(&self.meta).clone()
     }
 
-    /// Captures the complete leased session state with deterministic ordering
-    /// (`STR-API-06`). Callers must hold the session lease.
-    fn state(&self) -> MemorySessionState {
-        let mut agents = crate::locks::lock_or_recover(&self.contexts)
-            .iter()
-            .map(|(agent_id, context)| MemoryAgentState {
-                agent_id: agent_id.clone(),
-                messages: crate::locks::lock_or_recover(context).clone(),
-            })
-            .collect::<Vec<_>>();
-        agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
-        let mut child_conversations = crate::locks::lock_or_recover(&self.child_conversations)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        child_conversations.sort_by(|left, right| {
-            left.child_agent_id.0.cmp(&right.child_agent_id.0)
-        });
-        let mut recovery_records = crate::locks::lock_or_recover(&self.recovery)
-            .iter()
-            .map(|(agent_id, record)| (agent_id.clone(), record.clone()))
-            .collect::<Vec<_>>();
-        recovery_records.sort_by(|left, right| left.0 .0.cmp(&right.0 .0));
-        MemorySessionState {
-            meta: self.meta(),
-            agents,
-            turn_metrics: crate::locks::lock_or_recover(&self.turn_metrics).clone(),
-            child_conversations,
-            recovery_records,
-        }
-    }
 
     /// Returns the context for `agent_id`, creating an empty one on first use.
     fn context(&self, agent_id: &AgentId) -> Arc<Mutex<Vec<DialogMessage>>> {
@@ -185,8 +108,7 @@ impl MemorySessionStore {
         MemorySessionLease::new(session_id.clone(), Arc::clone(self), gate)
     }
 
-    /// Standalone acquisition used by `load_session`/`delete_session` and checkpoint capture:
-    /// a missing session is the store's identity error (`PROTO-API-06`, `STR-API-06`).
+    /// Acquires an existing session's lease; a missing session is an identity error.
     pub(crate) async fn existing_lease(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -231,6 +153,22 @@ impl MemorySessionStore {
     ) -> CoreResult<Arc<dyn SessionLease>> {
         let lease: Arc<dyn SessionLease> = Arc::new(self.existing_lease(session_id).await?);
         Ok(lease)
+    }
+
+    pub(crate) async fn try_lease_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn SessionLease>> {
+        let gate = self.session_gates.lock(session_id);
+        let guard = gate.try_lock_owned().map_err(|_| data_error("session is busy"))?;
+        let lease = MemorySessionLease::new(session_id.clone(), Arc::clone(self), guard);
+        match self.session(session_id) {
+            Ok(_) => Ok(Arc::new(lease)),
+            Err(error) => {
+                lease.release().await?;
+                Err(error)
+            }
+        }
     }
 
     /// Standalone leased metadata read (`PROTO-API-06`, `STR-API-05`).
@@ -284,11 +222,25 @@ impl MemorySessionStore {
         session_id: &SessionId,
         patch: SessionModelPatch,
     ) -> CoreResult<StoreModelPatchOutcome> {
+        self.patch_session_metadata_and_model(session_id, BTreeMap::new(), patch).await
+    }
+
+    // Spec: PROTO-API-06, STR-API-05
+    pub(crate) async fn patch_session_metadata_and_model(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, Option<String>>,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
         let lease = self.existing_lease(session_id).await?;
         let result = self.session(session_id).and_then(|session| {
-            let mut meta = crate::locks::lock_or_recover(&session.meta);
-            let changed = patch_session_model_meta(&mut meta, &patch)?;
-            Ok(StoreModelPatchOutcome { meta: meta.clone(), changed })
+            let mut stored = crate::locks::lock_or_recover(&session.meta);
+            let mut meta = stored.clone();
+            let changed = patch_session_metadata_and_model_meta(&mut meta, metadata, &patch)?;
+            if changed {
+                *stored = meta.clone();
+            }
+            Ok(StoreModelPatchOutcome { meta, changed })
         });
         released(result, lease.release().await)
     }
@@ -342,19 +294,6 @@ impl MemorySessionStore {
         released(Ok(result), lease.release().await)
     }
 
-    /// Atomically replaces the complete process-local state with a prepared restore
-    /// (`STR-API-06`). The replacement is built before taking the store lock, so no reader can
-    /// observe a partially restored store; complete histories are installed unchanged and no
-    /// lease or writer state is created.
-    // Spec: STR-API-06
-    pub(crate) fn replace_checkpoint_state(&self, sessions: Vec<MemorySessionState>) {
-        let mut replacement = HashMap::with_capacity(sessions.len());
-        for state in sessions {
-            let session_id = state.meta.session_id.clone();
-            replacement.insert(session_id, Arc::new(MemorySession::from_state(state)));
-        }
-        *crate::locks::lock_or_recover(&self.sessions) = replacement;
-    }
 }
 
 /// Process-local lease resource: the per-session async gate (`STR-API-05`).
@@ -406,15 +345,6 @@ impl MemorySessionLease {
         Ok(state)
     }
 
-    /// Reads the authoritative metadata and every agent history under the held lease
-    /// (`STR-API-06`). The session is stable for the lease lifetime because every mutating
-    /// store operation shares the same process-local gate.
-    // Spec: STR-API-06
-    pub(crate) async fn capture_state(&self) -> CoreResult<MemorySessionState> {
-        let _state = self.open().await?;
-        let session = self.store.session(&self.session_id)?;
-        Ok(session.state())
-    }
 
     /// Appends one message under the same held lease and context lock.
     async fn append_message_impl(
@@ -425,6 +355,7 @@ impl MemorySessionLease {
         let _state = self.open().await?;
         id::validate_agent_id(agent_id)?;
         let session = self.store.session(&self.session_id)?;
+        let _blobs = crate::locks::lock_or_recover(&session.blobs);
         let context = session.context(agent_id);
         crate::locks::lock_or_recover(&context).push(message);
         Ok(())
@@ -435,6 +366,64 @@ impl MemorySessionLease {
 impl SessionLease for MemorySessionLease {
     fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    async fn data_get(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let result = crate::locks::lock_or_recover(&session.data).get(owner, namespace, key);
+        result
+    }
+
+    async fn data_contains(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str) -> CoreResult<bool> {
+        Ok(self.data_get(owner, namespace, key).await?.is_some())
+    }
+
+    async fn data_keys(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace) -> CoreResult<Vec<String>> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let result = crate::locks::lock_or_recover(&session.data).keys(owner, namespace);
+        result
+    }
+
+    async fn data_set(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str, expectation: rcode_protocol::DataExpectation, value: serde_json::Value) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let result = crate::locks::lock_or_recover(&session.data).set(owner, namespace, key, expectation, value);
+        result
+    }
+
+    async fn data_remove(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str, expectation: rcode_protocol::DataExpectation) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let result = crate::locks::lock_or_recover(&session.data).remove(owner, namespace, key, expectation);
+        result
+    }
+
+    async fn data_clear(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let result = crate::locks::lock_or_recover(&session.data).clear(owner, namespace);
+        result
+    }
+
+    async fn load_agent_blob(&self, agent_id: &AgentId, namespace: &str) -> CoreResult<Option<rcode_protocol::AgentBlob>> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let blobs = crate::locks::lock_or_recover(&session.blobs);
+        Ok(blobs.get(agent_id).and_then(|entries| entries.get(namespace)).cloned())
+    }
+
+    async fn save_agent_blob(&self, agent_id: &AgentId, namespace: &str, expected_revision: Option<u64>, blob: &rcode_protocol::AgentBlob) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let mut blobs = crate::locks::lock_or_recover(&session.blobs);
+        let current = blobs.get(agent_id).and_then(|entries| entries.get(namespace));
+        crate::common::validate_blob_update(current, expected_revision, blob)?;
+        blobs.entry(agent_id.clone()).or_default().insert(namespace.to_owned(), blob.clone());
+        Ok(true)
     }
 
     async fn route_metadata(&self) -> CoreResult<SessionMeta> {
@@ -485,6 +474,7 @@ impl SessionLease for MemorySessionLease {
         let _state = self.open().await?;
         id::validate_agent_id(agent_id)?;
         let session = self.store.session(&self.session_id)?;
+        let _blobs = crate::locks::lock_or_recover(&session.blobs);
         let Some(context) = session.existing_context(agent_id) else {
             return Ok(Vec::new());
         };
@@ -501,6 +491,7 @@ impl SessionLease for MemorySessionLease {
         id::validate_agent_id(source_agent)?;
         id::validate_agent_id(target_agent)?;
         let session = self.store.session(&self.session_id)?;
+        let mut blobs = crate::locks::lock_or_recover(&session.blobs);
         if source_agent == target_agent {
             return Ok(());
         }
@@ -510,6 +501,11 @@ impl SessionLease for MemorySessionLease {
         };
         let target = session.context(target_agent);
         *crate::locks::lock_or_recover(&target) = snapshot;
+        let inherited = blobs.get(source_agent).cloned();
+        blobs.remove(target_agent);
+        if let Some(inherited) = inherited {
+            blobs.insert(target_agent.clone(), inherited);
+        }
         Ok(())
     }
 
@@ -524,6 +520,7 @@ impl SessionLease for MemorySessionLease {
         id::validate_agent_id(source_agent)?;
         id::validate_agent_id(target_agent)?;
         let session = self.store.session(&self.session_id)?;
+        let mut blobs = crate::locks::lock_or_recover(&session.blobs);
         if source_agent == target_agent {
             return Err(crate::common::data_error(
                 "child fork source and target must differ",
@@ -534,7 +531,13 @@ impl SessionLease for MemorySessionLease {
             source_agent,
             target_agent,
             active_call_ids.as_deref(),
-        )
+        )?;
+        let inherited = blobs.get(source_agent).cloned();
+        blobs.remove(target_agent);
+        if let Some(inherited) = inherited {
+            blobs.insert(target_agent.clone(), inherited);
+        }
+        Ok(())
     }
 
 
@@ -681,6 +684,7 @@ impl SessionLease for MemorySessionLease {
             id::validate_agent_id(source_agent)?;
         }
         let session = self.store.session(&self.session_id)?;
+        let mut blobs = crate::locks::lock_or_recover(&session.blobs);
         let mut conversations = crate::locks::lock_or_recover(&session.child_conversations);
         if let Some(existing) = conversations.get(&conversation.child_agent_id) {
             if crate::common::child_registration_matches(existing, conversation) {
@@ -709,6 +713,11 @@ impl SessionLease for MemorySessionLease {
                     conversation,
                     &mut conversations,
                 )?;
+                let inherited = blobs.get(source_agent).cloned();
+                blobs.remove(&conversation.child_agent_id);
+                if let Some(inherited) = inherited {
+                    blobs.insert(conversation.child_agent_id.clone(), inherited);
+                }
                 Ok(true)
             }
             None => {
@@ -1109,5 +1118,104 @@ mod tests {
         assert!(append_succeeded, "source must remain writable before its snapshot is locked");
         assert!(source_remained_locked, "source must stay locked through target installation");
         assert_eq!(*crate::locks::lock_or_recover(&target), expected);
+    }
+
+    #[tokio::test]
+    async fn exact_fork_copies_context_blobs_and_removes_stale_target_blobs() {
+        let store = Arc::new(MemorySessionStore::new());
+        let session_id = SessionId::new("exact-blob-fork");
+        store
+            .create_session(SessionMeta {
+                session_id: session_id.clone(),
+                title: None,
+                created_at_ms: 1,
+                directory: None,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            })
+            .await
+            .expect("create session");
+        let lease = store.lease_session(&session_id).await.expect("lease session");
+        let source = AgentId::new("source");
+        let target = AgentId::new("target");
+        let empty_source = AgentId::new("empty-source");
+
+        let context_blob = rcode_protocol::AgentBlob {
+            version: 4,
+            revision: 2,
+            payload: br#"{"notes":{"text":"retained"},"projection":{"logical_start":3}}"#.to_vec(),
+        };
+        let secondary_blob = rcode_protocol::AgentBlob {
+            version: 0,
+            revision: 1,
+            payload: vec![1, 2, 3, 255],
+        };
+        let stale_blob = rcode_protocol::AgentBlob {
+            version: 9,
+            revision: 1,
+            payload: vec![42],
+        };
+        let initial_context_blob = rcode_protocol::AgentBlob {
+            revision: 1,
+            ..context_blob.clone()
+        };
+        lease
+            .save_agent_blob(&source, "context_management", None, &initial_context_blob)
+            .await
+            .expect("save initial source context blob");
+        lease
+            .save_agent_blob(&source, "context_management", Some(1), &context_blob)
+            .await
+            .expect("save source context blob");
+        lease
+            .save_agent_blob(&source, "notes/custom", None, &secondary_blob)
+            .await
+            .expect("save source secondary blob");
+        lease
+            .save_agent_blob(&target, "context_management", None, &stale_blob)
+            .await
+            .expect("save stale target context blob");
+        lease
+            .save_agent_blob(&target, "stale/extra", None, &stale_blob)
+            .await
+            .expect("save stale target extra blob");
+        lease
+            .append_message(&source, DialogMessage::user("source history", 1))
+            .await
+            .expect("append source message");
+        lease
+            .append_message(&target, DialogMessage::user("stale target history", 2))
+            .await
+            .expect("append target message");
+
+        lease
+            .fork_messages(&source, &target)
+            .await
+            .expect("exact fork");
+
+        assert_eq!(
+            lease.load_messages(&target).await.expect("target history"),
+            vec![DialogMessage::user("source history", 1)]
+        );
+        assert_eq!(
+            lease.load_agent_blob(&target, "context_management").await.unwrap(),
+            Some(context_blob)
+        );
+        assert_eq!(
+            lease.load_agent_blob(&target, "notes/custom").await.unwrap(),
+            Some(secondary_blob)
+        );
+        assert_eq!(lease.load_agent_blob(&target, "stale/extra").await.unwrap(), None);
+
+        lease
+            .fork_messages(&empty_source, &target)
+            .await
+            .expect("exact fork from blob-less missing source");
+        assert!(lease.load_messages(&target).await.unwrap().is_empty());
+        assert_eq!(lease.load_agent_blob(&target, "context_management").await.unwrap(), None);
+        assert_eq!(lease.load_agent_blob(&target, "notes/custom").await.unwrap(), None);
+
+        lease.release().await.expect("release lease");
     }
 }
