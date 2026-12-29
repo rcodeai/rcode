@@ -243,14 +243,10 @@ async fn ancestor_cancellation_settles_ordered_unknown_results_for_child_resume(
         harness
             .publish(
                 &topics::SESSION_TURN_SUBMITTED,
-                TurnSubmittedEvent {
-                    session_id: session.session_id.clone(),
-                    turn_id: TurnId::new("parent-cancel"),
-                    input: "parent task".to_string(),
-                    source_frontend: "test".to_string(),
-                    source,
-                    operation_id: Some(operation_id.clone()),
-                },
+                TurnSubmittedEvent { session_id: session.session_id.clone(),
+                turn_id: TurnId::new("parent-cancel"),
+                input: "parent task".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source,
+                operation_id: Some(operation_id.clone()), },
             )
             .await;
         child_batch_started.wait().await;
@@ -586,6 +582,63 @@ impl SessionLease for GatedLease {
         recovery: &rcode_protocol::AgentRecovery,
     ) -> CoreResult<bool> {
         self.inner.store_agent_recovery(agent_id, recovery).await
+    }
+
+    async fn data_get(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+        self.inner.data_get(owner, namespace, key).await
+    }
+
+    async fn data_contains(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<bool> {
+        self.inner.data_contains(owner, namespace, key).await
+    }
+
+    async fn data_keys(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<Vec<String>> {
+        self.inner.data_keys(owner, namespace).await
+    }
+
+    async fn data_set(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner
+            .data_set(owner, namespace, key, expectation, value)
+            .await
+    }
+
+    async fn data_remove(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner.data_remove(owner, namespace, key, expectation).await
+    }
+
+    async fn data_clear(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner.data_clear(owner, namespace).await
     }
 
     async fn release(&self) -> CoreResult<()> {
@@ -3452,6 +3505,7 @@ async fn mailbox_routed_during_backpressured_spawn_event_survives_child_timeout(
                     to: child_id.clone(),
                     kind: "note".to_string(),
                     body: "keep me".to_string(),
+                    message_id: rcode_protocol::MessageId::new("keep-me"),
                 },
             )
             .await;
@@ -3465,6 +3519,7 @@ async fn mailbox_routed_during_backpressured_spawn_event_survives_child_timeout(
                     to: root_agent.clone(),
                     kind: "note".to_string(),
                     body: "route sentinel".to_string(),
+                    message_id: rcode_protocol::MessageId::new("route-sentinel"),
                 },
             )
             .await;

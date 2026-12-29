@@ -11,11 +11,13 @@ use common::{
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, ConfigReloadStatus, CoreResult, Scope};
 use rcode_protocol::{
-    keys, topics, AgentId, AgentMailbox, AgentMailboxMessage, ContextMode, LlmRequest,
-    LlmResponse, Role, SessionId, SubagentSpawner, ToolCallRequest, ToolCallResult,
-    ToolExecutor, TurnCompletionStatus, TurnId,
+    keys, topics, AgentId, AgentMailbox, AgentMailboxMessage, ContextMode, DataApplied,
+    DataCommit, DataEntry, DataExpectation, DataMutationOutcome, LlmRequest, LlmResponse,
+    MessageId, Role, SessionId, SessionDataMutation, SubagentSpawner, ToolCallRequest,
+    ToolCallResult, ToolExecutor, TurnCompletionStatus, TurnId,
 };
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 fn last_user_content(request: &LlmRequest) -> String {
     request
@@ -40,28 +42,142 @@ fn has_tool_after_last_user(request: &LlmRequest) -> bool {
         .any(|message| message.role == Role::Tool)
 }
 
-fn push_body(mailbox: &AgentMailbox, body: &str) -> bool {
-    mailbox.push(AgentMailboxMessage {
+type DurableMap = Arc<Mutex<HashMap<String, DataEntry>>>;
+
+static TEST_MUTATIONS: LazyLock<Mutex<HashMap<usize, DurableMap>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_MESSAGE: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+
+struct TestMutation {
+    session_id: SessionId,
+    map: DurableMap,
+}
+
+fn mutation_for(mailbox: &AgentMailbox) -> TestMutation {
+    let id = mailbox as *const AgentMailbox as usize;
+    let map = {
+        let mut maps = TEST_MUTATIONS.lock().unwrap();
+        Arc::clone(maps.entry(id).or_default())
+    };
+    TestMutation {
+        session_id: SessionId::new("capacity-test"),
+        map,
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionDataMutation for TestMutation {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    async fn get(&self, key: &str) -> CoreResult<Option<DataEntry>> {
+        Ok(self.map.lock().unwrap().get(key).cloned())
+    }
+
+    async fn contains(&self, key: &str) -> CoreResult<bool> {
+        Ok(self.map.lock().unwrap().contains_key(key))
+    }
+
+    async fn keys(&self) -> CoreResult<Vec<String>> {
+        Ok(self.map.lock().unwrap().keys().cloned().collect())
+    }
+
+    async fn set(
+        &self,
+        key: &str,
+        expectation: DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<DataMutationOutcome> {
+        let mut map = self.map.lock().unwrap();
+        let current = map.get(key).cloned();
+        let matches = match expectation {
+            DataExpectation::Any => true,
+            DataExpectation::Absent => current.is_none(),
+            DataExpectation::Revision(revision) => {
+                current.as_ref().is_some_and(|entry| entry.revision == revision)
+            }
+        };
+        if !matches {
+            return Ok(DataMutationOutcome::Conflict { current });
+        }
+        let revision = current.map(|entry| entry.revision).unwrap_or(0) + 1;
+        let entry = DataEntry { value, revision };
+        map.insert(key.to_string(), entry.clone());
+        Ok(DataMutationOutcome::Applied(DataCommit {
+            applied: DataApplied::Set(entry),
+        }))
+    }
+
+    async fn remove(
+        &self,
+        key: &str,
+        _expectation: DataExpectation,
+    ) -> CoreResult<DataMutationOutcome> {
+        let removed = self.map.lock().unwrap().remove(key).is_some();
+        if removed {
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Removed,
+            }))
+        } else {
+            Ok(DataMutationOutcome::Unchanged)
+        }
+    }
+
+    async fn clear(&self) -> CoreResult<DataMutationOutcome> {
+        let removed = self.map.lock().unwrap().len();
+        self.map.lock().unwrap().clear();
+        Ok(DataMutationOutcome::Applied(DataCommit {
+            applied: DataApplied::Cleared { removed },
+        }))
+    }
+}
+
+async fn push_body(mailbox: &AgentMailbox, body: &str) -> bool {
+    let mutation = mutation_for(mailbox);
+    let seq = {
+        let mut next = NEXT_MESSAGE.lock().unwrap();
+        *next += 1;
+        *next
+    };
+    let message = AgentMailboxMessage {
         session_id: SessionId::new("capacity-test"),
         from: AgentId::new("peer"),
         to: AgentId::new("target"),
         kind: "note".to_string(),
         body: body.to_string(),
-    })
+        message_id: MessageId::new(format!("{body}-{seq}")),
+    };
+    let outcome = mailbox
+        .push(&mutation, message)
+        .await
+        .expect("durable push");
+    match outcome.mutation {
+        DataMutationOutcome::Applied(_) => outcome.overflowed,
+        other => panic!("expected durable Applied push, got {other:?}"),
+    }
 }
 
-fn push_messages(mailbox: &AgentMailbox, prefix: &str, count: usize) -> Vec<bool> {
-    (1..=count)
-        .map(|index| push_body(mailbox, &format!("{prefix}-{index}")))
-        .collect()
+async fn push_messages(mailbox: &AgentMailbox, prefix: &str, count: usize) -> Vec<bool> {
+    let mut outcomes = Vec::with_capacity(count);
+    for index in 1..=count {
+        outcomes.push(push_body(mailbox, &format!("{prefix}-{index}")).await);
+    }
+    outcomes
 }
 
-fn drain_bodies(mailbox: &AgentMailbox) -> Vec<String> {
-    mailbox
-        .drain_all()
-        .into_iter()
-        .map(|message| message.body)
-        .collect()
+async fn drain_bodies(mailbox: &AgentMailbox) -> Vec<String> {
+    let mutation = mutation_for(mailbox);
+    let messages = mailbox.unread();
+    let mut bodies = Vec::with_capacity(messages.len());
+    for message in messages {
+        bodies.push(message.body.clone());
+        mailbox
+            .acknowledge_consumed(&mutation, &message.message_id)
+            .await
+            .expect("durable ack");
+    }
+    bodies
 }
 
 #[tokio::test]
@@ -196,13 +312,10 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
                             .await?;
                         let output = result.output.clone();
                         outcomes.lock().unwrap().push(result);
-                        results.push(ToolCallResult {
-                            call_id: call.id,
-                            name: call.name,
-                            output,
-                            is_error: false,
-                            truncated: false,
-                        });
+                        results.push(ToolCallResult { call_id: call.id,
+                        name: call.name,
+                        output,
+                        is_error: false, truncated: false, images: Vec::new(),  });
                     }
                     Ok(results)
                 })
@@ -229,7 +342,7 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
             .clone()
             .expect("parent mailbox captured");
         assert_eq!(
-            push_messages(&parent_mailbox, "parent", 2),
+            push_messages(&parent_mailbox, "parent", 2).await,
             vec![false, false]
         );
         assert_eq!(parent_mailbox.len(), 2);
@@ -283,20 +396,20 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
             2,
             "reload must not drain or resize the existing main-agent mailbox"
         );
-        assert!(push_body(&parent_mailbox, "parent-3"));
+        assert!(push_body(&parent_mailbox, "parent-3").await);
         assert_eq!(parent_mailbox.len(), 2);
         assert_eq!(
-            drain_bodies(&parent_mailbox),
+            drain_bodies(&parent_mailbox).await,
             vec!["parent-2".to_string(), "parent-3".to_string()]
         );
 
         assert_eq!(
-            push_messages(&child_one_mailbox, "pinned", 3),
+            push_messages(&child_one_mailbox, "pinned", 3).await,
             vec![false, false, true]
         );
         assert_eq!(child_one_mailbox.len(), 2);
         assert_eq!(
-            drain_bodies(&child_one_mailbox),
+            drain_bodies(&child_one_mailbox).await,
             vec!["pinned-2".to_string(), "pinned-3".to_string()]
         );
 
@@ -314,12 +427,12 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
             .clone()
             .expect("second child mailbox captured");
         assert_eq!(
-            push_messages(&child_two_mailbox, "next", 6),
+            push_messages(&child_two_mailbox, "next", 6).await,
             vec![false, false, false, false, false, true]
         );
         assert_eq!(child_two_mailbox.len(), 5);
         assert_eq!(
-            drain_bodies(&child_two_mailbox),
+            drain_bodies(&child_two_mailbox).await,
             vec![
                 "next-2".to_string(),
                 "next-3".to_string(),
@@ -409,12 +522,12 @@ async fn session_created_after_reload_uses_new_mailbox_capacity() {
             .clone()
             .expect("new main mailbox captured");
         assert_eq!(
-            push_messages(&mailbox, "main", 6),
+            push_messages(&mailbox, "main", 6).await,
             vec![false, false, false, false, false, true]
         );
         assert_eq!(mailbox.len(), 5);
         assert_eq!(
-            drain_bodies(&mailbox),
+            drain_bodies(&mailbox).await,
             vec![
                 "main-2".to_string(),
                 "main-3".to_string(),

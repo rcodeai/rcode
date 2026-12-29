@@ -121,14 +121,7 @@ async fn retry_turn_rejects_busy_worker_without_queueing() {
     let controller = Arc::clone(&harness.controller);
     let active_session = session.session_id.clone();
     let active = tokio::spawn(async move {
-        controller
-            .submit_turn_and_wait(
-                common::operation_context(),
-                &active_session,
-                TurnId::new("active-turn"),
-                "hello".to_string(),
-                "test".to_string(),
-            )
+        controller.submit_turn_and_wait(common::operation_context(), &active_session, TurnId::new("active-turn"), "hello".to_string(), Vec::new(), "test".to_string(), None)
             .await
     });
     within(entered.wait()).await;
@@ -174,13 +167,7 @@ async fn retry_turn_rejects_completed_request_without_duplicate_input() {
     })
     .await;
     let session = harness.create_session().await;
-    let completed = within(harness.controller.submit_turn_and_wait(
-        common::operation_context(),
-        &session.session_id,
-        TurnId::new("completed-turn"),
-        "hello".to_string(),
-        "test".to_string(),
-    ))
+    let completed = within(harness.controller.submit_turn_and_wait(common::operation_context(), &session.session_id, TurnId::new("completed-turn"), "hello".to_string(), Vec::new(), "test".to_string(), None))
     .await
     .expect("direct submit");
     assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
@@ -246,14 +233,7 @@ async fn interrupt_first_turn(
     let session_id = session.session_id.clone();
     let first_turn_id = turn_id.clone();
     let first = tokio::spawn(async move {
-        controller
-            .submit_turn_and_wait(
-                common::operation_context(),
-                &session_id,
-                first_turn_id,
-                "please".to_string(),
-                "test".to_string(),
-            )
+        controller.submit_turn_and_wait(common::operation_context(), &session_id, first_turn_id, "please".to_string(), Vec::new(), "test".to_string(), None)
             .await
     });
     within(entered.wait()).await;

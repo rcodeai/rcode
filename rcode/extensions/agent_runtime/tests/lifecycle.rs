@@ -10,9 +10,8 @@ use common::{
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigReloadStatus, CoreError,
-    DeliveryMode, EngineBuilder, EventReceiver, EventTopic, InMemoryCheckpointBackend, Scope,
-    ScopeFilter,
+    ConfigDocument, ConfigReloadStatus, CoreError, DeliveryMode, EngineBuilder, EventReceiver,
+    EventTopic, Scope, ScopeFilter,
 };
 use rcode_protocol::{
     keys, session_metadata_keys, topics, ActivityStatus, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
@@ -86,15 +85,8 @@ async fn invalid_initial_configuration_is_rejected() {
         .register_arc(create_extension().expect("factory"))
         .expect("register agent runtime")
         .with_initial_config(document)
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build engine");
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(Arc::new(
-            InMemoryCheckpointBackend::new(),
-        ))
-        .expect("in-memory checkpoint backend");
     let root = engine.root_scope();
     let error = engine
         .init()
@@ -122,15 +114,8 @@ async fn zero_mailbox_capacity_is_rejected_at_startup() {
         .register_arc(create_extension().expect("factory"))
         .expect("register agent runtime")
         .with_initial_config(document)
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build engine");
-    engine
-        .root_scope()
-        .register_service::<dyn CheckpointBackend>(Arc::new(
-            InMemoryCheckpointBackend::new(),
-        ))
-        .expect("in-memory checkpoint backend");
     let root = engine.root_scope();
     let error = engine
         .init()
@@ -168,14 +153,9 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .register_arc(create_extension().unwrap())
             .expect("register extension")
             .with_initial_config(config_document(&config))
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .build()
+                .build()
             .expect("build engine");
         let root = engine.root_scope();
-        root.register_service::<dyn CheckpointBackend>(Arc::new(
-            InMemoryCheckpointBackend::new(),
-        ))
-        .expect("in-memory checkpoint backend");
 
         let responder: Respond = Arc::new(
             |_scope: Scope,
@@ -235,14 +215,10 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
                 &root,
                 "test",
                 None,
-                TurnSubmittedEvent {
-                    session_id: meta.session_id.clone(),
-                    turn_id: TurnId::new("engine-turn"),
-                    input: "hi".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: Some(operation_id.clone()),
-                },
+                TurnSubmittedEvent { session_id: meta.session_id.clone(),
+                turn_id: TurnId::new("engine-turn"),
+                input: "hi".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: Some(operation_id.clone()), },
             )
             .await
             .unwrap();

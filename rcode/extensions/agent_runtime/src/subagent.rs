@@ -7,7 +7,6 @@
 //! Spec: AGT-API-05, AGT-ACC-03, AGT-EXC-05, AGT-DEC-03, PROTO-API-06
 
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
-use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
 use crate::recovery::{self, ChildLaunchParams, LoadedChildRecovery, RecoveryExecution};
 use crate::runtime::{QuotaPermit, RuntimeCore, RuntimeServiceBinding, SessionHandle};
@@ -24,7 +23,7 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     validate_tool_history, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
     AgentMailbox, AgentMailboxSnapshot, AgentRecovery, AgentRetryBlockReason, ChildConversation,
-    ChildDisplayEvent, ContextMode, DialogMessage, ModelSpec, OperationId, OperationMessage,
+    ChildDisplayEvent, ContextMode, DialogMessage, ModelPresets, ModelSpec, OperationId, OperationMessage,
     OperationSource, SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
     SubagentResultHookPayload, SubagentResume, SubagentSpawnHookPayload,
     AgentRoleInfo, SubagentSpawnHookRequest, SubagentSpawner, SubagentSpec, ToolFeedback,
@@ -500,10 +499,20 @@ impl RuntimeCore {
             .map(|handle| handle.snapshot().execution_id)
             .filter(|execution_id| !execution_id.is_empty());
         let config = self.read_config_snapshot(&parent_scope.config())?;
+        let presets = crate::config_bindings::session_model_presets(&session.meta())?;
+        // Reject an invalid requested preset before reserving a child; hook replacements are
+        // resolved separately after the trusted launch reservation.
+        // Spec: AGT-API-05, PROTO-API-01
+        if let Some(selection) = spec.model_override.as_deref().filter(|model| model.starts_with('@')) {
+            if spec.provider_override.is_some() || spec.thinking_level.is_some() {
+                return Err(CoreError::Config("preset aliases cannot be combined with provider or thinking overrides".to_string()));
+            }
+            presets.resolve(selection)?;
+        }
         // Nested work never acquires its own lease: it must run under the spawning turn's handle
         // (`AGT-API-07`, `PROTO-INV-04`).
         let lease = parent_scope
-            .get_inherited(&SESSION_LEASE)?
+            .get_inherited(&crate::runtime_state::RUNTIME_SESSION_LEASE)?
             .ok_or_else(|| {
                 CoreError::Config(
                     "subagent spawn requires an active turn session lease".to_string(),
@@ -577,32 +586,15 @@ impl RuntimeCore {
             )
         })?;
         let session_fallbacks = session_model.fallbacks;
-        let role_primary = role_config
-            .and_then(|role| role.model.as_deref())
-            .map(ModelSpec::parse)
-            .transpose()?;
-        let mut primary = role_primary.unwrap_or(session_primary);
-        // Precedence: explicit child override > role > session selection; an omitted model
-        // retains the selected thinking level, while an explicit target clears or replaces it.
-        // Spec: AGT-API-02, AGT-API-05, PROTO-API-01
-        if let Some(provider) = spec.provider_override.take() {
-            primary.provider = provider;
-        }
-        if let Some(model) = spec.model_override.take() {
-            primary.model = model;
-            primary.thinking_level = spec.thinking_level.take();
-        } else if let Some(thinking_level) = spec.thinking_level.take() {
-            primary.thinking_level = Some(thinking_level);
-        }
-        let fallback_candidates = match role_config {
-            Some(role) if !role.fallback_models.is_empty() => {
-                parse_fallback_models(&role.fallback_models)?
-            }
-            _ => session_fallbacks,
-        };
-        let mut candidates = Vec::with_capacity(1 + fallback_candidates.len());
-        candidates.push(primary);
-        candidates.extend(fallback_candidates);
+        let candidates = resolve_child_models(
+            &presets,
+            role_config,
+            session_primary,
+            session_fallbacks,
+            spec.provider_override.take(),
+            spec.model_override.take(),
+            spec.thinking_level.take(),
+        )?;
         let system_prompt = if task_role {
             config.system_prompt.clone()
         } else {
@@ -754,7 +746,7 @@ impl RuntimeCore {
             .filter(|execution_id| !execution_id.is_empty());
         let config = self.read_config_snapshot(&parent_scope.config())?;
         let lease = parent_scope
-            .get_inherited(&SESSION_LEASE)?
+            .get_inherited(&crate::runtime_state::RUNTIME_SESSION_LEASE)?
             .ok_or_else(|| {
                 CoreError::Config(
                     "subagent resume requires an active turn session lease".to_string(),
@@ -896,13 +888,27 @@ impl RuntimeCore {
                 "subagent recovery has no model candidates".to_string(),
             ));
         }
-        let child_mailbox = Arc::new(AgentMailbox::from_snapshot(&mailbox)?);
+        let child_mailbox = {
+            let (capability, revoker) =
+                rcode_protocol::SessionDataGrant::new(Arc::clone(&lease));
+            let binding = crate::runtime_state::mailbox_binding(&capability, &resume.agent_id);
+            let loaded = match binding {
+                Ok(binding) => AgentMailbox::load(&binding, mailbox.capacity).await,
+                Err(error) => Err(error),
+            };
+            revoker.revoke();
+            Arc::new(loaded?)
+        };
         let restored_artifacts = match parent_scope.get_inherited(&keys::SHARED_ARTIFACTS)? {
             Some(session_artifacts) => {
-                recovery::reconcile_shared_artifacts(
-                    &session_artifacts,
-                    &shared_artifacts,
-                )?;
+                let (capability, revoker) =
+                    rcode_protocol::SessionDataGrant::new(Arc::clone(&lease));
+                let mutation = crate::runtime_state::artifact_binding(&capability)?;
+                let result =
+                    recovery::reconcile_shared_artifacts(&session_artifacts, &shared_artifacts, &mutation)
+                        .await;
+                revoker.revoke();
+                result?;
                 None
             }
             None => Some(Arc::new(shared_artifacts.restore()?)),
@@ -1179,7 +1185,7 @@ impl RuntimeCore {
         }
         child_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&child_mailbox));
         // Carry the same handle explicitly into the child scope; the child never re-acquires it.
-        child_scope.set_local(&SESSION_LEASE, Arc::clone(lease));
+        child_scope.set_local(&crate::runtime_state::RUNTIME_SESSION_LEASE, Arc::clone(lease));
         crate::tool_presentation::install_parent_tool_execution_id(
             &child_scope,
             parent_tool_execution_id,
@@ -2027,7 +2033,17 @@ async fn continue_report_with_lease(
         Arc::clone(&runtime.active_turn_intervals),
     );
     let record_id = execution_metrics.execution_record_id().to_string();
-    let child_mailbox = Arc::new(AgentMailbox::from_snapshot(&mailbox)?);
+    let child_mailbox = {
+        let (capability, revoker) =
+            rcode_protocol::SessionDataGrant::new(Arc::clone(lease));
+        let binding = crate::runtime_state::mailbox_binding(&capability, agent_id);
+        let loaded = match binding {
+            Ok(binding) => AgentMailbox::load(&binding, mailbox.capacity).await,
+            Err(error) => Err(error),
+        };
+        revoker.revoke();
+        Arc::new(loaded?)
+    };
 
     // The continuation executes under a fresh pinned scope carrying the reconstructed exact
     // direct-parent context and current effective policy.
@@ -2412,8 +2428,70 @@ fn child_target_label(title: Option<&str>) -> String {
 }
 
 
-fn parse_fallback_models(models: &[String]) -> CoreResult<Vec<ModelSpec>> {
-    models.iter().map(|model| ModelSpec::parse(model)).collect()
+/// Resolves and freezes child candidates against the pinned configuration.
+///
+/// Spec: AGT-API-02, AGT-API-05, PROTO-API-01
+fn resolve_child_models(
+    presets: &ModelPresets,
+    role: Option<&crate::config::AgentRoleConfig>,
+    session_primary: ModelSpec,
+    session_fallbacks: Vec<ModelSpec>,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    thinking_level: Option<rcode_protocol::ThinkingLevel>,
+) -> CoreResult<Vec<ModelSpec>> {
+    let role_selection = role.and_then(|role| role.model.as_deref());
+    let mut uses_alias = role_selection.is_some_and(|model| model.starts_with('@'));
+    let mut selected = match role_selection {
+        Some(model) => presets.resolve(model)?,
+        None => vec![session_primary],
+    };
+    if provider_override.as_deref().is_some_and(|provider| provider.starts_with('@')) {
+        return Err(CoreError::Config("preset aliases cannot be used as providers".to_string()));
+    }
+    if let Some(model) = model_override {
+        if model.starts_with('@') {
+            uses_alias = true;
+            if provider_override.is_some() || thinking_level.is_some() {
+                return Err(CoreError::Config("preset aliases cannot be combined with provider or thinking overrides".to_string()));
+            }
+            selected = presets.resolve(&model)?;
+        } else {
+            selected.truncate(1);
+            if let Some(provider) = provider_override {
+                selected[0].provider = provider;
+            }
+            selected[0].model = model;
+            selected[0].thinking_level = thinking_level;
+        }
+    } else {
+        if let Some(provider) = provider_override {
+            selected[0].provider = provider;
+        }
+        if let Some(thinking_level) = thinking_level {
+            selected[0].thinking_level = Some(thinking_level);
+        }
+    }
+    match role {
+        Some(role) if !role.fallback_models.is_empty() => {
+            for fallback in &role.fallback_models {
+                uses_alias |= fallback.starts_with('@');
+                selected.extend(presets.resolve(fallback)?);
+            }
+        }
+        _ => selected.extend(session_fallbacks),
+    }
+    if uses_alias {
+        let mut unique = Vec::with_capacity(selected.len());
+        for candidate in selected {
+            if !unique.contains(&candidate) {
+                unique.push(candidate);
+            }
+        }
+        Ok(unique)
+    } else {
+        Ok(selected)
+    }
 }
 
 fn task_summary(task: &str) -> String {
@@ -3161,6 +3239,52 @@ mod startup_readiness_tests {
 
 #[cfg(test)]
 mod role_routing_tests {
+    #[test]
+    fn child_preset_expands_before_inherited_fallbacks() {
+        let mut config = crate::config::AgentRuntimeConfig::default();
+        config.model_presets.insert(
+            "fast".to_string(),
+            vec!["p/a:default".to_string(), "p/b:high".to_string()],
+        );
+        let presets = super::ModelPresets::new(config.model_presets).unwrap();
+        let primary = super::ModelSpec::parse("p/root:default").unwrap();
+        let fallback = super::ModelSpec::parse("p/b:high").unwrap();
+        let models = super::resolve_child_models(
+            &presets, None, primary.clone(), vec![fallback], None,
+            Some("@fast".to_string()), None,
+        ).unwrap();
+        assert_eq!(super::ModelSpec::format_list(&models), "p/a:default,p/b:high");
+        assert!(super::resolve_child_models(
+            &presets, None, primary, Vec::new(), None,
+            Some("@missing".to_string()), None,
+        ).is_err());
+    }
+
+    #[test]
+    fn role_preset_tail_precedes_role_fallback_and_explicit_model_replaces_it() {
+        let mut config = crate::config::AgentRuntimeConfig::default();
+        config.model_presets.insert(
+            "role".to_string(),
+            vec!["p/a:default".to_string(), "p/b:high".to_string()],
+        );
+        let presets = super::ModelPresets::new(config.model_presets).unwrap();
+        let role = crate::config::AgentRoleConfig {
+            model: Some("@role".to_string()),
+            fallback_models: vec!["p/c:default".to_string()],
+            ..Default::default()
+        };
+        let primary = super::ModelSpec::parse("p/root:default").unwrap();
+        let models = super::resolve_child_models(
+            &presets, Some(&role), primary.clone(), Vec::new(), None, None, None,
+        ).unwrap();
+        assert_eq!(super::ModelSpec::format_list(&models), "p/a:default,p/b:high,p/c:default");
+        let models = super::resolve_child_models(
+            &presets, Some(&role), primary, Vec::new(), Some("other".to_string()),
+            Some("explicit".to_string()), None,
+        ).unwrap();
+        assert_eq!(super::ModelSpec::format_list(&models), "other/explicit:default,p/c:default");
+    }
+
     use super::*;
     use crate::config::{AgentRoleConfig, AgentRuntimeConfig, RoleScope};
 
@@ -3269,7 +3393,7 @@ mod report_continuation_quota_tests {
     use crate::background::TaskBook;
     use crate::child_display::ChildDisplays;
     use crate::config_bindings;
-    use crate::runtime::{SessionHydration, SessionInjections, SessionQuota, WorkerActivity};
+    use crate::runtime::{SessionInjections, SessionQuota, WorkerActivity};
     use crate::tool_presentation::ToolPresentationLive;
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
@@ -3442,7 +3566,6 @@ mod report_continuation_quota_tests {
             scope,
             agent_scope,
             root_mailbox: mailbox,
-            mailbox_capacity: 4,
             store: Arc::clone(&store),
             quota: SessionQuota::new(1),
             queue,
@@ -3453,7 +3576,6 @@ mod report_continuation_quota_tests {
             worker: StdMutex::new(None),
             activity: StdMutex::new(WorkerActivity::new_accepting()),
             active_turn: StdMutex::new(None),
-            hydration: StdMutex::new(SessionHydration::default()),
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
@@ -3488,6 +3610,7 @@ mod report_continuation_quota_tests {
                 output: "background output".to_string(),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             }),
             provider_extra: None,
             display_eligible: false,

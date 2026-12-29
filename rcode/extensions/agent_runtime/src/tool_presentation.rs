@@ -536,13 +536,10 @@ mod tests {
         let owner = ToolPresentationOwner::new(direct_child);
 
         let mut message = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: child_call.id,
-                name: child_call.name,
-                output: "done".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: child_call.id,
+            name: child_call.name,
+            output: "done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             1,
         );
         owner.handle().snapshot().write_metadata(&mut message);
@@ -600,13 +597,10 @@ mod tests {
             true,
             &call,
         ));
-        let result = ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: "done".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: "done".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let mut sealed = seal_invocation(&owner, ToolPresentationStatus::Succeeded, Some(&result))
             .expect("sealed presentation");
         sealed.turn_interval = Some(TurnInterval {
@@ -746,13 +740,10 @@ mod tests {
                 parent_execution_id: None,
             },
         };
-        let result = (status != BgTaskStatus::OutcomeUnknown).then(|| ToolCallResult {
-            call_id: ack.origin.call_id.clone(),
-            name: ack.origin.tool_name.clone(),
-            output: "done".to_string(),
-            is_error: false,
-            truncated: false,
-        });
+        let result = (status != BgTaskStatus::OutcomeUnknown).then(|| ToolCallResult { call_id: ack.origin.call_id.clone(),
+        name: ack.origin.tool_name.clone(),
+        output: "done".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  });
         let mut provider_extra = serde_json::Map::new();
         provider_extra.insert("kind".to_string(), serde_json::json!("extra"));
         BgTaskReport {
@@ -839,13 +830,10 @@ mod tests {
         let mut report_message = DialogMessage::system("report body", 5);
         report.write_to_message(&mut report_message).expect("report extra");
         let mut ack_message = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: report.origin.call_id.clone(),
-                name: report.origin.tool_name.clone(),
-                output: "ack".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: report.origin.call_id.clone(),
+            name: report.origin.tool_name.clone(),
+            output: "ack".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             4,
         );
         let ack = BgTaskAck {
@@ -999,13 +987,10 @@ mod tests {
             .finish(ToolPresentationStatus::Succeeded, None)
             .expect("backgrounded ack seals");
         let mut ack_message = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: report.origin.call_id.clone(),
-                name: report.origin.tool_name.clone(),
-                output: "ack".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: report.origin.call_id.clone(),
+            name: report.origin.tool_name.clone(),
+            output: "ack".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             2,
         );
         let ack = BgTaskAck {
@@ -1091,13 +1076,10 @@ mod tests {
             .write_to_message(&mut report_message)
             .expect("report extra");
         let ack_message = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: report.origin.call_id.clone(),
-                name: report.origin.tool_name.clone(),
-                output: "ack".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: report.origin.call_id.clone(),
+            name: report.origin.tool_name.clone(),
+            output: "ack".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             1,
         );
         let messages = vec![ack_message, report_message];

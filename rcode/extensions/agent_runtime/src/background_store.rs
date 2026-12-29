@@ -741,9 +741,7 @@ mod tests {
         WorkspacePolicy, BGTASK_RECORD_VERSION,
     };
     use crate::background::TaskBook;
-    use crate::runtime::{
-        root_agent_id, SessionHydration, SessionInjections, SessionQuota, WorkerActivity,
-    };
+    use crate::runtime::{root_agent_id, SessionInjections, SessionQuota, WorkerActivity};
     use std::time::Duration;
 
     struct StubTool;
@@ -874,7 +872,6 @@ mod tests {
             scope,
             agent_scope,
             root_mailbox: mailbox,
-            mailbox_capacity: 8,
             store: Arc::clone(&store),
             quota: SessionQuota::new(4),
             queue,
@@ -887,7 +884,6 @@ mod tests {
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
-            hydration: Mutex::new(SessionHydration::default()),
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
@@ -994,13 +990,10 @@ mod tests {
     }
 
     fn report_from_ack(ack: &BgTaskAck, status: BgTaskStatus, output: &str) -> BgTaskReport {
-        let result = (status == BgTaskStatus::Succeeded).then(|| ToolCallResult {
-            call_id: ack.origin.call_id.clone(),
-            name: ack.origin.tool_name.clone(),
-            output: output.to_string(),
-            is_error: false,
-            truncated: false,
-        });
+        let result = (status == BgTaskStatus::Succeeded).then(|| ToolCallResult { call_id: ack.origin.call_id.clone(),
+        name: ack.origin.tool_name.clone(),
+        output: output.to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  });
         let report = BgTaskReport {
             version: BGTASK_RECORD_VERSION,
             task_id: ack.task_id.clone(),
@@ -1037,13 +1030,10 @@ mod tests {
     fn persisted_report_metadata_keeps_direct_failure_reason_without_body() {
         let ack = make_ack("job-failure-summary");
         let mut report = report_from_ack(&ack, BgTaskStatus::Failed, "");
-        report.result = Some(ToolCallResult {
-            call_id: ack.origin.call_id.clone(),
-            name: ack.origin.tool_name.clone(),
-            output: "{\"targets\":[{\"error\":\"structured detail\"}]}".to_string(),
-            is_error: true,
-            truncated: false,
-        });
+        report.result = Some(ToolCallResult { call_id: ack.origin.call_id.clone(),
+        name: ack.origin.tool_name.clone(),
+        output: "{\"targets\":[{\"error\":\"structured detail\"}]}".to_string(),
+        is_error: true, truncated: false, images: Vec::new(),  });
         report.display_eligible = true;
         report.display_id = Some("stable-display".to_string());
         report.validate().expect("valid failed report");

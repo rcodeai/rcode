@@ -8,21 +8,20 @@
 use async_trait::async_trait;
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument,
-    ConfigReloadOutcome, ConfigSourceAuthority, CoreError, CoreResult, Engine, EngineBuilder,
-    EventReceiver, EventTopic, Extension, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter,
+    BoxFuture, ConfigDocument, ConfigReloadOutcome, ConfigSourceAuthority, CoreError, CoreResult,
+    Engine, EngineBuilder, EventReceiver, EventTopic, Extension, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
     keys, session_metadata_keys, AgentHistoryBinding, AgentId, AgentLaunchKind,
     AgentMailboxSnapshot, AgentModelSettings, AgentRecovery, AgentRecoveryCeiling,
     AgentRecoveryPhase, AgentRecoverySettings, AgentRetryState, ChildConversation,
-    CommandContext, CommandKind, CommandOutput, CommandRegistry, ContextMode, DialogMessage,
+    CommandContext, CommandKind, CommandOutput, CommandRegistry, ContextMode, DataApplied,
+    DataCommit, DataEntry, DataExpectation, DataMutationOutcome, DataNamespace, DialogMessage,
     FinishReason, LlmEventStream, LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider,
     LlmRequest, LlmResponse, LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext,
     OperationId, OperationIdIssuer, OperationSource, ProviderDeclaration, ProviderOwner,
     PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
-    SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache,
+    SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache, SessionDataOwner,
     SessionSettingsInitializer, SessionStore, StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentResume, SubagentSpawner, Tool, ToolCallRequest, ToolCallResult,
     ToolDefinition, ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord,
@@ -473,13 +472,10 @@ pub fn tool_call(id: &str, name: &str, args: &[(&str, serde_json::Value)]) -> To
 pub fn ok_results(calls: &[ToolCallRequest]) -> Vec<ToolCallResult> {
     calls
         .iter()
-        .map(|call| ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: format!("executed:{}", call.name),
-            is_error: false,
-            truncated: false,
-        })
+        .map(|call| ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: format!("executed:{}", call.name),
+        is_error: false, truncated: false, images: Vec::new(),  })
         .collect()
 }
 
@@ -821,6 +817,10 @@ struct StoreInner {
     named_child_registration_unsupported: AtomicBool,
     metrics_error: Mutex<Option<String>>,
     metrics_read_error: Mutex<Option<String>>,
+    session_data: Mutex<HashMap<(SessionId, SessionDataOwner, DataNamespace, String), DataEntry>>,
+    data_get_error: Mutex<Option<String>>,
+    data_set_error: Mutex<Option<String>>,
+    data_conflict_on_next: AtomicBool,
     forks: Mutex<Vec<(SessionId, AgentId, AgentId)>>,
     locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Semaphore>>>,
     next_lease_id: AtomicUsize,
@@ -858,6 +858,15 @@ impl Default for MemoryStore {
 impl MemoryStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+    pub fn set_data_get_error(&self, message: Option<String>) {
+        *self.inner.data_get_error.lock().unwrap() = message;
+    }
+    pub fn set_data_set_error(&self, message: Option<String>) {
+        *self.inner.data_set_error.lock().unwrap() = message;
+    }
+    pub fn conflict_next_data_set(&self) {
+        self.inner.data_conflict_on_next.store(true, Ordering::SeqCst);
     }
     pub fn seed_child_conversation(&self, session: &SessionId, child: ChildConversation) {
         self.inner
@@ -1304,8 +1313,14 @@ impl SessionStore for MemoryStore {
             self.release_internal(permit);
             return Err(missing_session(session_id));
         };
+        if matches!(&patch.primary, ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_))
+            || matches!(&patch.fallbacks, ModelFieldPatch::PrependReset(_)) {
+            drop(sessions);
+            self.release_internal(permit);
+            return Err(CoreError::Config("unresolved model patch".to_string()));
+        }
         let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
-            || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
+            || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_) | ModelFieldPatch::Prepend(_) | ModelFieldPatch::SetResolved(_));
         if requires_validation {
             if let Err(error) = SessionModelConfig::from_metadata(&meta.metadata) {
                 drop(sessions);
@@ -1316,6 +1331,7 @@ impl SessionStore for MemoryStore {
         let mut changed = false;
         match patch.primary {
             ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_) => unreachable!(),
             ModelFieldPatch::Clear => {
                 changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
             }
@@ -1369,6 +1385,36 @@ impl SessionStore for MemoryStore {
                         session_metadata_keys::MODEL_FALLBACKS.to_string(),
                         ModelSpec::format_list(&fallbacks),
                     );
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::PrependReset(_) => unreachable!(),
+            ModelFieldPatch::SetResolved(fallbacks) => {
+                let current = SessionModelConfig::from_metadata(&meta.metadata).expect("validated metadata");
+                let mut unique = Vec::new();
+                for model in fallbacks {
+                    if current.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                        unique.push(model);
+                    }
+                }
+                let raw = ModelSpec::format_list(&unique);
+                if meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&raw) {
+                    meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), raw);
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::Prepend(mut fallbacks) => {
+                let current = SessionModelConfig::from_metadata(&meta.metadata).expect("validated metadata");
+                fallbacks.extend(current.fallbacks);
+                let mut unique = Vec::new();
+                for model in fallbacks {
+                    if current.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                        unique.push(model);
+                    }
+                }
+                let raw = ModelSpec::format_list(&unique);
+                if meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&raw) {
+                    meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), raw);
                     changed = true;
                 }
             }
@@ -1486,6 +1532,11 @@ impl SessionStore for MemoryStore {
                 .lock()
                 .unwrap()
                 .retain(|(stored_session, _), _| stored_session != session_id);
+            self.inner
+                .session_data
+                .lock()
+                .unwrap()
+                .retain(|(stored_session, _, _, _), _| stored_session != session_id);
         }
         self.release_internal(permit);
         Ok(if removed {
@@ -1571,6 +1622,35 @@ impl Drop for MemoryLease {
             self.inner.active_leases.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+fn data_expectation_matches(
+    expectation: DataExpectation,
+    current: Option<&DataEntry>,
+) -> bool {
+    match expectation {
+        DataExpectation::Any => true,
+        DataExpectation::Absent => current.is_none(),
+        DataExpectation::Revision(revision) => {
+            current.is_some_and(|entry| entry.revision == revision)
+        }
+    }
+}
+
+fn validate_data_key(key: &str) -> CoreResult<()> {
+    if key.is_empty() || key.len() > rcode_protocol::DATA_KEY_MAX_BYTES || key.contains('\0') {
+        return Err(store_external("invalid session data key".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_data_value(value: &serde_json::Value) -> CoreResult<()> {
+    let encoded = serde_json::to_vec(value)
+        .map_err(|_| store_external("session data value is not JSON".to_string()))?;
+    if encoded.len() > rcode_protocol::DATA_VALUE_MAX_BYTES {
+        return Err(store_external("session data value exceeds limit".to_string()));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -2056,6 +2136,221 @@ impl rcode_protocol::SessionLease for MemoryLease {
         Ok(true)
     }
 
+    async fn data_get(
+        &self,
+        owner: &SessionDataOwner,
+        namespace: &DataNamespace,
+        key: &str,
+    ) -> CoreResult<Option<DataEntry>> {
+        self.ensure_active()?;
+        validate_data_key(key)?;
+        if let Some(message) = self.inner.data_get_error.lock().unwrap().clone() {
+            return Err(store_external(message));
+        }
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        Ok(self
+            .inner
+            .session_data
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), owner.clone(), namespace.clone(), key.to_string()))
+            .cloned())
+    }
+
+    async fn data_contains(
+        &self,
+        owner: &SessionDataOwner,
+        namespace: &DataNamespace,
+        key: &str,
+    ) -> CoreResult<bool> {
+        Ok(self.data_get(owner, namespace, key).await?.is_some())
+    }
+
+    async fn data_keys(
+        &self,
+        owner: &SessionDataOwner,
+        namespace: &DataNamespace,
+    ) -> CoreResult<Vec<String>> {
+        self.ensure_active()?;
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        let mut keys: Vec<String> = self
+            .inner
+            .session_data
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(session, stored_owner, stored_namespace, _)| {
+                session == &self.session_id
+                    && stored_owner == owner
+                    && stored_namespace == namespace
+            })
+            .map(|(_, _, _, key)| key.clone())
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    async fn data_set(
+        &self,
+        owner: &SessionDataOwner,
+        namespace: &DataNamespace,
+        key: &str,
+        expectation: DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<DataMutationOutcome> {
+        self.ensure_active()?;
+        validate_data_key(key)?;
+        validate_data_value(&value)?;
+        if let Some(message) = self.inner.data_set_error.lock().unwrap().clone() {
+            return Err(store_external(message));
+        }
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        if self.inner.data_conflict_on_next.swap(false, Ordering::SeqCst) {
+            let current = self
+                .inner
+                .session_data
+                .lock()
+                .unwrap()
+                .get(&(
+                    self.session_id.clone(),
+                    owner.clone(),
+                    namespace.clone(),
+                    key.to_string(),
+                ))
+                .cloned();
+            return Ok(DataMutationOutcome::Conflict { current });
+        }
+        let map_key = (
+            self.session_id.clone(),
+            owner.clone(),
+            namespace.clone(),
+            key.to_string(),
+        );
+        let mut data = self.inner.session_data.lock().unwrap();
+        let current = data.get(&map_key).cloned();
+        if !data_expectation_matches(expectation, current.as_ref()) {
+            return Ok(DataMutationOutcome::Conflict { current });
+        }
+        if current.as_ref().is_some_and(|entry| entry.value == value) {
+            return Ok(DataMutationOutcome::Unchanged);
+        }
+        if current.is_none() {
+            let count = data
+                .keys()
+                .filter(|(session, stored_owner, stored_namespace, _)| {
+                    session == &self.session_id
+                        && stored_owner == owner
+                        && stored_namespace == namespace
+                })
+                .count();
+            if count >= rcode_protocol::DATA_NAMESPACE_MAX_KEYS {
+                return Err(store_external("session data namespace key limit reached".to_string()));
+            }
+        }
+        let revision = current
+            .map(|entry| entry.revision)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| store_external("session data revision overflow".to_string()))?;
+        let entry = DataEntry { value, revision };
+        data.insert(map_key, entry.clone());
+        Ok(DataMutationOutcome::Applied(DataCommit {
+            applied: DataApplied::Set(entry),
+        }))
+    }
+
+    async fn data_remove(
+        &self,
+        owner: &SessionDataOwner,
+        namespace: &DataNamespace,
+        key: &str,
+        expectation: DataExpectation,
+    ) -> CoreResult<DataMutationOutcome> {
+        self.ensure_active()?;
+        validate_data_key(key)?;
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        let map_key = (
+            self.session_id.clone(),
+            owner.clone(),
+            namespace.clone(),
+            key.to_string(),
+        );
+        let mut data = self.inner.session_data.lock().unwrap();
+        let current = data.get(&map_key).cloned();
+        if !data_expectation_matches(expectation, current.as_ref()) {
+            return Ok(DataMutationOutcome::Conflict { current });
+        }
+        if data.remove(&map_key).is_none() {
+            return Ok(DataMutationOutcome::Unchanged);
+        }
+        Ok(DataMutationOutcome::Applied(DataCommit {
+            applied: DataApplied::Removed,
+        }))
+    }
+
+    async fn data_clear(
+        &self,
+        owner: &SessionDataOwner,
+        namespace: &DataNamespace,
+    ) -> CoreResult<DataMutationOutcome> {
+        self.ensure_active()?;
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        let mut data = self.inner.session_data.lock().unwrap();
+        let before = data.len();
+        data.retain(|(session, stored_owner, stored_namespace, _), _| {
+            !(session == &self.session_id
+                && stored_owner == owner
+                && stored_namespace == namespace)
+        });
+        let removed = before - data.len();
+        if removed == 0 {
+            return Ok(DataMutationOutcome::Unchanged);
+        }
+        Ok(DataMutationOutcome::Applied(DataCommit {
+            applied: DataApplied::Cleared { removed },
+        }))
+    }
+
     async fn release(&self) -> CoreResult<()> {
         let permit = self.permit.lock().unwrap().take();
         if let Some(permit) = permit {
@@ -2106,10 +2401,6 @@ impl TestProviderPlugin {
 impl Extension for TestProviderPlugin {
     fn name(&self) -> &str {
         "agent_runtime_test_provider"
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -2178,10 +2469,6 @@ impl Extension for TestConfigSource {
         CONFIG_SOURCE_COORDINATOR
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
         let mut slot = self
             .authority
@@ -2239,15 +2526,10 @@ impl Harness {
             .register_arc(Arc::clone(&extension))
             .expect("register agent runtime")
             .with_initial_config(config_document(config))
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
             .with_config_source_coordinator(CONFIG_SOURCE_COORDINATOR)
             .build()
             .expect("build test engine");
         let root = engine.root_scope();
-        let checkpoint_backend: Arc<dyn CheckpointBackend> =
-            Arc::new(InMemoryCheckpointBackend::new());
-        root.register_service::<dyn CheckpointBackend>(checkpoint_backend)
-            .expect("checkpoint backend service");
         let tools = Arc::new(ToolRegistry::new());
         root.register_service::<ToolRegistry>(Arc::clone(&tools))
             .expect("tool registry service");
@@ -2302,16 +2584,6 @@ impl Harness {
             .outcome
     }
 
-    /// Samples the extension's structural checkpoint participant (`AGT-API-08`).
-    pub fn checkpoint_participant(&self) -> Arc<dyn CheckpointParticipant> {
-        match self.extension.checkpoint_participation() {
-            CheckpointParticipation::Participant(participant) => participant,
-            CheckpointParticipation::Stateless => {
-                panic!("agent_runtime must declare a checkpoint participant")
-            }
-        }
-    }
-
     /// Drives one graceful-quiescence phase through the extension's public lifecycle contract.
     pub async fn quiesce(&self, phase: QuiescePhase) {
         self.extension
@@ -2357,14 +2629,10 @@ impl Harness {
     ) {
         self.publish(
             &topics::SESSION_TURN_SUBMITTED,
-            TurnSubmittedEvent {
-                session_id: session.clone(),
-                turn_id: TurnId::new(turn),
-                input: input.to_string(),
-                source_frontend: "test".to_string(),
-                source: OperationSource::Internal,
-                operation_id,
-            },
+            TurnSubmittedEvent { session_id: session.clone(),
+            turn_id: TurnId::new(turn),
+            input: input.to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+            operation_id, },
         )
         .await;
     }

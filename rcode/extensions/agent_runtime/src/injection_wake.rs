@@ -720,9 +720,7 @@ pub(crate) fn root_continuation_turn_id() -> TurnId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{
-        root_agent_id, SessionHydration, SessionInjections, SessionQuota, WorkerActivity,
-    };
+    use crate::runtime::{root_agent_id, SessionInjections, SessionQuota, WorkerActivity};
     use rcode_core::{ConfigDocument, Scope};
     use rcode_protocol::{
         keys, AgentContextState, AgentMailbox, BgTaskOrigin, BgTaskPolicy, BgTaskReport,
@@ -784,7 +782,6 @@ mod tests {
             scope,
             agent_scope,
             root_mailbox: mailbox,
-            mailbox_capacity: 4,
             store,
             quota: SessionQuota::new(4),
             queue,
@@ -797,7 +794,6 @@ mod tests {
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
-            hydration: Mutex::new(SessionHydration::default()),
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
@@ -834,13 +830,10 @@ mod tests {
                 parent_execution_id: None,
             },
             request: call.clone(),
-            result: Some(ToolCallResult {
-                call_id: call.id,
-                name: call.name,
-                output: "done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            result: Some(ToolCallResult { call_id: call.id,
+            name: call.name,
+            output: "done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
             provider_extra: None,
             display_eligible: false,
             display_id: None,

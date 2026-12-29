@@ -6,8 +6,7 @@ use async_trait::async_trait;
 use common::{within, Gate, Harness};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointData, CoreError, CoreResult, EventReceiver, HookOutcome,
-    ParticipantSnapshot, QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION,
+    BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
     hooks, keys, session_metadata_keys, topics, ActivityCompletedEvent, ActivityStatus, AgentId,
@@ -173,6 +172,380 @@ async fn registered_create_command_publishes_one_source_attributed_safe_summary(
         harness.stop().await;
     })
     .await;
+}
+
+struct RemoveDirOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn new_command_missing_relative_directory_emits_failed_display_summary_once() {
+    within(async {
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _, _| {}).await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("command registry");
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut created = harness.subscribe(&topics::SESSION_CREATED);
+
+        let relative = format!("rcode-missing-rel-dir-{}", uuid::Uuid::new_v4());
+        let resolved = std::env::current_dir()
+            .expect("read current directory")
+            .join(&relative);
+        assert!(!resolved.exists());
+        let expected_io = std::fs::canonicalize(&resolved)
+            .expect_err("missing directory must fail canonicalize");
+
+        let (operation, operation_id) = common::operation_context_with_id();
+        let result = common::execute_command_with_operation(
+            &harness.root,
+            &registry,
+            Some(operation),
+            &CommandContext::default(),
+            &format!("/new -d {relative}"),
+        )
+        .await;
+        let error = result.expect_err("missing relative directory returns Err to direct caller");
+
+        assert!(!resolved.exists(), "missing directory must never be created");
+        assert!(harness
+            .controller
+            .list_active_sessions()
+            .await
+            .expect("list active sessions")
+            .is_empty());
+        assert!(harness
+            .controller
+            .list_stored_sessions()
+            .await
+            .expect("list stored sessions")
+            .is_empty());
+
+        let message = messages.recv().await.expect("failed create operation message");
+        assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
+        assert_eq!(
+            message.payload.kind,
+            rcode_protocol::operation_message_kinds::SESSION_CREATE
+        );
+        assert_eq!(message.payload.status, ActivityStatus::Failed);
+        assert!(message.payload.content.starts_with("Failed to create session:"));
+        assert!(message
+            .payload
+            .content
+            .contains(&resolved.display().to_string()));
+        assert!(message.payload.content.contains(&expected_io.to_string()));
+        assert!(message.payload.content.contains(&error.to_string()));
+        assert_eq!(
+            message.payload.content,
+            format!("Failed to create session: {error}")
+        );
+        for wrapper in ["configuration error:", "I/O error:"] {
+            assert!(!message.payload.content.contains(wrapper));
+        }
+
+        let completion = activity.recv().await.expect("failed create activity completion");
+        assert_eq!(completion.payload.operation_id, operation_id);
+        assert_eq!(completion.payload.status, ActivityStatus::Failed);
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("failed create emitted multiple operation messages"),
+            _ = created.recv() => panic!("failed create emitted session.created"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_create_missing_directory_emits_failed_display_summary_once() {
+    within(async {
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _, _| {}).await;
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let relative = format!("rcode-direct-missing-rel-dir-{}", uuid::Uuid::new_v4());
+        let resolved = std::env::current_dir()
+            .expect("current directory")
+            .join(&relative);
+        let expected_io =
+            std::fs::canonicalize(&resolved).expect_err("missing directory fails canonicalize");
+
+        let (operation, operation_id) = common::operation_context_with_id();
+        let result = harness
+            .controller
+            .create_session(
+                operation,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(std::path::PathBuf::from(&relative)),
+                None,
+            )
+            .await;
+        let error = result.expect_err("direct create with missing directory fails");
+
+        assert!(!resolved.exists());
+        let message = messages.recv().await.expect("one failed create message");
+        assert_eq!(message.payload.operation_id, Some(operation_id));
+        assert_eq!(
+            message.payload.kind,
+            rcode_protocol::operation_message_kinds::SESSION_CREATE
+        );
+        assert_eq!(message.payload.status, ActivityStatus::Failed);
+        assert_eq!(
+            message.payload.content,
+            format!("Failed to create session: {error}")
+        );
+        assert!(message
+            .payload
+            .content
+            .contains(&resolved.display().to_string()));
+        assert!(message.payload.content.contains(&expected_io.to_string()));
+        for wrapper in ["configuration error:", "I/O error:"] {
+            assert!(!message.payload.content.contains(wrapper));
+        }
+        assert!(harness
+            .controller
+            .list_active_sessions()
+            .await
+            .unwrap()
+            .is_empty());
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("direct create emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn create_session_non_directory_and_unknown_role_failures_include_display_reason() {
+    within(async {
+        let temp_root = std::env::temp_dir().join(format!(
+            "rcode-session-dir-check-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&temp_root).expect("create temp directory");
+        let _cleanup = RemoveDirOnDrop(temp_root.clone());
+        let file_path = temp_root.join("regular-file");
+        std::fs::write(&file_path, b"not a directory").expect("write temp file");
+        let canonical_file = std::fs::canonicalize(&file_path).expect("canonicalize temp file");
+
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _, _| {}).await;
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+
+        let (file_operation, file_operation_id) = common::operation_context_with_id();
+        let file_result = harness
+            .controller
+            .create_session(
+                file_operation,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(file_path.clone()),
+                None,
+            )
+            .await;
+        let file_error = file_result.expect_err("file path must not be a session directory");
+        let file_message = messages.recv().await.expect("non-directory failure message");
+        assert_eq!(
+            file_message.payload.operation_id,
+            Some(file_operation_id)
+        );
+        assert_eq!(file_message.payload.kind, "session.create");
+        assert_eq!(file_message.payload.status, ActivityStatus::Failed);
+        assert_eq!(
+            file_message.payload.content,
+            format!("Failed to create session: {file_error}")
+        );
+        assert!(file_message
+            .payload
+            .content
+            .contains(&canonical_file.display().to_string()));
+        assert!(file_message.payload.content.contains("is not a directory"));
+        assert!(!file_message.payload.content.contains("configuration error:"));
+        assert!(!file_message.payload.content.contains("I/O error:"));
+
+        let (role_operation, role_operation_id) = common::operation_context_with_id();
+        let role_result = harness
+            .controller
+            .create_session(
+                role_operation,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+                Some("missing-main-role-for-test".to_string()),
+            )
+            .await;
+        let role_error = role_result.expect_err("unknown role must fail creation");
+        let role_message = messages.recv().await.expect("unknown role failure message");
+        assert_eq!(role_message.payload.operation_id, Some(role_operation_id));
+        assert_eq!(role_message.payload.kind, "session.create");
+        assert_eq!(role_message.payload.status, ActivityStatus::Failed);
+        assert_eq!(
+            role_message.payload.content,
+            format!("Failed to create session: {role_error}")
+        );
+        assert!(role_message
+            .payload
+            .content
+            .contains("unknown or ineligible main role 'missing-main-role-for-test'"));
+        assert!(!role_message.payload.content.contains("configuration error:"));
+        assert!(!role_message.payload.content.contains("I/O error:"));
+
+        assert!(harness
+            .controller
+            .list_active_sessions()
+            .await
+            .unwrap()
+            .is_empty());
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("unexpected extra operation message for failed create"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn create_session_concurrent_limit_failure_includes_display_reason() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            max_concurrent_sessions: 1,
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = Harness::start(&config, |_root, _, _| {}).await;
+        let existing = harness.create_session().await;
+
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let (operation, operation_id) = common::operation_context_with_id();
+        let result = harness
+            .controller
+            .create_session(
+                operation,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+                None,
+            )
+            .await;
+        let error = result.expect_err("second concurrent session must hit limit");
+        assert!(matches!(&error, CoreError::LimitExceeded { .. }));
+
+        let message = messages.recv().await.expect("limit failure message");
+        assert_eq!(message.payload.operation_id, Some(operation_id));
+        assert_eq!(message.payload.kind, "session.create");
+        assert_eq!(message.payload.status, ActivityStatus::Failed);
+        assert_eq!(
+            message.payload.content,
+            format!("Failed to create session: {error}")
+        );
+        assert!(message.payload.content.contains("concurrent_sessions"));
+        assert!(message.payload.content.contains("limit: 1"));
+        assert_eq!(
+            harness.controller.list_active_sessions().await.unwrap(),
+            vec![existing]
+        );
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("limit failure emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn create_session_existing_relative_directory_still_succeeds_canonically() {
+    within(async {
+        let cwd = std::env::current_dir().expect("current directory");
+        let relative_name = format!(".rcode-rel-session-{}", uuid::Uuid::new_v4());
+        let created_path = cwd.join(&relative_name);
+        std::fs::create_dir(&created_path).expect("create relative session directory");
+        let _cleanup = RemoveDirOnDrop(created_path.clone());
+        let canonical_dir = std::fs::canonicalize(&created_path).expect("canonicalize dir");
+
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _, _| {}).await;
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let (operation, operation_id) = common::operation_context_with_id();
+        let created = harness
+            .controller
+            .create_session(
+                operation,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(std::path::PathBuf::from(&relative_name)),
+                None,
+            )
+            .await
+            .expect("existing relative directory must create session")
+            .outcome;
+        assert_eq!(created.directory.as_deref(), Some(canonical_dir.as_path()));
+
+        let message = messages.recv().await.expect("success message");
+        assert_eq!(message.payload.operation_id, Some(operation_id));
+        assert_eq!(message.payload.kind, "session.create");
+        assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+        assert_eq!(
+            message.payload.content,
+            format!(
+                "Created session {}",
+                rcode_protocol::short_session_id(&created.session_id)
+            )
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn registered_model_command_uses_frozen_presets_and_preserves_fallbacks() {
+    within(async {
+        let mut config = AgentRuntimeConfig::default();
+        config.fallback_models = vec!["p/c:default".to_string()];
+        config.model_presets.insert("fast".to_string(), vec![
+            "p/a:default".to_string(), "p/b:high".to_string(),
+        ]);
+        config.model_presets.insert("also".to_string(), vec![
+            "p/a:default".to_string(), "p/d:default".to_string(),
+        ]);
+        let harness = Harness::start(&config, |_root, _, _| {}).await;
+        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
+        let session = harness.create_session().await;
+        let context = CommandContext {
+            session_id: Some(session.session_id.clone()),
+            ..CommandContext::default()
+        };
+        let mut reloaded = config.clone();
+        reloaded.model_presets.insert("fast".to_string(), vec!["p/new:default".to_string()]);
+        harness.config_source.propose_reload(&harness.root, common::config_document(&reloaded))
+            .await.expect("reload");
+        let output = common::execute_command(&registry, &harness.root, &context, "/model @fast")
+            .await.expect("registered model command");
+        assert!(!output.is_error);
+        let current = harness.controller.list_active_sessions().await.unwrap().into_iter().next().unwrap();
+        assert_eq!(current.metadata.get(session_metadata_keys::MODEL).map(String::as_str), Some("p/a:default"));
+        assert_eq!(current.metadata.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str), Some("p/b:high,p/c:default"));
+        let output = common::execute_command(&registry, &harness.root, &context, "/model @fast @also")
+            .await.expect("registered explicit fallback command");
+        assert!(!output.is_error);
+        let current = harness.controller.list_active_sessions().await.unwrap().into_iter().next().unwrap();
+        assert_eq!(current.metadata.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str), Some("p/b:high,p/d:default"));
+        harness.stop().await;
+    }).await;
 }
 
 #[tokio::test]
@@ -872,7 +1245,7 @@ impl SessionStore for ObservedStore {
         if self.fail_delete.load(Ordering::SeqCst) {
             return Err(CoreError::External {
                 extension: "test_store".to_string(),
-                message: "private-store-details".to_string(),
+                message: "store lock contention".to_string(),
             });
         }
         self.inner.delete_session(session_id).await
@@ -1156,7 +1529,7 @@ async fn confirmed_delete_returns_typed_missing_and_partial_outcomes() {
 
 
 #[tokio::test]
-async fn confirmed_delete_reports_partial_status_without_erasing_history() {
+async fn confirmed_delete_reports_partial_and_failure_display_summaries_without_erasing_history() {
     within(async {
         let store = ObservedStore::new();
         let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
@@ -1255,14 +1628,15 @@ async fn confirmed_delete_reports_partial_status_without_erasing_history() {
             .delete_session_confirmed(operation, &archived.session_id)
             .await;
         assert!(matches!(
-            stored_result,
+            &stored_result,
             Err(CoreError::External { extension, message })
-                if extension == "test_store" && message == "private-store-details"
+                if extension == "test_store" && message == "store lock contention"
         ));
+        let stored_error = stored_result.expect_err("stored delete must fail");
         let stored_message = messages
             .recv()
             .await
-            .expect("stored partial deletion operation message");
+            .expect("stored delete failure operation message");
         assert_eq!(stored_message.payload.kind, "session.delete");
         assert_eq!(
             stored_message.payload.operation_id,
@@ -1273,13 +1647,17 @@ async fn confirmed_delete_reports_partial_status_without_erasing_history() {
             stored_message.payload.status,
             rcode_protocol::ActivityStatus::Failed
         );
-        assert_eq!(stored_message.payload.content, "Failed to delete session");
-        let stored_summary = stored_message.payload.content.to_ascii_lowercase();
-        assert!(stored_summary.contains("failed to delete"));
-        assert!(!stored_message
+        assert_eq!(
+            stored_message.payload.content,
+            format!("Failed to delete session: {stored_error}")
+        );
+        assert!(stored_message
             .payload
             .content
-            .contains("private-store-details"));
+            .contains("store lock contention"));
+        for wrapper in ["extension 'test_store' error:", "configuration error:", "I/O error:"] {
+            assert!(!stored_message.payload.content.contains(wrapper));
+        }
         assert!(!stored_message
             .payload
             .content
@@ -1466,7 +1844,7 @@ async fn failed_worker_delete_never_attempts_store_deletion() {
 }
 
 #[tokio::test]
-async fn held_lease_and_cancelled_caller_still_finish_before_checkpoint_drain() {
+async fn held_lease_and_cancelled_caller_still_finish_before_drain() {
     within(async {
         let store = ObservedStore::new();
         let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
@@ -1474,30 +1852,9 @@ async fn held_lease_and_cancelled_caller_still_finish_before_checkpoint_drain() 
             root.register_service::<dyn SessionStore>(service).unwrap();
         })
         .await;
-        let backend: Arc<dyn CheckpointBackend> = harness
-            .root
-            .require_service::<dyn CheckpointBackend>()
-            .expect("harness checkpoint backend service");
         let stored = stored_meta("held-session");
         store.create_session(stored.clone()).await.unwrap();
         let holder = store.lease_session(&stored.session_id).await.unwrap();
-        let snapshot = CheckpointData {
-            format_version: CHECKPOINT_FORMAT_VERSION,
-            generation: 0,
-            participants: vec![ParticipantSnapshot {
-                participant_id: "agent_runtime".to_string(),
-                schema_version: 1,
-                payload: format!("snapshot:{}", stored.session_id.0).into_bytes(),
-            }],
-        };
-        backend
-            .stage(snapshot, &["agent_runtime".to_string()], None)
-            .await
-            .unwrap()
-            .commit()
-            .await
-            .unwrap();
-        let committed = backend.load_latest().await.unwrap();
         let deletion_task = tokio::spawn({
             let controller = harness.controller.clone();
             let session_id = stored.session_id.clone();
@@ -1532,13 +1889,11 @@ async fn held_lease_and_cancelled_caller_still_finish_before_checkpoint_drain() 
         assert!(sealed, "observer drain must install its admission seal");
         for _ in 0..32 {
             tokio::task::yield_now().await;
-            assert!(!drain.is_finished(), "checkpoint drain passed an admitted deletion");
+            assert!(!drain.is_finished(), "drain passed an admitted deletion");
         }
-        assert_eq!(backend.load_latest().await.unwrap(), committed);
         holder.release().await.unwrap();
         drain.await.unwrap().unwrap();
         assert!(store.list_sessions().await.unwrap().is_empty());
-        assert_eq!(backend.load_latest().await.unwrap(), committed);
         harness.stop().await;
     })
     .await;
@@ -1610,7 +1965,6 @@ async fn live_only_close_keeps_history_and_direct_delete_waits_for_its_worker() 
         });
         after_entered.wait().await;
         assert!(!live_close.is_finished());
-        assert!(harness.controller.list_active_sessions().await.unwrap().is_empty());
         assert_eq!(store.list_sessions().await.unwrap(), vec![target.clone()]);
         tokio::select! {
             biased;
@@ -1662,6 +2016,7 @@ async fn live_only_close_keeps_history_and_direct_delete_waits_for_its_worker() 
             .expect("live-only close result");
         assert_eq!(live_close_result.operation_id, live_close_id);
         assert!(live_close_result.outcome.closed);
+        assert!(harness.controller.list_active_sessions().await.unwrap().is_empty());
 
         let deletion = deletion_task.await.unwrap().unwrap();
         assert_eq!(deletion.operation_id, delete_operation_id);
@@ -1767,7 +2122,7 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
         let lease = store.lease_session(&target.session_id).await.unwrap();
         let parent_scope = turn_scope.fork();
         let lease_key: rcode_core::StateKey<Arc<dyn SessionLease>> =
-            rcode_core::StateKey::new("agent_runtime.session_lease");
+            rcode_core::StateKey::new("agent_runtime.session.lease");
         parent_scope.set_local(&lease_key, Arc::clone(&lease));
         let mut child = tokio::spawn({
             let spawner = harness.spawner.clone();
@@ -2324,14 +2679,7 @@ async fn injection_command_manages_live_execution_queue_with_visible_ids() {
         let active_controller = Arc::clone(&harness.controller);
         let active_session = session.session_id.clone();
         let active_task = tokio::spawn(async move {
-            active_controller
-                .submit_turn_and_wait(
-                    turn_operation,
-                    &active_session,
-                    TurnId::new("inject-command-live-turn"),
-                    "blocked turn input".to_string(),
-                    "test".to_string(),
-                )
+            active_controller.submit_turn_and_wait(turn_operation, &active_session, TurnId::new("inject-command-live-turn"), "blocked turn input".to_string(), Vec::new(), "test".to_string(), None)
                 .await
         });
         entered.wait().await;
@@ -2622,14 +2970,7 @@ async fn injection_command_completions_publish_under_the_live_session_scope() {
         let active_controller = Arc::clone(&harness.controller);
         let active_session = session.session_id.clone();
         let active_task = tokio::spawn(async move {
-            active_controller
-                .submit_turn_and_wait(
-                    turn_operation,
-                    &active_session,
-                    TurnId::new("inject-command-session-scope-turn"),
-                    "blocked turn input".to_string(),
-                    "test".to_string(),
-                )
+            active_controller.submit_turn_and_wait(turn_operation, &active_session, TurnId::new("inject-command-session-scope-turn"), "blocked turn input".to_string(), Vec::new(), "test".to_string(), None)
                 .await
         });
         entered.wait().await;

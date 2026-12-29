@@ -521,58 +521,27 @@ pub(crate) fn capture_store_artifacts(store: &ArtifactStore) -> AgentArtifactSna
     }
 }
 
-/// Selects the latest validated session-wide artifact snapshot from agent recovery records.
-///
-/// Equal revisions must carry equal entries and successive revisions must be monotonic
-/// non-rollback progress; otherwise the session state is unsafe and fails closed.
-pub(crate) fn authoritative_shared_artifacts<'a>(
-    snapshots: impl IntoIterator<Item = &'a AgentArtifactSnapshot>,
-) -> CoreResult<Option<AgentArtifactSnapshot>> {
-    let mut by_revision: BTreeMap<u64, &'a AgentArtifactSnapshot> = BTreeMap::new();
-    for snapshot in snapshots {
-        snapshot.validate()?;
-        match by_revision.get(&snapshot.revision) {
-            Some(existing) if *existing != snapshot => {
-                return Err(recovery_error(
-                    "conflicting artifact snapshots at one revision",
-                ))
-            }
-            _ => {
-                by_revision.insert(snapshot.revision, snapshot);
-            }
-        }
-    }
-    let mut previous: Option<&AgentArtifactSnapshot> = None;
-    for snapshot in by_revision.values() {
-        let snapshot = *snapshot;
-        if let Some(previous) = previous {
-            snapshot.validate_progress_from(previous)?;
-        }
-        previous = Some(snapshot);
-    }
-    Ok(by_revision.values().next_back().map(|snapshot| (*snapshot).clone()))
-}
-
 /// Appends only the entries beyond the live store's committed prefix, never removing or
 /// rewriting an existing version.
-pub(crate) fn reconcile_shared_artifacts(
+pub(crate) async fn reconcile_shared_artifacts(
     store: &ArtifactStore,
     snapshot: &AgentArtifactSnapshot,
+    mutation: &dyn rcode_protocol::SessionDataMutation,
 ) -> CoreResult<()> {
     let current = capture_store_artifacts(store);
     let winner = merge_shared_artifacts(&current, snapshot.clone())?;
     if winner.revision == current.revision && winner.entries == current.entries {
         return Ok(());
     }
-    append_snapshot_progress(store, &current.entries, &winner.entries);
-    Ok(())
+    append_snapshot_progress(store, &current.entries, &winner.entries, mutation).await
 }
 
-fn append_snapshot_progress(
+async fn append_snapshot_progress(
     store: &ArtifactStore,
     current: &[ArtifactEntry],
     winner: &[ArtifactEntry],
-) {
+    mutation: &dyn rcode_protocol::SessionDataMutation,
+) -> CoreResult<()> {
     let mut existing: BTreeMap<&str, usize> = BTreeMap::new();
     for entry in current {
         *existing.entry(entry.key.as_str()).or_default() += 1;
@@ -582,10 +551,11 @@ fn append_snapshot_progress(
         let position = seen.entry(entry.key.as_str()).or_default();
         let already = existing.get(entry.key.as_str()).copied().unwrap_or(0);
         if *position >= already {
-            store.append(entry.clone());
+            store.append(mutation, entry.clone()).await?;
         }
         *position += 1;
     }
+    Ok(())
 }
 
 /// Reserved message metadata key marking one committed live-injected message.
@@ -820,24 +790,6 @@ pub(crate) fn validate_agent_recovery(
     agent_id: &AgentId,
 ) -> CoreResult<()> {
     validate_agent_recovery_record(record, session_id, agent_id)
-}
-
-/// Sorts fallback-captured recovery records deterministically and rejects duplicates.
-pub(crate) fn sort_agent_recoveries(
-    mut records: Vec<(AgentId, AgentRecovery)>,
-) -> CoreResult<Vec<(AgentId, AgentRecovery)>> {
-    records.sort_by(|left, right| left.0.0.cmp(&right.0.0));
-    for pair in records.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(recovery_error("duplicate per-agent recovery records"));
-        }
-    }
-    Ok(records)
-}
-
-/// Invalidates retry freshness for restored fallback/Memory records while preserving state.
-pub(crate) fn invalidate_restored_agent_recovery(record: &mut AgentRecovery) {
-    record.invalidate_retry_freshness();
 }
 
 /// Stable launch params derived from an existing recovery record.
@@ -1975,6 +1927,7 @@ impl RecoveryExecution {
         if snapshot.unread.is_empty() {
             return Ok(Vec::new());
         }
+        crate::runtime_state::unique_message_ids(&snapshot.unread)?;
         let capacity = self.inner.mailbox.capacity();
         let pending = snapshot.unread;
         let mailbox_barrier = AgentMailboxSnapshot {
@@ -1990,34 +1943,35 @@ impl RecoveryExecution {
         })
         .await?;
 
-        // Hold the state lock across the synchronous drain and pending-batch installation so no
-        // cancellation point can strand drained messages without a recorded pending batch.
+        // The live unread queue remains intact until each message's history append succeeds and
+        // the caller acknowledges it through `acknowledge_mailbox_message`, which removes both
+        // live and durable entries together.
         let mut state = self.inner.state.lock().await;
-        let drained = self.inner.mailbox.drain_all();
-        if drained.len() < pending.len() || drained[..pending.len()] != pending[..] {
-            // The queue was altered while the barrier was in flight; fail closed and restore
-            // every drained entry so the live inbox is not left empty.
-            for message in drained {
-                let _ = self.inner.mailbox.push(message);
-            }
-            return Err(recovery_error(
-                "mailbox changed while recording the delivery barrier",
-            ));
-        }
-        for message in &drained[pending.len()..] {
-            if self.inner.mailbox.push(message.clone()) {
-                tracing::warn!(
-                    agent = %self.inner.agent_id.0,
-                    "agent mailbox overflow while retaining newly routed messages"
-                );
-            }
-        }
         state.pending_inbox = Some(PendingInbox {
             base_binding: state.record.history_binding.clone(),
             entries: pending.clone(),
         });
         drop(state);
         Ok(pending)
+    }
+
+    /// Acknowledges one consumed mailbox message on the live inbox and in durable session data
+    /// through the execution's private lease and the agent mailbox binding.
+    pub(crate) async fn acknowledge_mailbox_message(
+        &self,
+        message_id: &rcode_protocol::MessageId,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        let (capability, revoker) =
+            rcode_protocol::SessionDataGrant::new(Arc::clone(&self.inner.lease));
+        let outcome = crate::runtime_state::acknowledge_consumed_mailbox(
+            &capability,
+            &self.inner.mailbox,
+            &self.inner.agent_id,
+            message_id,
+        )
+        .await;
+        revoker.revoke();
+        outcome
     }
 
     /// Records one ordered lease append receipt for the pending injection batch.
@@ -2464,27 +2418,13 @@ impl RecoveryExecution {
                 "interrupted iteration has no remaining logical iterations",
             ));
         }
-        let mut unread = pending_uncommitted.clone();
-        if pending_uncommitted.is_empty() {
-            unread.extend(live.unread.iter().cloned());
-            if unread.len() > capacity {
-                let drop_count = unread.len() - capacity;
-                unread.drain(..drop_count);
-            }
-        } else {
-            unread.extend(self.inner.mailbox.drain_all());
-            if unread.len() > capacity {
-                let drop_count = unread.len() - capacity;
-                unread.drain(..drop_count);
-            }
-            for message in &unread {
-                if self.inner.mailbox.push(message.clone()) {
-                    tracing::warn!(
-                        agent = %self.inner.agent_id.0,
-                        "agent mailbox overflow while restoring uncommitted notices"
-                    );
-                }
-            }
+        let _ = pending_uncommitted;
+        // Durable protocol acknowledgement removes live entries only after history commit, so
+        // the remaining live unread snapshot is exactly the authoritative uncommitted set.
+        let mut unread = live.unread;
+        if unread.len() > capacity {
+            let drop_count = unread.len() - capacity;
+            unread.drain(..drop_count);
         }
         let mut next = state.record.clone();
         next.mailbox = AgentMailboxSnapshot { capacity, unread };
@@ -2626,27 +2566,11 @@ impl RecoveryExecution {
         }
         state.pending_inbox = None;
         state.pending_injections = None;
-        let mut unread = pending_uncommitted.clone();
-        if pending_uncommitted.is_empty() {
-            unread.extend(live.unread.iter().cloned());
-            if unread.len() > capacity {
-                let drop_count = unread.len() - capacity;
-                unread.drain(..drop_count);
-            }
-        } else {
-            unread.extend(self.inner.mailbox.drain_all());
-            if unread.len() > capacity {
-                let drop_count = unread.len() - capacity;
-                unread.drain(..drop_count);
-            }
-            for message in &unread {
-                if self.inner.mailbox.push(message.clone()) {
-                    tracing::warn!(
-                        agent = %self.inner.agent_id.0,
-                        "agent mailbox overflow while restoring uncommitted notices"
-                    );
-                }
-            }
+        let _ = pending_uncommitted;
+        let mut unread = live.unread;
+        if unread.len() > capacity {
+            let drop_count = unread.len() - capacity;
+            unread.drain(..drop_count);
         }
         next.mailbox = AgentMailboxSnapshot { capacity, unread };
         next.history_binding = binding;
@@ -2796,7 +2720,7 @@ pub(crate) async fn prepare_root_turn(
     let existing = load_record(lease, session_id, &agent.agent_id).await?;
     let history = lease.load_messages(&agent.agent_id).await?;
     if let Some(existing) = existing.as_ref() {
-        crate::checkpoint::reconcile_root_inbox_with_record(
+        crate::runtime_state::reconcile_root_inbox_with_record(
             &mailbox,
             &existing.mailbox,
             &existing.history_binding,
@@ -3697,7 +3621,7 @@ pub(crate) async fn prepare_report_continuation(
         ));
     };
     let history = lease.load_messages(agent_id).await?;
-    crate::checkpoint::reconcile_root_inbox_with_record(
+    crate::runtime_state::reconcile_root_inbox_with_record(
         &mailbox,
         &record.mailbox,
         &record.history_binding,
@@ -3763,6 +3687,11 @@ mod tests {
         }
     }
 
+    type TestNamespaceKey = (
+        rcode_protocol::SessionDataOwner,
+        rcode_protocol::DataNamespace,
+    );
+
     struct TestLease {
         session_id: SessionId,
         messages: StdMutex<HashMap<AgentId, Vec<DialogMessage>>>,
@@ -3770,6 +3699,39 @@ mod tests {
         fail_store: StdMutex<bool>,
         children: StdMutex<Option<Vec<ChildConversation>>>,
         load_hold: StdMutex<Option<Arc<LoadHold>>>,
+        data: StdMutex<HashMap<TestNamespaceKey, HashMap<String, rcode_protocol::DataEntry>>>,
+    }
+
+    fn test_data_key_valid(key: &str) -> CoreResult<()> {
+        if key.is_empty() || key.len() > rcode_protocol::DATA_KEY_MAX_BYTES || key.contains('\0') {
+            return Err(CoreError::Config("invalid session data key".to_string()));
+        }
+        Ok(())
+    }
+
+    fn test_data_value_valid(value: &serde_json::Value) -> CoreResult<()> {
+        let encoded = serde_json::to_vec(value)
+            .map_err(|_| CoreError::Config("invalid session data value".to_string()))?;
+        if encoded.len() > rcode_protocol::DATA_VALUE_MAX_BYTES {
+            return Err(CoreError::LimitExceeded {
+                resource: "session data value bytes".to_string(),
+                limit: rcode_protocol::DATA_VALUE_MAX_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    fn test_data_expectation_matches(
+        expected: rcode_protocol::DataExpectation,
+        current: Option<&rcode_protocol::DataEntry>,
+    ) -> bool {
+        match expected {
+            rcode_protocol::DataExpectation::Any => true,
+            rcode_protocol::DataExpectation::Absent => current.is_none(),
+            rcode_protocol::DataExpectation::Revision(revision) => {
+                current.is_some_and(|entry| entry.revision == revision)
+            }
+        }
     }
 
     impl TestLease {
@@ -3781,6 +3743,7 @@ mod tests {
                 fail_store: StdMutex::new(false),
                 children: StdMutex::new(None),
                 load_hold: StdMutex::new(None),
+                data: StdMutex::new(HashMap::new()),
             }
         }
 
@@ -3868,6 +3831,142 @@ mod tests {
             Ok(true)
         }
 
+        async fn data_get(
+            &self,
+            owner: &rcode_protocol::SessionDataOwner,
+            namespace: &rcode_protocol::DataNamespace,
+            key: &str,
+        ) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+            test_data_key_valid(key)?;
+            Ok(self
+                .data
+                .lock()
+                .unwrap()
+                .get(&(owner.clone(), namespace.clone()))
+                .and_then(|entries| entries.get(key))
+                .cloned())
+        }
+
+        async fn data_contains(
+            &self,
+            owner: &rcode_protocol::SessionDataOwner,
+            namespace: &rcode_protocol::DataNamespace,
+            key: &str,
+        ) -> CoreResult<bool> {
+            Ok(self.data_get(owner, namespace, key).await?.is_some())
+        }
+
+        async fn data_keys(
+            &self,
+            owner: &rcode_protocol::SessionDataOwner,
+            namespace: &rcode_protocol::DataNamespace,
+        ) -> CoreResult<Vec<String>> {
+            let mut keys: Vec<String> = self
+                .data
+                .lock()
+                .unwrap()
+                .get(&(owner.clone(), namespace.clone()))
+                .map(|entries| entries.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            Ok(keys)
+        }
+
+        async fn data_set(
+            &self,
+            owner: &rcode_protocol::SessionDataOwner,
+            namespace: &rcode_protocol::DataNamespace,
+            key: &str,
+            expectation: rcode_protocol::DataExpectation,
+            value: serde_json::Value,
+        ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+            use rcode_protocol::{
+                DataApplied, DataCommit, DataEntry, DataMutationOutcome, DATA_NAMESPACE_MAX_KEYS,
+            };
+            test_data_key_valid(key)?;
+            test_data_value_valid(&value)?;
+            let mut data = self.data.lock().unwrap();
+            let entries = data.entry((owner.clone(), namespace.clone())).or_default();
+            let current = entries.get(key);
+            if !test_data_expectation_matches(expectation, current) {
+                return Ok(DataMutationOutcome::Conflict {
+                    current: current.cloned(),
+                });
+            }
+            if current.is_some_and(|entry| entry.value == value) {
+                return Ok(DataMutationOutcome::Unchanged);
+            }
+            if current.is_none() && entries.len() >= DATA_NAMESPACE_MAX_KEYS {
+                return Err(CoreError::LimitExceeded {
+                    resource: "session data keys".to_string(),
+                    limit: DATA_NAMESPACE_MAX_KEYS,
+                });
+            }
+            let revision = match current {
+                Some(entry) => entry.revision.checked_add(1).ok_or_else(|| CoreError::External {
+                    extension: "rcode-agent-runtime".to_string(),
+                    message: "session data revision overflow".to_string(),
+                })?,
+                None => 1,
+            };
+            let entry = DataEntry { value, revision };
+            entries.insert(key.to_string(), entry.clone());
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Set(entry),
+            }))
+        }
+
+        async fn data_remove(
+            &self,
+            owner: &rcode_protocol::SessionDataOwner,
+            namespace: &rcode_protocol::DataNamespace,
+            key: &str,
+            expectation: rcode_protocol::DataExpectation,
+        ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+            use rcode_protocol::{DataApplied, DataCommit, DataMutationOutcome};
+            test_data_key_valid(key)?;
+            let mut data = self.data.lock().unwrap();
+            let identity = (owner.clone(), namespace.clone());
+            let current = data.get(&identity).and_then(|entries| entries.get(key));
+            if !test_data_expectation_matches(expectation, current) {
+                return Ok(DataMutationOutcome::Conflict {
+                    current: current.cloned(),
+                });
+            }
+            if current.is_none() {
+                return Ok(DataMutationOutcome::Unchanged);
+            }
+            if let Some(entries) = data.get_mut(&identity) {
+                entries.remove(key);
+                if entries.is_empty() {
+                    data.remove(&identity);
+                }
+            }
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Removed,
+            }))
+        }
+
+        async fn data_clear(
+            &self,
+            owner: &rcode_protocol::SessionDataOwner,
+            namespace: &rcode_protocol::DataNamespace,
+        ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+            use rcode_protocol::{DataApplied, DataCommit, DataMutationOutcome};
+            let removed = self
+                .data
+                .lock()
+                .unwrap()
+                .remove(&(owner.clone(), namespace.clone()))
+                .map_or(0, |entries| entries.len());
+            if removed == 0 {
+                return Ok(DataMutationOutcome::Unchanged);
+            }
+            Ok(DataMutationOutcome::Applied(DataCommit {
+                applied: DataApplied::Cleared { removed },
+            }))
+        }
+
         async fn release(&self) -> CoreResult<()> {
             Ok(())
         }
@@ -3938,13 +4037,10 @@ mod tests {
             name: "lookup".to_string(),
             arguments: serde_json::Map::new(),
         };
-        let result = rcode_protocol::ToolCallResult {
-            call_id: "call-1".to_string(),
-            name: "lookup".to_string(),
-            output: "ok".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = rcode_protocol::ToolCallResult { call_id: "call-1".to_string(),
+        name: "lookup".to_string(),
+        output: "ok".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         vec![
             anchored_user(anchor, "input"),
             DialogMessage::assistant("calling", vec![call], 2),
@@ -4146,8 +4242,13 @@ mod tests {
             to: agent_id.clone(),
             kind: "note".to_string(),
             body: "pending".to_string(),
+            message_id: rcode_protocol::MessageId::new("pending-1"),
         };
-        assert!(!mailbox.push(message.clone()));
+        let (capability, revoker) = rcode_protocol::SessionDataGrant::new(lease.as_lease());
+        let binding = crate::runtime_state::mailbox_binding(&capability, &agent_id).unwrap();
+        let outcome = mailbox.push(&binding, message.clone()).await.unwrap();
+        assert!(!outcome.overflowed);
+        revoker.revoke();
         execution
             .finalize(&scope, TurnCompletionStatus::Cancelled, false)
             .await
@@ -4164,6 +4265,7 @@ mod tests {
             to: agent_id.clone(),
             kind: "note".to_string(),
             body: body.to_string(),
+            message_id: rcode_protocol::MessageId::new(body),
         }
     }
 
@@ -4181,13 +4283,26 @@ mod tests {
         notice
     }
 
+    async fn push_test_mailbox(
+        lease: &Arc<dyn SessionLease>,
+        mailbox: &AgentMailbox,
+        agent_id: &AgentId,
+        message: AgentMailboxMessage,
+    ) {
+        let (capability, revoker) =
+            rcode_protocol::SessionDataGrant::new(Arc::clone(lease));
+        let binding = crate::runtime_state::mailbox_binding(&capability, agent_id).unwrap();
+        mailbox.push(&binding, message).await.unwrap();
+        revoker.revoke();
+    }
+
     #[tokio::test]
     async fn mailbox_barrier_failure_never_drains_the_live_inbox() {
         let session_id = SessionId::new("session-mailbox-barrier");
         let (lease, _scope, execution, agent_id, _anchor, _history, mailbox) =
             armed_root_execution(&session_id, 2).await;
         let message = mailbox_message(&session_id, &agent_id, "keep");
-        assert!(!mailbox.push(message.clone()));
+        push_test_mailbox(&lease.as_lease(), &mailbox, &agent_id, message.clone()).await;
         *lease.fail_store.lock().unwrap() = true;
         assert!(execution.begin_mailbox_commit().await.is_err());
         assert_eq!(
@@ -4211,16 +4326,21 @@ mod tests {
         let second = mailbox_message(&session_id, &agent_id, "two");
         let third = mailbox_message(&session_id, &agent_id, "three");
         for message in [&first, &second, &third] {
-            assert!(!mailbox.push(message.clone()));
+            push_test_mailbox(&lease.as_lease(), &mailbox, &agent_id, message.clone()).await;
         }
         let batch = execution.begin_mailbox_commit().await.unwrap();
         assert_eq!(batch, vec![first.clone(), second.clone(), third.clone()]);
-        assert!(mailbox.snapshot().unread.is_empty());
+        assert_eq!(mailbox.snapshot().unread.len(), 3);
 
-        // The settlement path commits the first two notices before cancellation finalizes.
+        // The settlement path commits and acknowledges the first two notices before cancellation
+        // finalizes.
         for message in [&first, &second] {
             lease
                 .append_message(&agent_id, mailbox_notice(message))
+                .await
+                .unwrap();
+            execution
+                .acknowledge_mailbox_message(&message.message_id)
                 .await
                 .unwrap();
         }
@@ -4235,88 +4355,6 @@ mod tests {
             lease.load_messages(&agent_id).await.unwrap().len(),
             3,
             "the baseline input and two committed notices remain in history"
-        );
-    }
-
-    #[test]
-    fn authoritative_shared_artifacts_never_prefers_a_stale_child_snapshot() {
-        let old = ArtifactEntry {
-            key: "notes".to_string(),
-            author: AgentId::new("root"),
-            content: "v1".to_string(),
-            created_at_ms: 1,
-        };
-        let new = ArtifactEntry {
-            key: "notes".to_string(),
-            author: AgentId::new("child"),
-            content: "v2".to_string(),
-            created_at_ms: 2,
-        };
-        let child_snapshot = AgentArtifactSnapshot {
-            revision: 1,
-            entries: vec![old.clone()],
-        };
-        let session_snapshot = AgentArtifactSnapshot {
-            revision: 2,
-            entries: vec![old.clone(), new.clone()],
-        };
-        let selected =
-            authoritative_shared_artifacts([&child_snapshot, &session_snapshot].into_iter())
-                .unwrap()
-                .unwrap();
-        assert_eq!(selected, session_snapshot);
-
-        let conflicting = AgentArtifactSnapshot {
-            revision: 1,
-            entries: vec![ArtifactEntry {
-                content: "other".to_string(),
-                ..old
-            }],
-        };
-        assert!(
-            authoritative_shared_artifacts([&child_snapshot, &conflicting].into_iter()).is_err(),
-            "conflicting snapshots at one revision must fail closed"
-        );
-    }
-
-    #[test]
-    fn reconcile_shared_artifacts_appends_only_newer_versions() {
-        let store = ArtifactStore::new();
-        let v1 = ArtifactEntry {
-            key: "notes".to_string(),
-            author: AgentId::new("a"),
-            content: "v1".to_string(),
-            created_at_ms: 1,
-        };
-        let v2 = ArtifactEntry {
-            key: "notes".to_string(),
-            author: AgentId::new("b"),
-            content: "v2".to_string(),
-            created_at_ms: 2,
-        };
-        let other = ArtifactEntry {
-            key: "alpha".to_string(),
-            author: AgentId::new("a"),
-            content: "alpha".to_string(),
-            created_at_ms: 3,
-        };
-        store.append(v1.clone());
-        let newer = AgentArtifactSnapshot {
-            revision: 3,
-            entries: vec![other.clone(), v1.clone(), v2.clone()],
-        };
-        reconcile_shared_artifacts(&store, &newer).unwrap();
-        assert_eq!(capture_store_artifacts(&store).entries, newer.entries);
-
-        let older = AgentArtifactSnapshot {
-            revision: 1,
-            entries: vec![v1.clone()],
-        };
-        reconcile_shared_artifacts(&store, &older).unwrap();
-        assert_eq!(
-            capture_store_artifacts(&store).entries,
-            newer.entries,
-            "an older child snapshot must never roll the session store back"
         );
     }
 
@@ -6102,13 +6140,17 @@ mod tests {
             armed_root_execution(&session_id, 2).await;
         let first = mailbox_message(&session_id, &agent_id, "one");
         let second = mailbox_message(&session_id, &agent_id, "two");
-        assert!(!mailbox.push(first.clone()));
-        assert!(!mailbox.push(second.clone()));
+        push_test_mailbox(&lease.as_lease(), &mailbox, &agent_id, first.clone()).await;
+        push_test_mailbox(&lease.as_lease(), &mailbox, &agent_id, second.clone()).await;
         let batch = execution.begin_mailbox_commit().await.unwrap();
         assert_eq!(batch, vec![first.clone(), second.clone()]);
-        assert!(mailbox.snapshot().unread.is_empty());
+        assert_eq!(mailbox.snapshot().unread.len(), 2);
         lease
             .append_message(&agent_id, mailbox_notice(&first))
+            .await
+            .unwrap();
+        execution
+            .acknowledge_mailbox_message(&first.message_id)
             .await
             .unwrap();
         execution.complete_interrupted_iteration(false).await.unwrap();
@@ -6531,13 +6573,10 @@ mod tests {
                 name: tool_name.clone(),
                 arguments: serde_json::Map::new(),
             },
-            result: (status != BgTaskStatus::OutcomeUnknown).then(|| ToolCallResult {
-                call_id,
-                name: tool_name,
-                output: "done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            result: (status != BgTaskStatus::OutcomeUnknown).then(|| ToolCallResult { call_id,
+            name: tool_name,
+            output: "done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
             provider_extra: None,
             display_eligible: false,
             display_id: None,

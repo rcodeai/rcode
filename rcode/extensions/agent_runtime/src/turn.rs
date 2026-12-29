@@ -13,7 +13,6 @@ use crate::config::AgentRuntimeConfig;
 use crate::config_bindings::selected_role;
 use crate::execution_metrics::ExecutionMetrics;
 use crate::injection::{ClaimOutcome, InjectionQueue, IterationRace};
-use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
 use crate::recovery::{self, RecoveryExecution};
 use crate::runtime::{ActiveTurn, RuntimeCore, SessionHandle};
@@ -28,19 +27,20 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, AgentRetryProvenance,
+    AcceptedReplyProof, AgentContextState, AgentId, ContextExecution, AgentRecoveryPhase, AgentRetryBlockReason, AgentRetryProvenance,
     ChildDisplayEvent, DialogMessage, FinishReason, LlmErrorEvent,
     LlmErrorHookPayload, LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent,
     LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload,
     LlmStreamEvent, LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability,
     NativeContinuationDialect, OperationId, OperationSource, ProviderContinuation,
-    ProviderRegistry, Role, SessionLease, SessionModelConfig, ThinkingDisplay,
+    ProviderRegistry, Role, SessionId, SessionLease, SessionModelConfig, ThinkingDisplay,
     InvocationFailureFeedback, InvocationRetryPolicy, ProviderAdmission, ProviderFailure,
     RouteFeedback,
     TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext, TokenUsage, ToolCallRequest,
     ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentationHandle, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
-    TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
+    TurnStartedEvent, TurnState, TurnSubmittedEvent, ImageAttachment, ImageAttachments,
+    IMAGE_ATTACHMENTS_KEY, PROVIDER_CONTINUATION_KEY, ACCEPTED_REPLY_KEY,
     THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY, TOOL_PRESENTATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
     TOOL_RESULT_OUTCOME_KEY, BGTASK_PRIVATE_EXTRA_KEYS, active_tool_history_start,
     strip_bgtask_extra, validate_tool_history,
@@ -185,10 +185,18 @@ fn build_retry_provenance(
 fn retryable_model_failure(error: &CoreError) -> bool {
     !matches!(error, CoreError::LimitExceeded { .. })
 }
+fn context_route_window(snapshot: &rcode_protocol::ModelCatalogSnapshot, logical: &ModelSpec) -> Option<u64> {
+    snapshot.providers.iter()
+        .find(|catalog| catalog.provider_id == logical.provider)
+        .and_then(|catalog| catalog.models.iter().find(|model| model.id == logical.model))
+        .and_then(|model| model.context_window)
+}
+
 
 enum LlmFailure {
     Cancelled,
     Unavailable(CoreError),
+    Overflow(CoreError),
     PreDispatch(CoreError),
     Error {
         error: CoreError,
@@ -206,6 +214,7 @@ enum ProviderCacheCandidate {
 struct LlmSuccess {
     response: LlmResponse,
     request: LlmRequest,
+    post_hook_request: LlmRequest,
     provider: Arc<dyn LlmProvider>,
     logical: ModelSpec,
     admission: Arc<ProviderAdmission>,
@@ -214,6 +223,7 @@ struct LlmSuccess {
     thinking_streamed: bool,
     request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
+    effective_window: Option<u64>,
 }
 
 enum ToolFailure {
@@ -236,6 +246,7 @@ struct ProviderAttempt {
     llm_call_id: u64,
     request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
+    effective_window: Option<u64>,
 }
 
 struct PinnedNativeProvider {
@@ -245,6 +256,7 @@ struct PinnedNativeProvider {
     capability: NativeContinuationCapability,
     logical: ModelSpec,
     admission: Option<Arc<ProviderAdmission>>,
+    effective_window: Option<u64>,
 }
 
 struct ResumedNativeDispatch {
@@ -338,6 +350,7 @@ async fn append_history_message(
     } else {
         message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     }
+    let message = crate::runtime_state::assign_dialog_id(message);
     if let Some(settlement) = turn_scope.service::<SettlementRegistry>() {
         settlement
             .append_message(turn_scope, agent_id, lease, message)
@@ -346,6 +359,27 @@ async fn append_history_message(
         let gate = session.background.persistence.history_gate(agent_id);
         let _guard = gate.lock_owned().await;
         lease.append_message(agent_id, message).await
+    }
+}
+
+async fn acknowledge_mailbox_message(
+    scope: &Scope,
+    mailbox: &rcode_protocol::AgentMailbox,
+    agent_id: &AgentId,
+    recovery: Option<&RecoveryExecution>,
+    message_id: &rcode_protocol::MessageId,
+) -> CoreResult<()> {
+    let outcome = if let Some(recovery) = recovery {
+        recovery.acknowledge_mailbox_message(message_id).await?
+    } else {
+        let capability = scope.get_inherited(&keys::SESSION_DATA)?
+            .ok_or_else(|| CoreError::Config("session data capability is missing".into()))?;
+        crate::runtime_state::acknowledge_consumed_mailbox(&capability, mailbox, agent_id, message_id).await?
+    };
+    match outcome {
+        rcode_protocol::DataMutationOutcome::Applied(_) | rcode_protocol::DataMutationOutcome::Unchanged => Ok(()),
+        rcode_protocol::DataMutationOutcome::Conflict { .. } => Err(CoreError::Config("mailbox acknowledgement conflicted".into())),
+        rcode_protocol::DataMutationOutcome::CommittedDurabilityFailure { source, .. } => Err(source),
     }
 }
 
@@ -457,6 +491,10 @@ fn native_prefix_digest(request: &LlmRequest, prefix_len: usize) -> CoreResult<S
             ))
         },
     )?;
+    Ok(hash_native_prefix(&bytes))
+}
+
+fn hash_native_prefix(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let hex = b"0123456789abcdef";
     let mut encoded = String::with_capacity(digest.len() * 2);
@@ -464,7 +502,104 @@ fn native_prefix_digest(request: &LlmRequest, prefix_len: usize) -> CoreResult<S
         encoded.push(hex[(byte >> 4) as usize] as char);
         encoded.push(hex[(byte & 0x0f) as usize] as char);
     }
-    Ok(encoded)
+    encoded
+}
+
+fn native_replay_prefix_digest(request: &LlmRequest, prefix_len: usize) -> CoreResult<String> {
+    let bytes = rcode_protocol::native_continuation_replay_prefix_bytes(request, prefix_len)
+        .map_err(|error| continuation_error(format!("cannot fingerprint native replay prefix: {error:?}")))?;
+    Ok(hash_native_prefix(&bytes))
+}
+
+fn validate_replay_request(
+    request: &mut LlmRequest,
+    target: &ModelSpec,
+    authoritative: &[DialogMessage],
+    continuations: &[NativeHistoryEntry],
+    provider: &Arc<dyn LlmProvider>,
+    capability: Option<&NativeContinuationCapability>,
+    active_history_start: usize,
+    native_override: Option<Option<rcode_protocol::NativeCompaction>>,
+) -> CoreResult<Option<rcode_protocol::NativeCompaction>> {
+    if request.provider != target.provider || request.model != target.model {
+        return Err(continuation_error("context replay target does not match the admitted attempt"));
+    }
+    validate_tool_history(&request.messages).map_err(continuation_error)?;
+    if request.extra.contains_key(ACCEPTED_REPLY_KEY) {
+        return Err(continuation_error("effective request carries untrusted accepted reply proof metadata"));
+    }
+    let mut projected_ids = HashSet::new();
+    for id in request.messages.iter().filter_map(|message| message.id.as_ref()) {
+        if id.as_str().is_empty() || !projected_ids.insert(id.clone()) {
+            return Err(continuation_error("effective request contains an invalid or duplicate message ID"));
+        }
+    }
+    for message in &request.messages {
+        if let Some(value) = message.extra.get(ACCEPTED_REPLY_KEY) {
+            let Some(id) = message.id.as_ref() else {
+                return Err(continuation_error("derived message carries accepted reply proof metadata"));
+            };
+            let Some(canonical) = authoritative.iter().find(|candidate| candidate.id.as_ref() == Some(id)) else {
+                return Err(continuation_error("derived message carries accepted reply proof metadata"));
+            };
+            if canonical.extra.get(ACCEPTED_REPLY_KEY) != Some(value) {
+                return Err(continuation_error("effective request altered accepted reply proof metadata"));
+            }
+        }
+    }
+    let native = match native_override {
+        Some(native) => native,
+        None => match request.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY) {
+            Some(value) => Some(serde_json::from_value(value)
+                .map_err(|_| continuation_error("trusted replay carries malformed native compaction"))?),
+            None => None,
+        },
+    };
+    if let Some(native) = native.as_ref() {
+        attach_compaction(request, native, provider.as_ref(), capability)?;
+    }
+    attach_native_history(
+        request, authoritative, continuations, active_history_start,
+        provider.as_ref(), capability,
+    )?;
+    if capability.map_or(false, |capability| capability.dialect == NativeContinuationDialect::AnthropicMessages) {
+        validate_anthropic_tool_history(authoritative, request, continuations, active_history_start)?;
+    }
+    Ok(native)
+}
+
+fn attach_compaction(
+    request: &mut LlmRequest,
+    native: &rcode_protocol::NativeCompaction,
+    provider: &dyn LlmProvider,
+    capability: Option<&NativeContinuationCapability>,
+) -> CoreResult<()> {
+    let capability = capability.ok_or_else(|| continuation_error("native compaction capability is unavailable"))?;
+    if native.version != 1 || provider.id() != request.provider
+        || native.provider != request.provider || native.model != request.model
+        || capability.scope.is_empty() || native.scope != capability.scope
+        || native.dialect != capability.dialect
+    {
+        return Err(continuation_error("native compaction does not match the physical provider capability"));
+    }
+    let active_start = active_tool_history_start(&request.messages);
+    let mut boundary = None;
+    for index in 1..=active_start {
+        if native_prefix_digest(request, index)? == native.source_prefix
+            && validate_tool_history(&request.messages[..index]).is_ok()
+        {
+            if boundary.replace(index).is_some() {
+                return Err(continuation_error("native compaction source boundary is ambiguous"));
+            }
+        }
+    }
+    if boundary.is_none() {
+        return Err(continuation_error("native compaction source prefix does not match a settled request boundary"));
+    }
+    let value = serde_json::to_value(native)
+        .map_err(|_| continuation_error("cannot encode native compaction"))?;
+    request.extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.to_string(), value);
+    Ok(())
 }
 
 enum NativeBinding {
@@ -509,7 +644,7 @@ fn validate_native_binding(
             "native continuation dialect or scope does not match provider capability",
         ));
     }
-    let expected_prefix = native_prefix_digest(request, prefix_len)?;
+    let expected_prefix = native_replay_prefix_digest(request, prefix_len)?;
     if continuation.prefix != expected_prefix {
         return Ok(NativeBinding::PrefixMismatch);
     }
@@ -517,26 +652,32 @@ fn validate_native_binding(
 }
 
 fn mask_request_message_keys(request: &mut LlmRequest) {
+    request.extra.remove(ACCEPTED_REPLY_KEY);
     request.extra.remove(THINKING_DISPLAY_KEY);
     request.extra.remove(PROVIDER_CONTINUATION_KEY);
     request.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     request.extra.remove(TOOL_PRESENTATION_KEY);
+    request.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY);
     strip_bgtask_extra(&mut request.extra);
     for message in &mut request.messages {
+        message.extra.remove(ACCEPTED_REPLY_KEY);
         message.extra.remove(THINKING_DISPLAY_KEY);
         message.extra.remove(PROVIDER_CONTINUATION_KEY);
         message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
         message.extra.remove(TOOL_PRESENTATION_KEY);
+        message.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY);
         strip_bgtask_extra(&mut message.extra);
     }
 }
 
 fn mask_response_keys(response: &mut LlmResponse) {
+    response.extra.remove(ACCEPTED_REPLY_KEY);
     response.extra.remove(THINKING_DISPLAY_KEY);
     response.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.extra.remove(TOOL_PRESENTATION_KEY);
     strip_bgtask_extra(&mut response.extra);
+    response.message.extra.remove(ACCEPTED_REPLY_KEY);
     response.message.extra.remove(THINKING_DISPLAY_KEY);
     response.message.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
@@ -583,7 +724,8 @@ fn native_history_message_matches(authoritative: &DialogMessage, request: &Dialo
     let is_runtime_key = |key: &str| {
         matches!(
             key,
-            THINKING_DISPLAY_KEY
+            ACCEPTED_REPLY_KEY
+                | THINKING_DISPLAY_KEY
                 | PROVIDER_CONTINUATION_KEY
                 | TURN_DISPLAY_ANCHOR_KEY
                 | TOOL_PRESENTATION_KEY
@@ -603,6 +745,111 @@ fn native_history_message_matches(authoritative: &DialogMessage, request: &Dialo
             .keys()
             .filter(|key| !is_runtime_key(key.as_str()))
             .all(|key| authoritative.extra.contains_key(key))
+}
+
+fn canonical_request_matches(canonical: &[DialogMessage], dispatched: &[DialogMessage]) -> bool {
+    if canonical.len() != dispatched.len() {
+        return false;
+    }
+    canonical.iter().zip(dispatched).all(|(authoritative, message)| {
+        let Some(id) = authoritative.id.as_ref().filter(|id| !id.as_str().is_empty()) else {
+            return false;
+        };
+        message.id.as_ref() == Some(id) && native_history_message_matches(authoritative, message)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accepted_reply_proof(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    authoritative: &[DialogMessage],
+    post_hook: &LlmRequest,
+    effective: &LlmRequest,
+    trusted_finish_reason: FinishReason,
+    trusted_message: &DialogMessage,
+    assistant: &DialogMessage,
+) -> Option<AcceptedReplyProof> {
+    if !matches!(trusted_finish_reason, FinishReason::Stop | FinishReason::ToolCalls)
+        || trusted_message.role != assistant.role
+        || trusted_message.content != assistant.content
+        || trusted_message.tool_calls != assistant.tool_calls
+        || trusted_message.tool_call_id != assistant.tool_call_id
+        || !canonical_request_matches(authoritative, &post_hook.messages)
+    {
+        return None;
+    }
+    let confirmed = rcode_protocol::confirmed_prefix_end(authoritative, session_id);
+    if confirmed >= authoritative.len() {
+        return None;
+    }
+    let tail = &authoritative[confirmed..];
+    if effective.messages.len() < tail.len() {
+        return None;
+    }
+    let tail_start = effective.messages.len() - tail.len();
+    if !canonical_request_matches(tail, &effective.messages[tail_start..]) {
+        return None;
+    }
+    let mut canonical_ids = std::collections::HashMap::new();
+    for (index, message) in authoritative.iter().enumerate() {
+        let id = message.id.as_ref().filter(|id| !id.as_str().is_empty())?;
+        canonical_ids.insert(id.as_str().to_string(), index);
+    }
+    let mut last_canonical = None;
+    let mut seen = HashSet::new();
+    for message in &effective.messages[..tail_start] {
+        let id = message.id.as_ref().filter(|id| !id.as_str().is_empty())?;
+        if !seen.insert(id.as_str().to_string()) {
+            return None;
+        }
+        if let Some(index) = canonical_ids.get(id.as_str()).copied() {
+            if index >= confirmed
+                || !native_history_message_matches(&authoritative[index], message)
+                || last_canonical.is_some_and(|previous| index <= previous)
+            {
+                return None;
+            }
+            last_canonical = Some(index);
+        }
+    }
+    let input_id = authoritative.last()?.id.clone()?;
+    let reply_id = assistant.id.clone()?;
+    let proof = AcceptedReplyProof::new(
+        session_id.clone(),
+        agent_id.clone(),
+        reply_id,
+        input_id,
+    );
+    proof.is_valid_for_message(assistant).then_some(proof)
+}
+
+fn validate_hook_message_ids(authoritative: &[DialogMessage], request: &[DialogMessage]) -> CoreResult<()> {
+    let mut known = HashSet::new();
+    for id in authoritative.iter().filter_map(|message| message.id.as_ref()) {
+        if id.as_str().is_empty() || !known.insert(id) {
+            return Err(continuation_error("authoritative history contains an invalid or duplicate message ID"));
+        }
+    }
+    let mut seen = HashSet::new();
+    for id in request.iter().filter_map(|message| message.id.as_ref()) {
+        if !known.contains(id) || !seen.insert(id) {
+            return Err(continuation_error("request hook supplied an unknown or duplicate message ID"));
+        }
+    }
+    Ok(())
+}
+
+fn effective_message_index(authoritative: &DialogMessage, messages: &[DialogMessage]) -> CoreResult<Option<usize>> {
+    let Some(id) = authoritative.id.as_ref() else {
+        return Ok(None);
+    };
+    let mut matches = messages.iter().enumerate().filter(|(_, message)| message.id.as_ref() == Some(id));
+    let first = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return Err(continuation_error("effective request contains a duplicate message ID"));
+    }
+    Ok(first)
 }
 
 fn attach_native_history(
@@ -633,28 +880,29 @@ fn attach_native_history(
                 entry.index
             )));
         };
-        let Some(message) = request.messages.get(entry.index) else {
-            return Err(continuation_error(format!(
-                "native continuation assistant at history index {} was removed from the final request",
-                entry.index
-            )));
+        let Some(effective_index) = effective_message_index(authoritative, &request.messages)? else {
+            if entry.index >= active_history_start {
+                return Err(continuation_error("active native continuation has no matching effective message ID"));
+            }
+            continue;
         };
+        let message = &request.messages[effective_index];
         if authoritative.role != Role::Assistant
             || !native_history_message_matches(authoritative, message)
         {
-            return Err(continuation_error(format!(
-                "final request changed the assistant message carrying native continuation at history index {}",
-                entry.index
-            )));
+            if entry.index >= active_history_start {
+                return Err(continuation_error("active native continuation message changed in the effective request"));
+            }
+            continue;
         }
         match validate_native_binding(
             &entry.continuation,
             provider,
             request,
             capability.expect("matching native identity requires a capability"),
-            entry.index,
+            effective_index,
         )? {
-            NativeBinding::Matched => attach.push(entry),
+            NativeBinding::Matched => attach.push((effective_index, entry)),
             NativeBinding::PrefixMismatch if entry.index >= active_history_start => {
                 return Err(native_prefix_mismatch_error());
             }
@@ -662,8 +910,8 @@ fn attach_native_history(
         }
     }
 
-    for entry in attach {
-        request.messages[entry.index]
+    for (effective_index, entry) in attach {
+        request.messages[effective_index]
             .extra
             .insert(PROVIDER_CONTINUATION_KEY.to_string(), entry.value.clone());
     }
@@ -686,12 +934,10 @@ fn validate_anthropic_tool_history(
     continuations: &[NativeHistoryEntry],
     active_history_start: usize,
 ) -> CoreResult<()> {
-    let required_history_start =
-        active_history_start.min(active_tool_history_start(&request.messages));
     for (index, message) in authoritative_messages
         .iter()
         .enumerate()
-        .skip(required_history_start)
+        .skip(active_history_start)
     {
         if message.role != Role::Assistant || message.tool_calls.is_empty() {
             continue;
@@ -701,11 +947,12 @@ fn validate_anthropic_tool_history(
                 "Anthropic Messages requires matching native continuation state for active assistant tool-call at history index {index}"
             )));
         };
-        let Some(request_message) = request.messages.get(index) else {
+        let Some(effective_index) = effective_message_index(message, &request.messages)? else {
             return Err(continuation_error(format!(
                 "Anthropic Messages final request omitted active assistant tool-call at history index {index}"
             )));
         };
+        let request_message = &request.messages[effective_index];
         if !native_history_message_matches(message, request_message)
             || request_message.extra.get(PROVIDER_CONTINUATION_KEY) != Some(&entry.value)
         {
@@ -715,18 +962,19 @@ fn validate_anthropic_tool_history(
         }
     }
     for (index, message) in request.messages.iter().enumerate() {
-        if index < required_history_start
+        if index < active_tool_history_start(&request.messages)
             || message.role != Role::Assistant
             || message.tool_calls.is_empty()
         {
             continue;
         }
-        let Some(authoritative) = authoritative_messages.get(index) else {
+        let Some(canonical_index) = effective_message_index(message, authoritative_messages)? else {
             return Err(continuation_error(format!(
                 "Anthropic Messages final request added an active assistant tool-call at history index {index}"
             )));
         };
-        let Some(entry) = native_history_entry_at(continuations, index) else {
+        let authoritative = &authoritative_messages[canonical_index];
+        let Some(entry) = native_history_entry_at(continuations, canonical_index) else {
             return Err(continuation_error(format!(
                 "Anthropic Messages requires matching native continuation state for active assistant tool-call at history index {index}"
             )));
@@ -746,7 +994,6 @@ fn validate_anthropic_tool_history(
 fn capture_native_response(
     response: &mut LlmResponse,
     attempt: Option<&ProviderAttempt>,
-    authoritative_message_count: usize,
 ) -> CoreResult<Option<NativeResponseState>> {
     if attempt.is_some() {
         if response.extra.contains_key(PROVIDER_CONTINUATION_KEY) {
@@ -762,11 +1009,6 @@ fn capture_native_response(
                 return Err(continuation_error(format!(
                     "provider response placed '{PROVIDER_CONTINUATION_KEY}' on a non-assistant message"
                 )));
-            }
-            if attempt.request.messages.len() != authoritative_message_count {
-                return Err(continuation_error(
-                    "native response prefix does not map to authoritative leased history",
-                ));
             }
             let continuation: ProviderContinuation =
                 serde_json::from_value(value.clone()).map_err(|_| {
@@ -876,6 +1118,7 @@ fn pin_active_native_provider(
             thinking_level: request.thinking_level.clone(),
         },
         admission: None,
+        effective_window: None,
     })
 }
 
@@ -1054,7 +1297,9 @@ impl RuntimeCore {
         }
         let recovery_generation_guard = recovery::recovery_generation_guard(&turn_scope);
 
-        turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+        let grant = crate::runtime_state::RuntimeSessionDataGrant::new(Arc::clone(&lease));
+        turn_scope.set_local(&crate::runtime_state::RUNTIME_SESSION_LEASE, Arc::clone(&lease));
+        turn_scope.set_local(&keys::SESSION_DATA, grant.capability());
         let execution_metrics = ExecutionMetrics::root(
             agent.agent_id.clone(),
             job.turn_id.clone(),
@@ -1195,6 +1440,7 @@ impl RuntimeCore {
             event.clone(),
         )
         .await;
+        grant.revoke();
         self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
             .await;
         recovery::release_recovery_generation(&turn_scope);
@@ -1240,7 +1486,7 @@ impl RuntimeCore {
         if let Err(error) = validate_tool_history(&history).map_err(continuation_error) {
             return TurnOutcome::failed(error);
         }
-        if let Err(error) = crate::checkpoint::reconcile_root_inbox_with_record(
+        if let Err(error) = crate::runtime_state::reconcile_root_inbox_with_record(
             &session.root_mailbox,
             &record.mailbox,
             &record.history_binding,
@@ -1313,6 +1559,7 @@ impl RuntimeCore {
         &self,
         session: &Arc<SessionHandle>,
         job: &TurnSubmittedEvent,
+        images: &[ImageAttachment],
         operation_id: Option<&OperationId>,
         report_wake: bool,
         wake_outcome: &mut Option<crate::injection_wake::RootWakeJobOutcome>,
@@ -1450,13 +1697,17 @@ impl RuntimeCore {
         // Acquire exactly one lease before any store access and carry it through the whole turn
         // (`AGT-API-07`, `PROTO-INV-04`). Acquisition is cancellation-safe.
         let mut recovery_generation_guard = None;
+        let mut session_data_grant = None;
         let (outcome, lease, settlement, metrics_record) =
             match self
                 .acquire_turn_lease(&turn_scope, session, &job.turn_id)
                 .await
             {
                 LeaseAcquisition::Acquired(lease) => {
-                    turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+                    let grant = crate::runtime_state::RuntimeSessionDataGrant::new(Arc::clone(&lease));
+                    turn_scope.set_local(&crate::runtime_state::RUNTIME_SESSION_LEASE, Arc::clone(&lease));
+                    turn_scope.set_local(&keys::SESSION_DATA, grant.capability());
+                    session_data_grant = Some(grant);
                     let execution_metrics = ExecutionMetrics::root(
                         agent.agent_id.clone(),
                         job.turn_id.clone(),
@@ -1480,6 +1731,7 @@ impl RuntimeCore {
                                 &agent,
                                 &config,
                                 job,
+                                images,
                                 &lease,
                                 &mut prompt_cache,
                                 &execution_metrics,
@@ -1619,6 +1871,9 @@ impl RuntimeCore {
         )
         .await;
 
+        if let Some(grant) = session_data_grant.as_ref() {
+            grant.revoke();
+        }
         if lease.is_some() {
             self.release_worker_turn_lease(session, &job.turn_id, lease)
                 .await;
@@ -1754,6 +2009,7 @@ impl RuntimeCore {
         agent: &AgentContextState,
         config: &AgentRuntimeConfig,
         job: &TurnSubmittedEvent,
+        images: &[ImageAttachment],
         lease: &Arc<dyn SessionLease>,
         prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
@@ -1922,7 +2178,14 @@ impl RuntimeCore {
             Err(error) => return TurnOutcome::failed(error),
         }
 
-        let user_message = DialogMessage::user(hook_payload.input, now_ms());
+        let mut user_message = DialogMessage::user(hook_payload.input, now_ms());
+        if !images.is_empty() {
+            let envelope = ImageAttachments { version: 1, images: images.to_vec() };
+            match serde_json::to_value(envelope) {
+                Ok(value) => { user_message.extra.insert(IMAGE_ATTACHMENTS_KEY.to_string(), value); }
+                Err(error) => return TurnOutcome::failed(error),
+            }
+        }
         let input_anchor = match execution_metrics.execution_input_anchor(&session.session_id) {
             Ok(anchor) => anchor,
             Err(error) => return TurnOutcome::failed(error),
@@ -2387,17 +2650,35 @@ impl RuntimeCore {
             }
             let iteration_scope = turn_scope.fork();
 
-            // Mailbox delivery notices become structured system messages for this iteration.
-            // The durable barrier precedes the drain so a barrier failure loses nothing, and
-            // finalization restores only entries whose notices did not commit to history.
+            // Snapshot unread messages; acknowledge each only after its history notice commits.
             let drained = match recovery.as_ref() {
                 Some(recovery) => match recovery.begin_mailbox_commit().await {
                     Ok(batch) => batch,
                     Err(error) => return TurnOutcome::failed(error),
                 },
-                None => mailbox.drain_all(),
+                None => mailbox.unread(),
             };
+            let mailbox_history = if drained.is_empty() {
+                Vec::new()
+            } else {
+                match lease.load_messages(&agent.agent_id).await {
+                    Ok(history) => history,
+                    Err(error) => return TurnOutcome::failed(error),
+                }
+            };
+            let mut committed_mailbox_ids = HashSet::new();
             for message in drained {
+                let message_id = crate::runtime_state::mailbox_message_id(&message);
+                let already_committed = match crate::runtime_state::committed_mailbox_message_id(&mailbox_history, &message_id) {
+                    Ok(committed) => committed || committed_mailbox_ids.contains(&message_id),
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                if already_committed {
+                    if let Err(error) = acknowledge_mailbox_message(turn_scope, &mailbox, &agent.agent_id, recovery.as_ref(), &message.message_id).await {
+                        return TurnOutcome::failed(error);
+                    }
+                    continue;
+                }
                 let mut notice = DialogMessage::system(message.body, now_ms());
                 notice
                     .extra
@@ -2408,6 +2689,7 @@ impl RuntimeCore {
                 notice
                     .extra
                     .insert("mailbox_to".to_string(), message.to.0.clone().into());
+                notice.extra.insert(rcode_protocol::MAILBOX_MESSAGE_ID_KEY.to_string(), message_id.clone().into());
                 crate::child_display::record(
                     turn_scope,
                     ChildDisplayEvent::System(&notice.content),
@@ -2422,6 +2704,10 @@ impl RuntimeCore {
                 )
                 .await
                 {
+                    return TurnOutcome::failed(error);
+                }
+                committed_mailbox_ids.insert(message_id.clone());
+                if let Err(error) = acknowledge_mailbox_message(turn_scope, &mailbox, &agent.agent_id, recovery.as_ref(), &message.message_id).await {
                     return TurnOutcome::failed(error);
                 }
             }
@@ -2485,10 +2771,12 @@ impl RuntimeCore {
                 None => Vec::new(),
             };
             let mut response = None;
+            let mut trusted_post_hook = None;
             let mut attempt = None;
             let mut thinking_streamed = false;
             let mut last_candidate_error = None;
             let mut last_candidate_provider = initial_candidate.provider.clone();
+            let mut context_recovery_used = false;
 
             for (candidate_index, candidate) in candidates.iter().enumerate() {
                 if let Err(error) = turn_scope.update_local(&keys::TURN_STATE, |state| {
@@ -2514,6 +2802,9 @@ impl RuntimeCore {
                     extra: serde_json::Map::new(),
                 };
                 mask_request_message_keys(&mut request);
+                if let Err(error) = validate_hook_message_ids(&authoritative_messages, &request.messages) {
+                    return TurnOutcome::failed(error);
+                }
 
                 let mut request_payload = LlmRequestHookPayload {
                     session_id: session.session_id.clone(),
@@ -2537,6 +2828,14 @@ impl RuntimeCore {
                         recovery.note_retryable_interruption().await;
                     }
                     return TurnOutcome::cancelled(total_usage);
+                }
+                if let Err(error) = validate_hook_message_ids(&authoritative_messages, &request_payload.request.messages) {
+                    return TurnOutcome::failed(error);
+                }
+                if request_payload.request.extra.contains_key(ACCEPTED_REPLY_KEY)
+                    || request_payload.request.messages.iter().any(|message| message.extra.contains_key(ACCEPTED_REPLY_KEY))
+                {
+                    return TurnOutcome::failed("request hook supplied reserved accepted reply proof metadata");
                 }
                 match before_outcome {
                     Err(error) => return TurnOutcome::failed(error),
@@ -2616,6 +2915,10 @@ impl RuntimeCore {
                                     match registry.admit(&resolved.admission).ok_or_else(|| continuation_error("provider ownership changed before native pin"))
                                         .and_then(|provider| pin_active_native_provider(&physical_request, &authoritative_messages, &native_history, active_history_start, provider)) {
                                         Ok(mut pinned) => {
+                                            pinned.effective_window = match resolved.routed.as_ref() {
+                                                Some((_, selection)) => selection.effective_window,
+                                                None => context_route_window(&registry.model_catalog_snapshot(), &logical),
+                                            };
                                             pinned.logical = logical;
                                             pinned.admission = Some(Arc::new(resolved.admission));
                                             new_pin = Some(pinned);
@@ -2732,6 +3035,7 @@ impl RuntimeCore {
                             prompt_cache.context(),
                             config,
                             limits,
+                            &mut context_recovery_used,
                             &mut next_llm_call_id,
                         ),
                     )
@@ -2832,6 +3136,7 @@ impl RuntimeCore {
                         let LlmSuccess {
                             response: success_response,
                             request,
+                            post_hook_request,
                             provider,
                             capability,
                             logical,
@@ -2840,7 +3145,9 @@ impl RuntimeCore {
                             thinking_streamed: success_thinking_streamed,
                             request_output_duration_ns,
                             cache_candidate,
+                            effective_window,
                         } = success;
+                        trusted_post_hook = Some(post_hook_request);
                         response = Some(success_response);
                         thinking_streamed = success_thinking_streamed;
                         attempt = Some(ProviderAttempt {
@@ -2852,6 +3159,7 @@ impl RuntimeCore {
                             llm_call_id,
                             request_output_duration_ns,
                             cache_candidate,
+                            effective_window,
                         });
                         break;
                     }
@@ -2915,6 +3223,10 @@ impl RuntimeCore {
                             false,
                         )
                         .await;
+                        return TurnOutcome::failed(error);
+                    }
+                    Err(LlmFailure::Overflow(error)) => {
+                        self.report_llm_error(turn_scope, session, agent, turn_id, &request.provider, error.to_string(), false).await;
                         return TurnOutcome::failed(error);
                     }
                     Err(LlmFailure::Cancelled) => {
@@ -2991,14 +3303,22 @@ impl RuntimeCore {
                     return TurnOutcome::failed(error);
                 }
             };
+            if response.message.id.is_some() {
+                return TurnOutcome::failed("provider or short-circuit response supplied a reserved message ID");
+            }
+            if response.extra.contains_key(ACCEPTED_REPLY_KEY)
+                || response.message.extra.contains_key(ACCEPTED_REPLY_KEY)
+            {
+                return TurnOutcome::failed("provider supplied a reserved accepted reply proof");
+            }
             let native_response = match capture_native_response(
                 &mut response,
                 attempt.as_ref(),
-                authoritative_messages.len(),
             ) {
                 Ok(native) => native,
                 Err(error) => return TurnOutcome::failed(error),
             };
+            let trusted_response_message = response.message.clone();
             let provider_usage = response.usage.measured;
             let trusted_finish_reason = response.finish_reason;
             if !response.message.tool_calls.is_empty()
@@ -3014,6 +3334,8 @@ impl RuntimeCore {
                     trusted_finish_reason,
                     response.message.tool_calls.is_empty(),
                 );
+            let observed_response = (trusted_completion_accepted && agent.parent_agent_id.is_none())
+                .then(|| response.clone());
             if let Some(attempt) = attempt.as_ref() {
                 execution_metrics.observe_provider_with_request_output(
                     provider_usage,
@@ -3047,6 +3369,14 @@ impl RuntimeCore {
                 return TurnOutcome::failed(error);
             }
             let mut response = response_payload.response;
+            if response.message.id.is_some() {
+                return TurnOutcome::failed("response hook supplied a reserved message ID");
+            }
+            if response.extra.contains_key(ACCEPTED_REPLY_KEY)
+                || response.message.extra.contains_key(ACCEPTED_REPLY_KEY)
+            {
+                return TurnOutcome::failed("response hook supplied a reserved accepted reply proof");
+            }
             let native_value = match reattach_native_response(&mut response, native_response) {
                 Ok(value) => value,
                 Err(error) => return TurnOutcome::failed(error),
@@ -3142,8 +3472,9 @@ impl RuntimeCore {
                 .output_tokens
                 .saturating_add(response.usage.output_tokens);
 
-            let mut assistant = response.message;
+            let mut assistant = crate::runtime_state::assign_dialog_id(response.message);
             // Only this turn's completed thinking may persist; provider-supplied keys never survive.
+            assistant.extra.remove(ACCEPTED_REPLY_KEY);
             assistant.extra.remove(THINKING_DISPLAY_KEY);
             assistant.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
             assistant.extra.remove(TOOL_PRESENTATION_KEY);
@@ -3158,6 +3489,24 @@ impl RuntimeCore {
             let content = assistant.content.clone();
             let has_tool_calls = !assistant.tool_calls.is_empty();
             let tool_calls = assistant.tool_calls.clone();
+            if trusted_completion_accepted {
+                if let (Some(post_hook), Some(attempt)) = (trusted_post_hook.as_ref(), attempt.as_ref()) {
+                if let Some(proof) = accepted_reply_proof(
+                    &session.session_id,
+                    &agent.agent_id,
+                    &authoritative_messages,
+                    post_hook,
+                    &attempt.request,
+                    trusted_finish_reason,
+                    &trusted_response_message,
+                    &assistant,
+                ) {
+                    if let Err(error) = proof.write_to_message(&mut assistant) {
+                        return TurnOutcome::failed(error);
+                    }
+                }
+            }
+            }
             let batch = if has_tool_calls {
                 let batch_id = format!("{}:batch-{}", turn_id.0, iteration);
                 let registry = match turn_scope.service::<SettlementRegistry>() {
@@ -3299,6 +3648,38 @@ impl RuntimeCore {
             {
                 return TurnOutcome::failed(error);
             }
+            if agent.parent_agent_id.is_none() {
+                if let (Some(manager), Some(attempt), Some(observed)) = (
+                    turn_scope.service::<dyn rcode_protocol::ContextManager>(),
+                    attempt.as_ref(),
+                    observed_response.as_ref(),
+                ) {
+                    let execution = crate::context::TurnContextExecution::new(
+                        turn_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
+                    );
+                    let target = ModelSpec {
+                        provider: attempt.request.provider.clone(),
+                        model: attempt.request.model.clone(),
+                        thinking_level: attempt.request.thinking_level.clone(),
+                    };
+                    if let Err(error) = manager.after_response(&execution, &target, attempt.effective_window, observed).await {
+                        return TurnOutcome::failed(error);
+                    }
+                    let status = match manager.status(&execution).await {
+                        Ok(status) => status,
+                        Err(error) => return TurnOutcome::failed(error),
+                    };
+                    crate::context::publish_status(turn_scope, &agent.agent_id, status);
+                    self.publish_logged(
+                        turn_scope,
+                        &topics::STATUS_BAR_UPDATED,
+                        rcode_protocol::StatusBarUpdatedEvent {
+                            session_id: Some(session.session_id.clone()),
+                            key: Some("context".to_string()),
+                        },
+                    ).await;
+                }
+            }
             if let Some(anchor) = final_reply_anchor.as_ref() {
                 let interval_index = match anchor.interval_index {
                     Some(index) => index,
@@ -3331,10 +3712,9 @@ impl RuntimeCore {
             let active_native_history = attempt.as_ref().map_or(false, |attempt| {
                 native_history.iter().any(|entry| {
                     entry.index >= active_history_start
-                        && attempt
-                            .request
-                            .messages
-                            .get(entry.index)
+                        && authoritative_messages.get(entry.index)
+                            .and_then(|message| effective_message_index(message, &attempt.request.messages).ok().flatten())
+                            .and_then(|index| attempt.request.messages.get(index))
                             .and_then(|message| message.extra.get(PROVIDER_CONTINUATION_KEY))
                             == Some(&entry.value)
                 })
@@ -3353,6 +3733,7 @@ impl RuntimeCore {
                         logical: attempt.logical.clone(),
                         admission: Some(Arc::clone(&attempt.admission)),
                         capability: capability.clone(),
+                        effective_window: attempt.effective_window,
                     });
                 }
             }
@@ -3913,6 +4294,7 @@ impl RuntimeCore {
         cache_context: &PromptCacheContext,
         config: &AgentRuntimeConfig,
         limits: recovery::EffectiveExecutionLimits,
+        context_recovery_used: &mut bool,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
         let timeout_ms = limits.request_timeout_ms;
@@ -3927,6 +4309,12 @@ impl RuntimeCore {
             model: request.model.clone(),
             thinking_level: request.thinking_level.clone(),
         };
+        let direct_window = context_route_window(&registry.model_catalog_snapshot(), &logical);
+        let manager = turn_scope.service::<dyn rcode_protocol::ContextManager>();
+        let execution = crate::context::TurnContextExecution::new(
+            dispatch_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
+        );
+        let mut recovered_projection = None;
         loop {
             if dispatch_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
@@ -3959,6 +4347,13 @@ impl RuntimeCore {
                 physical.thinking_level = resolved.thinking_level;
                 (provider, capability, Arc::new(resolved.admission), resolved.routed, physical)
             };
+            let effective_window = if let Some(pinned) = pinned_provider {
+                pinned.effective_window
+            } else if let Some((_, selection)) = routed.as_ref() {
+                selection.effective_window
+            } else {
+                direct_window
+            };
             let invocation_scope = dispatch_scope.fork();
             let feedback = Arc::new(InvocationFailureFeedback::default());
             invocation_scope.register_service(Arc::clone(&feedback)).map_err(LlmFailure::PreDispatch)?;
@@ -3967,6 +4362,100 @@ impl RuntimeCore {
             } else {
                 invocation_scope.register_service(Arc::new(InvocationRetryPolicy::default())).map_err(LlmFailure::PreDispatch)?;
             }
+            let target = ModelSpec {
+                provider: attempt_request.provider.clone(),
+                model: attempt_request.model.clone(),
+                thinking_level: attempt_request.thinking_level.clone(),
+            };
+            let mut attempt_execution = execution.with_native_attempt(
+                target.clone(), Arc::clone(&provider), Arc::clone(&admission),
+            );
+            let replay_authoritative = Arc::new(authoritative_messages.to_vec());
+            let replay_continuations = Arc::new(native_history.iter().map(|entry| NativeHistoryEntry {
+                index: entry.index, value: entry.value.clone(), continuation: entry.continuation.clone(),
+            }).collect::<Vec<_>>());
+            let replay_provider = Arc::clone(&provider);
+            let replay_capability = capability.clone();
+            let replay_target = target.clone();
+            let validator_authoritative = Arc::clone(&replay_authoritative);
+            let validator_continuations = Arc::clone(&replay_continuations);
+            let validator_provider = Arc::clone(&replay_provider);
+            let validator_capability = replay_capability.clone();
+            let validator_target = replay_target.clone();
+            attempt_execution.with_replay_callbacks(
+                Arc::new(move |request: &LlmRequest, projection: &rcode_protocol::ContextProjection| {
+                    let mut projected = request.clone();
+                    projected.messages = projection.messages.clone();
+                    validate_replay_request(
+                        &mut projected, &validator_target, &validator_authoritative,
+                        &validator_continuations, &validator_provider, validator_capability.as_ref(),
+                        active_history_start, Some(projection.native.clone()),
+                    )?;
+                    Ok(())
+                }),
+                Arc::new(move |scope: &Scope, request: &LlmRequest, target: &ModelSpec| {
+                    let mut prepared = request.clone();
+                    let native = validate_replay_request(
+                        &mut prepared, target, &replay_authoritative, &replay_continuations,
+                        &replay_provider, replay_capability.as_ref(), active_history_start, None,
+                    )?;
+                    mask_request_message_keys(&mut prepared);
+                    if let Some(native) = native.as_ref() {
+                        attach_compaction(
+                            &mut prepared, native, replay_provider.as_ref(), replay_capability.as_ref(),
+                        )?;
+                    }
+                    attach_native_history(
+                        &mut prepared, &replay_authoritative, &replay_continuations,
+                        active_history_start, replay_provider.as_ref(), replay_capability.as_ref(),
+                    )?;
+                    let child = scope.fork();
+                    if let Some(native) = native {
+                        child.register_service(Arc::new(rcode_protocol::NativeCompactionBinding(native)))?;
+                    }
+                    Ok((child, prepared))
+                }),
+            );
+            let overflow_request = attempt_request.clone();
+            let recovering = recovered_projection.is_some();
+            let mut native_binding = None;
+            if let Some(manager) = manager.as_ref() {
+                let projection = if let Some(projection) = recovered_projection.take() {
+                    projection
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = dispatch_scope.cancellation().cancelled() => return Err(LlmFailure::Cancelled),
+                        result = manager.before_dispatch(&attempt_execution, &attempt_request, &target, effective_window) => {
+                            match result {
+                                Ok(projection) => projection,
+                                Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
+                                Err(error) => return Err(LlmFailure::PreDispatch(error)),
+                            }
+                        }
+                    }
+                };
+                if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
+                    return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) });
+                }
+                let rcode_protocol::ContextProjection { messages, native } = projection;
+                attempt_request.messages = messages;
+                mask_request_message_keys(&mut attempt_request);
+                if let Some(native) = native {
+                    let native_for_binding = native.clone();
+                    attach_compaction(&mut attempt_request, &native, provider.as_ref(), capability.as_ref())
+                        .map_err(|error| if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) })?;
+                    native_binding = Some(native_for_binding);
+                }
+            }
+            let recovery_route = ResumedNativeDispatch {
+                provider: Arc::clone(&provider),
+                capability: capability.clone(),
+                admission: Arc::clone(&admission),
+                physical_provider: attempt_request.provider.clone(),
+                physical_model: attempt_request.model.clone(),
+                routed: routed.clone(),
+            };
             let continuation_validation = validate_tool_history(&attempt_request.messages)
                 .map_err(continuation_error)
                 .and_then(|()| {
@@ -3994,7 +4483,11 @@ impl RuntimeCore {
                     }
                 });
             if let Err(error) = continuation_validation {
-                return Err(LlmFailure::PreDispatch(error));
+                return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) });
+            }
+            if let Some(native) = native_binding {
+                invocation_scope.register_service(Arc::new(rcode_protocol::NativeCompactionBinding(native)))
+                    .map_err(LlmFailure::PreDispatch)?;
             }
             if pinned_provider.is_none() && !resumed && native_history.iter().any(|entry| entry.index >= active_history_start) {
                 resumed_provider = Some(ResumedNativeDispatch {
@@ -4016,6 +4509,7 @@ impl RuntimeCore {
                     turn_id,
                     provider,
                     attempt_request,
+                    &overflow_request,
                     authoritative_messages,
                     capability,
                     Arc::clone(&admission),
@@ -4104,6 +4598,7 @@ impl RuntimeCore {
                     Ok(cached) => Ok(LlmSuccess {
                         response: cached.response,
                         request: attempt_request,
+                        post_hook_request: overflow_request.clone(),
                         provider,
                         logical: logical.clone(),
                         admission: Arc::clone(&admission),
@@ -4114,20 +4609,25 @@ impl RuntimeCore {
                         cache_candidate: cached
                             .candidate
                             .map(ProviderCacheCandidate::Immediate),
+                        effective_window,
                     }),
                     Err(failure) => Err(failure),
                 }
             };
 
             match result {
-                Ok(success) => return Ok(success),
+                Ok(mut success) => {
+                    success.effective_window = effective_window;
+                    return Ok(success);
+                }
                 Err(LlmFailure::Cancelled) => return Err(LlmFailure::Cancelled),
                 Err(LlmFailure::Unavailable(error)) => {
-                    return Err(LlmFailure::Unavailable(error));
+                    return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::Unavailable(error) });
                 }
                 Err(LlmFailure::PreDispatch(error)) => {
-                    return Err(LlmFailure::PreDispatch(error));
+                    return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) });
                 }
+                Err(LlmFailure::Overflow(error)) => return Err(LlmFailure::Overflow(error)),
                 Err(LlmFailure::Error {
                     error,
                     emitted_progress: attempt_emitted_progress,
@@ -4137,8 +4637,39 @@ impl RuntimeCore {
                         CoreError::Cancelled => Some(ProviderFailure::Cancelled),
                         _ => None,
                     });
+                    if manager.is_some() && matches!(failure.as_ref(), Some(ProviderFailure::ContextOverflow)) {
+                        if *context_recovery_used {
+                            return Err(LlmFailure::Overflow(error));
+                        }
+                        *context_recovery_used = true;
+                        if let Some(manager) = manager.as_ref() {
+                            let projection = tokio::select! {
+                                biased;
+                                _ = dispatch_scope.cancellation().cancelled() => return Err(LlmFailure::Cancelled),
+                                result = manager.on_overflow(&attempt_execution, &overflow_request, &target, effective_window) => {
+                                    match result {
+                                        Ok(projection) => projection,
+                                        Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
+                                        Err(error) => return Err(LlmFailure::Overflow(error)),
+                                    }
+                                }
+                            };
+                            if let Some(projection) = projection {
+                                if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
+                                    return Err(LlmFailure::Overflow(error));
+                                }
+                                resumed_provider = Some(recovery_route);
+                                recovered_projection = Some(projection);
+                                continue;
+                            }
+                        }
+                        return Err(LlmFailure::Overflow(error));
+                    }
                     if matches!(failure.as_ref(), Some(ProviderFailure::Cancelled)) {
                         return Err(LlmFailure::Cancelled);
+                    }
+                    if recovering {
+                        return Err(LlmFailure::Overflow(error));
                     }
                     let can_switch = pinned_provider.is_none()
                         && !native_history.iter().any(|entry| entry.index >= active_history_start)
@@ -4176,6 +4707,7 @@ impl RuntimeCore {
         turn_id: &TurnId,
         provider: Arc<dyn LlmProvider>,
         request: LlmRequest,
+        post_hook_request: &LlmRequest,
         authoritative_messages: &[DialogMessage],
         capability: Option<NativeContinuationCapability>,
         admission: Arc<ProviderAdmission>,
@@ -4333,6 +4865,7 @@ impl RuntimeCore {
                 Ok(LlmSuccess {
                     response,
                     request,
+                    post_hook_request: post_hook_request.clone(),
                     provider,
                     logical,
                     admission,
@@ -4341,6 +4874,7 @@ impl RuntimeCore {
                     thinking_streamed,
                     request_output_duration_ns,
                     cache_candidate: candidate,
+                    effective_window: None,
                 })
             }
             None => Err(LlmFailure::Error {
@@ -4467,19 +5001,36 @@ impl RuntimeCore {
 fn error_results(calls: &[ToolCallRequest], error: &CoreError) -> Vec<ToolCallResult> {
     calls
         .iter()
-        .map(|call| ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: format!("tool execution failed: {error}"),
-            is_error: true,
-            truncated: false,
-        })
+        .map(|call| ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: format!("tool execution failed: {error}"),
+        is_error: true, truncated: false, images: Vec::new(),  })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ctx_acc_02_logical_route_window_preserves_unknown() {
+        let mut snapshot = rcode_protocol::ModelCatalogSnapshot::default();
+        let logical = ModelSpec::parse("group/model:default").unwrap();
+        assert_eq!(context_route_window(&snapshot, &logical), None);
+        snapshot.providers.push(rcode_protocol::ProviderModelCatalog {
+            provider_id: "group".into(),
+            status: rcode_protocol::ModelCatalogStatus::Available,
+            generation: None,
+            models: vec![rcode_protocol::ProviderModelInfo {
+                id: "model".into(), display_name: None, context_window: Some(128),
+                max_output_tokens: None, thinking_levels: None, vision: None, tool_calling: None,
+            }],
+            refreshed_at_ms: None,
+        });
+        assert_eq!(context_route_window(&snapshot, &logical), Some(128));
+        snapshot.providers[0].models[0].context_window = None;
+        assert_eq!(context_route_window(&snapshot, &logical), None);
+    }
+
 
     struct PinTestProvider {
         id: &'static str,
@@ -4523,27 +5074,105 @@ mod tests {
         encoded
     }
 
+    #[test]
+    fn ctx_acc_04_hook_message_ids_are_unique_authoritative_subset() {
+        let mut user = DialogMessage::user("input", 1);
+        user.id = Some(rcode_protocol::MessageId::new("canonical-user"));
+        let authoritative = vec![user.clone()];
+        assert!(validate_hook_message_ids(&authoritative, &[user.clone()]).is_ok());
+        let mut forged = user.clone();
+        forged.id = Some(rcode_protocol::MessageId::new("forged"));
+        assert!(validate_hook_message_ids(&authoritative, &[forged]).is_err());
+        assert!(validate_hook_message_ids(&authoritative, &[user.clone(), user.clone()]).is_err());
+        let mut draft = DialogMessage::user("hook injection", 2);
+        draft.id = None;
+        assert!(validate_hook_message_ids(&authoritative, &[user, draft]).is_ok());
+    }
+
+    #[test]
+    fn ctx_acc_05_accepted_reply_proof_requires_exact_tail() {
+        let session_id = SessionId("s-1".to_string());
+        let agent_id = AgentId("a-1".to_string());
+        let mut user = DialogMessage::user("first", 1);
+        user.id = Some(rcode_protocol::MessageId::new("u1"));
+        let mut assistant = DialogMessage::assistant("answer", Vec::new(), 2);
+        assistant.id = Some(rcode_protocol::MessageId::new("a1"));
+        AcceptedReplyProof::new(
+            session_id.clone(),
+            agent_id.clone(),
+            rcode_protocol::MessageId::new("a1"),
+            rcode_protocol::MessageId::new("u1"),
+        ).write_to_message(&mut assistant).unwrap();
+        let mut user2 = DialogMessage::user("second", 3);
+        user2.id = Some(rcode_protocol::MessageId::new("u2"));
+        let authoritative = vec![user.clone(), assistant.clone(), user2.clone()];
+        let mut request = LlmRequest {
+            provider: "p".into(), model: "m".into(), system_prompt: None,
+            messages: authoritative.clone(), tools: Vec::new(), temperature: None,
+            max_tokens: None, timeout_ms: None, streaming_timeout_ms: None,
+            max_retries: None, thinking_level: None, extra: serde_json::Map::new(),
+        };
+        let mut reply = DialogMessage::assistant("reply", Vec::new(), 4);
+        reply.id = Some(rcode_protocol::MessageId::new("a2"));
+        let proof = accepted_reply_proof(
+            &session_id, &agent_id, &authoritative, &request, &request,
+            FinishReason::Stop, &reply, &reply,
+        ).expect("exact canonical input proves accepted reply");
+        assert_eq!(proof.input_id.as_str(), "u2");
+        let mut summary = DialogMessage::user("summary", 5);
+        summary.id = Some(rcode_protocol::MessageId::new("derived-1"));
+        let mut projected = request.clone();
+        projected.messages = vec![summary, user2];
+        assert!(accepted_reply_proof(
+            &session_id, &agent_id, &authoritative, &request, &projected,
+            FinishReason::Stop, &reply, &reply,
+        ).is_some());
+        request.messages.push(DialogMessage::user("hook injection", 6));
+        assert!(accepted_reply_proof(
+            &session_id, &agent_id, &authoritative, &request, &projected,
+            FinishReason::Stop, &reply, &reply,
+        ).is_none());
+        let mut legacy = user;
+        legacy.id = None;
+        let legacy_history = vec![legacy];
+        let mut legacy_request = projected;
+        legacy_request.messages = legacy_history.clone();
+        assert!(accepted_reply_proof(
+            &session_id, &agent_id, &legacy_history, &legacy_request, &legacy_request,
+            FinishReason::Stop, &reply, &reply,
+        ).is_none());
+    }
+
     fn native_pin_fixture() -> (LlmRequest, Vec<DialogMessage>, Vec<NativeHistoryEntry>) {
         let call = ToolCallRequest {
             id: "call-1".to_string(),
             name: "lookup".to_string(),
             arguments: serde_json::Map::new(),
         };
-        let result = ToolCallResult {
-            call_id: "call-1".to_string(),
-            name: "lookup".to_string(),
-            output: "ok".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = ToolCallResult { call_id: "call-1".to_string(),
+        name: "lookup".to_string(),
+        output: "ok".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let request = LlmRequest {
             provider: "p".to_string(),
             model: "m".to_string(),
             system_prompt: None,
             messages: vec![
-                DialogMessage::user("input", 1),
-                DialogMessage::assistant("calling", vec![call], 2),
-                DialogMessage::tool_result(&result, 3),
+                {
+                    let mut message = DialogMessage::user("input", 1);
+                    message.id = Some(rcode_protocol::MessageId::new("msg-user"));
+                    message
+                },
+                {
+                    let mut message = DialogMessage::assistant("calling", vec![call], 2);
+                    message.id = Some(rcode_protocol::MessageId::new("msg-assistant"));
+                    message
+                },
+                {
+                    let mut message = DialogMessage::tool_result(&result, 3);
+                    message.id = Some(rcode_protocol::MessageId::new("msg-result"));
+                    message
+                },
             ],
             tools: Vec::new(),
             temperature: None,
@@ -4576,6 +5205,42 @@ mod tests {
             continuation,
         }];
         (request, authoritative, native_history)
+    }
+
+    #[test]
+    fn ctx_acc_03_native_compaction_requires_bound_settled_prefix() {
+        let (source, _, _) = native_pin_fixture();
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "scope".into(),
+        };
+        let provider = PinTestProvider { id: "p", capability: Some(capability.clone()) };
+        let native = rcode_protocol::NativeCompaction {
+            version: 1, provider: "p".into(), model: "m".into(),
+            dialect: capability.dialect, scope: "scope".into(),
+            source_prefix: native_prefix_digest(&source, 1).unwrap(),
+            payload: serde_json::json!([{"type": "compaction", "encrypted_content": "opaque"}]),
+        };
+        let mut request = source.clone();
+        attach_compaction(&mut request, &native, &provider, Some(&capability)).unwrap();
+        assert_eq!(request.extra.get(rcode_protocol::NATIVE_COMPACTION_KEY), Some(&serde_json::to_value(&native).unwrap()));
+        request.messages[0].extra.insert(rcode_protocol::NATIVE_COMPACTION_KEY.into(), serde_json::json!("forged"));
+        mask_request_message_keys(&mut request);
+        assert!(!request.extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY));
+        assert!(!request.messages[0].extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY));
+
+        let mut changed = source.clone();
+        changed.messages[0].content = "hook changed the prefix".into();
+        assert!(attach_compaction(&mut changed, &native, &provider, Some(&capability)).is_err());
+        let mut layered = native.clone();
+        layered.source_prefix = native_prefix_digest(&changed, 1).unwrap();
+        attach_compaction(&mut changed, &layered, &provider, Some(&capability)).unwrap();
+        let mut wrong = native.clone();
+        wrong.scope = "other".into();
+        assert!(attach_compaction(&mut source.clone(), &wrong, &provider, Some(&capability)).is_err());
+        wrong = native.clone();
+        wrong.source_prefix = native_prefix_digest(&source, 3).unwrap();
+        assert!(attach_compaction(&mut source.clone(), &wrong, &provider, Some(&capability)).is_err());
     }
 
     #[test]

@@ -20,8 +20,8 @@ use rcode_core::{
     CoreResult, DurationResolver, DurationUnit, HookOutcome, Scope,
 };
 use rcode_protocol::{
-    session_metadata_keys, ModelSpec, SessionMeta, SessionModelConfig, SessionSettingsInitializer,
-    ThinkingLevel,
+    session_metadata_keys, ModelPresets, ModelSpec, SessionMeta, SessionModelConfig,
+    SessionSettingsInitializer, ThinkingLevel,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -139,6 +139,17 @@ define_field!(
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
     decode_json, "set the default thinking level for model requests"
+);
+define_field!(
+    model_presets,
+    model_presets,
+    BTreeMap<String, Vec<String>>,
+    BTreeMap::new(),
+    FieldNull::Reject,
+    ApplyTiming::NewSession,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "define ordered model presets"
 );
 define_field!(
     fallback_models,
@@ -319,11 +330,25 @@ define_field!(
 
 // Static input hints describe AGT-API-02 validation without changing it.
 const MODEL_TARGET: InputSyntax = InputSyntax::ConstrainedString(
-    "Use a complete provider/model:level model target.",
+    "Use a complete provider/model:level model target or @preset.",
 );
 const MODEL_TARGETS: InputSyntax = InputSyntax::Array(&ArraySyntax {
     items: MODEL_TARGET, min_items: None, max_items: None, unique: false, rule: None,
 });
+const PRESET_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
+    key: MapKeySyntax {
+        non_empty: true,
+        rule: Some("Use lowercase ASCII letters, digits, underscore, or hyphen."),
+    },
+    value: InputSyntax::Array(&ArraySyntax {
+        items: InputSyntax::ConstrainedString("Use a complete physical provider/model:level target."),
+        min_items: Some(1), max_items: None, unique: false, rule: None,
+    }),
+    key_completion: MapKeyCompletion::None,
+    rule: None,
+});
+const PRESET_MEMBER_SCHEMA: MemberSelection =
+    MemberSelection::Map(&MemberSelection::Array(&MemberSelection::Scalar));
 const POSITIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
     min: Some(1), max: None, rule: None,
 });
@@ -425,14 +450,7 @@ fn encode_session_string_list(value: &Vec<String>) -> CoreResult<ConfigValue> {
 }
 
 fn validate_session_provider(value: &ConfigValue) -> CoreResult<()> {
-    let ConfigValue::String(raw) = value else {
-        return Err(session_setting_error("default_provider"));
-    };
-    if raw.is_empty()
-        || raw.trim() != raw
-        || raw.chars().any(char::is_whitespace)
-        || raw.contains('/')
-    {
+    if !matches!(value, ConfigValue::String(_)) {
         return Err(session_setting_error("default_provider"));
     }
     Ok(())
@@ -449,10 +467,7 @@ fn validate_session_model(value: &ConfigValue) -> CoreResult<()> {
 }
 
 fn validate_session_thinking_level(value: &ConfigValue) -> CoreResult<()> {
-    let ConfigValue::String(raw) = value else {
-        return Err(session_setting_error("default_thinking_level"));
-    };
-    if !matches!(raw.as_str(), "default" | "auto") && ThinkingLevel::parse(raw).is_none() {
+    if !matches!(value, ConfigValue::String(_)) {
         return Err(session_setting_error("default_thinking_level"));
     }
     Ok(())
@@ -466,11 +481,28 @@ fn validate_session_fallback_models(value: &ConfigValue) -> CoreResult<()> {
         let ConfigValue::String(raw) = item else {
             return Err(session_setting_error("fallback_models"));
         };
-        if ModelSpec::parse(raw).is_err() {
+        if !raw.starts_with('@') && ModelSpec::parse(raw).is_err() {
             return Err(session_setting_error("fallback_models"));
         }
     }
     Ok(())
+}
+
+fn encode_session_presets(value: &BTreeMap<String, Vec<String>>) -> CoreResult<ConfigValue> {
+    serde_json::to_value(value).map_err(|_| session_setting_error("model_presets"))
+}
+
+fn validate_session_presets(value: &ConfigValue) -> CoreResult<()> {
+    let map = serde_json::from_value(value.clone()).map_err(|_| session_setting_error("model_presets"))?;
+    ModelPresets::new(map).map_err(|_| session_setting_error("model_presets"))?;
+    Ok(())
+}
+
+fn presets_from_session_settings(document: &ConfigDocument) -> CoreResult<ModelPresets> {
+    let value = session_setting(document, model_presets::PATH)
+        .ok_or_else(|| session_setting_error("model_presets"))?;
+    let map = serde_json::from_value(value.clone()).map_err(|_| session_setting_error("model_presets"))?;
+    ModelPresets::new(map).map_err(|_| session_setting_error("model_presets"))
 }
 
 const ROLE_CONFIG_KEYS: [&str; 9] = [
@@ -572,6 +604,9 @@ pub(crate) fn primary_from_session_settings(document: &ConfigDocument) -> CoreRe
         default_thinking_level::PATH,
         "default_thinking_level",
     )?;
+    if model.starts_with('@') {
+        return Ok(presets_from_session_settings(document)?.resolve(&model)?.remove(0));
+    }
     let thinking_level = match level.as_str() {
         "default" | "auto" => None,
         _ => Some(
@@ -596,14 +631,15 @@ pub(crate) fn fallbacks_from_session_settings(
     let Some(ConfigValue::Array(items)) = session_setting(document, fallback_models::PATH) else {
         return Err(session_setting_error("fallback_models"));
     };
-    items
-        .iter()
-        .map(|item| match item {
-            ConfigValue::String(raw) => ModelSpec::parse(raw)
-                .map_err(|_| session_setting_error("fallback_models")),
-            _ => Err(session_setting_error("fallback_models")),
-        })
-        .collect()
+    let presets = presets_from_session_settings(document)?;
+    let mut result = Vec::new();
+    for item in items {
+        let ConfigValue::String(raw) = item else {
+            return Err(session_setting_error("fallback_models"));
+        };
+        result.extend(presets.resolve(raw)?);
+    }
+    Ok(result)
 }
 
 /// Applies frozen role model overrides over captured session defaults (`AGT-API-03`).
@@ -614,23 +650,39 @@ pub(crate) fn model_defaults_from_settings(
     document: &ConfigDocument,
     selected: Option<&SelectedRole>,
 ) -> CoreResult<(ModelSpec, Vec<ModelSpec>)> {
-    let mut primary = primary_from_session_settings(document)?;
-    let mut fallbacks = fallbacks_from_session_settings(document)?;
-    if let Some(selected) = selected {
-        if let Some(model) = selected.config.model.as_deref() {
-            primary = ModelSpec::parse(model)
-                .map_err(|_| session_setting_error("roles"))?;
+    let presets = presets_from_session_settings(document)?;
+    let model = session_setting_string(document, default_model::PATH, "default_model")?;
+    let selected_model = selected.and_then(|role| role.config.model.as_deref());
+    let primary_selection = selected_model.unwrap_or(&model);
+    let mut primary_expansion = if primary_selection.starts_with('@') {
+        presets.resolve(primary_selection)?
+    } else if selected_model.is_some() {
+        presets.resolve(primary_selection)?
+    } else {
+        vec![primary_from_session_settings(document)?]
+    };
+    let primary = primary_expansion.remove(0);
+    let mut fallbacks = primary_expansion;
+    let role_fallbacks = selected.filter(|role| !role.config.fallback_models.is_empty());
+    if let Some(role) = role_fallbacks {
+        for selection in &role.config.fallback_models {
+            fallbacks.extend(presets.resolve(selection)?);
         }
-        if !selected.config.fallback_models.is_empty() {
-            fallbacks = selected
-                .config
-                .fallback_models
-                .iter()
-                .map(|model| {
-                    ModelSpec::parse(model).map_err(|_| session_setting_error("roles"))
-                })
-                .collect::<CoreResult<Vec<_>>>()?;
+    } else {
+        fallbacks.extend(fallbacks_from_session_settings(document)?);
+    }
+    let has_alias = primary_selection.starts_with('@')
+        || role_fallbacks.map_or_else(
+            || session_setting(document, fallback_models::PATH).and_then(ConfigValue::as_array)
+                .is_some_and(|items| items.iter().any(|item| item.as_str().is_some_and(|s| s.starts_with('@')))),
+            |role| role.config.fallback_models.iter().any(|s| s.starts_with('@')),
+        );
+    if has_alias {
+        let mut unique = Vec::new();
+        for model in fallbacks {
+            if !unique.contains(&model) { unique.push(model); }
         }
+        fallbacks = unique;
     }
     Ok((primary, fallbacks))
 }
@@ -676,6 +728,17 @@ pub(crate) fn stored_session_settings(meta: &SessionMeta) -> CoreResult<Option<C
         Some(_) => Err(CoreError::Config(
             "reserved session settings must be a JSON object".to_string(),
         )),
+    }
+}
+
+/// Reads the session's captured preset catalog (`AGT-API-03`, `PROTO-API-01`).
+/// Legacy sessions without the field have no captured aliases.
+pub(crate) fn session_model_presets(meta: &SessionMeta) -> CoreResult<ModelPresets> {
+    match stored_session_settings(meta)? {
+        Some(settings) if session_setting(&settings, model_presets::PATH).is_some() => {
+            presets_from_session_settings(&settings)
+        }
+        _ => ModelPresets::new(BTreeMap::new()),
     }
 }
 
@@ -846,6 +909,7 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(default_model),
             declare_field!(default_thinking_level),
             declare_field!(fallback_models),
+            declare_field!(model_presets),
             declare_field!(roles),
             declare_field!(system_prompt),
             declare_field!(temperature),
@@ -959,6 +1023,7 @@ impl AgentRuntimeBindings {
                 .as_ref()
                 .clone(),
             fallback_models: evaluation.get(&fallback_models::FINAL)?.as_ref().clone(),
+            model_presets: evaluation.get(&model_presets::FINAL)?.as_ref().clone(),
             roles: evaluation.get(&roles::FINAL)?.as_ref().clone(),
             system_prompt: evaluation.get(&system_prompt::FINAL)?.as_ref().clone(),
             temperature: *evaluation.get(&temperature::FINAL)?,
@@ -987,6 +1052,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_field!(owner, default_model)?;
     register_field!(owner, default_thinking_level)?;
     register_field!(owner, fallback_models)?;
+    register_field!(owner, model_presets)?;
     register_field!(owner, roles)?;
     register_field!(owner, system_prompt)?;
     register_field!(owner, temperature)?;
@@ -1023,6 +1089,11 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
         encode_session_string_list,
         validate_session_fallback_models,
     )?;
+    owner.register_session_field(
+        model_presets::KEY,
+        encode_session_presets,
+        validate_session_presets,
+    )?;
     owner.register_session_selection(
         roles::KEY,
         encode_session_roles,
@@ -1033,6 +1104,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, default_model, InputSyntax::ConstrainedString("Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level."));
     register_presentation!(owner, default_thinking_level, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
     register_presentation!(owner, fallback_models, MODEL_TARGETS);
+    register_presentation!(owner, model_presets, member_schema: PRESET_MEMBER_SCHEMA, PRESET_SYNTAX);
     register_presentation!(owner, roles, member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
     register_presentation!(owner, system_prompt, InputSyntax::String);
     register_presentation!(owner, temperature, TEMPERATURE);
@@ -1109,6 +1181,7 @@ fn project_owner_payload(
         project_default_if_requested!(payload, owner, key, default_model);
         project_default_if_requested!(payload, owner, key, default_thinking_level);
         project_default_if_requested!(payload, owner, key, fallback_models);
+        project_default_if_requested!(payload, owner, key, model_presets);
         project_default_if_requested!(payload, owner, key, roles);
         project_default_if_requested!(payload, owner, key, system_prompt);
         project_default_if_requested!(payload, owner, key, temperature);
@@ -1130,6 +1203,7 @@ fn project_owner_payload(
     project_if_requested!(payload, owner, key, default_model);
     project_if_requested!(payload, owner, key, default_thinking_level);
     project_if_requested!(payload, owner, key, fallback_models);
+    project_if_requested!(payload, owner, key, model_presets);
     project_if_requested!(payload, owner, key, roles);
     project_if_requested!(payload, owner, key, system_prompt);
     project_if_requested!(payload, owner, key, temperature);
@@ -1202,6 +1276,18 @@ impl PresentationProjection for BTreeMap<String, AgentRoleConfig> {
                 .map(|(name, role)| (name.clone(), project_role(role)))
                 .collect(),
         )
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for BTreeMap<String, Vec<String>> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::inline_table(value.iter()
+            .map(|(name, targets)| (name.clone(), <Vec<String> as PresentationProjection>::effective(targets)))
+            .collect())
     }
 
     fn default_value(value: &Self) -> Option<SafeDisplayValue> {
@@ -1405,6 +1491,39 @@ mod tests {
     }
 
     #[test]
+    fn captured_preset_and_role_defaults_keep_order_after_config_changes() {
+        let mut settings = ConfigDocument::new();
+        settings.insert("agent_runtime.default_provider".into(), json!("p"));
+        settings.insert("agent_runtime.default_model".into(), json!("@fast"));
+        settings.insert("agent_runtime.default_thinking_level".into(), json!("default"));
+        settings.insert("agent_runtime.fallback_models".into(), json!(["@backup"]));
+        settings.insert("agent_runtime.model_presets".into(), json!({
+            "fast": ["p/a:default", "p/b:high"],
+            "backup": ["p/b:high", "p/c:none"]
+        }));
+        let (primary, fallbacks) = super::model_defaults_from_settings(&settings, None).unwrap();
+        assert_eq!(primary.to_string(), "p/a:default");
+        assert_eq!(
+            fallbacks.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["p/b:high", "p/c:none"]
+        );
+        let role = super::SelectedRole {
+            name: "worker".into(),
+            config: super::AgentRoleConfig {
+                description: "worker".into(),
+                model: Some("@backup".into()),
+                ..Default::default()
+            },
+        };
+        let (primary, fallbacks) = super::model_defaults_from_settings(&settings, Some(&role)).unwrap();
+        assert_eq!(primary.to_string(), "p/b:high");
+        assert_eq!(
+            fallbacks.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["p/c:none", "p/b:high"]
+        );
+    }
+
+    #[test]
     fn complete_stored_settings_ignore_failing_current_session_defaults() {
         let mut current = ConfigDocument::new();
         current.insert(
@@ -1436,6 +1555,7 @@ mod tests {
             "agent_runtime.fallback_models".to_string(),
             json!([]),
         );
+        settings.insert("agent_runtime.model_presets".to_string(), json!({}));
         let mut extra = serde_json::Map::new();
         extra.insert(
             session_metadata_keys::SESSION_SETTINGS.to_string(),
@@ -1616,7 +1736,7 @@ mod tests {
         // AGT-ACC-35, CQC-API-02: every public field has static syntax.
         let (bindings, _) = register_bindings(ConfigDocument::new());
         let metadata = bindings.registry.presentation_metadata().expect("verified metadata");
-        assert_eq!(metadata.len(), 19);
+        assert_eq!(metadata.len(), 20);
         assert!(metadata.iter().all(|item| item.syntax().is_some()));
         let roles = metadata.iter().find(|item| item.key().name() == "agent_runtime.roles")
             .expect("roles metadata");
@@ -2419,6 +2539,7 @@ mod tests {
                 json!("minimal"),
             );
             settings.insert("agent_runtime.fallback_models".to_string(), json!([]));
+            settings.insert("agent_runtime.model_presets".to_string(), json!({}));
             settings.insert("agent_runtime.roles".to_string(), role);
             let mut extra = serde_json::Map::new();
             extra.insert(

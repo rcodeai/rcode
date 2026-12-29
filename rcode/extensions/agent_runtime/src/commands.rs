@@ -105,6 +105,7 @@ async fn complete_action(
     status: ActivityStatus,
     activity_session_id: Option<SessionId>,
     summary_session_id: Option<SessionId>,
+    failure_reason: Option<String>,
 ) {
     let runtime = request_scope
         .service::<crate::runtime::RuntimeServiceBinding>()
@@ -118,6 +119,7 @@ async fn complete_action(
         status,
         activity_session_id,
         summary_session_id,
+        failure_reason.as_deref(),
     )
     .await;
 }
@@ -189,6 +191,7 @@ fn model_patch(
     spec: &CommandSpec,
     invocation: &CommandInvocation,
     session_id: &SessionId,
+    session: &SessionMeta,
 ) -> Result<(SessionModelPatch, String), CommandOutput> {
     match invocation.arguments.first().map(|argument| argument.name.as_str()) {
         Some("action") => match argument_value(invocation, "action") {
@@ -225,7 +228,7 @@ fn model_patch(
                         ),
                     )),
                     _ => {
-                        let fallback_specs = match ModelSpec::parse_list(raw_fallbacks) {
+                        let fallback_specs = match resolve_model_list(session, raw_fallbacks) {
                             Ok(specs) => specs,
                             Err(error) => {
                                 return Err(command_output(
@@ -237,7 +240,11 @@ fn model_patch(
                         Ok((
                             SessionModelPatch {
                                 primary: ModelFieldPatch::Preserve,
-                                fallbacks: ModelFieldPatch::Set(fallback_specs),
+                                fallbacks: if raw_fallbacks.split(',').any(|item| item.starts_with('@')) {
+                                    ModelFieldPatch::SetResolved(fallback_specs)
+                                } else {
+                                    ModelFieldPatch::Set(fallback_specs)
+                                },
                             },
                             format!("updated model fallbacks for session {}", session_id.0),
                         ))
@@ -258,8 +265,8 @@ fn model_patch(
             let Some(primary_raw) = argument_value(invocation, "model") else {
                 return Err(command_output(spec.usage(), true));
             };
-            let primary = match ModelSpec::parse(primary_raw) {
-                Ok(spec) => spec,
+            let mut primary_models = match resolve_model_selection(session, primary_raw) {
+                Ok(specs) => specs,
                 Err(error) => {
                     return Err(command_output(
                         format!("invalid model specification: {error}"),
@@ -267,14 +274,15 @@ fn model_patch(
                     ));
                 }
             };
-            let mut fallback_specs = Vec::new();
+            let primary = primary_models.remove(0);
+            let mut fallback_specs = primary_models;
             for argument in invocation
                 .arguments
                 .iter()
                 .filter(|argument| argument.name == "fallback")
             {
-                match ModelSpec::parse(&argument.value) {
-                    Ok(spec) => fallback_specs.push(spec),
+                match resolve_model_selection(session, &argument.value) {
+                    Ok(specs) => fallback_specs.extend(specs),
                     Err(error) => {
                         return Err(command_output(
                             format!("invalid model specification: {error}"),
@@ -283,7 +291,21 @@ fn model_patch(
                     }
                 }
             }
-            let fallbacks = ModelFieldPatch::Set(fallback_specs);
+            if primary_raw.starts_with('@') || invocation.arguments.iter().any(|argument| {
+                argument.name == "fallback" && argument.value.starts_with('@')
+            }) {
+                dedupe_models(&mut fallback_specs);
+                fallback_specs.retain(|spec| spec != &primary);
+            }
+            let fallbacks = if primary_raw.starts_with('@') && invocation.arguments.len() == 1 {
+                ModelFieldPatch::Prepend(fallback_specs)
+            } else if primary_raw.starts_with('@') || invocation.arguments.iter().any(|argument| {
+                argument.name == "fallback" && argument.value.starts_with('@')
+            }) {
+                ModelFieldPatch::SetResolved(fallback_specs)
+            } else {
+                ModelFieldPatch::Set(fallback_specs)
+            };
             Ok((
                 SessionModelPatch {
                     primary: ModelFieldPatch::Set(primary),
@@ -293,6 +315,80 @@ fn model_patch(
             ))
         }
         _ => Err(command_output(spec.usage(), true)),
+    }
+}
+
+// Spec: AGT-API-09, PROTO-API-01
+fn resolve_model_list(session: &SessionMeta, raw: &str) -> CoreResult<Vec<ModelSpec>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let uses_alias = raw.split(',').any(|item| item.starts_with('@'));
+    let mut models = Vec::new();
+    for item in raw.split(',') {
+        if item.trim().is_empty() {
+            return Err(CoreError::Config("model list contains an empty item".to_string()));
+        }
+        models.extend(resolve_model_selection(session, item)?);
+    }
+    if uses_alias {
+        dedupe_models(&mut models);
+    }
+    Ok(models)
+}
+
+// Spec: AGT-API-09, PROTO-API-01
+fn resolve_model_selection(session: &SessionMeta, selection: &str) -> CoreResult<Vec<ModelSpec>> {
+    if !selection.starts_with('@') {
+        return ModelSpec::parse(selection).map(|model| vec![model]);
+    }
+    crate::config_bindings::session_model_presets(session)?.resolve(selection)
+}
+
+fn dedupe_models(models: &mut Vec<ModelSpec>) {
+    let mut index = 0;
+    while index < models.len() {
+        if models[..index].contains(&models[index]) {
+            models.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod preset_selection_tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_models_in_first_occurrence_order() {
+        let mut models = vec![
+            ModelSpec::parse("p/a:default").unwrap(),
+            ModelSpec::parse("p/b:high").unwrap(),
+            ModelSpec::parse("p/a:default").unwrap(),
+        ];
+        dedupe_models(&mut models);
+        assert_eq!(ModelSpec::format_list(&models), "p/a:default,p/b:high");
+    }
+
+    #[test]
+    fn fallback_list_expands_presets_in_order_and_rejects_unknown() {
+        let mut session = SessionMeta {
+            session_id: SessionId::new("test"),
+            title: None,
+            directory: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        session.extra.insert(session_metadata_keys::SESSION_SETTINGS.to_string(), serde_json::json!({
+            "agent_runtime.model_presets": { "fast": ["p/a:default", "p/b:high"] }
+        }));
+        let models = resolve_model_list(&session, "@fast,p/c:default").unwrap();
+        assert_eq!(ModelSpec::format_list(&models), "p/a:default,p/b:high,p/c:default");
+        assert!(resolve_model_list(&session, "@missing").is_err());
+        assert!(resolve_model_list(&session, "@fast,").is_err());
     }
 }
 
@@ -367,6 +463,7 @@ impl SharedCommand for NewCommand {
         };
         let owner_scope = completion_scope(scope, &scope_slot);
         let summary_session_id = session_id.clone();
+        let failure_reason = result.as_ref().err().map(|error| error.to_string());
         complete_action(
             scope,
             &owner_scope,
@@ -375,6 +472,7 @@ impl SharedCommand for NewCommand {
             status,
             session_id,
             summary_session_id,
+            failure_reason,
         )
         .await;
         result
@@ -512,11 +610,37 @@ impl SharedCommand for ModelCommand {
                 ActivityStatus::Failed,
                 None,
                 None,
+                Some("no session is focused".to_string()),
             )
             .await;
             return Ok(command_output("no session is focused", true));
         };
-        let (patch, confirmation) = match model_patch(&self.spec, invocation, &session_id) {
+        let controller = match scope.require_service::<dyn SessionController>() {
+            Ok(controller) => controller,
+            Err(error) => {
+                complete_action(scope, scope, operation, crate::runtime::SessionOperationAction::UpdateModel,
+                    error_activity_status(&error), Some(session_id), None, Some(error.to_string())).await;
+                return Err(error);
+            }
+        };
+        let sessions = match controller.list_active_sessions().await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                complete_action(scope, scope, operation, crate::runtime::SessionOperationAction::UpdateModel,
+                    error_activity_status(&error), Some(session_id), None, Some(error.to_string())).await;
+                return Err(error);
+            }
+        };
+        let session = sessions.into_iter().find(|session| session.session_id == session_id);
+        let Some(session) = session else {
+            complete_action(
+                scope, scope, operation, crate::runtime::SessionOperationAction::UpdateModel,
+                ActivityStatus::Failed, Some(session_id), None,
+                Some("session is not active".to_string()),
+            ).await;
+            return Ok(command_output("session is not active", true));
+        };
+        let (patch, confirmation) = match model_patch(&self.spec, invocation, &session_id, &session) {
             Ok(parsed) => parsed,
             Err(output) => {
                 complete_action(
@@ -527,22 +651,17 @@ impl SharedCommand for ModelCommand {
                     ActivityStatus::Failed,
                     Some(session_id),
                     None,
+                    Some(output.content.clone()),
                 )
                 .await;
                 return Ok(output);
             }
         };
 
-        let (patch_result, scope_slot) = match scope.require_service::<dyn SessionController>() {
-            Ok(controller) => {
-                with_command_scope(
-                    operation.operation_id(),
-                    controller.patch_session_model(operation.nested(), &session_id, patch),
-                )
-                .await
-            }
-            Err(error) => (Err(error), Arc::new(OnceLock::new())),
-        };
+        let (patch_result, scope_slot) = with_command_scope(
+            operation.operation_id(),
+            controller.patch_session_model(operation.nested(), &session_id, patch),
+        ).await;
         let patch_result: CoreResult<OperationResult<StoreModelPatchOutcome>> = patch_result;
         match patch_result {
             Ok(updated) => {
@@ -561,6 +680,7 @@ impl SharedCommand for ModelCommand {
                     status,
                     Some(session_id),
                     summary_session_id,
+                    None,
                 )
                 .await;
                 Ok(command_output(confirmation, false))
@@ -576,6 +696,7 @@ impl SharedCommand for ModelCommand {
                     status,
                     Some(session_id),
                     None,
+                    Some(error.to_string()),
                 )
                 .await;
                 Err(error)

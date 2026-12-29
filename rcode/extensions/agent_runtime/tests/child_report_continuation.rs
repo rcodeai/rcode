@@ -112,6 +112,7 @@ impl ToolExecutor for ReportContinuationExecutor {
                     output: result.output,
                     is_error: false,
                     truncated: false,
+                    images: Vec::new(),
                 }])
             }
             "launch_bg" => {
@@ -143,13 +144,10 @@ impl ToolExecutor for ReportContinuationExecutor {
                     invocation,
                     move |_work_scope| async move {
                         gate.wait().await;
-                        ToolCallResult {
-                            call_id,
-                            name: tool_name,
-                            output: "background child output".to_string(),
-                            is_error: false,
-                            truncated: false,
-                        }
+                        ToolCallResult { call_id,
+                        name: tool_name,
+                        output: "background child output".to_string(),
+                        is_error: false, truncated: false, images: Vec::new(),  }
                     },
                 )
                 .await?;

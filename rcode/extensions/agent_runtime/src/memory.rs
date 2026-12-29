@@ -18,7 +18,7 @@ use rcode_protocol::{
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use crate::MAX_TURN_METRICS_RECORD_IDS;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -33,6 +33,116 @@ fn external(message: String) -> CoreError {
         extension: EXTENSION_IDENTITY.to_string(),
         message,
     }
+}
+
+fn apply_model_patch(meta: &mut SessionMeta, patch: SessionModelPatch) -> CoreResult<StoreModelPatchOutcome> {
+        if matches!(&patch.primary, ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_))
+            || matches!(&patch.fallbacks, ModelFieldPatch::PrependReset(_)) {
+            return Err(CoreError::Config("unresolved model patch".to_string()));
+        }
+        let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
+            || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_) | ModelFieldPatch::Prepend(_) | ModelFieldPatch::SetResolved(_));
+        if requires_validation {
+            SessionModelConfig::from_metadata(&meta.metadata)?;
+        }
+        let mut changed = false;
+
+        match patch.primary {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Prepend(_) | ModelFieldPatch::PrependReset(_) | ModelFieldPatch::SetResolved(_) => unreachable!("unresolved patch rejected before mutation"),
+            ModelFieldPatch::Clear => {
+                changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
+            }
+            ModelFieldPatch::Set(model) => {
+                let matches = meta
+                    .metadata
+                    .get(session_metadata_keys::MODEL)
+                    .map_or(false, |raw| {
+                        ModelSpec::parse(raw).map_or(false, |current| current == model)
+                    });
+                if !matches {
+                    meta.metadata
+                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::SetIfAbsent(model) => {
+                if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+                    meta.metadata
+                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                    changed = true;
+                }
+            }
+        }
+
+        match patch.fallbacks {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => {
+                changed |= meta
+                    .metadata
+                    .remove(session_metadata_keys::MODEL_FALLBACKS)
+                    .is_some();
+            }
+            ModelFieldPatch::Set(fallbacks) => {
+                let matches = meta
+                    .metadata
+                    .get(session_metadata_keys::MODEL_FALLBACKS)
+                    .map_or(false, |raw| {
+                        ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                    });
+                if !matches {
+                    meta.metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallbacks),
+                    );
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::SetIfAbsent(fallbacks) => {
+                if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                    meta.metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallbacks),
+                    );
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::PrependReset(_) => unreachable!("unresolved patch rejected before mutation"),
+            ModelFieldPatch::SetResolved(fallbacks) => {
+                let current = SessionModelConfig::from_metadata(&meta.metadata)?;
+                let mut unique = Vec::new();
+                for model in fallbacks {
+                    if current.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                        unique.push(model);
+                    }
+                }
+                let raw = ModelSpec::format_list(&unique);
+                if meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&raw) {
+                    meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), raw);
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::Prepend(mut fallbacks) => {
+                let current = SessionModelConfig::from_metadata(&meta.metadata)?;
+                fallbacks.extend(current.fallbacks);
+                let mut unique = Vec::new();
+                for model in fallbacks {
+                    if current.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                        unique.push(model);
+                    }
+                }
+                let raw = ModelSpec::format_list(&unique);
+                if meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&raw) {
+                    meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), raw);
+                    changed = true;
+                }
+            }
+        }
+
+        Ok(StoreModelPatchOutcome {
+            meta: meta.clone(),
+            changed,
+        })
 }
 
 fn apply_child_fork_locked(
@@ -131,6 +241,50 @@ fn initialize_session_settings_meta(
     Ok(Some(merged))
 }
 
+type FallbackData = HashMap<(rcode_protocol::SessionDataOwner, rcode_protocol::DataNamespace), BTreeMap<String, rcode_protocol::DataEntry>>;
+
+fn data_key_valid(key: &str) -> CoreResult<()> {
+    if key.is_empty() || key.len() > 512 || key.contains('\0') {
+        return Err(external("invalid session data key".to_string()));
+    }
+    Ok(())
+}
+
+fn data_owner_valid(owner: &rcode_protocol::SessionDataOwner) -> CoreResult<()> {
+    if let rcode_protocol::SessionDataOwner::Agent(agent) = owner {
+        let id = agent.0.as_str();
+        if id.is_empty() || id == "." || id == ".." || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')) {
+            return Err(external("invalid session data owner".to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn data_expectation_matches(expected: rcode_protocol::DataExpectation, current: Option<&rcode_protocol::DataEntry>) -> bool {
+    match expected {
+        rcode_protocol::DataExpectation::Any => true,
+        rcode_protocol::DataExpectation::Absent => current.is_none(),
+        rcode_protocol::DataExpectation::Revision(revision) => current.is_some_and(|entry| entry.revision == revision),
+    }
+}
+
+fn data_limit(resource: &str, limit: usize) -> CoreError {
+    CoreError::LimitExceeded { resource: resource.to_string(), limit }
+}
+
+fn validate_fallback_namespace(namespace: &rcode_protocol::DataNamespace, entries: &BTreeMap<String, rcode_protocol::DataEntry>) -> CoreResult<()> {
+    if entries.len() > 8192 { return Err(data_limit("session data keys", 8192)); }
+    #[derive(serde::Serialize)]
+    struct Key<'a> { key: &'a str, revision: u64, value: &'a serde_json::Value }
+    #[derive(serde::Serialize)]
+    struct Namespace<'a> { namespace: &'a str, keys: Vec<Key<'a>> }
+    let keys = entries.iter().map(|(key, entry)| Key { key, revision: entry.revision, value: &entry.value }).collect();
+    let bytes = serde_json::to_vec(&Namespace { namespace: namespace.as_str(), keys })
+        .map_err(|_| external("invalid session data namespace".to_string()))?;
+    if bytes.len() > 16 * 1024 * 1024 { return Err(data_limit("session data namespace bytes", 16 * 1024 * 1024)); }
+    Ok(())
+}
+
 /// One process-local session's mutable state. Its exclusive lease is keyed by `SessionId` in the
 /// store, so deletion and recreation cannot replace the lock while an operation is waiting.
 struct SessionSlot {
@@ -139,17 +293,11 @@ struct SessionSlot {
     turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
     recoveries: Mutex<HashMap<AgentId, AgentRecovery>>,
+    blobs: Mutex<HashMap<AgentId, HashMap<String, rcode_protocol::AgentBlob>>>,
+    data: Mutex<FallbackData>,
     prompt_cache: Mutex<SessionPromptCacheState>,
 }
 
-/// One complete fallback session used to install restored state atomically (`AGT-API-08`).
-pub(crate) struct FallbackSessionSnapshot {
-    pub(crate) meta: SessionMeta,
-    pub(crate) agents: Vec<(AgentId, Vec<DialogMessage>)>,
-    pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
-    pub(crate) child_conversations: Vec<ChildConversation>,
-    pub(crate) recoveries: Vec<(AgentId, AgentRecovery)>,
-}
 
 /// Bounded, process-local session/message store used when no sibling storage extension exists.
 pub(crate) struct InMemorySessionStore {
@@ -180,102 +328,22 @@ impl InMemorySessionStore {
             .ok_or_else(|| external(format!("session not found: {}", session_id.0)))
     }
 
-    /// Reads one session's authoritative metadata while the caller retains its fallback lease.
-    pub(crate) fn session_meta(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        Ok(lock_or_recover(&self.slot(session_id)?.meta).clone())
-    }
 
-    /// Agent IDs with stored history in one session, sorted ascending (`AGT-API-08` capture).
-    pub(crate) fn agent_ids(&self, session_id: &SessionId) -> CoreResult<Vec<AgentId>> {
-        let slot = self.slot(session_id)?;
-        let mut ids: Vec<AgentId> = lock_or_recover(&slot.messages).keys().cloned().collect();
-        ids.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(ids)
-    }
-    /// Ordered terminal execution journal, read while the caller retains this session's lease.
-    pub(crate) fn turn_metric_records(
-        &self,
-        session_id: &SessionId,
-    ) -> CoreResult<Vec<TurnMetricsRecord>> {
-        Ok(lock_or_recover(&self.slot(session_id)?.turn_metrics).clone())
-    }
-
-    /// Immutable child registrations sorted by child ID, read while the caller retains the
-    /// fallback session lease.
-    pub(crate) fn child_conversations(
-        &self,
-        session_id: &SessionId,
-    ) -> CoreResult<Vec<ChildConversation>> {
-        let slot = self.slot(session_id)?;
-        let mut children: Vec<ChildConversation> = lock_or_recover(&slot.child_conversations)
-            .values()
-            .cloned()
-            .collect();
-        children.sort_by(|left, right| left.child_agent_id.0.cmp(&right.child_agent_id.0));
-        Ok(children)
-    }
-
-    /// Per-agent recovery records in ascending unique agent-ID order, read while the caller
-    /// retains this session's fallback lease (`AGT-API-08`, `PROTO-API-06`).
-    pub(crate) fn recoveries(
-        &self,
-        session_id: &SessionId,
-    ) -> CoreResult<Vec<(AgentId, AgentRecovery)>> {
-        let slot = self.slot(session_id)?;
-        let records: Vec<(AgentId, AgentRecovery)> = lock_or_recover(&slot.recoveries)
-            .iter()
-            .map(|(agent_id, recovery)| (agent_id.clone(), recovery.clone()))
-            .collect();
-        crate::recovery::sort_agent_recoveries(records)
-    }
-
-    /// Atomically replaces the complete fallback session/message state (`AGT-API-08`).
-    ///
-    /// Each installed slot receives fresh message state; per-ID lease state remains independent.
-    pub(crate) fn replace_all(&self, sessions: Vec<FallbackSessionSnapshot>) {
-        let mut installed = HashMap::with_capacity(sessions.len());
-        for snapshot in sessions {
-            let mut messages = HashMap::with_capacity(snapshot.agents.len());
-            for (agent_id, history) in snapshot.agents {
-                messages.insert(agent_id, history);
+    fn session_semaphore(&self, session_id: &SessionId) -> Arc<Semaphore> {
+        let mut leases = lock_or_recover(&self.leases);
+        match leases.get(session_id).and_then(Weak::upgrade) {
+            Some(semaphore) => semaphore,
+            None => {
+                let semaphore = Arc::new(Semaphore::new(1));
+                leases.insert(session_id.clone(), Arc::downgrade(&semaphore));
+                semaphore
             }
-            let mut child_conversations =
-                HashMap::with_capacity(snapshot.child_conversations.len());
-            for child in snapshot.child_conversations {
-                child_conversations.insert(child.child_agent_id.clone(), child);
-            }
-            let mut recoveries = HashMap::with_capacity(snapshot.recoveries.len());
-            for (agent_id, recovery) in snapshot.recoveries {
-                recoveries.insert(agent_id, recovery);
-            }
-            installed.insert(
-                snapshot.meta.session_id.clone(),
-                Arc::new(SessionSlot {
-                    meta: Mutex::new(snapshot.meta),
-                    messages: Mutex::new(messages),
-                    turn_metrics: Mutex::new(snapshot.turn_metrics),
-                    child_conversations: Mutex::new(child_conversations),
-                    recoveries: Mutex::new(recoveries),
-                    prompt_cache: Mutex::new(SessionPromptCacheState::default()),
-                }),
-            );
         }
-        *lock_or_recover(&self.sessions) = installed;
     }
 
-    /// Acquires the stable exclusive gate for a session ID, whether or not it currently exists.
+    /// Acquires the stable exclusive gate for a session ID.
     async fn acquire_internal(&self, session_id: &SessionId) -> CoreResult<InMemorySessionGate> {
-        let semaphore = {
-            let mut leases = lock_or_recover(&self.leases);
-            match leases.get(session_id).and_then(Weak::upgrade) {
-                Some(semaphore) => semaphore,
-                None => {
-                    let semaphore = Arc::new(Semaphore::new(1));
-                    leases.insert(session_id.clone(), Arc::downgrade(&semaphore));
-                    semaphore
-                }
-            }
-        };
+        let semaphore = self.session_semaphore(session_id);
         let permit = Arc::clone(&semaphore)
             .acquire_owned()
             .await
@@ -308,6 +376,8 @@ impl SessionStore for InMemorySessionStore {
                 turn_metrics: Mutex::new(Vec::new()),
                 child_conversations: Mutex::new(HashMap::new()),
                 recoveries: Mutex::new(HashMap::new()),
+                blobs: Mutex::new(HashMap::new()),
+                data: Mutex::new(HashMap::new()),
                 prompt_cache: Mutex::new(SessionPromptCacheState::default()),
             }),
         );
@@ -369,78 +439,33 @@ impl SessionStore for InMemorySessionStore {
         let _lease = self.acquire_internal(session_id).await?;
         let slot = self.slot(session_id)?;
         let mut meta = lock_or_recover(&slot.meta);
-        let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
-            || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
-        if requires_validation {
-            SessionModelConfig::from_metadata(&meta.metadata)?;
-        }
-        let mut changed = false;
+        apply_model_patch(&mut meta, patch)
+    }
 
-        match patch.primary {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => {
-                changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
-            }
-            ModelFieldPatch::Set(model) => {
-                let matches = meta
-                    .metadata
-                    .get(session_metadata_keys::MODEL)
-                    .map_or(false, |raw| {
-                        ModelSpec::parse(raw).map_or(false, |current| current == model)
-                    });
-                if !matches {
-                    meta.metadata
-                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
-                    changed = true;
-                }
-            }
-            ModelFieldPatch::SetIfAbsent(model) => {
-                if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
-                    meta.metadata
-                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
-                    changed = true;
-                }
+    async fn patch_session_metadata_and_model(
+        &self,
+        session_id: &SessionId,
+        metadata: std::collections::BTreeMap<String, Option<String>>,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        if metadata.contains_key(session_metadata_keys::MODEL)
+            || metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+            return Err(CoreError::Config("reserved model keys must use model patch".to_string()));
+        }
+        let _lease = self.acquire_internal(session_id).await?;
+        let slot = self.slot(session_id)?;
+        let mut meta = lock_or_recover(&slot.meta);
+        let mut candidate = meta.clone();
+        for (key, value) in metadata {
+            match value {
+                Some(value) => { candidate.metadata.insert(key, value); }
+                None => { candidate.metadata.remove(&key); }
             }
         }
-
-        match patch.fallbacks {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => {
-                changed |= meta
-                    .metadata
-                    .remove(session_metadata_keys::MODEL_FALLBACKS)
-                    .is_some();
-            }
-            ModelFieldPatch::Set(fallbacks) => {
-                let matches = meta
-                    .metadata
-                    .get(session_metadata_keys::MODEL_FALLBACKS)
-                    .map_or(false, |raw| {
-                        ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
-                    });
-                if !matches {
-                    meta.metadata.insert(
-                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                        ModelSpec::format_list(&fallbacks),
-                    );
-                    changed = true;
-                }
-            }
-            ModelFieldPatch::SetIfAbsent(fallbacks) => {
-                if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
-                    meta.metadata.insert(
-                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                        ModelSpec::format_list(&fallbacks),
-                    );
-                    changed = true;
-                }
-            }
-        }
-
-        Ok(StoreModelPatchOutcome {
-            meta: meta.clone(),
-            changed,
-        })
+        apply_model_patch(&mut candidate, patch)?;
+        let changed = candidate != *meta;
+        *meta = candidate;
+        Ok(StoreModelPatchOutcome { meta: meta.clone(), changed })
     }
 
     /// Atomically initializes only missing session settings and model selections under the
@@ -474,6 +499,8 @@ impl SessionStore for InMemorySessionStore {
         lock_or_recover(&slot.turn_metrics).clear();
         lock_or_recover(&slot.child_conversations).clear();
         lock_or_recover(&slot.recoveries).clear();
+        lock_or_recover(&slot.blobs).clear();
+        lock_or_recover(&slot.data).clear();
         *lock_or_recover(&slot.prompt_cache) = SessionPromptCacheState::default();
         Ok(StoreDeleteOutcome::Deleted)
     }
@@ -483,6 +510,26 @@ impl SessionStore for InMemorySessionStore {
         session_id: &SessionId,
     ) -> CoreResult<Arc<dyn SessionLease>> {
         let gate = self.acquire_internal(session_id).await?;
+        let slot = self.slot(session_id)?;
+        Ok(Arc::new(InMemorySessionLease {
+            session_id: session_id.clone(),
+            slot,
+            gate: Mutex::new(Some(gate)),
+        }))
+    }
+
+    async fn try_lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
+        let semaphore = self.session_semaphore(session_id);
+        let permit = Arc::clone(&semaphore).try_acquire_owned().map_err(|_| CoreError::External {
+            extension: "session_store".to_string(),
+            message: "session is busy".to_string(),
+        })?;
+        let gate = InMemorySessionGate {
+            session_id: session_id.clone(),
+            leases: Arc::clone(&self.leases),
+            semaphore,
+            permit: Some(permit),
+        };
         let slot = self.slot(session_id)?;
         Ok(Arc::new(InMemorySessionLease {
             session_id: session_id.clone(),
@@ -563,6 +610,98 @@ impl SessionLease for InMemorySessionLease {
         &self.session_id
     }
 
+    async fn data_get(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+        self.with_active(|| {
+            data_owner_valid(owner)?;
+            data_key_valid(key)?;
+            Ok(lock_or_recover(&self.slot.data).get(&(owner.clone(), namespace.clone())).and_then(|entries| entries.get(key)).cloned())
+        })
+    }
+
+    async fn data_contains(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str) -> CoreResult<bool> {
+        Ok(self.data_get(owner, namespace, key).await?.is_some())
+    }
+
+    async fn data_keys(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace) -> CoreResult<Vec<String>> {
+        self.with_active(|| {
+            data_owner_valid(owner)?;
+            Ok(lock_or_recover(&self.slot.data).get(&(owner.clone(), namespace.clone())).map(|entries| entries.keys().cloned().collect()).unwrap_or_default())
+        })
+    }
+
+    async fn data_set(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str, expectation: rcode_protocol::DataExpectation, value: serde_json::Value) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.with_active(|| {
+            data_owner_valid(owner)?;
+            data_key_valid(key)?;
+            let mut data = lock_or_recover(&self.slot.data);
+            let identity = (owner.clone(), namespace.clone());
+            let current = data.get(&identity).and_then(|entries| entries.get(key));
+            if !data_expectation_matches(expectation, current) {
+                return Ok(rcode_protocol::DataMutationOutcome::Conflict { current: current.cloned() });
+            }
+            let revision = match current { Some(entry) => entry.revision.checked_add(1).ok_or_else(|| external("session data revision overflow".to_string()))?, None => 1 };
+            let encoded = serde_json::to_vec(&value).map_err(|_| external("invalid session data value".to_string()))?;
+            if encoded.len() > 1024 * 1024 { return Err(data_limit("session data value bytes", 1024 * 1024)); }
+            let entry = rcode_protocol::DataEntry { value, revision };
+            let mut candidate = data.get(&identity).cloned().unwrap_or_default();
+            candidate.insert(key.to_string(), entry.clone());
+            validate_fallback_namespace(namespace, &candidate)?;
+            data.insert(identity, candidate);
+            Ok(rcode_protocol::DataMutationOutcome::Applied(rcode_protocol::DataCommit { applied: rcode_protocol::DataApplied::Set(entry) }))
+        })
+    }
+
+    async fn data_remove(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str, expectation: rcode_protocol::DataExpectation) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.with_active(|| {
+            data_owner_valid(owner)?;
+            data_key_valid(key)?;
+            let mut data = lock_or_recover(&self.slot.data);
+            let identity = (owner.clone(), namespace.clone());
+            let current = data.get(&identity).and_then(|entries| entries.get(key));
+            if !data_expectation_matches(expectation, current) { return Ok(rcode_protocol::DataMutationOutcome::Conflict { current: current.cloned() }); }
+            if current.is_none() { return Ok(rcode_protocol::DataMutationOutcome::Unchanged); }
+            let entries = data.get_mut(&identity).expect("existing namespace");
+            entries.remove(key);
+            if entries.is_empty() { data.remove(&identity); }
+            Ok(rcode_protocol::DataMutationOutcome::Applied(rcode_protocol::DataCommit { applied: rcode_protocol::DataApplied::Removed }))
+        })
+    }
+
+    async fn data_clear(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.with_active(|| {
+            data_owner_valid(owner)?;
+            let Some(entries) = lock_or_recover(&self.slot.data).remove(&(owner.clone(), namespace.clone())) else { return Ok(rcode_protocol::DataMutationOutcome::Unchanged); };
+            Ok(rcode_protocol::DataMutationOutcome::Applied(rcode_protocol::DataCommit { applied: rcode_protocol::DataApplied::Cleared { removed: entries.len() } }))
+        })
+    }
+
+    async fn load_agent_blob(&self, agent_id: &AgentId, namespace: &str) -> CoreResult<Option<rcode_protocol::AgentBlob>> {
+        self.with_active(|| {
+            Ok(lock_or_recover(&self.slot.blobs)
+                .get(agent_id).and_then(|entries| entries.get(namespace)).cloned())
+        })
+    }
+
+    async fn save_agent_blob(&self, agent_id: &AgentId, namespace: &str, expected_revision: Option<u64>, blob: &rcode_protocol::AgentBlob) -> CoreResult<bool> {
+        self.with_active(|| {
+            let mut blobs = lock_or_recover(&self.slot.blobs);
+            let current = blobs.get(agent_id).and_then(|entries| entries.get(namespace));
+            if current.map(|value| value.revision) != expected_revision {
+                return Err(external("agent blob revision conflict".to_string()));
+            }
+            let next = match expected_revision {
+                None => 1,
+                Some(revision) => revision.checked_add(1)
+                    .ok_or_else(|| external("agent blob revision overflow".to_string()))?,
+            };
+            if blob.revision != next {
+                return Err(external("invalid agent blob revision".to_string()));
+            }
+            blobs.entry(agent_id.clone()).or_default().insert(namespace.to_owned(), blob.clone());
+            Ok(true)
+        })
+    }
+
     async fn append_message(
         &self,
         agent_id: &AgentId,
@@ -615,8 +754,14 @@ impl SessionLease for InMemorySessionLease {
     ) -> CoreResult<()> {
         self.with_active(|| {
             let mut messages = lock_or_recover(&self.slot.messages);
+            let mut blobs = lock_or_recover(&self.slot.blobs);
             let snapshot = messages.get(source_agent).cloned().unwrap_or_default();
+            let inherited = blobs.get(source_agent).cloned();
             messages.insert(target_agent.clone(), snapshot);
+            blobs.remove(target_agent);
+            if let Some(inherited) = inherited {
+                blobs.insert(target_agent.clone(), inherited);
+            }
             Ok(())
         })
     }
@@ -628,7 +773,14 @@ impl SessionLease for InMemorySessionLease {
     ) -> CoreResult<()> {
         self.with_active(|| {
             let mut messages = lock_or_recover(&self.slot.messages);
-            apply_child_fork_locked(&mut messages, source_agent, target_agent, active_call_ids)
+            apply_child_fork_locked(&mut messages, source_agent, target_agent, active_call_ids)?;
+            let mut blobs = lock_or_recover(&self.slot.blobs);
+            let inherited = blobs.get(source_agent).cloned();
+            blobs.remove(target_agent);
+            if let Some(inherited) = inherited {
+                blobs.insert(target_agent.clone(), inherited);
+            }
+            Ok(())
         })
     }
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
@@ -809,6 +961,12 @@ impl SessionLease for InMemorySessionLease {
                     &child.child_agent_id,
                     active_call_ids,
                 )?;
+                let mut blobs = lock_or_recover(&self.slot.blobs);
+                let inherited = blobs.get(source_agent).cloned();
+                blobs.remove(&child.child_agent_id);
+                if let Some(inherited) = inherited {
+                    blobs.insert(child.child_agent_id.clone(), inherited);
+                }
             }
             children.insert(child.child_agent_id.clone(), child.clone());
             Ok(true)
@@ -1316,6 +1474,46 @@ mod tests {
         lease.release().await.expect("release replacement lease");
     }
 
+    // Spec: PROTO-API-01, PROTO-API-06
+    #[tokio::test]
+    async fn preset_tail_merges_atomically_with_latest_fallbacks() {
+        let store = InMemorySessionStore::new();
+        let mut meta = session_meta("preset-patch");
+        meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), "p/old:default,p/tail:default".to_string());
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.unwrap();
+        let primary = ModelSpec::parse("p/main:default").unwrap();
+        let tail = ModelSpec::parse("p/tail:default").unwrap();
+        let outcome = store.patch_session_metadata_and_model(
+            &session_id,
+            [("note".to_string(), Some("kept".to_string()))].into_iter().collect(),
+            SessionModelPatch {
+                primary: ModelFieldPatch::Set(primary.clone()),
+                fallbacks: ModelFieldPatch::Prepend(vec![tail.clone(), primary]),
+            },
+        ).await.unwrap();
+        let models = SessionModelConfig::from_metadata(&outcome.meta.metadata).unwrap();
+        assert_eq!(models.fallbacks, vec![tail, ModelSpec::parse("p/old:default").unwrap()]);
+        assert_eq!(outcome.meta.metadata.get("note").map(String::as_str), Some("kept"));
+        let new_primary = ModelSpec::parse("p/new:default").unwrap();
+        store.patch_session_model(&session_id, SessionModelPatch {
+            primary: ModelFieldPatch::Set(new_primary.clone()),
+            fallbacks: ModelFieldPatch::Preserve,
+        }).await.unwrap();
+        let outcome = store.patch_session_metadata_and_model(
+            &session_id,
+            Default::default(),
+            SessionModelPatch {
+                primary: ModelFieldPatch::Preserve,
+                fallbacks: ModelFieldPatch::SetResolved(vec![
+                    new_primary, ModelSpec::parse("p/old:default").unwrap(),
+                    ModelSpec::parse("p/old:default").unwrap(),
+                ]),
+            },
+        ).await.unwrap();
+        assert_eq!(outcome.meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str), Some("p/old:default"));
+    }
+
     #[tokio::test]
     async fn session_model_patches_merge_fields_and_preserve_other_metadata() {
         let store = InMemorySessionStore::new();
@@ -1787,6 +1985,8 @@ mod tests {
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
             recoveries: Mutex::new(HashMap::new()),
+            blobs: Mutex::new(HashMap::new()),
+            data: Mutex::new(HashMap::new()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         });
         let lease = Arc::new(InMemorySessionLease {
@@ -1939,6 +2139,143 @@ mod tests {
         lease.release().await.expect("release lease");
     }
     #[tokio::test]
+    async fn proto_acc_23_nonblocking_fallback_lease_reports_busy() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("try-lease");
+        let session = meta.session_id.clone();
+        store.create_session(meta).await.unwrap();
+        let held = store.lease_session(&session).await.unwrap();
+        assert!(matches!(store.try_lease_session(&session).await, Err(CoreError::External { extension, message }) if extension == "session_store" && message == "session is busy"));
+        held.release().await.unwrap();
+        let next = store.try_lease_session(&session).await.unwrap();
+        next.release().await.unwrap();
+        assert!(store.try_lease_session(&SessionId::new("missing")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn proto_acc_23_fallback_session_data_cas_fork_and_delete() {
+        use rcode_protocol::{DataExpectation, DataMutationOutcome, DataNamespace, SessionDataOwner};
+        let store = Arc::new(InMemorySessionStore::new());
+        let meta = session_meta("session-data");
+        let session = meta.session_id.clone();
+        let parent = AgentId::new("parent");
+        let child = AgentId::new("child");
+        let owner = SessionDataOwner::Agent(parent.clone());
+        let namespace = DataNamespace::new("runtime", "state").unwrap();
+        store.create_session(meta).await.unwrap();
+        let lease = store.lease_session(&session).await.unwrap();
+        assert!(matches!(lease.data_set(&owner, &namespace, "z", DataExpectation::Absent, serde_json::Value::Null).await.unwrap(), DataMutationOutcome::Applied(_)));
+        assert!(matches!(lease.data_set(&owner, &namespace, "z", DataExpectation::Absent, serde_json::json!(1)).await.unwrap(), DataMutationOutcome::Conflict { current: Some(_) }));
+        assert!(matches!(lease.data_set(&owner, &namespace, "a", DataExpectation::Any, serde_json::json!(2)).await.unwrap(), DataMutationOutcome::Applied(_)));
+        assert_eq!(lease.data_keys(&owner, &namespace).await.unwrap(), vec!["a", "z"]);
+        lease.fork_child_messages(&parent, &child, None).await.unwrap();
+        assert!(!lease.data_contains(&SessionDataOwner::Agent(child), &namespace, "z").await.unwrap());
+        assert!(matches!(lease.data_remove(&owner, &namespace, "z", DataExpectation::Revision(2)).await.unwrap(), DataMutationOutcome::Conflict { .. }));
+        assert!(lease.data_set(&owner, &namespace, "bad\0key", DataExpectation::Any, serde_json::Value::Null).await.is_err());
+        lease.release().await.unwrap();
+        assert!(lease.data_get(&owner, &namespace, "z").await.is_err());
+        store.delete_session(&session).await.unwrap();
+        store.create_session(session_meta("session-data")).await.unwrap();
+        let lease = store.lease_session(&session).await.unwrap();
+        assert!(lease.data_keys(&owner, &namespace).await.unwrap().is_empty());
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_agent_blob_cas_fork_and_deletion_proto_api_06() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let meta = session_meta("blob-session");
+        let session = meta.session_id.clone();
+        store.create_session(meta).await.unwrap();
+        let lease = store.lease_session(&session).await.unwrap();
+        let parent = AgentId::new("parent");
+        let child = AgentId::new("child");
+        let sibling = AgentId::new("sibling");
+        let first = rcode_protocol::AgentBlob { version: 0, revision: 1, payload: vec![0, 255] };
+        let second = rcode_protocol::AgentBlob { version: 7, revision: 2, payload: vec![3] };
+        assert!(lease.save_agent_blob(&parent, "opaque/path", None, &first).await.unwrap());
+        assert!(lease.save_agent_blob(&parent, "opaque/path", None, &first).await.is_err());
+        assert!(lease.save_agent_blob(&parent, "opaque/path", Some(1), &first).await.is_err());
+        assert!(lease.save_agent_blob(&parent, "opaque/path", Some(1), &second).await.unwrap());
+        lease.append_message(&parent, DialogMessage::user("history", 1)).await.unwrap();
+        lease.fork_child_messages(&parent, &child, None).await.unwrap();
+        assert_eq!(lease.load_agent_blob(&child, "opaque/path").await.unwrap(), Some(second.clone()));
+        assert_eq!(lease.load_agent_blob(&sibling, "opaque/path").await.unwrap(), None);
+        lease.append_message(&parent, DialogMessage::assistant("", vec![ToolCallRequest {
+            id: "active".to_string(), name: "tool".to_string(), arguments: serde_json::Map::new(),
+        }], 2)).await.unwrap();
+        lease.fork_child_messages(&parent, &sibling, Some(Arc::from(["active".to_string()]))).await.unwrap();
+        assert_eq!(lease.load_agent_blob(&sibling, "opaque/path").await.unwrap(), Some(second.clone()));
+        assert_eq!(lease.load_messages(&sibling).await.unwrap(), vec![DialogMessage::user("history", 1)]);
+        assert!(lease.fork_child_messages(&parent, &child, Some(Arc::from(["absent".to_string()]))).await.is_err());
+        assert_eq!(lease.load_agent_blob(&child, "opaque/path").await.unwrap(), Some(second));
+        lease.release().await.unwrap();
+        assert!(lease.load_agent_blob(&parent, "opaque/path").await.is_err());
+        store.delete_session(&session).await.unwrap();
+        store.create_session(session_meta("blob-session")).await.unwrap();
+        let recreated = store.lease_session(&session).await.unwrap();
+        assert_eq!(recreated.load_agent_blob(&parent, "opaque/path").await.unwrap(), None);
+        recreated.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_exact_fork_copies_blobs_and_replaces_stale_target_blobs() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("exact-blob-fork");
+        let session = meta.session_id.clone();
+        store.create_session(meta).await.unwrap();
+        let lease = store.lease_session(&session).await.unwrap();
+        let source = AgentId::new("source");
+        let target = AgentId::new("target");
+        let blob_less_source = AgentId::new("blob-less-source");
+
+        let context_blob = rcode_protocol::AgentBlob {
+            version: 1,
+            revision: 1,
+            payload: br#"{"notes":{"entries":["keep"]},"projection":{"logical_start":4}}"#.to_vec(),
+        };
+        let extra_blob = rcode_protocol::AgentBlob {
+            version: 2,
+            revision: 1,
+            payload: vec![9, 8, 7],
+        };
+        let stale_blob = rcode_protocol::AgentBlob {
+            version: 5,
+            revision: 1,
+            payload: vec![0, 0, 0],
+        };
+        assert!(lease.save_agent_blob(&source, "context_management", None, &context_blob).await.unwrap());
+        // Advance the source context revision so fork copies the current revision, not an initial one.
+        let updated_context_blob = rcode_protocol::AgentBlob {
+            version: 1,
+            revision: 2,
+            payload: context_blob.payload.clone(),
+        };
+        assert!(lease.save_agent_blob(&source, "context_management", Some(1), &updated_context_blob).await.unwrap());
+        assert!(lease.save_agent_blob(&source, "notes/opaque", None, &extra_blob).await.unwrap());
+        assert!(lease.save_agent_blob(&target, "context_management", None, &stale_blob).await.unwrap());
+        assert!(lease.save_agent_blob(&target, "stale/only", None, &stale_blob).await.unwrap());
+        lease.append_message(&source, DialogMessage::user("source history", 1)).await.unwrap();
+        lease.append_message(&target, DialogMessage::user("stale target history", 2)).await.unwrap();
+
+        lease.fork_messages(&source, &target).await.unwrap();
+
+        assert_eq!(lease.load_messages(&target).await.unwrap(), vec![DialogMessage::user("source history", 1)]);
+        assert_eq!(
+            lease.load_agent_blob(&target, "context_management").await.unwrap(),
+            Some(updated_context_blob)
+        );
+        assert_eq!(lease.load_agent_blob(&target, "notes/opaque").await.unwrap(), Some(extra_blob));
+        assert_eq!(lease.load_agent_blob(&target, "stale/only").await.unwrap(), None);
+
+        lease.fork_messages(&blob_less_source, &target).await.unwrap();
+        assert!(lease.load_messages(&target).await.unwrap().is_empty());
+        assert_eq!(lease.load_agent_blob(&target, "context_management").await.unwrap(), None);
+        assert_eq!(lease.load_agent_blob(&target, "notes/opaque").await.unwrap(), None);
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn fallback_prompt_cache_is_agent_scoped_and_replaced_without_cross_agent_loss() {
         let store = Arc::new(InMemorySessionStore::new());
         let meta = session_meta("s1");
@@ -2021,74 +2358,6 @@ mod tests {
         lease.release().await.expect("release lease");
     }
 
-    #[tokio::test]
-    async fn fallback_prompt_cache_is_cold_after_snapshot_restore() {
-        let store = InMemorySessionStore::new();
-        let meta = session_meta("s1");
-        let session_id = meta.session_id.clone();
-        let agent_id = AgentId::new("agent-a");
-        store.create_session(meta).await.expect("create session");
-        let lease = store
-            .lease_session(&session_id)
-            .await
-            .expect("lease session");
-        let record = SessionPromptCache {
-            version: 1,
-            binding: rcode_protocol::PromptCacheBinding {
-                version: 1,
-                digest: format!("{:064x}", 1),
-            },
-            strategy: rcode_protocol::PromptCacheStrategy::Implicit,
-            usage: None,
-        };
-        assert!(lease
-            .store_prompt_cache(&agent_id, std::slice::from_ref(&record))
-            .await
-            .expect("store cache before snapshot"));
-        lease
-            .append_message(&agent_id, DialogMessage::user("kept", 1))
-            .await
-            .expect("append history");
-        let snapshot = FallbackSessionSnapshot {
-            meta: store.session_meta(&session_id).expect("snapshot metadata"),
-            agents: vec![(
-                agent_id.clone(),
-                lease.load_messages(&agent_id).await.expect("snapshot history"),
-            )],
-            turn_metrics: store
-                .turn_metric_records(&session_id)
-                .expect("snapshot metrics"),
-            child_conversations: store
-                .child_conversations(&session_id)
-                .expect("snapshot children"),
-            recoveries: store
-                .recoveries(&session_id)
-                .expect("snapshot recoveries"),
-        };
-        lease.release().await.expect("release before restore");
-
-        store.replace_all(vec![snapshot]);
-        let restored = store
-            .lease_session(&session_id)
-            .await
-            .expect("lease restored session");
-        assert!(
-            restored
-                .load_prompt_cache(&agent_id)
-                .await
-                .expect("restored prompt cache")
-                .is_empty(),
-            "fallback snapshot restore starts with a cold cache"
-        );
-        assert_eq!(
-            restored
-                .load_messages(&agent_id)
-                .await
-                .expect("restored history"),
-            vec![DialogMessage::user("kept", 1)]
-        );
-        restored.release().await.expect("release restored lease");
-    }
 
     /// `PROTO-API-06`: a missing fork source yields an empty target snapshot.
     #[tokio::test]
@@ -2173,13 +2442,10 @@ mod tests {
             serde_json::json!({"earlier": "metadata"}),
         );
         let mut earlier_result = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: "call-reused".to_string(),
-                name: "test_tool".to_string(),
-                output: "earlier result".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: "call-reused".to_string(),
+            name: "test_tool".to_string(),
+            output: "earlier result".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             3,
         );
         earlier_result
@@ -2267,13 +2533,10 @@ mod tests {
                 .append_message(
                     &source,
                     DialogMessage::tool_result(
-                        &ToolCallResult {
-                            call_id: call_id.to_string(),
-                            name: "test_tool".to_string(),
-                            output: "active result".to_string(),
-                            is_error: false,
-                            truncated: false,
-                        },
+                        &ToolCallResult { call_id: call_id.to_string(),
+                        name: "test_tool".to_string(),
+                        output: "active result".to_string(),
+                        is_error: false, truncated: false, images: Vec::new(),  },
                         timestamp_ms,
                     ),
                 )

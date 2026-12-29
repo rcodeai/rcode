@@ -7,7 +7,7 @@ use rcode_core::{
     BoxFuture, ConfigDiagnostic, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult,
     DurationResolver, DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
-use rcode_protocol::{AgentRoleInfo, ModelSpec, ThinkingLevel};
+use rcode_protocol::{AgentRoleInfo, ModelPresets, ModelSpec, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,11 +22,12 @@ const STREAMING_TIMEOUT_FIELD: &str = "streaming_timeout_ms";
 const TOOL_BATCH_TIMEOUT_FIELD: &str = "tool_batch_timeout_ms";
 
 /// Public static agent_runtime fields in declaration order for deterministic diagnostics.
-const AGENT_RUNTIME_FIELDS: [&str; 19] = [
+const AGENT_RUNTIME_FIELDS: [&str; 20] = [
     "default_provider",
     "default_model",
     "default_thinking_level",
     "fallback_models",
+    "model_presets",
     "roles",
     "system_prompt",
     "temperature",
@@ -136,14 +137,14 @@ pub(crate) fn role_validation_problem(
     if role
         .model
         .as_deref()
-        .is_some_and(|model| ModelSpec::parse(model).is_err())
+        .is_some_and(|model| !valid_selection_syntax(model))
     {
         return Some(RoleValidationProblem::Model);
     }
     if role
         .fallback_models
         .iter()
-        .any(|fallback| ModelSpec::parse(fallback).is_err())
+        .any(|fallback| !valid_selection_syntax(fallback))
     {
         return Some(RoleValidationProblem::FallbackModels);
     }
@@ -151,6 +152,10 @@ pub(crate) fn role_validation_problem(
         return Some(RoleValidationProblem::MaxIterations);
     }
     None
+}
+
+fn valid_selection_syntax(value: &str) -> bool {
+    value.strip_prefix('@').map_or_else(|| ModelSpec::parse(value).is_ok(), valid_role_name)
 }
 
 /// Hot-reloadable orchestration policy, read once per turn from the pinned `ConfigSnapshot`.
@@ -174,6 +179,8 @@ pub struct AgentRuntimeConfig {
     ///
     /// Spec: AGT-API-02, AGT-ACC-15
     pub fallback_models: Vec<String>,
+    /// Named ordered physical model selections (`AGT-API-02`, `PROTO-API-01`).
+    pub model_presets: BTreeMap<String, Vec<String>>,
     /// Named main/subagent roles; stored sessions freeze only the selected main role.
     pub roles: BTreeMap<String, AgentRoleConfig>,
     /// Optional agent-level system prompt sent with model requests.
@@ -214,6 +221,7 @@ impl Default for AgentRuntimeConfig {
             default_model: defaults::DEFAULT_MODEL.to_string(),
             default_thinking_level: defaults::DEFAULT_THINKING_LEVEL.to_string(),
             fallback_models: Vec::new(),
+            model_presets: BTreeMap::new(),
             roles: BTreeMap::new(),
             system_prompt: None,
             temperature: None,
@@ -257,6 +265,9 @@ impl AgentRuntimeConfig {
     ///
     /// Spec: AGT-API-02, PROTO-API-01
     pub(crate) fn default_primary(&self) -> CoreResult<ModelSpec> {
+        if self.default_model.starts_with('@') {
+            return Ok(self.presets()?.resolve(&self.default_model)?.remove(0));
+        }
         let level = self.default_thinking_level.as_str();
         let thinking_level = match level {
             "default" | "auto" => None,
@@ -278,6 +289,32 @@ impl AgentRuntimeConfig {
             ));
         }
         Ok(spec)
+    }
+
+    pub(crate) fn presets(&self) -> CoreResult<ModelPresets> {
+        ModelPresets::new(self.model_presets.clone())
+    }
+
+    /// Expands the default primary tail followed by ordered fallback selections.
+    pub(crate) fn default_fallbacks(&self) -> CoreResult<Vec<ModelSpec>> {
+        let presets = self.presets()?;
+        let mut result = if self.default_model.starts_with('@') {
+            presets.resolve(&self.default_model)?.into_iter().skip(1).collect()
+        } else {
+            Vec::new()
+        };
+        for selection in &self.fallback_models {
+            result.extend(presets.resolve(selection)?);
+        }
+        if self.default_model.starts_with('@') || self.fallback_models.iter().any(|s| s.starts_with('@')) {
+            let mut unique = Vec::new();
+            for model in result {
+                if !unique.contains(&model) { unique.push(model); }
+            }
+            Ok(unique)
+        } else {
+            Ok(result)
+        }
     }
 
     /// Enforces numeric bounds and fallback-model syntax from `AGT-API-02`.
@@ -330,13 +367,17 @@ impl AgentRuntimeConfig {
                 return Err(ConfigDiagnostic::new(SECTION, field, "range", guidance));
             }
         }
+        let presets = self.presets().map_err(|_| ConfigDiagnostic::new(
+            SECTION, "model_presets", "invalid_value",
+            "use valid preset names with nonempty lists of complete physical model targets",
+        ))?;
         if self.default_primary().is_err() {
             return Err(self.default_target_diagnostic());
         }
         if self
             .fallback_models
             .iter()
-            .any(|fallback| ModelSpec::parse(fallback).is_err())
+            .any(|fallback| presets.resolve(fallback).is_err())
         {
             return Err(ConfigDiagnostic::new(
                 SECTION,
@@ -346,9 +387,16 @@ impl AgentRuntimeConfig {
             ));
         }
         for (name, role_cfg) in &self.roles {
-            let Some(problem) = role_validation_problem(name, role_cfg) else {
-                continue;
-            };
+            let problem = role_validation_problem(name, role_cfg).or_else(|| {
+                if role_cfg.model.as_deref().is_some_and(|model| presets.resolve(model).is_err()) {
+                    Some(RoleValidationProblem::Model)
+                } else if role_cfg.fallback_models.iter().any(|model| presets.resolve(model).is_err()) {
+                    Some(RoleValidationProblem::FallbackModels)
+                } else {
+                    None
+                }
+            });
+            let Some(problem) = problem else { continue; };
             return Err(match problem {
                 RoleValidationProblem::Name => ConfigDiagnostic::new(
                     SECTION,
@@ -491,6 +539,11 @@ fn validate_raw_field(
         "fallback_models" => {
             serde_json::from_value::<Vec<String>>(value.clone())
                 .map_err(|_| field_type_diagnostic(field, "use an array of strings"))?;
+            Ok(None)
+        }
+        "model_presets" => {
+            serde_json::from_value::<BTreeMap<String, Vec<String>>>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a table of arrays of model targets"))?;
             Ok(None)
         }
         "roles" => {
@@ -649,6 +702,36 @@ mod tests {
             default_model: model.to_string(),
             default_thinking_level: level.to_string(),
             ..AgentRuntimeConfig::default()
+        }
+    }
+
+    #[test]
+    fn preset_defaults_expand_in_order_and_validate_references() {
+        let scope = Scope::new_root(document(json!({
+            "default_model": "@fast",
+            "model_presets": {
+                "fast": ["p/a:default", "p/b:high"],
+                "backup": ["p/b:high", "p/c:none"]
+            },
+            "fallback_models": ["@backup"],
+            "roles": {"worker": {"description": "worker", "model": "@fast"}}
+        })));
+        let config = resolve_section(&scope.config()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.default_primary().unwrap().to_string(), "p/a:default");
+        assert_eq!(
+            config.default_fallbacks().unwrap().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["p/b:high", "p/c:none"]
+        );
+        for invalid in [
+            json!({"model_presets": {"bad": []}}),
+            json!({"model_presets": {"bad": ["@other"]}}),
+            json!({"default_model": "@missing"}),
+            json!({"fallback_models": ["@missing"]}),
+            json!({"roles": {"worker": {"description": "worker", "model": "@missing"}}}),
+        ] {
+            let scope = Scope::new_root(document(invalid));
+            assert!(resolve_section(&scope.config()).unwrap().validate().is_err());
         }
     }
 

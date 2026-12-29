@@ -5,7 +5,6 @@ use crate::injection::{
     AppendCommitGuard, DeliveryEnvelope, HistoryWriteFence, MandatoryReportCommit,
 };
 pub(crate) use crate::injection::PendingInjectionDelivery;
-use crate::lease::SESSION_LEASE;
 use crate::recovery::RecoveryExecution;
 use crate::tool_presentation::ToolPresentationLive;
 use crate::util::{lock_or_recover, now_ms};
@@ -443,6 +442,7 @@ impl SettlementRegistry {
         lease: &Arc<dyn SessionLease>,
         message: DialogMessage,
     ) -> CoreResult<()> {
+        let message = crate::runtime_state::assign_dialog_id(message);
         let reply_interval = scope
             .get_inherited(&EXECUTION_METRICS)
             .ok()
@@ -1076,7 +1076,7 @@ fn start_child_finalization(
             let (execution_metrics, lease) = if record_abandoned_metrics {
                 (
                     scope.get_inherited(&EXECUTION_METRICS).ok().flatten(),
-                    scope.get_inherited(&SESSION_LEASE).ok().flatten(),
+                    scope.get_inherited(&crate::runtime_state::RUNTIME_SESSION_LEASE).ok().flatten(),
                 )
             } else {
                 (None, None)
@@ -1524,6 +1524,7 @@ fn append_owned(
     agent_id: AgentId,
     message: DialogMessage,
 ) -> AppendFuture {
+    let message = crate::runtime_state::assign_dialog_id(message);
     Box::pin(async move { lease.append_message(&agent_id, message).await })
 }
 
@@ -1538,6 +1539,7 @@ fn append_wait_result(
     execution_id: String,
     report_execution_ids: Vec<String>,
 ) -> AppendFuture {
+    let message = crate::runtime_state::assign_dialog_id(message);
     Box::pin(async move {
         lease.append_message(&agent_id, message).await?;
         if !report_execution_ids.is_empty() {
@@ -1779,13 +1781,10 @@ async fn drive_entry(
                 let mut pending = Vec::with_capacity(entry.calls.len());
                 let mut writes = Vec::with_capacity(entry.calls.len());
                 for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
-                    let result = ToolCallResult {
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        output: "tool call was not dispatched".to_string(),
-                        is_error: true,
-                        truncated: false,
-                    };
+                    let result = ToolCallResult { call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: "tool call was not dispatched".to_string(),
+                    is_error: true, truncated: false, images: Vec::new(),  };
                     owner.handle().discard_extra();
                     let sealed = crate::tool_presentation::seal_invocation(
                         owner,
@@ -2314,13 +2313,10 @@ mod tests {
         let mut pending = VecDeque::new();
         if sealed_results {
             for (call, owner) in calls.iter().zip(&presentations) {
-                let result = ToolCallResult {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: format!("output-{}", call.id),
-                    is_error: false,
-                    truncated: false,
-                };
+                let result = ToolCallResult { call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: format!("output-{}", call.id),
+                is_error: false, truncated: false, images: Vec::new(),  };
                 if let Some(snapshot) = crate::tool_presentation::seal_invocation(
                     owner,
                     ToolPresentationStatus::Succeeded,
@@ -2550,7 +2546,7 @@ mod tests {
         let lease = Arc::new(TestLease::new(session_id));
         let lease_dyn: Arc<dyn SessionLease> = lease.clone();
         let child_scope = root_scope.fork();
-        child_scope.set_local(&SESSION_LEASE, lease_dyn);
+        child_scope.set_local(&crate::runtime_state::RUNTIME_SESSION_LEASE, lease_dyn);
         child_scope.set_local(&EXECUTION_METRICS, child_metrics.clone());
 
         let settlement = registry.enroll_child_recovery(&child_scope, &child_agent);
@@ -3613,13 +3609,10 @@ mod tests {
             },
             started_at_ms: 1,
             finished_at_ms: Some(2),
-            result: Some(ToolCallResult {
-                call_id: format!("call-{task}"),
-                name: "tool".to_string(),
-                output: "done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            result: Some(ToolCallResult { call_id: format!("call-{task}"),
+            name: "tool".to_string(),
+            output: "done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
         }
     }
 
@@ -3651,13 +3644,10 @@ mod tests {
         entry
             .calls
             .iter()
-            .map(|call| ToolCallResult {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                output: format!("output-{}", call.id),
-                is_error: false,
-                truncated: false,
-            })
+            .map(|call| ToolCallResult { call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: format!("output-{}", call.id),
+            is_error: false, truncated: false, images: Vec::new(),  })
             .collect()
     }
 

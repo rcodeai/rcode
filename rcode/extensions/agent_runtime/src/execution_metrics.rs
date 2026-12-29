@@ -670,13 +670,10 @@ mod tests {
     }
 
     fn tool_result(call_id: &str, is_error: bool) -> ToolCallResult {
-        ToolCallResult {
-            call_id: call_id.to_string(),
-            name: "tool".to_string(),
-            output: "out".to_string(),
-            is_error,
-            truncated: false,
-        }
+        ToolCallResult { call_id: call_id.to_string(),
+        name: "tool".to_string(),
+        output: "out".to_string(),
+        is_error, truncated: false, images: Vec::new(),  }
     }
 
     #[test]

@@ -3552,14 +3552,10 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         harness
             .publish(
                 &topics::SESSION_TURN_SUBMITTED,
-                TurnSubmittedEvent {
-                    session_id: session.session_id.clone(),
-                    turn_id: TurnId::new("configured-role"),
-                    input: "parent task".to_string(),
-                    source_frontend: "test".to_string(),
-                    source,
-                    operation_id: Some(operation_id.clone()),
-                },
+                TurnSubmittedEvent { session_id: session.session_id.clone(),
+                turn_id: TurnId::new("configured-role"),
+                input: "parent task".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source,
+                operation_id: Some(operation_id.clone()), },
             )
             .await;
         let completion = Harness::next_completion(
@@ -3991,14 +3987,10 @@ async fn timed_out_subagent_keeps_completed_provider_observations() {
         harness
             .publish(
                 &topics::SESSION_TURN_SUBMITTED,
-                TurnSubmittedEvent {
-                    session_id: session.session_id.clone(),
-                    turn_id: TurnId::new("child-timeout"),
-                    input: "parent task".to_string(),
-                    source_frontend: "test".to_string(),
-                    source,
-                    operation_id: Some(operation_id.clone()),
-                },
+                TurnSubmittedEvent { session_id: session.session_id.clone(),
+                turn_id: TurnId::new("child-timeout"),
+                input: "parent task".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source,
+                operation_id: Some(operation_id.clone()), },
             )
             .await;
         child_tool_started.wait().await;
@@ -4142,14 +4134,10 @@ async fn child_failure_feedback_uses_post_completion_hook_status() {
         harness
             .publish(
                 &topics::SESSION_TURN_SUBMITTED,
-                TurnSubmittedEvent {
-                    session_id: session.session_id.clone(),
-                    turn_id: TurnId::new("hook-failure"),
-                    input: "parent task".to_string(),
-                    source_frontend: "test".to_string(),
-                    source,
-                    operation_id: Some(operation_id.clone()),
-                },
+                TurnSubmittedEvent { session_id: session.session_id.clone(),
+                turn_id: TurnId::new("hook-failure"),
+                input: "parent task".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source,
+                operation_id: Some(operation_id.clone()), },
             )
             .await;
 
@@ -4321,14 +4309,10 @@ async fn dropping_started_child_during_completion_hook_settles_cancellation_feed
         harness
             .publish(
                 &topics::SESSION_TURN_SUBMITTED,
-                TurnSubmittedEvent {
-                    session_id: session.session_id.clone(),
-                    turn_id: TurnId::new("hook-cancel-turn"),
-                    input: "parent task".to_string(),
-                    source_frontend: "test".to_string(),
-                    source,
-                    operation_id: Some(operation_id.clone()),
-                },
+                TurnSubmittedEvent { session_id: session.session_id.clone(),
+                turn_id: TurnId::new("hook-cancel-turn"),
+                input: "parent task".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source,
+                operation_id: Some(operation_id.clone()), },
             )
             .await;
 
@@ -6645,6 +6629,63 @@ impl SessionLease for CollisionLease {
         self.inner.store_agent_recovery(agent_id, recovery).await
     }
 
+    async fn data_get(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+        self.inner.data_get(owner, namespace, key).await
+    }
+
+    async fn data_contains(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<bool> {
+        self.inner.data_contains(owner, namespace, key).await
+    }
+
+    async fn data_keys(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<Vec<String>> {
+        self.inner.data_keys(owner, namespace).await
+    }
+
+    async fn data_set(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner
+            .data_set(owner, namespace, key, expectation, value)
+            .await
+    }
+
+    async fn data_remove(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner.data_remove(owner, namespace, key, expectation).await
+    }
+
+    async fn data_clear(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner.data_clear(owner, namespace).await
+    }
+
     async fn release(&self) -> CoreResult<()> {
         self.inner.release().await
     }
@@ -7024,13 +7065,10 @@ impl rcode_protocol::ToolExecutor for TransferredSpawnExecutor {
                 };
                 let sealed_after = presentation.snapshot();
                 *outcome.lock().unwrap() = Some((result, sealed_before, sealed_after));
-                ToolCallResult {
-                    call_id,
-                    name: tool_name,
-                    output: "transferred child done".to_string(),
-                    is_error: false,
-                    truncated: false,
-                }
+                ToolCallResult { call_id,
+                name: tool_name,
+                output: "transferred child done".to_string(),
+                is_error: false, truncated: false, images: Vec::new(),  }
             }
         })
         .await?;
@@ -7259,13 +7297,10 @@ impl rcode_protocol::ToolExecutor for AutoPresentedExecutor {
                     Err(error) => (error.to_string(), true),
                 };
                 outcomes.lock().unwrap().push(outcome);
-                ToolCallResult {
-                    call_id,
-                    name: tool_name,
-                    output,
-                    is_error,
-                    truncated: false,
-                }
+                ToolCallResult { call_id,
+                name: tool_name,
+                output,
+                is_error, truncated: false, images: Vec::new(),  }
             }
         })
         .await?;
@@ -7471,13 +7506,10 @@ impl rcode_protocol::ToolExecutor for PendingSiblingForkExecutor {
                 }
                 *outcome.lock().unwrap() = Some(result);
                 sibling_release.open();
-                ToolCallResult {
-                    call_id,
-                    name: tool_name,
-                    output: "delayed fork child".to_string(),
-                    is_error: false,
-                    truncated: false,
-                }
+                ToolCallResult { call_id,
+                name: tool_name,
+                output: "delayed fork child".to_string(),
+                is_error: false, truncated: false, images: Vec::new(),  }
             }
         })
         .await?;
@@ -7486,13 +7518,10 @@ impl rcode_protocol::ToolExecutor for PendingSiblingForkExecutor {
         let sibling_call = calls[sibling_index].clone();
         self.sibling_entered.open();
         self.sibling_release.wait().await;
-        results[sibling_index] = Some(ToolCallResult {
-            call_id: sibling_call.id,
-            name: sibling_call.name,
-            output: "sibling done".to_string(),
-            is_error: false,
-            truncated: false,
-        });
+        results[sibling_index] = Some(ToolCallResult { call_id: sibling_call.id,
+        name: sibling_call.name,
+        output: "sibling done".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  });
         Ok(results
             .into_iter()
             .map(|result| result.expect("one result per call"))

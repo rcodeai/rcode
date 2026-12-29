@@ -105,6 +105,7 @@ async fn one_turn_lease_covers_iterations_mailbox_and_a_nested_forked_subagent()
                                 to: context.agent_id.clone(),
                                 kind: "note".to_string(),
                                 body: "peer says hi".to_string(),
+                                message_id: rcode_protocol::MessageId::new("lease-peer-hi"),
                             },
                         )
                         .await

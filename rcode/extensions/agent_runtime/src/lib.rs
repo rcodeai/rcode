@@ -1,39 +1,36 @@
 mod attach_recovery;
 mod background;
 mod background_store;
-mod checkpoint;
 mod child_display;
 mod commands;
 mod config;
 mod config_bindings;
+mod context;
 mod execution_metrics;
 mod injection;
 mod injection_projection;
 mod injection_wake;
-mod lease;
 mod memory;
 mod prompt_cache;
 mod recovery;
 mod route_state;
 mod runtime;
+mod runtime_state;
 mod settlement;
 mod subagent;
 mod tool_presentation;
 mod turn;
 mod util;
 
-pub use checkpoint::AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION;
 pub use config::{AgentRoleConfig, AgentRuntimeConfig, RoleScope, SelectedRole};
+pub use runtime_state::{AGENT_RUNTIME_ARTIFACT_NAMESPACE, AGENT_RUNTIME_MAILBOX_NAMESPACE};
 
-use crate::checkpoint::AgentRuntimeParticipant;
 use crate::runtime::{
     DrainCommand, DrainReport, GatedIngress, IngressReceivers, RuntimeCore, TurnJob,
 };
 use crate::util::lock_or_recover;
 use async_trait::async_trait;
-use rcode_core::{
-    CheckpointParticipation, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
-};
+use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter};
 use rcode_protocol::topics;
 use rcode_protocol::{
     AgentMailboxMessage, CommandRegistry, StatusBarRegistry, TurnSubmittedEvent,
@@ -64,7 +61,7 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 
 /// Extension lifecycle owner for the session manager and agent loop (`AGT-API-01`).
 pub struct AgentRuntimeExtension {
-    runtime: checkpoint::RuntimeSlot,
+    runtime: runtime_state::RuntimeSlot,
 }
 
 /// One wakeup of the `run` ingress loop, handled after the select futures are dropped.
@@ -97,13 +94,6 @@ impl Extension for AgentRuntimeExtension {
         AFTER
     }
 
-    /// Structural participant over this extension's shared runtime handle (`AGT-API-08`).
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Participant(Arc::new(AgentRuntimeParticipant::new(Arc::clone(
-            &self.runtime,
-        ))))
-    }
-
     /// Registers owner-static configuration evaluation and validation, early controller/spawner
     /// services, shared command/status providers, and subscriptions before `run` starts.
     ///
@@ -120,6 +110,10 @@ impl Extension for AgentRuntimeExtension {
         config::register_validator(scope, Arc::clone(&bindings))?;
         let runtime = RuntimeCore::new_with_bindings(scope.clone(), bindings);
         runtime.register(scope)?;
+        scope.set_local(&context::ACTIVE_EXECUTIONS, Arc::new(context::ActiveScopes::new()));
+        let context_runtime = Arc::new(context::RuntimeContext(Arc::downgrade(&runtime)));
+        scope.register_service::<context::RuntimeContext>(context_runtime.clone())?;
+        scope.register_service::<dyn rcode_protocol::ContextRuntime>(context_runtime)?;
         let registry = scope.get_or_init_service::<CommandRegistry, _>(|| {
             Arc::new(CommandRegistry::default())
         });
@@ -278,12 +272,12 @@ impl Extension for AgentRuntimeExtension {
         result
     }
 
-    /// Phase-major graceful checkpoint fence (`AGT-API-08`).
+    /// Phase-major graceful seal/drain fence (`AGT-API-08`).
     ///
     /// `StopIngress` only records preparation: controller, turn, and mailbox admission stay open
     /// through `DrainProducers`, which fences and drains admitted work without sealing anything.
     /// `DrainObservers` installs the durable internal seal first, drains whatever is already
-    /// queued, and moves unread root mailboxes into the capture buffer. No phase cancels a
+    /// queued, and leaves unread root mailboxes in place without persisting. No phase cancels a
     /// session/turn or publishes `session.closed`.
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         let runtime = { lock_or_recover(&self.runtime).clone() };
@@ -291,12 +285,9 @@ impl Extension for AgentRuntimeExtension {
             return Ok(());
         };
         match phase {
-            QuiescePhase::StopIngress => {
-                // Frontends latched their own external ingress in the same reverse-topological
-                // pass; this callback must not wait for or seal internal admission.
-                runtime.begin_preparation();
-                Ok(())
-            }
+            // Frontends latched their own external ingress in the same reverse-topological
+            // pass; this callback must not wait for or seal internal admission.
+            QuiescePhase::StopIngress => Ok(()),
             QuiescePhase::DrainProducers => runtime.drain_producers().await,
             QuiescePhase::DrainObservers => runtime.drain_observers().await,
         }
@@ -308,7 +299,7 @@ impl Extension for AgentRuntimeExtension {
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
         let runtime = { lock_or_recover(&self.runtime).clone() };
         if let Some(runtime) = runtime {
-            runtime.shutdown().await;
+            runtime.shutdown().await?;
         }
         Ok(())
     }
@@ -318,7 +309,7 @@ impl Extension for AgentRuntimeExtension {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use rcode_core::{CheckpointParticipant, ConfigDocument, Extension, HookOutcome};
+    use rcode_core::{ConfigDocument, Extension, HookOutcome};
     use rcode_protocol::{
         hooks, AgentId, ContextMode, DialogMessage, FinishReason, LlmResponse, OperationContext,
         OperationIdIssuer, OperationSource, SessionController, SessionMeta, SubagentSpawner,
@@ -398,13 +389,21 @@ mod tests {
 
     impl RunFixture {
         async fn capture(&self) -> serde_json::Value {
-            let participant: Arc<dyn CheckpointParticipant> =
-                match self.extension.checkpoint_participation() {
-                    CheckpointParticipation::Participant(participant) => participant,
-                    CheckpointParticipation::Stateless => panic!("agent_runtime participant"),
-                };
-            let payload = participant.capture(&self.root).await.expect("capture");
-            serde_json::from_slice(&payload).expect("payload json")
+            let mut handles = self.runtime.live_sessions();
+            handles.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
+            let sessions: Vec<serde_json::Value> = handles
+                .into_iter()
+                .map(|handle| {
+                    serde_json::json!({
+                        "session_id": handle.session_id.0,
+                        "mailbox": {
+                            "capacity": handle.root_mailbox.capacity(),
+                            "unread": handle.root_mailbox.snapshot().unread,
+                        },
+                    })
+                })
+                .collect();
+            serde_json::json!({ "sessions": sessions })
         }
 
         async fn finish(self) {
@@ -472,6 +471,7 @@ mod tests {
                     to: AgentId::new(format!("{}.agent-0", fixture.session.session_id.0)),
                     kind: "note".to_string(),
                     body: "pre-seal-queued".to_string(),
+                    message_id: rcode_protocol::MessageId::new("pre-seal-queued"),
                 },
             )
             .await
@@ -483,7 +483,7 @@ mod tests {
         let live = fixture.runtime.live_sessions();
         assert_eq!(live.len(), 1);
         assert!(
-            live[0].root_mailbox.drain_all().is_empty(),
+            live[0].root_mailbox.snapshot().unread.is_empty(),
             "the sealed ingress must leave queued work to the final fence"
         );
 
@@ -522,14 +522,10 @@ mod tests {
                 &fixture.root,
                 SOURCE,
                 None,
-                TurnSubmittedEvent {
-                    session_id: fixture.session.session_id.clone(),
-                    turn_id: turn_id.clone(),
-                    input: "pre-seal".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: None,
-                },
+                TurnSubmittedEvent { session_id: fixture.session.session_id.clone(),
+                turn_id: turn_id.clone(),
+                input: "pre-seal".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: None, },
             )
             .await
             .expect("publish turn");
@@ -561,7 +557,7 @@ mod tests {
     }
 
     /// `AGT-API-08`/`AGT-ACC-10`: after the final fence returns, a new mailbox or turn publication
-    /// is neither routed nor dispatched, so it cannot enter the already-captured checkpoint.
+    /// is neither routed nor dispatched, so the drained live state remains unchanged.
     #[tokio::test]
     async fn post_fence_publications_are_not_routed_or_dispatched() {
         let fixture = run_fixture().await;
@@ -595,6 +591,7 @@ mod tests {
                     to: AgentId::new(format!("{}.agent-0", fixture.session.session_id.0)),
                     kind: "note".to_string(),
                     body: "post-fence-mail".to_string(),
+                    message_id: rcode_protocol::MessageId::new("post-fence-mail"),
                 },
             )
             .await
@@ -607,14 +604,10 @@ mod tests {
                 &fixture.root,
                 SOURCE,
                 None,
-                TurnSubmittedEvent {
-                    session_id: fixture.session.session_id.clone(),
-                    turn_id: TurnId::new("post-fence-turn"),
-                    input: "post-fence".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: None,
-                },
+                TurnSubmittedEvent { session_id: fixture.session.session_id.clone(),
+                turn_id: TurnId::new("post-fence-turn"),
+                input: "post-fence".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: None, },
             )
             .await
             .expect("publish post-fence turn");
@@ -622,7 +615,7 @@ mod tests {
         let live = fixture.runtime.live_sessions();
         assert_eq!(live.len(), 1);
         assert!(
-            live[0].root_mailbox.drain_all().is_empty(),
+            live[0].root_mailbox.snapshot().unread.is_empty(),
             "a post-fence mailbox publication must not be routed"
         );
         assert!(
@@ -633,7 +626,7 @@ mod tests {
         let after = fixture.capture().await;
         assert_eq!(
             before, after,
-            "post-fence publications must not enter the captured checkpoint"
+            "post-fence publications must not change the drained live state"
         );
         fixture.finish().await;
     }
@@ -669,6 +662,7 @@ mod tests {
                     to: AgentId::new(format!("{}.agent-0", fixture.session.session_id.0)),
                     kind: "note".to_string(),
                     body: "race-mail".to_string(),
+                    message_id: rcode_protocol::MessageId::new("race-mail"),
                 },
             )
             .await
@@ -681,14 +675,10 @@ mod tests {
                 &fixture.root,
                 SOURCE,
                 None,
-                TurnSubmittedEvent {
-                    session_id: fixture.session.session_id.clone(),
-                    turn_id: turn_id.clone(),
-                    input: "race".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: None,
-                },
+                TurnSubmittedEvent { session_id: fixture.session.session_id.clone(),
+                turn_id: turn_id.clone(),
+                input: "race".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: None, },
             )
             .await
             .expect("publish racy turn");
@@ -701,7 +691,7 @@ mod tests {
         let live = fixture.runtime.live_sessions();
         assert_eq!(live.len(), 1);
         assert!(
-            live[0].root_mailbox.drain_all().is_empty(),
+            live[0].root_mailbox.snapshot().unread.is_empty(),
             "the sealed ingress must not route a post-seal publication"
         );
         assert!(
@@ -753,6 +743,7 @@ mod tests {
                     to: AgentId::new(format!("{}.agent-0", fixture.session.session_id.0)),
                     kind: "note".to_string(),
                     body: "post-fence-mail".to_string(),
+                    message_id: rcode_protocol::MessageId::new("post-fence-mail"),
                 },
             )
             .await
@@ -765,14 +756,10 @@ mod tests {
                 &fixture.root,
                 SOURCE,
                 None,
-                TurnSubmittedEvent {
-                    session_id: fixture.session.session_id.clone(),
-                    turn_id: TurnId::new("post-fence-turn"),
-                    input: "post-fence".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: None,
-                },
+                TurnSubmittedEvent { session_id: fixture.session.session_id.clone(),
+                turn_id: TurnId::new("post-fence-turn"),
+                input: "post-fence".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: None, },
             )
             .await
             .expect("publish post-fence turn");
@@ -780,7 +767,7 @@ mod tests {
         let live = fixture.runtime.live_sessions();
         assert_eq!(live.len(), 1);
         assert!(
-            live[0].root_mailbox.drain_all().is_empty(),
+            live[0].root_mailbox.snapshot().unread.is_empty(),
             "a post-fence mailbox publication must not be routed"
         );
         assert!(
@@ -862,13 +849,10 @@ mod tests {
             assert_eq!(result.output, "child-done");
             Ok(calls
                 .into_iter()
-                .map(|call| ToolCallResult {
-                    call_id: call.id,
-                    name: call.name,
-                    output: "executed".to_string(),
-                    is_error: false,
-                    truncated: false,
-                })
+                .map(|call| ToolCallResult { call_id: call.id,
+                name: call.name,
+                output: "executed".to_string(),
+                is_error: false, truncated: false, images: Vec::new(),  })
                 .collect())
         }
     }
@@ -900,6 +884,7 @@ mod tests {
                     to: AgentId::new(format!("{}.agent-0", fixture.session.session_id.0)),
                     kind: "note".to_string(),
                     body: "combined-mail".to_string(),
+                    message_id: rcode_protocol::MessageId::new("combined-mail"),
                 },
             )
             .await
@@ -912,14 +897,10 @@ mod tests {
                 &fixture.root,
                 SOURCE,
                 None,
-                TurnSubmittedEvent {
-                    session_id: fixture.session.session_id.clone(),
-                    turn_id: turn_id.clone(),
-                    input: "combined-input".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: None,
-                },
+                TurnSubmittedEvent { session_id: fixture.session.session_id.clone(),
+                turn_id: turn_id.clone(),
+                input: "combined-input".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: None, },
             )
             .await
             .expect("publish turn");
@@ -930,7 +911,7 @@ mod tests {
         let live = fixture.runtime.live_sessions();
         assert_eq!(live.len(), 1);
         assert!(
-            live[0].root_mailbox.drain_all().is_empty(),
+            live[0].root_mailbox.snapshot().unread.is_empty(),
             "the sealed ingress must leave both queued events for the final fence"
         );
 
@@ -958,7 +939,7 @@ mod tests {
     /// nested child keeps the phase waiting for the child tree; capture is not reached while the
     /// child is held.
     #[tokio::test]
-    async fn drain_observers_final_fence_waits_for_a_nested_child_before_capture() {
+    async fn drain_observers_final_fence_waits_for_a_nested_child_before_drained() {
         let fixture = run_fixture().await;
         let parent_turn = TurnId::new("final-fence-parent");
         let hook_parent_turn = parent_turn.clone();
@@ -1018,14 +999,10 @@ mod tests {
                 &fixture.root,
                 SOURCE,
                 None,
-                TurnSubmittedEvent {
-                    session_id: fixture.session.session_id.clone(),
-                    turn_id: parent_turn.clone(),
-                    input: "parent-input".to_string(),
-                    source_frontend: "test".to_string(),
-                    source: OperationSource::Internal,
-                    operation_id: None,
-                },
+                TurnSubmittedEvent { session_id: fixture.session.session_id.clone(),
+                turn_id: parent_turn.clone(),
+                input: "parent-input".to_string(), images: Vec::new(), source_frontend: "test".to_string(), source: OperationSource::Internal,
+                operation_id: None, },
             )
             .await
             .expect("publish parent turn");

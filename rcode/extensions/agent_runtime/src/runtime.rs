@@ -11,7 +11,7 @@
 use crate::MAX_TURN_METRICS_RECORD_IDS;
 use crate::MAX_SESSION_REPLAY_CHILD_REPLIES;
 use crate::config_bindings::{
-    selected_role, selected_role_model_defaults, AgentRuntimeBindings, SessionSettingsInit,
+    selected_role, selected_role_model_defaults, session_model_presets, AgentRuntimeBindings, SessionSettingsInit,
 };
 use crate::config::{AgentRuntimeConfig, SelectedRole};
 use crate::injection::{InjectionCloseGuard, InjectionQueue};
@@ -40,7 +40,8 @@ use rcode_protocol::{
     ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
     ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor,
     TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
-    TurnMetricsView, TurnSubmittedEvent,
+    TurnMetricsView, TurnSubmittedEvent, ContextManager, ImageAttachment, ImageInput,
+    TurnAdmissionObserver, ModelPresets, SessionModelConfig,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -226,10 +227,9 @@ impl RuntimeAdmission {
             if self.active() == 0 {
                 return Ok(());
             }
-            wakeup.changed().await.map_err(|_| {
-                CoreError::Checkpoint(
-                    "agent runtime admission waiters were dropped".to_string(),
-                )
+            wakeup.changed().await.map_err(|_| CoreError::External {
+                extension: crate::SOURCE.to_string(),
+                message: "agent runtime admission waiters were dropped".to_string(),
             })?;
         }
     }
@@ -416,13 +416,6 @@ pub(crate) struct DrainReport {
     pub(crate) dispatched_turns: usize,
 }
 
-/// Unread root-mailbox contents moved into the capture buffer, with the creation capacity.
-#[derive(Clone)]
-pub(crate) struct CapturedMailbox {
-    pub(crate) capacity: usize,
-    pub(crate) unread: Vec<AgentMailboxMessage>,
-}
-
 /// Outcome of one seal-gated reliable receive (`AGT-API-08`/`AGT-ACC-10`).
 pub(crate) enum GatedIngress<T: Send + Sync + 'static> {
     /// Dequeued and admitted before the seal; the guard spans routing/dispatch.
@@ -435,8 +428,8 @@ pub(crate) enum GatedIngress<T: Send + Sync + 'static> {
     /// an interleaved seal, yet admission still failed.
     ///
     /// The run task propagates this value-free error, so the engine treats the runtime as failed
-    /// and skips checkpoint commit instead of silently turning the dequeue into a successful
-    /// sealed receive. The envelope is intentionally not carried.
+    /// instead of silently turning the dequeue into a successful sealed receive. The envelope is
+    /// intentionally not carried.
     Fatal(CoreError),
 }
 
@@ -466,15 +459,6 @@ impl IngressBoundary {
         self.released.store(true, Ordering::Release);
         self.release.notify_waiters();
     }
-}
-
-/// Pending hydration of a restored session from its current store state.
-#[derive(Default)]
-pub(crate) struct SessionHydration {
-    /// The restored handle has not yet reconciled artifacts and inbox with the lease.
-    pub(crate) pending: bool,
-    /// Messages routed into the live root mailbox while hydration was still pending.
-    pub(crate) routed: Vec<AgentMailboxMessage>,
 }
 
 /// One execution's weak queue registration plus its execution-scope cancellation fence.
@@ -529,8 +513,6 @@ pub(crate) struct SessionHandle {
     pub(crate) agent_scope: Scope,
     /// Registered root mailbox, owned here and in the agent scope.
     pub(crate) root_mailbox: Arc<AgentMailbox>,
-    /// Root mailbox creation capacity (`AGT-DEC-04`/`AGT-DEC-07`), captured for checkpointing.
-    pub(crate) mailbox_capacity: usize,
     pub(crate) store: Arc<dyn SessionStore>,
     /// One shared per-session subagent permit pool; active permits survive limit changes.
     pub(crate) quota: Arc<SessionQuota>,
@@ -547,8 +529,6 @@ pub(crate) struct SessionHandle {
     /// Queued/running producer state for the graceful drain fence.
     pub(crate) activity: Mutex<WorkerActivity>,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
-    /// Restored-session hydration state; also serializes root mailbox replacement with routing.
-    pub(crate) hydration: Mutex<SessionHydration>,
     /// Whether missing-only session settings/model initialization has completed for this handle.
     pub(crate) settings_initialized: AtomicBool,
     /// Weak live execution injection queues for this exact session incarnation.
@@ -671,6 +651,9 @@ impl SessionHandle {
         let cancellation_token = turn_scope.cancellation().clone();
         let mut registry = lock_or_recover(&self.injections.entries);
         let (queue, guard) = InjectionQueue::open(target, turn_scope.clone());
+        if let Ok(Some(executions)) = turn_scope.get_inherited(&crate::context::ACTIVE_EXECUTIONS) {
+            executions.register(&self.session_id, agent_id, Arc::downgrade(&queue));
+        }
         registry.insert(
             key,
             InjectionRegistration {
@@ -886,8 +869,8 @@ impl Drop for LeaseReleaseCompletion {
 }
 
 /// A session lease held for one read-only child inspection.
-struct ChildInspectionLease {
-    lease: Arc<dyn SessionLease>,
+pub(crate) struct ChildInspectionLease {
+    pub(crate) lease: Arc<dyn SessionLease>,
     standalone: bool,
     _access_guard: Option<OwnedMutexGuard<()>>,
 }
@@ -897,7 +880,7 @@ impl ChildInspectionLease {
         self.lease.as_ref()
     }
 
-    async fn finish<T>(self, outcome: CoreResult<T>) -> CoreResult<T> {
+    pub(crate) async fn finish<T>(self, outcome: CoreResult<T>) -> CoreResult<T> {
         if !self.standalone {
             return outcome;
         }
@@ -965,6 +948,8 @@ pub(crate) struct ActiveTurn {
 /// One admitted turn, with its correlation and optional direct result route.
 pub(crate) struct TurnJob {
     event: Arc<TurnSubmittedEvent>,
+    images: Vec<ImageAttachment>,
+    admission_observer: Option<Arc<dyn TurnAdmissionObserver>>,
     event_origin: bool,
     operation: Option<OperationContext>,
     terminal: Option<oneshot::Sender<CoreResult<TurnCompletedEvent>>>,
@@ -999,6 +984,8 @@ impl TurnJob {
             });
         Self {
             event,
+            images: Vec::new(),
+            admission_observer: None,
             event_origin: true,
             operation,
             terminal: None,
@@ -1023,12 +1010,15 @@ impl TurnJob {
             session_id,
             turn_id: crate::injection_wake::root_continuation_turn_id(),
             input: String::new(),
+            images: Vec::new(),
             source_frontend: "internal".to_string(),
             source: rcode_protocol::OperationSource::Internal,
             operation_id: None,
         });
         Self {
             event,
+            images: Vec::new(),
+            admission_observer: None,
             event_origin: false,
             operation: None,
             terminal: None,
@@ -1108,6 +1098,7 @@ fn session_operation_summary(
     action: SessionOperationAction,
     status: ActivityStatus,
     summary_session_id: Option<&SessionId>,
+    failure_reason: Option<&str>,
 ) -> String {
     // Spec: AGT-API-03, PROTO-API-12
     let target = match (action, status, summary_session_id) {
@@ -1149,14 +1140,20 @@ fn session_operation_summary(
                 format!("Partially updated model settings for {target}")
             }
         },
-        ActivityStatus::Failed => match action {
-            SessionOperationAction::Create => format!("Failed to create {target}"),
-            SessionOperationAction::Close => format!("Failed to close {target}"),
-            SessionOperationAction::Delete => format!("Failed to delete {target}"),
-            SessionOperationAction::UpdateModel => {
-                format!("Failed to update model settings for {target}")
+        ActivityStatus::Failed => {
+            let summary = match action {
+                SessionOperationAction::Create => format!("Failed to create {target}"),
+                SessionOperationAction::Close => format!("Failed to close {target}"),
+                SessionOperationAction::Delete => format!("Failed to delete {target}"),
+                SessionOperationAction::UpdateModel => {
+                    format!("Failed to update model settings for {target}")
+                }
+            };
+            match failure_reason {
+                Some(reason) if !reason.is_empty() => format!("{summary}: {reason}"),
+                _ => summary,
             }
-        },
+        }
         ActivityStatus::Cancelled => match action {
             SessionOperationAction::Create => format!("Cancelled creating {target}"),
             SessionOperationAction::Close => format!("Cancelled closing {target}"),
@@ -1176,11 +1173,13 @@ pub(crate) async fn complete_session_operation(
     status: ActivityStatus,
     activity_session_id: Option<SessionId>,
     summary_session_id: Option<SessionId>,
+    failure_reason: Option<&str>,
 ) {
     let Some(permit) = operation.take_completion() else {
         return;
     };
-    let content = session_operation_summary(action, status, summary_session_id.as_ref());
+    let content =
+        session_operation_summary(action, status, summary_session_id.as_ref(), failure_reason);
     let (message, activity) = permit.into_message_and_event(
         action.activity_kind().to_string(),
         status,
@@ -1276,7 +1275,7 @@ impl StatusBarItemProvider for RuntimeStatusProvider {
     }
 }
 
-fn live_session(runtime: &RuntimeCore, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
+pub(crate) fn live_session(runtime: &RuntimeCore, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
     lock_or_recover(&runtime.sessions).get(session_id).cloned()
 }
 
@@ -1496,11 +1495,7 @@ fn model_status(session: &SessionHandle) -> String {
 }
 
 fn config_fallback_models(config: &AgentRuntimeConfig) -> CoreResult<Vec<ModelSpec>> {
-    config
-        .fallback_models
-        .iter()
-        .map(|fallback| ModelSpec::parse(fallback))
-        .collect()
+    config.default_fallbacks()
 }
 
 /// Resolves model reset defaults from the frozen main role defaults or, without a role, one
@@ -1523,8 +1518,12 @@ fn resolve_model_patch(
     meta: &SessionMeta,
     patch: SessionModelPatch,
 ) -> CoreResult<SessionModelPatch> {
+    if matches!(&patch.fallbacks, ModelFieldPatch::PrependReset(_))
+        && !matches!(&patch.primary, ModelFieldPatch::Set(_)) {
+        return Err(CoreError::Config("prepend reset requires an explicit primary model".to_string()));
+    }
     let primary_clear = matches!(&patch.primary, ModelFieldPatch::Clear);
-    let fallbacks_clear = matches!(&patch.fallbacks, ModelFieldPatch::Clear);
+    let fallbacks_clear = matches!(&patch.fallbacks, ModelFieldPatch::Clear | ModelFieldPatch::PrependReset(_));
     if !primary_clear && !fallbacks_clear {
         return Ok(patch);
     }
@@ -1535,6 +1534,19 @@ fn resolve_model_patch(
     };
     let fallbacks = match patch.fallbacks {
         ModelFieldPatch::Clear => ModelFieldPatch::Set(fallbacks_default),
+        ModelFieldPatch::PrependReset(mut models) => {
+            models.extend(fallbacks_default);
+            let ModelFieldPatch::Set(effective_primary) = &primary else {
+                unreachable!("prepend reset requires an explicit primary")
+            };
+            let mut unique = Vec::new();
+            for model in models {
+                if &model != effective_primary && !unique.contains(&model) {
+                    unique.push(model);
+                }
+            }
+            ModelFieldPatch::Set(unique)
+        }
         other => other,
     };
     Ok(SessionModelPatch { primary, fallbacks })
@@ -1555,41 +1567,84 @@ fn resolve_metadata_patch(
     runtime: &RuntimeCore,
     meta: &SessionMeta,
     mut patch: BTreeMap<String, Option<String>>,
-) -> CoreResult<BTreeMap<String, Option<String>>> {
+) -> CoreResult<(BTreeMap<String, Option<String>>, Option<SessionModelPatch>)> {
     let resets_primary = matches!(patch.get(session_metadata_keys::MODEL), Some(None));
     let resets_fallbacks =
         matches!(patch.get(session_metadata_keys::MODEL_FALLBACKS), Some(None));
+    let has_alias = [session_metadata_keys::MODEL, session_metadata_keys::MODEL_FALLBACKS]
+        .iter()
+        .any(|key| patch.get(*key).and_then(Option::as_deref)
+            .is_some_and(|raw| raw.split(',').any(|item| item.trim().starts_with('@'))));
+    let presets = if has_alias { Some(session_model_presets(meta)?) } else { None };
     if resets_primary || resets_fallbacks {
         let (primary_default, fallbacks_default) = model_reset_defaults(runtime, meta)?;
         if resets_primary {
-            patch.insert(
-                session_metadata_keys::MODEL.to_string(),
-                Some(primary_default.to_string()),
-            );
+            patch.insert(session_metadata_keys::MODEL.to_string(), Some(primary_default.to_string()));
         }
         if resets_fallbacks {
-            patch.insert(
-                session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                Some(ModelSpec::format_list(&fallbacks_default)),
-            );
+            patch.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), Some(ModelSpec::format_list(&fallbacks_default)));
+        }
+    }
+    let mut tail = Vec::new();
+    let mut primary_alias = false;
+    let mut fallback_alias = false;
+    if let Some(Some(raw)) = patch.get(session_metadata_keys::MODEL) {
+        if raw.starts_with('@') {
+            primary_alias = true;
+            let mut targets = presets.as_ref().expect("alias presets captured").resolve(raw)?;
+            let primary = targets.remove(0);
+            tail = targets;
+            patch.insert(session_metadata_keys::MODEL.to_string(), Some(primary.to_string()));
+        }
+    }
+    if let Some(Some(raw)) = patch.get(session_metadata_keys::MODEL_FALLBACKS) {
+        if raw.split(',').any(|item| item.trim().starts_with('@')) {
+            fallback_alias = true;
+            let primary = match patch.get(session_metadata_keys::MODEL) {
+                Some(Some(raw)) => Some(ModelSpec::parse(raw)?),
+                _ => None,
+            };
+            let mut expanded = Vec::new();
+            for item in raw.split(',') {
+                for target in presets.as_ref().expect("alias presets captured").resolve(item.trim())? {
+                    if primary.as_ref() != Some(&target) && !expanded.contains(&target) {
+                        expanded.push(target);
+                    }
+                }
+            }
+            patch.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), Some(ModelSpec::format_list(&expanded)));
         }
     }
     validate_metadata_patch(&patch)?;
-    Ok(patch)
-}
-
-fn push_agent_mailbox(
-    mailbox: &Arc<AgentMailbox>,
-    key: &(SessionId, AgentId),
-    message: AgentMailboxMessage,
-) {
-    if mailbox.push(message) {
-        tracing::warn!(
-            session = %key.0.0,
-            agent = %key.1.0,
-            "agent mailbox overflow: dropped the oldest unread message"
-        );
+    if fallback_alias && !patch.contains_key(session_metadata_keys::MODEL) {
+        let raw = patch.remove(session_metadata_keys::MODEL_FALLBACKS).and_then(|value| value)
+            .expect("resolved fallback preset");
+        return Ok((patch, Some(SessionModelPatch {
+            primary: ModelFieldPatch::Preserve,
+            fallbacks: ModelFieldPatch::SetResolved(ModelSpec::parse_list(&raw)?),
+        })));
     }
+    if !primary_alias {
+        return Ok((patch, None));
+    }
+    let primary = ModelSpec::parse(patch.remove(session_metadata_keys::MODEL).and_then(|v| v).as_deref().expect("resolved preset primary"))?;
+    let fallbacks = match patch.remove(session_metadata_keys::MODEL_FALLBACKS) {
+        Some(Some(raw)) => {
+            tail.extend(ModelSpec::parse_list(&raw)?);
+            let mut unique = Vec::new();
+            for target in tail {
+                if target != primary && !unique.contains(&target) {
+                    unique.push(target);
+                }
+            }
+            ModelFieldPatch::Set(unique)
+        }
+        _ => ModelFieldPatch::Prepend(tail),
+    };
+    Ok((patch, Some(SessionModelPatch {
+        primary: ModelFieldPatch::Set(primary),
+        fallbacks,
+    })))
 }
 
 /// Counts active or queued turns, but not `WorkerActivity::running`, which remains set until
@@ -1639,9 +1694,9 @@ pub(crate) struct RuntimeCore {
     attach_gates: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
     deleting_sessions: Mutex<HashSet<SessionId>>,
     deletion_wakeup: watch::Sender<u64>,
-    /// Graceful checkpoint ingress/admission fence (`AGT-API-08`).
+    /// Graceful ingress/admission fence (`AGT-API-08`).
     pub(crate) admission: Arc<RuntimeAdmission>,
-    /// Shutdown-only gate for direct spawner calls; graceful checkpoint drain leaves it open.
+    /// Shutdown-only gate for direct spawner calls; graceful drain leaves it open.
     shutdown_admission: Arc<RuntimeAdmission>,
     /// Wakes drain waiters whenever a session worker queue/running state changes.
     pub(crate) producer_wakeup: watch::Sender<u64>,
@@ -1661,13 +1716,9 @@ pub(crate) struct RuntimeCore {
     /// Whether the `run` ingress loop is alive; drain requests fall back to local draining once
     /// it is gone.
     pub(crate) run_alive: watch::Sender<bool>,
-    /// Runtime-owned sealed root-mailbox capture buffer (`AGT-API-08`/`AGT-DEC-07`).
-    pub(crate) captured_mailboxes: Mutex<Option<Vec<(SessionId, CapturedMailbox)>>>,
-    /// `StopIngress` recorded that graceful checkpoint preparation has begun.
-    preparation_started: AtomicBool,
     /// `DrainObservers` completed its final reliable-receiver fence.
     final_fence_done: AtomicBool,
-    /// `DrainObservers` moved the unread root mailboxes into the capture buffer.
+    /// `DrainObservers` completed its final seal/drain fence.
     observers_drained: AtomicBool,
     /// Test-only deterministic pause before the `run` loop's first gated receive.
     #[cfg(test)]
@@ -1712,8 +1763,6 @@ impl RuntimeCore {
             receiver_gate: tokio::sync::Mutex::new(()),
             ingress_seal_gate: Mutex::new(()),
             run_alive,
-            captured_mailboxes: Mutex::new(None),
-            preparation_started: AtomicBool::new(false),
             final_fence_done: AtomicBool::new(false),
             observers_drained: AtomicBool::new(false),
             #[cfg(test)]
@@ -2303,9 +2352,50 @@ impl RuntimeCore {
         }
     }
 
-    async fn acquire_child_inspection_lease(
+    pub(crate) async fn acquire_child_inspection_lease(
         &self,
         handle: &Arc<SessionHandle>,
+    ) -> CoreResult<ChildInspectionLease> {
+        self.acquire_inspection_lease(handle, true).await
+    }
+
+    /// Borrows only the already-active session lease, fencing its final release.
+    pub(crate) async fn borrow_context_lease(
+        &self,
+        handle: &Arc<SessionHandle>,
+        scope: &Scope,
+        expected: &Arc<dyn SessionLease>,
+    ) -> CoreResult<ChildInspectionLease> {
+        let access_guard = tokio::select! {
+            biased;
+            _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            _ = handle.scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            guard = self.lock_worker_turn_lease_access(handle) => guard,
+        };
+        self.ensure_current_inspection_session(handle, handle.scope.id())?;
+        let lease = lock_or_recover(&handle.activity).turn_lease.clone()
+            .filter(|lease| Arc::ptr_eq(lease, expected))
+            .ok_or_else(|| CoreError::Config("context turn lease is no longer active".to_string()))?;
+        Ok(ChildInspectionLease {
+            lease,
+            standalone: false,
+            _access_guard: Some(access_guard),
+        })
+    }
+
+    /// Acquires a genuinely standalone lease for idle context operations; waits for any active
+    /// turn rather than borrowing its lease.
+    pub(crate) async fn acquire_standalone_lease(
+        &self,
+        handle: &Arc<SessionHandle>,
+    ) -> CoreResult<ChildInspectionLease> {
+        self.acquire_inspection_lease(handle, false).await
+    }
+
+    async fn acquire_inspection_lease(
+        &self,
+        handle: &Arc<SessionHandle>,
+        allow_borrow: bool,
     ) -> CoreResult<ChildInspectionLease> {
         let mut wakeup = self.producer_wakeup.subscribe();
         loop {
@@ -2318,15 +2408,37 @@ impl RuntimeCore {
             };
             let (turn_lease, wait_for_turn) = {
                 let activity = lock_or_recover(&handle.activity);
+                let active_turn = activity.turn_lease.is_some()
+                    || (activity.terminal_event.is_none()
+                        && (activity.current_turn_id.is_some() || activity.running));
                 (
                     activity.turn_lease.clone(),
-                    activity.turn_lease.is_none()
-                        && activity.terminal_event.is_none()
-                        && (activity.current_turn_id.is_some() || activity.running),
+                    if allow_borrow {
+                        activity.turn_lease.is_none()
+                            && activity.terminal_event.is_none()
+                            && (activity.current_turn_id.is_some() || activity.running)
+                    } else {
+                        active_turn || activity.has_active_lease_work()
+                    },
                 )
             };
 
             if let Some(lease) = turn_lease {
+                if !allow_borrow {
+                    drop(access_guard);
+                    tokio::select! {
+                        biased;
+                        _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                        _ = handle.scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                        changed = wakeup.changed() => {
+                            changed.map_err(|_| CoreError::External {
+                                extension: SOURCE.to_string(),
+                                message: "worker lease coordination channel closed".to_string(),
+                            })?;
+                        }
+                    }
+                    continue;
+                }
                 if lease.session_id() != &handle.session_id {
                     return Err(CoreError::External {
                         extension: SOURCE.to_string(),
@@ -2443,6 +2555,7 @@ impl RuntimeCore {
             Err(CoreError::Cancelled) => ActivityStatus::Cancelled,
             Err(_) => ActivityStatus::Failed,
         };
+        let failure_reason = outcome.as_ref().err().map(|error| error.to_string());
         complete_session_operation(
             Some(&self.root),
             scope,
@@ -2451,6 +2564,7 @@ impl RuntimeCore {
             status,
             activity_session_id,
             summary_session_id,
+            failure_reason.as_deref(),
         )
         .await;
         outcome.map(|outcome| OperationResult {
@@ -2596,6 +2710,7 @@ impl RuntimeCore {
                     self.run_turn(
                         handle,
                         &job.event,
+                        &job.images,
                         operation_id.as_ref(),
                         report_wake,
                         &mut wake_outcome,
@@ -2937,6 +3052,42 @@ impl RuntimeCore {
         Some(handle)
     }
 
+    /// Seals admission and cancels active work while keeping the handle live for close retry.
+    fn seal_live_session_for_close(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
+        let handle = lock_or_recover(&self.sessions).get(session_id).cloned()?;
+        lock_or_recover(&handle.activity).accepting_turns = false;
+        handle.scope.cancel();
+        lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
+        Some(handle)
+    }
+
+    /// Removes a successfully closed handle and publishes its live-count change.
+    async fn retire_live_session(&self, handle: &Arc<SessionHandle>) -> bool {
+        let removed = {
+            let mut sessions = lock_or_recover(&self.sessions);
+            if sessions
+                .get(&handle.session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+            {
+                sessions.remove(&handle.session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed {
+            return false;
+        }
+        self.active_turn_intervals.retire_session(&handle.session_id);
+        lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != &handle.session_id);
+        if let Some(balance) = self.root.service::<dyn rcode_protocol::BalanceService>() {
+            balance.session_closed(&handle.session_id, handle.scope.id());
+        }
+        self.close_session_approvals(&handle.session_id);
+        self.publish_live_session_count_updated().await;
+        true
+    }
+
     async fn publish_session_closed(
         &self,
         handle: &SessionHandle,
@@ -3007,16 +3158,16 @@ impl RuntimeCore {
             Ok(guard) => {
                 gate = Some(guard);
                 async {
-                    let Some(handle) = self.begin_close_session(session_id) else {
+                    let Some(handle) = self.seal_live_session_for_close(session_id) else {
                         return Ok(SessionCloseOutcome { closed: false });
                     };
                     owner_scope = handle.scope.clone();
-                    self.publish_live_session_count_updated().await;
-                    let settled = self.settle_closed_session(&handle).await;
-                    self.active_turn_intervals.retire_session(session_id);
+                    self.settle_closed_session(&handle).await?;
+                    if !self.retire_live_session(&handle).await {
+                        return Ok(SessionCloseOutcome { closed: false });
+                    }
                     self.publish_session_closed(&handle, reason, Some(operation_id))
                         .await;
-                    settled?;
                     Ok(SessionCloseOutcome { closed: true })
                 }
                 .await
@@ -3274,8 +3425,16 @@ impl RuntimeCore {
                 let was_busy = activity.is_busy();
                 activity.queued += 1;
                 self.wake_producers();
+                let observer = job.admission_observer.clone();
+                let session_id = job.event.session_id.clone();
+                let turn_id = job.event.turn_id.clone();
                 match handle.queue.send(job) {
-                    Ok(()) => (true, !was_busy, None),
+                    Ok(()) => {
+                        if let Some(observer) = observer {
+                            observer.accepted(&session_id, &turn_id);
+                        }
+                        (true, !was_busy, None)
+                    }
                     Err(error) => {
                         activity.queued = activity.queued.saturating_sub(1);
                         self.wake_producers();
@@ -3357,10 +3516,9 @@ impl RuntimeCore {
             if self.workers_idle() {
                 return Ok(());
             }
-            wakeup.changed().await.map_err(|_| {
-                CoreError::Checkpoint(
-                    "agent runtime producer waiters were dropped".to_string(),
-                )
+            wakeup.changed().await.map_err(|_| CoreError::External {
+                extension: crate::SOURCE.to_string(),
+                message: "agent runtime producer waiters were dropped".to_string(),
             })?;
         }
     }
@@ -3401,15 +3559,6 @@ impl RuntimeCore {
 
     pub(crate) fn subscribe_run_alive(&self) -> watch::Receiver<bool> {
         self.run_alive.subscribe()
-    }
-
-    /// Records that external ingress latched and graceful preparation has begun (`StopIngress`).
-    pub(crate) fn begin_preparation(&self) {
-        self.preparation_started.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn preparation_started(&self) -> bool {
-        self.preparation_started.load(Ordering::SeqCst)
     }
 
     /// Records that the final reliable-receiver fence ran (`DrainObservers`).
@@ -3553,7 +3702,7 @@ impl RuntimeCore {
     ///
     /// If a ready envelope cannot be admitted even though the shared gate ruled out an
     /// interleaved seal, the receive fails closed with a value-free `Fatal` error. The run task
-    /// propagates it so the engine skips checkpoint commit rather than silently accepting a
+    /// propagates it so the engine treats the runtime as failed rather than silently accepting a
     /// corrupted state.
     pub(crate) async fn gated_recv<T: Send + Sync + 'static>(
         &self,
@@ -3683,17 +3832,42 @@ impl RuntimeCore {
         config: &AgentRuntimeConfig,
         role: Option<&SelectedRole>,
     ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<TurnJob>) {
+        self.build_live_handle_with_state(meta, store, config, role, None, None)
+    }
+
+    fn build_live_handle_with_state(
+        &self,
+        meta: SessionMeta,
+        store: Arc<dyn SessionStore>,
+        config: &AgentRuntimeConfig,
+        role: Option<&SelectedRole>,
+        restored: Option<&crate::runtime_state::LoadedRuntimeState>,
+        restored_mailbox: Option<AgentMailbox>,
+    ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<TurnJob>) {
         let session_id = meta.session_id.clone();
         // Session Scope: session metadata + collaborative artifacts (`CTR-API-03`).
         let scope = self.root.fork();
         scope.set_local(&keys::SESSION_META, meta.clone());
-        scope.set_local(&keys::SHARED_ARTIFACTS, Arc::new(ArtifactStore::new()));
+        let artifacts = restored
+            .map(|state| ArtifactStore::from_snapshot(&state.artifacts))
+            .unwrap_or_default();
+        scope.set_local(&keys::SHARED_ARTIFACTS, Arc::new(artifacts));
 
         // Root AgentContext Scope with its bounded mailbox (`AGT-API-03`). The root agent ID is
         // deterministic and path-safe: `<session_id>.agent-0` (`AGT-ACC-09`, `STR-API-03`).
+        // Durable restores use the directly `AgentMailbox::load`ed handle so stored slot keys and
+        // sequence values survive overflow permutations (`PROTO-API-02`).
         let agent_scope = scope.fork();
         let agent_id = root_agent_id(&session_id);
-        let mailbox = Arc::new(AgentMailbox::new(config.mailbox_capacity));
+        let mailbox_capacity = restored_mailbox
+            .as_ref()
+            .map(AgentMailbox::capacity)
+            .or_else(|| restored.map(|state| state.mailbox.capacity))
+            .unwrap_or(config.mailbox_capacity);
+        let mailbox = Arc::new(match restored_mailbox {
+            Some(mailbox) => mailbox,
+            None => AgentMailbox::new(mailbox_capacity),
+        });
         agent_scope.set_local(
             &keys::AGENT_CONTEXT,
             AgentContextState {
@@ -3716,7 +3890,6 @@ impl RuntimeCore {
             scope,
             agent_scope,
             root_mailbox: Arc::clone(&mailbox),
-            mailbox_capacity: config.mailbox_capacity,
             store,
             quota: SessionQuota::new(config.max_concurrent_subagents),
             child_displays: crate::child_display::ChildDisplays::default(),
@@ -3729,7 +3902,6 @@ impl RuntimeCore {
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
-            hydration: Mutex::new(SessionHydration::default()),
             settings_initialized: AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
@@ -3788,9 +3960,44 @@ impl RuntimeCore {
             metadata,
             extra: serde_json::Map::new(),
         };
+        // Resolve user selections against the same snapshot used for session settings.
+        let presets = ModelPresets::new(config.model_presets.clone())?;
+        let mut preset_tail = Vec::new();
+        let mut primary_alias = false;
+        if let Some(raw) = meta.metadata.get(session_metadata_keys::MODEL) {
+            if raw.starts_with('@') {
+                primary_alias = true;
+                let mut models = presets.resolve(raw)?;
+                let primary = models.remove(0);
+                preset_tail = models;
+                meta.metadata.insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
+            }
+        }
+        let mut expanded_fallbacks = false;
+        if let Some(raw) = meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) {
+            if raw.split(',').any(|item| item.trim().starts_with('@')) {
+                let mut models = Vec::new();
+                for item in raw.split(',') {
+                    models.extend(presets.resolve(item.trim())?);
+                }
+                meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), ModelSpec::format_list(&models));
+                expanded_fallbacks = true;
+            }
+        }
         let init = SessionSettingsInit::new(&self.config_bindings, snapshot)?
             .with_role(role.as_deref());
         init.initialize(&mut meta)?;
+        if primary_alias || expanded_fallbacks {
+            let models = SessionModelConfig::from_metadata(&meta.metadata)?;
+            preset_tail.extend(models.fallbacks);
+            let mut unique = Vec::new();
+            for model in preset_tail {
+                if models.primary.as_ref() != Some(&model) && !unique.contains(&model) {
+                    unique.push(model);
+                }
+            }
+            meta.metadata.insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), ModelSpec::format_list(&unique));
+        }
         let selected = selected_role(&meta)?;
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
@@ -3869,16 +4076,45 @@ impl RuntimeCore {
             }
             meta = outcome.meta;
         }
-        let (handle, queue_rx) =
-            self.build_live_handle(meta, Arc::clone(&store), &config, loaded_role.as_ref());
-        // Materialize unresolved durable background outcomes from the attached history before the
-        // handle joins the live set, using one standalone lease scoped to this attach
-        // (`AGT-API-04`, `AGT-API-07`). Recovered rows are `OutcomeUnknown` and never wake.
+        // One standalone attach lease reads the saved runtime state read-only and materializes
+        // unresolved background outcomes before any handle joins the live set (`AGT-API-08`).
         let lease = tokio::select! {
             biased;
             _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
             result = store.lease_session(session_id) => result?,
         };
+        let root_agent = root_agent_id(session_id);
+        let (capability, revoker) = rcode_protocol::SessionDataGrant::new(Arc::clone(&lease));
+        let restored = async {
+            let state = crate::runtime_state::load_root_runtime_state(
+                &capability,
+                &root_agent,
+                config.mailbox_capacity,
+            )
+            .await?;
+            let binding = crate::runtime_state::mailbox_binding(&capability, &root_agent)?;
+            let mailbox = AgentMailbox::load(&binding, config.mailbox_capacity).await?;
+            CoreResult::Ok((state, mailbox))
+        }
+        .await;
+        revoker.revoke();
+        let (restored, restored_mailbox) = match restored {
+            Ok(data) => data,
+            Err(error) => {
+                let _ = lease.release().await;
+                return Err(error);
+            }
+        };
+        let (handle, queue_rx) = self.build_live_handle_with_state(
+            meta,
+            Arc::clone(&store),
+            &config,
+            loaded_role.as_ref(),
+            Some(&restored),
+            Some(restored_mailbox),
+        );
+        // Materialize unresolved durable background outcomes from the attached history; recovered
+        // rows are `OutcomeUnknown` and never wake.
         let recovery = async {
             if lease.session_id() != session_id {
                 return Err(CoreError::External {
@@ -3942,12 +4178,26 @@ impl RuntimeCore {
     }
 
     /// Routes a submitted turn through the same admission and worker path for bus and direct work.
-    pub(crate) async fn dispatch_turn(&self, job: TurnJob) {
+    pub(crate) async fn dispatch_turn(&self, mut job: TurnJob) {
         let event = Arc::clone(&job.event);
-        let operation_id = job.operation_id();
         let existing = lock_or_recover(&self.sessions)
             .get(&event.session_id)
             .cloned();
+        if !event.images.is_empty() {
+            let scope = existing.as_ref().map_or(&self.root, |session| &session.scope);
+            let result = scope.service::<dyn ContextManager>()
+                .ok_or(CoreError::ServiceMissing("ContextManager"))
+                .and_then(|manager| manager.normalize_images(&event.images));
+            match result {
+                Ok(images) => job.images = images,
+                Err(error) => {
+                    let event_error = error.to_string();
+                    self.fail_unknown_turn(job, error, event_error).await;
+                    return;
+                }
+            }
+        }
+        let operation_id = job.operation_id();
         let session = match existing {
             Some(session) => session,
             None => {
@@ -4046,7 +4296,9 @@ impl RuntimeCore {
         session_id: &SessionId,
         turn_id: TurnId,
         input: String,
+        images: Vec<ImageInput>,
         source_frontend: String,
+        observer: Option<Arc<dyn TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let operation_id = operation.operation_id().clone();
         let source = operation.source();
@@ -4056,12 +4308,15 @@ impl RuntimeCore {
             session_id: session_id.clone(),
             turn_id,
             input,
+            images,
             source_frontend,
             source,
             operation_id: Some(operation_id.clone()),
         });
         self.dispatch_turn(TurnJob {
             event,
+            images: Vec::new(),
+            admission_observer: observer,
             event_origin: false,
             operation: Some(operation),
             terminal: Some(sender),
@@ -4105,12 +4360,15 @@ impl RuntimeCore {
             session_id: session_id.clone(),
             turn_id,
             input: String::new(),
+            images: Vec::new(),
             source_frontend,
             source,
             operation_id: Some(operation_id.clone()),
         });
         let mut job = TurnJob {
             event,
+            images: Vec::new(),
+            admission_observer: None,
             event_origin: false,
             operation: Some(operation),
             terminal: Some(sender),
@@ -4164,123 +4422,89 @@ impl RuntimeCore {
         result
     }
 
-    /// Delivers `agent.mailbox.message` payloads into the target agent's inbox (`AGT-API-04`).
-    ///
-    /// Routing to a restored session first reconciles its root inbox and session artifacts from
-    /// the current lease-validated state. While a turn is active or queued for that session the
-    /// routing path never acquires or waits on its lease: the execution itself hydrates under its
-    /// held lease, and messages routed before that hydration are retained as new arrivals.
-    pub(crate) async fn route_mailbox(&self, message: AgentMailboxMessage) -> CoreResult<()> {
+    /// Durably sends one mailbox message to the target live agent and returns the exact Protocol
+    /// outcome. Active-turn routing borrows the existing lease through the runtime lease fence;
+    /// idle routing uses nonblocking `try_lease_session` and never waits for a turn lease.
+    pub(crate) async fn send_agent_mailbox_message(
+        &self,
+        message: AgentMailboxMessage,
+    ) -> CoreResult<rcode_protocol::MailboxPushOutcome> {
         let key = (message.session_id.clone(), message.to.clone());
         let Some(mailbox) = lock_or_recover(&self.agent_mailboxes)
             .get(&key)
             .and_then(Weak::upgrade)
         else {
-            tracing::warn!(
-                session = %key.0.0,
-                agent = %key.1.0,
-                "agent mailbox message dropped: target agent is not active"
-            );
-            return Ok(());
+            return Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: "agent mailbox target is not live".to_string(),
+            });
         };
-        let session = lock_or_recover(&self.sessions)
-            .get(&message.session_id)
-            .cloned();
-        let root_session = session.filter(|session| {
-            message.to == session.agent_id && Arc::ptr_eq(&mailbox, &session.root_mailbox)
-        });
-        if let Some(session) = root_session.as_ref() {
-            let pending = lock_or_recover(&session.hydration).pending;
-            if pending {
-                if session.worker_is_busy() || session.has_active_worker_lease() {
-                    self.push_hydration_routed(session, &mailbox, &key, message);
-                    return Ok(());
-                }
-                if let Some(lease) = self.acquire_route_hydration_lease(session).await? {
-                    let hydrated = self
-                        .hydrate_restored_session_with_lease(session, &lease)
-                        .await;
-                    let released = lease.release().await;
-                    hydrated?;
-                    released?;
-                    self.push_root_mailbox(session, &mailbox, &key, message);
-                } else {
-                    self.push_hydration_routed(session, &mailbox, &key, message);
-                }
+        let handle = lock_or_recover(&self.sessions).get(&key.0).cloned();
+        let mut participant = None;
+        let lease = match handle.as_ref() {
+            Some(handle) if handle.has_active_worker_lease() => {
+                let joined = self.acquire_worker_lease_participant(handle)?;
+                let lease = Arc::clone(joined.lease());
+                participant = Some(joined);
+                lease
+            }
+            _ => self.resolve_store().try_lease_session(&key.0).await?,
+        };
+        let (capability, revoker) = rcode_protocol::SessionDataGrant::new(Arc::clone(&lease));
+        let binding = crate::runtime_state::mailbox_binding(&capability, &key.1)?;
+        let outcome = mailbox.push(&binding, message).await;
+        revoker.revoke();
+        let release = match participant {
+            Some(participant) => participant.release().await,
+            None => lease.release().await,
+        };
+        let outcome = outcome?;
+        release?;
+        Ok(outcome)
+    }
+
+    /// Event-bus routing path: notification only; durable senders use `send_agent_mailbox_message`.
+    pub(crate) async fn route_mailbox(&self, message: AgentMailboxMessage) -> CoreResult<()> {
+        let key = (message.session_id.clone(), message.to.clone());
+        let outcome = match self.send_agent_mailbox_message(message).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    session = %key.0.0,
+                    agent = %key.1.0,
+                    error = %error.diagnostic(),
+                    "agent mailbox message routing failed"
+                );
                 return Ok(());
             }
-            self.push_root_mailbox(session, &mailbox, &key, message);
-            return Ok(());
-        }
-        push_agent_mailbox(&mailbox, &key, message);
-        Ok(())
-    }
-
-    fn push_root_mailbox(
-        &self,
-        session: &Arc<SessionHandle>,
-        mailbox: &Arc<AgentMailbox>,
-        key: &(SessionId, AgentId),
-        message: AgentMailboxMessage,
-    ) {
-        let _hydration = lock_or_recover(&session.hydration);
-        push_agent_mailbox(mailbox, key, message);
-    }
-
-    fn push_hydration_routed(
-        &self,
-        session: &Arc<SessionHandle>,
-        mailbox: &Arc<AgentMailbox>,
-        key: &(SessionId, AgentId),
-        message: AgentMailboxMessage,
-    ) {
-        let mut hydration = lock_or_recover(&session.hydration);
-        if hydration.pending {
-            hydration.routed.push(message.clone());
-        }
-        if mailbox.push(message) {
+        };
+        if !matches!(
+            outcome.mutation,
+            rcode_protocol::DataMutationOutcome::Applied(_)
+        ) {
             tracing::warn!(
                 session = %key.0.0,
                 agent = %key.1.0,
-                "agent mailbox overflow: dropped the oldest unread message"
+                "agent mailbox message was not durably applied"
+            );
+        } else if outcome.overflowed {
+            tracing::warn!(
+                session = %key.0.0,
+                agent = %key.1.0,
+                "agent mailbox overflow: evicted the oldest unread message"
             );
         }
-    }
-
-    async fn acquire_route_hydration_lease(
-        &self,
-        session: &Arc<SessionHandle>,
-    ) -> CoreResult<Option<Arc<dyn SessionLease>>> {
-        let mut wakeup = self.producer_wakeup.subscribe();
-        loop {
-            if session.worker_is_busy() || session.has_active_worker_lease() {
-                return Ok(None);
-            }
-            let lease = session.store.lease_session(&session.session_id);
-            tokio::pin!(lease);
-            tokio::select! {
-                biased;
-                _ = session.scope.cancellation().cancelled() => return Ok(None),
-                result = &mut lease => {
-                    return result.map(Some);
-                }
-                changed = wakeup.changed() => {
-                    if changed.is_err() {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
+        Ok(())
     }
 
     /// Closes admission and drains accepted work before tearing down sessions.
     ///
     /// Spec: AGT-API-01, AGT-API-03
-    pub(crate) async fn shutdown(&self) {
+    pub(crate) async fn shutdown(&self) -> CoreResult<()> {
         {
             let _gate = lock_or_recover(&self.ingress_seal_gate);
             if self.shutdown_started.swap(true, Ordering::AcqRel) {
-                return;
+                return Ok(());
             }
             self.activated.store(false, Ordering::Release);
             self.shutdown_admission.seal();
@@ -4300,26 +4524,19 @@ impl RuntimeCore {
             tracing::warn!(error = %error.diagnostic(), "failed to drain agent lifecycle calls during shutdown");
         }
 
-        let sessions: Vec<Arc<SessionHandle>> = {
-            let mut sessions = lock_or_recover(&self.sessions);
-            sessions.drain().map(|(_, handle)| handle).collect()
-        };
-        if !sessions.is_empty() {
-            self.publish_live_session_count_updated().await;
-        }
+        let mut sessions: Vec<Arc<SessionHandle>> = self.live_sessions();
+        sessions.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
         for handle in &sessions {
             lock_or_recover(&handle.activity).accepting_turns = false;
             handle.scope.cancel();
-            self.close_session_approvals(&handle.session_id);
         }
+        lock_or_recover(&self.agent_mailboxes).clear();
+        let mut failures = Vec::new();
         for handle in sessions {
-            self.active_turn_intervals.retire_session(&handle.session_id);
-            let settled = self.settle_closed_session(&handle).await;
-            self.active_turn_intervals.retire_session(&handle.session_id);
-            if let Err(error) = settled {
-                tracing::warn!(error = %error.diagnostic(), "failed to settle session during shutdown");
-                continue;
+            if let Err(error) = self.settle_closed_session(&handle).await {
+                failures.push(error);
             }
+            let _ = self.retire_live_session(&handle).await;
             self.publish_session_closed(
                 &handle,
                 "agent runtime shutting down".to_string(),
@@ -4327,6 +4544,16 @@ impl RuntimeCore {
             )
             .await;
         }
+        if !failures.is_empty() {
+            return Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: format!(
+                    "{} live session(s) failed graceful shutdown settlement",
+                    failures.len()
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -5644,22 +5871,56 @@ fn exact_journal_turn_status(
     Some(first)
 }
 
+#[derive(Debug)]
+struct SessionDirectoryError {
+    path: PathBuf,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for SessionDirectoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session directory '{}' cannot be accessed: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for SessionDirectoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf> {
     let path = match directory {
         Some(path) if path.is_absolute() => path,
         Some(path) => std::env::current_dir()?.join(path),
         None => std::env::current_dir()?,
     };
-    let canonical = std::fs::canonicalize(path)?;
+    let canonical = std::fs::canonicalize(&path).map_err(|error| {
+        let kind = error.kind();
+        CoreError::Io(std::io::Error::new(
+            kind,
+            SessionDirectoryError {
+                path: path.clone(),
+                source: error,
+            },
+        ))
+    })?;
     if !canonical.is_dir() {
-        return Err(CoreError::Config(
-            "session directory must be an existing directory".to_string(),
-        ));
+        return Err(CoreError::Config(format!(
+            "session directory '{}' is not a directory",
+            canonical.display()
+        )));
     }
     if canonical.to_str().is_none() {
-        return Err(CoreError::Config(
-            "session directory must be representable as UTF-8".to_string(),
-        ));
+        return Err(CoreError::Config(format!(
+            "session directory '{}' must be representable as UTF-8",
+            canonical.display()
+        )));
     }
     Ok(canonical)
 }
@@ -5668,6 +5929,13 @@ fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf
 impl SessionController for RuntimeCore {
     fn available_main_roles(&self) -> Vec<AgentRoleInfo> {
         self.main_roles_snapshot()
+    }
+
+    async fn send_agent_mailbox_message(
+        &self,
+        message: AgentMailboxMessage,
+    ) -> CoreResult<rcode_protocol::MailboxPushOutcome> {
+        RuntimeCore::send_agent_mailbox_message(self, message).await
     }
 
     async fn create_session(
@@ -5797,11 +6065,12 @@ impl SessionController for RuntimeCore {
                     .await?;
             }
             let previous = handle.meta();
-            let resolved = resolve_metadata_patch(self, &previous, metadata)?;
-            let updated = handle
-                .store
-                .update_session_metadata(session_id, resolved)
-                .await?;
+            let (resolved, model_patch) = resolve_metadata_patch(self, &previous, metadata)?;
+            let updated = if let Some(model_patch) = model_patch {
+                handle.store.patch_session_metadata_and_model(session_id, resolved, model_patch).await?.meta
+            } else {
+                handle.store.update_session_metadata(session_id, resolved).await?
+            };
             verify_role_selection_unchanged(&previous, &updated)?;
             changed = previous.metadata != updated.metadata;
             *lock_or_recover(&handle.meta) = updated.clone();
@@ -5839,7 +6108,7 @@ impl SessionController for RuntimeCore {
     }
 
 
-    /// Passive reads remain available after admission seals for checkpoint capture.
+    /// Passive reads remain available after admission seals for drain and inspection.
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         let mut metas: Vec<SessionMeta> = lock_or_recover(&self.sessions)
             .values()
@@ -5963,8 +6232,12 @@ impl SessionController for RuntimeCore {
             if let Some(slot) = crate::commands::command_scope_slot(&operation_id) {
                 let _ = slot.set(handle.scope.clone());
             }
+            if matches!(&patch.fallbacks, ModelFieldPatch::PrependReset(_))
+                && !matches!(&patch.primary, ModelFieldPatch::Set(_)) {
+                return Err(CoreError::Config("prepend reset requires an explicit primary model".to_string()));
+            }
             let resets_model = matches!(&patch.primary, ModelFieldPatch::Clear)
-                || matches!(&patch.fallbacks, ModelFieldPatch::Clear);
+                || matches!(&patch.fallbacks, ModelFieldPatch::Clear | ModelFieldPatch::PrependReset(_));
             if resets_model {
                 let snapshot = handle.scope.config();
                 self.ensure_session_settings_initialized_locked(&handle, snapshot, &handle.scope)
@@ -6207,7 +6480,9 @@ impl SessionController for RuntimeCore {
         session_id: &SessionId,
         turn_id: TurnId,
         input: String,
+        images: Vec<ImageInput>,
         source_frontend: String,
+        admission: Option<Arc<dyn TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let runtime = self.this();
         let session_id = session_id.clone();
@@ -6219,7 +6494,9 @@ impl SessionController for RuntimeCore {
                     &session_id,
                     turn_id,
                     input,
+                    images,
                     source_frontend,
+                    admission,
                 )
                 .await;
             let _ = sender.send(result);
@@ -7020,6 +7297,94 @@ fn base_test_recovery_record(
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_operation_summary_appends_reason_only_for_nonempty_failed_reason() {
+        assert_eq!(
+            session_operation_summary(
+                SessionOperationAction::Create,
+                ActivityStatus::Failed,
+                None,
+                Some("missing directory"),
+            ),
+            "Failed to create session: missing directory"
+        );
+        assert_eq!(
+            session_operation_summary(
+                SessionOperationAction::Create,
+                ActivityStatus::Failed,
+                None,
+                Some(""),
+            ),
+            "Failed to create session"
+        );
+        assert_eq!(
+            session_operation_summary(
+                SessionOperationAction::Create,
+                ActivityStatus::Failed,
+                None,
+                None,
+            ),
+            "Failed to create session"
+        );
+        assert_eq!(
+            session_operation_summary(
+                SessionOperationAction::UpdateModel,
+                ActivityStatus::Failed,
+                None,
+                Some("limit exceeded"),
+            ),
+            "Failed to update model settings for session: limit exceeded"
+        );
+        for status in [
+            ActivityStatus::Succeeded,
+            ActivityStatus::NoOp,
+            ActivityStatus::Partial,
+            ActivityStatus::Cancelled,
+        ] {
+            assert_eq!(
+                session_operation_summary(
+                    SessionOperationAction::Create,
+                    status,
+                    None,
+                    Some("reason"),
+                ),
+                session_operation_summary(SessionOperationAction::Create, status, None, None),
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_session_directory_missing_path_preserves_io_kind_and_source_chain() {
+        let relative = format!("rcode-missing-session-dir-{}", Uuid::new_v4());
+        let resolved = std::env::current_dir()
+            .expect("current directory")
+            .join(&relative);
+        let expected_io = std::fs::canonicalize(&resolved)
+            .expect_err("missing directory must not canonicalize");
+        let error = canonical_session_directory(Some(PathBuf::from(&relative)))
+            .expect_err("missing session directory must fail");
+        let CoreError::Io(io_error) = &error else {
+            panic!("expected CoreError::Io, got {error:?}");
+        };
+        assert_eq!(io_error.kind(), expected_io.kind());
+        assert_eq!(io_error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "session directory '{}' cannot be accessed: {}",
+                resolved.display(),
+                expected_io
+            )
+        );
+        let inner = io_error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<SessionDirectoryError>())
+            .expect("structured SessionDirectoryError source");
+        assert_eq!(inner.path, resolved);
+        assert_eq!(inner.source.kind(), expected_io.kind());
+        assert!(std::error::Error::source(inner).is_some());
+    }
+
     struct RouteTestRouter {
         settlements: Mutex<Vec<(u64, Option<u64>)>>,
         notified: tokio::sync::Notify,
@@ -7043,6 +7408,7 @@ mod tests {
             retry_policy: Default::default(), cooldown_secs: 0, respect_retry_after: false,
             preference: rcode_protocol::RoutePreference { group: "pool".into(), model: None, member: member.into() },
             reservation: token,
+            effective_window: None,
         }
     }
 
@@ -7236,12 +7602,15 @@ mod tests {
             } else {
                 "queued".to_string()
             },
+            images: Vec::new(),
             source_frontend: "test".to_string(),
             source: operation.source(),
             operation_id: Some(operation_id.clone()),
         });
         let job = TurnJob {
             event,
+            images: Vec::new(),
+            admission_observer: None,
             event_origin: false,
             operation: Some(operation),
             terminal: Some(sender),
@@ -7263,7 +7632,7 @@ mod tests {
 
     // Spec: AGT-API-04, PROTO-API-05
     #[tokio::test]
-    async fn no_store_route_preferences_are_shared_but_never_checkpointed() {
+    async fn no_store_route_preferences_are_shared_but_never_stored() {
         let root = Scope::new_root(rcode_core::ConfigDocument::new());
         let runtime = activated_test_runtime(root);
         let id = SessionId::new("ephemeral-routes");
@@ -8115,7 +8484,7 @@ mod child_inspection_tests {
         }
         assert!(
             !runtime.workers_idle(),
-            "checkpoint drain observed zero before the last backend release finished"
+            "runtime drain observed zero before the last backend release finished"
         );
         let close_runtime = Arc::clone(&runtime);
         let close_handle = Arc::clone(&handle);
@@ -10352,13 +10721,10 @@ mod turn_status_tests {
             Arc::clone(&runtime.active_turn_intervals),
         );
         child_metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
-        child_metrics.observe_tools(&[ToolCallResult {
-            call_id: "child-call".to_string(),
-            name: "tool".to_string(),
-            output: "ok".to_string(),
-            is_error: false,
-            truncated: false,
-        }]);
+        child_metrics.observe_tools(&[ToolCallResult { call_id: "child-call".to_string(),
+        name: "tool".to_string(),
+        output: "ok".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  }]);
         child_metrics
             .freeze_interval(Some("tool-child-1".to_string()))
             .expect("child interval");
@@ -10785,13 +11151,10 @@ mod turn_status_tests {
 
     fn projected_tool_message(presentation: &ToolPresentation, output: &str) -> DialogMessage {
         let mut message = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: presentation.call_id.clone(),
-                name: presentation.name.clone(),
-                output: output.to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: presentation.call_id.clone(),
+            name: presentation.name.clone(),
+            output: output.to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             1,
         );
         presentation.write_metadata(&mut message);
@@ -11101,13 +11464,10 @@ mod turn_status_tests {
             Arc::clone(&runtime.active_turn_intervals),
         );
         metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
-        metrics.observe_tools(&[ToolCallResult {
-            call_id: "call-2".to_string(),
-            name: "tool".to_string(),
-            output: "last output".to_string(),
-            is_error: false,
-            truncated: false,
-        }]);
+        metrics.observe_tools(&[ToolCallResult { call_id: "call-2".to_string(),
+        name: "tool".to_string(),
+        output: "last output".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  }]);
         let interval = metrics
             .freeze_interval(Some("exec-a-last".to_string()))
             .expect("tool list response interval");
@@ -11241,13 +11601,10 @@ mod turn_status_tests {
             Arc::clone(&runtime.active_turn_intervals),
         );
         child_metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
-        child_metrics.observe_tools(&[ToolCallResult {
-            call_id: "child-call".to_string(),
-            name: "tool".to_string(),
-            output: "child output".to_string(),
-            is_error: false,
-            truncated: false,
-        }]);
+        child_metrics.observe_tools(&[ToolCallResult { call_id: "child-call".to_string(),
+        name: "tool".to_string(),
+        output: "child output".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  }]);
         let interval = child_metrics
             .freeze_interval(Some("exec-child-last".to_string()))
             .expect("child inspection response interval");
@@ -11661,6 +12018,14 @@ impl SessionController for RuntimeServiceBinding {
         runtime.list_active_sessions().await
     }
 
+    async fn send_agent_mailbox_message(
+        &self,
+        message: AgentMailboxMessage,
+    ) -> CoreResult<rcode_protocol::MailboxPushOutcome> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.send_agent_mailbox_message(message).await
+    }
+
     async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         let runtime = self.upgrade_runtime()?;
         runtime.list_stored_sessions().await
@@ -11803,11 +12168,13 @@ impl SessionController for RuntimeServiceBinding {
         session_id: &SessionId,
         turn_id: TurnId,
         input: String,
+        images: Vec<ImageInput>,
         source_frontend: String,
+        admission: Option<Arc<dyn TurnAdmissionObserver>>,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let runtime = self.upgrade_runtime()?;
         runtime
-            .submit_turn_and_wait(operation, session_id, turn_id, input, source_frontend)
+            .submit_turn_and_wait(operation, session_id, turn_id, input, images, source_frontend, admission)
             .await
     }
 
@@ -11974,7 +12341,7 @@ mod runtime_service_lifecycle_tests {
                 .await,
             Err(CoreError::Cancelled)
         ));
-        runtime.shutdown().await;
+        runtime.shutdown().await.expect("shutdown");
         assert!(matches!(
             controller.list_active_sessions().await,
             Err(CoreError::Cancelled)

@@ -579,13 +579,10 @@ impl ToolExecutor for NestedReferenceExecutor {
             "child agent id: {}\nsubagent status: completed\n{}",
             result.child_agent_id.0, result.output
         );
-        let completed_result = ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: bridge_body,
-            is_error: false,
-            truncated: false,
-        };
+        let completed_result = ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: bridge_body,
+        is_error: false, truncated: false, images: Vec::new(),  };
         let completed_event = ToolCallCompletedEvent {
             session_id: turn.session_id.clone(),
             agent_id: context.agent_id.clone(),
@@ -609,13 +606,10 @@ impl ToolExecutor for NestedReferenceExecutor {
                 if current.id == completed_result.call_id {
                     completed_result.clone()
                 } else {
-                    ToolCallResult {
-                        call_id: current.id,
-                        name: current.name.clone(),
-                        output: format!("executed:{}", current.name),
-                        is_error: false,
-                        truncated: false,
-                    }
+                    ToolCallResult { call_id: current.id,
+                    name: current.name.clone(),
+                    output: format!("executed:{}", current.name),
+                    is_error: false, truncated: false, images: Vec::new(),  }
                 }
             })
             .collect())

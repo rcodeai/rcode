@@ -2371,6 +2371,7 @@ mod tests {
                 output: output.to_owned(),
                 is_error,
                 truncated,
+                images: Vec::new(),
             },
             duration_ms: 7,
             feedback,
@@ -3075,7 +3076,7 @@ mod tests {
         });
         handle.add_child(nested.clone());
         let completed_snapshot = handle.snapshot();
-        let error_output = "child agent id: nested-failed-child\nsubagent status: failed\nerror sentinel detail";
+        let error_output = "error sentinel detail\nchild agent id: nested-failed-child\nsubagent status: failed";
         let completed = tool_completed(
             session_id.clone(),
             child.clone(),
@@ -3196,14 +3197,11 @@ mod tests {
             summary: Some("child subagent execution".to_string()),
         });
         owner.handle().add_child(nested.clone());
-        let result = ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: "child agent id: nested-child-settled\nsubagent status: completed\nB answer sentinel"
-                .to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: "child agent id: nested-child-settled\nsubagent status: completed\nB answer sentinel"
+            .to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let sealed = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&result))
             .expect("reference presentation seals");
@@ -4477,13 +4475,10 @@ mod tests {
             name: "render".to_string(),
             arguments: Default::default(),
         };
-        let result = ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: "body".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: "body".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let mut presentation = ToolPresentation::running(
             session_id.clone(),
             child.clone(),
@@ -4587,13 +4582,10 @@ mod tests {
             .register(Arc::new(MarkdownTool))
             .expect("register markdown tool");
         let assistant = DialogMessage::assistant("calling", vec![call.clone()], 1);
-        let result = ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: "body".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: "body".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let mut message = DialogMessage::tool_result(&result, 2);
         let mut presentation = ToolPresentation::running(
             session_id.clone(),
@@ -4647,13 +4639,10 @@ mod tests {
         );
 
         let repeated_assistant = DialogMessage::assistant("calling again", vec![call.clone()], 3);
-        let repeated_result = ToolCallResult {
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            output: "second body".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let repeated_result = ToolCallResult { call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: "second body".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let mut repeated_message = DialogMessage::tool_result(&repeated_result, 4);
         let mut repeated_presentation = presentation.clone();
         repeated_presentation.execution_id = "exec-markdown-repeat".to_string();
@@ -4767,13 +4756,10 @@ mod tests {
                 name: "render".to_string(),
                 arguments: Default::default(),
             },
-            result: Some(ToolCallResult {
-                call_id: "call-report".to_string(),
-                name: "render".to_string(),
-                output: "body".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            result: Some(ToolCallResult { call_id: "call-report".to_string(),
+            name: "render".to_string(),
+            output: "body".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
             provider_extra: None,
             display_eligible: true,
             display_id: None,
@@ -4930,13 +4916,10 @@ mod tests {
             },
         );
         assert!(owner.mark_backgrounded());
-        let result = ToolCallResult {
-            call_id: "call-original".to_string(),
-            name: "render".to_string(),
-            output: "ack".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let result = ToolCallResult { call_id: "call-original".to_string(),
+        name: "render".to_string(),
+        output: "ack".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let sealed = owner
             .finish(ToolPresentationStatus::Succeeded, Some(&result))
             .expect("backgrounded ack seals");

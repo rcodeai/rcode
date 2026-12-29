@@ -184,13 +184,10 @@ mod tests {
             Role::User => DialogMessage::user(content, 1),
             Role::Assistant => DialogMessage::assistant(content, Vec::new(), 1),
             Role::Tool => DialogMessage::tool_result(
-                &rcode_protocol::ToolCallResult {
-                    call_id: "call".to_string(),
-                    name: "tool".to_string(),
-                    output: content.to_string(),
-                    is_error: false,
-                    truncated: false,
-                },
+                &rcode_protocol::ToolCallResult { call_id: "call".to_string(),
+                name: "tool".to_string(),
+                output: content.to_string(),
+                is_error: false, truncated: false, images: Vec::new(),  },
                 1,
             ),
         };
@@ -299,13 +296,10 @@ mod tests {
             .extra
             .insert("report_sibling".to_string(), json!("kept"));
         let mut ack = DialogMessage::tool_result(
-            &rcode_protocol::ToolCallResult {
-                call_id: "call".to_string(),
-                name: "tool".to_string(),
-                output: "visible ack body".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &rcode_protocol::ToolCallResult { call_id: "call".to_string(),
+            name: "tool".to_string(),
+            output: "visible ack body".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             2,
         );
         ack.extra
@@ -355,13 +349,10 @@ mod tests {
                 name: "lookup".to_string(),
                 arguments: serde_json::Map::new(),
             },
-            result: Some(ToolCallResult {
-                call_id: "call-1".to_string(),
-                name: "lookup".to_string(),
-                output: "done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            result: Some(ToolCallResult { call_id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            output: "done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
             provider_extra: None,
             display_eligible: false,
             display_id: None,

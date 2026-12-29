@@ -1467,9 +1467,7 @@ impl BgTaskOwner for BgSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{
-        root_agent_id, SessionHydration, SessionInjections, SessionQuota, WorkerActivity,
-    };
+    use crate::runtime::{root_agent_id, SessionInjections, SessionQuota, WorkerActivity};
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
         take_bgtask_wait_receipt, AgentContextState, AgentMailbox, BgTaskDelays, BgTaskMode,
@@ -1577,7 +1575,6 @@ mod tests {
             scope,
             agent_scope,
             root_mailbox: mailbox,
-            mailbox_capacity: 8,
             store: Arc::clone(&store),
             quota: SessionQuota::new(4),
             queue,
@@ -1590,7 +1587,6 @@ mod tests {
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
-            hydration: Mutex::new(SessionHydration::default()),
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
@@ -1660,13 +1656,10 @@ mod tests {
     }
 
     fn result_for(call_id: &str, name: &str, output: &str) -> ToolCallResult {
-        ToolCallResult {
-            call_id: call_id.to_string(),
-            name: name.to_string(),
-            output: output.to_string(),
-            is_error: false,
-            truncated: false,
-        }
+        ToolCallResult { call_id: call_id.to_string(),
+        name: name.to_string(),
+        output: output.to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  }
     }
 
     fn origin(session_id: &SessionId, agent_id: &AgentId, execution: &str, call: &str) -> BgTaskOrigin {
@@ -1752,13 +1745,10 @@ mod tests {
             origin_a.clone(),
             "shell-1",
             BgTaskStatus::Succeeded,
-            Some(ToolCallResult {
-                call_id: "call-a".to_string(),
-                name: "shell".to_string(),
-                output: "a done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            Some(ToolCallResult { call_id: "call-a".to_string(),
+            name: "shell".to_string(),
+            output: "a done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
         );
         let origin_b = origin(&session_id, &agent_a, "exec-b", "call-b");
         let ack_b = BgTaskAck {
@@ -1787,13 +1777,10 @@ mod tests {
             live_origin.clone(),
             "shell-9",
             BgTaskStatus::Succeeded,
-            Some(ToolCallResult {
-                call_id: "call-live".to_string(),
-                name: "shell".to_string(),
-                output: "stale".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            Some(ToolCallResult { call_id: "call-live".to_string(),
+            name: "shell".to_string(),
+            output: "stale".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
         );
         {
             let mut state = lock_or_recover(&book.state);
@@ -1841,13 +1828,10 @@ mod tests {
             origin_b_agent.clone(),
             "shell-1",
             BgTaskStatus::Succeeded,
-            Some(ToolCallResult {
-                call_id: "call-b".to_string(),
-                name: "shell".to_string(),
-                output: "b done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            Some(ToolCallResult { call_id: "call-b".to_string(),
+            name: "shell".to_string(),
+            output: "b done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
         );
         let history_b = vec![
             ack_row(&ack_b_agent, 200),

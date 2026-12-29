@@ -47,6 +47,48 @@ fn error_responder(message: &'static str) -> Respond {
     )
 }
 
+// Spec: AGT-API-02, AGT-API-03, PROTO-API-01
+#[tokio::test]
+async fn creation_expands_preset_and_preserves_default_fallback_order() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            model_presets: [
+                ("fast".to_string(), vec!["p/main:default".to_string(), "p/tail:default".to_string(), "p/main:default".to_string()]),
+                ("backups".to_string(), vec!["p/main:default".to_string(), "p/other:default".to_string(), "p/other:default".to_string()]),
+            ].into_iter().collect(),
+            fallback_models: vec!["p/old:default".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        let result = harness.controller.create_session(
+            common::operation_context(), None, Vec::new(),
+            [("model".to_string(), "@fast".to_string())].into_iter().collect(),
+            None, None,
+        ).await.unwrap();
+        assert_eq!(result.outcome.metadata.get("model").map(String::as_str), Some("p/main:default"));
+        assert_eq!(result.outcome.metadata.get("model_fallbacks").map(String::as_str), Some("p/tail:default,p/old:default"));
+        let mut reloaded = config.clone();
+        reloaded.model_presets.insert("fast".to_string(), vec!["p/new:default".to_string()]);
+        reloaded.model_presets.insert("backups".to_string(), vec!["p/new-backup:default".to_string()]);
+        harness.config_source.propose_reload(&harness.root, config_document(&reloaded)).await.unwrap();
+        let updated = harness.controller.update_session_metadata(
+            common::operation_context(),
+            &result.outcome.session_id,
+            [("model".to_string(), Some("@fast".to_string())),
+             ("note".to_string(), Some("retained".to_string()))].into_iter().collect(),
+        ).await.unwrap();
+        assert_eq!(updated.outcome.metadata.get("model_fallbacks").map(String::as_str), Some("p/tail:default,p/old:default"));
+        assert_eq!(updated.outcome.metadata.get("note").map(String::as_str), Some("retained"));
+        let updated = harness.controller.update_session_metadata(
+            common::operation_context(),
+            &result.outcome.session_id,
+            [("model_fallbacks".to_string(), Some("@backups".to_string()))].into_iter().collect(),
+        ).await.unwrap();
+        assert_eq!(updated.outcome.metadata.get("model_fallbacks").map(String::as_str), Some("p/other:default"));
+        harness.stop().await;
+    }).await;
+}
+
 #[tokio::test]
 async fn sessions_materialize_defaults_and_reload_only_changes_future_creates() {
     within(async {

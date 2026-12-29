@@ -45,6 +45,7 @@ impl ProviderRouter for Router {
             respect_retry_after: true,
             preference: RoutePreference { group: request.logical.provider.clone(), model: None, member },
             reservation: 1,
+            effective_window: None,
         })
     }
     fn feedback(&self, selection: &RouteSelection, failure: &ProviderFailure, identity: Option<&str>) -> RouteFeedback {

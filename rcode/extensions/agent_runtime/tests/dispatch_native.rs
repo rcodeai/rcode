@@ -108,7 +108,7 @@ async fn resumed_native_suffix_keeps_original_activation_across_runtime_retry() 
         let controller = harness.controller.clone();
         let session_id = session.session_id.clone();
         let first = tokio::spawn(async move {
-            controller.submit_turn_and_wait(common::operation_context(), &session_id, TurnId::new("native-first"), "run".into(), "test".into()).await
+            controller.submit_turn_and_wait(common::operation_context(), &session_id, TurnId::new("native-first"), "run".into(), Vec::new(), "test".into(), None).await
         });
         entered.wait().await;
         let cancelled = harness.controller.cancel_turn(common::operation_context(), &session.session_id, Some(&TurnId::new("native-first"))).await.unwrap();
@@ -146,9 +146,7 @@ async fn synthetic_response_rejects_disabled_pinned_native_provider() {
         }).await;
         harness.root.hooks().register(&hooks::LLM_BEFORE_REQUEST, 0, short_circuit_after_tool).unwrap();
         let session = harness.create_session().await;
-        let outcome = harness.controller.submit_turn_and_wait(
-            common::operation_context(), &session.session_id, TurnId::new("synthetic"), "run".into(), "test".into(),
-        ).await.unwrap();
+        let outcome = harness.controller.submit_turn_and_wait(common::operation_context(), &session.session_id, TurnId::new("synthetic"), "run".into(), Vec::new(), "test".into(), None).await.unwrap();
         assert_eq!(outcome.outcome.status, TurnCompletionStatus::Failed);
         assert_ne!(outcome.outcome.final_content.as_deref(), Some("must not accept"));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);

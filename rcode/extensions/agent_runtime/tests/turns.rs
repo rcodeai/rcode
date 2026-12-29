@@ -966,13 +966,10 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
                 Box::pin(async move {
                     Ok(calls
                         .iter()
-                        .map(|call| ToolCallResult {
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            output: format!("out:{}", call.name),
-                            is_error: false,
-                            truncated: false,
-                        })
+                        .map(|call| ToolCallResult { call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: format!("out:{}", call.name),
+                        is_error: false, truncated: false, images: Vec::new(),  })
                         .collect())
                 })
             },
@@ -1359,6 +1356,7 @@ async fn mailbox_messages_are_delivered_and_injected_as_system_notices() {
                     to: agent.agent_id.clone(),
                     kind: "note".to_string(),
                     body: "peer says hi".to_string(),
+                    message_id: rcode_protocol::MessageId::new("turns-peer-hi"),
                 },
             )
             .await;
@@ -2369,13 +2367,10 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
             serde_json::Value::String("kept".to_string()),
         );
         let mut seeded_tool = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: "seeded-call".to_string(),
-                name: "echo".to_string(),
-                output: "seeded-output".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: "seeded-call".to_string(),
+            name: "echo".to_string(),
+            output: "seeded-output".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             2,
         );
         seeded_tool
@@ -2539,13 +2534,10 @@ async fn stored_bgtask_private_extras_are_filtered_from_request_copies_without_m
         let seeded_call = common::tool_call("seeded-bg-call", "echo", &[]);
         let seeded = DialogMessage::assistant("seeded", vec![seeded_call], 1);
         let mut seeded_ack = DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: "seeded-bg-call".to_string(),
-                name: "echo".to_string(),
-                output: "ack visible body".to_string(),
-                is_error: false,
-                truncated: false,
-            },
+            &ToolCallResult { call_id: "seeded-bg-call".to_string(),
+            name: "echo".to_string(),
+            output: "ack visible body".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  },
             2,
         );
         seeded_ack
@@ -7084,6 +7076,212 @@ impl rcode_protocol::SessionLease for GatedMetricsPageLease {
         Ok(())
     }
 }
+struct AdmissionImageManager(AtomicUsize);
+
+#[async_trait::async_trait]
+impl rcode_protocol::ContextManager for AdmissionImageManager {
+    fn normalize_images(&self, images: &[rcode_protocol::ImageInput]) -> CoreResult<Vec<rcode_protocol::ImageAttachment>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(images.iter().map(|_| rcode_protocol::ImageAttachment {
+            mime_type: "image/png".to_string(),
+            data_base64: "aW1hZ2U=".to_string(),
+        }).collect())
+    }
+    async fn status(&self, _: &dyn rcode_protocol::ContextExecution) -> CoreResult<rcode_protocol::ContextStatus> {
+        Ok(rcode_protocol::ContextStatus::default())
+    }
+    async fn before_dispatch(&self, _: &dyn rcode_protocol::ContextExecution, request: &LlmRequest, _: &rcode_protocol::ModelSpec, _: Option<u64>) -> CoreResult<rcode_protocol::ContextProjection> {
+        Ok(rcode_protocol::ContextProjection { messages: request.messages.clone(), native: None })
+    }
+    async fn after_response(&self, _: &dyn rcode_protocol::ContextExecution, _: &rcode_protocol::ModelSpec, _: Option<u64>, _: &LlmResponse) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn on_overflow(&self, _: &dyn rcode_protocol::ContextExecution, _: &LlmRequest, _: &rcode_protocol::ModelSpec, _: Option<u64>) -> CoreResult<Option<rcode_protocol::ContextProjection>> {
+        Ok(None)
+    }
+}
+
+// Spec: AGT-API-04, PROTO-API-01, PROTO-API-06
+#[tokio::test]
+async fn accepted_image_is_normalized_once_and_persisted() {
+    struct Observer(AtomicUsize);
+    impl rcode_protocol::TurnAdmissionObserver for Observer {
+        fn accepted(&self, _: &SessionId, _: &TurnId) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    within(async {
+        let config = AgentRuntimeConfig { default_provider: "fake".to_string(), ..AgentRuntimeConfig::default() };
+        let provider = FakeProvider::new("fake", text_responder("direct:"));
+        let manager = Arc::new(AdmissionImageManager(AtomicUsize::new(0)));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            root.register_service::<dyn rcode_protocol::ContextManager>(manager.clone()).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        }).await;
+        let session = harness.create_session().await;
+        let observer = Arc::new(Observer(AtomicUsize::new(0)));
+        let result = harness.controller.submit_turn_and_wait(
+            common::operation_context(), &session.session_id, TurnId::new("image-accepted"),
+            "image".to_string(),
+            vec![rcode_protocol::ImageInput::Bytes { mime_type: None, bytes: vec![1].into() }],
+            "test".to_string(), Some(observer.clone()),
+        ).await.unwrap();
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(manager.0.load(Ordering::SeqCst), 1);
+        assert_eq!(observer.0.load(Ordering::SeqCst), 1);
+        let history = harness.controller.load_session_messages(&session.session_id).await.unwrap();
+        let attachment: rcode_protocol::ImageAttachments = serde_json::from_value(
+            history[0].extra[rcode_protocol::IMAGE_ATTACHMENTS_KEY].clone()
+        ).unwrap();
+        assert_eq!(attachment.version, 1);
+        assert_eq!(attachment.images[0].data_base64, "aW1hZ2U=");
+        harness.stop().await;
+    }).await;
+}
+
+// Spec: AGT-API-04, PROTO-API-06, PROTO-API-14
+#[tokio::test]
+async fn image_submission_without_context_manager_is_not_admitted() {
+    struct Observer(AtomicUsize);
+    impl rcode_protocol::TurnAdmissionObserver for Observer {
+        fn accepted(&self, _: &SessionId, _: &TurnId) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("direct:"));
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        }).await;
+        let session = harness.create_session().await;
+        let observer = Arc::new(Observer(AtomicUsize::new(0)));
+        let result = harness.controller.submit_turn_and_wait(
+            common::operation_context(),
+            &session.session_id,
+            TurnId::new("image-without-manager"),
+            "image".to_string(),
+            vec![rcode_protocol::ImageInput::Bytes { mime_type: None, bytes: vec![1].into() }],
+            "test".to_string(),
+            Some(observer.clone()),
+        ).await;
+        assert!(matches!(result, Err(CoreError::ServiceMissing("ContextManager"))));
+        assert_eq!(observer.0.load(Ordering::SeqCst), 0);
+        assert!(harness.controller.load_session_messages(&session.session_id).await.unwrap().is_empty());
+        harness.stop().await;
+    }).await;
+}
+
+// Spec: AGT-API-04, PROTO-API-06, PROTO-API-14, CTX-API-06, CTX-ACC-05
+#[tokio::test]
+async fn absent_context_manager_rejects_images_before_admission_but_admits_text() {
+    struct Observer(AtomicUsize);
+    impl rcode_protocol::TurnAdmissionObserver for Observer {
+        fn accepted(&self, _: &SessionId, _: &TurnId) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("direct:"));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("register session store");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        }).await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let session = harness.create_session().await;
+
+        // Text-only submission remains available without ContextManager.
+        let text_only = harness.controller.submit_turn_and_wait(
+            common::operation_context(),
+            &session.session_id,
+            TurnId::new("text-only-no-context-manager"),
+            "plain text".to_string(),
+            Vec::new(),
+            "test".to_string(),
+            None,
+        ).await.expect("text-only turn succeeds without ContextManager");
+        assert_eq!(text_only.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 1);
+
+        let baseline_history = harness.controller.load_session_messages(&session.session_id).await.unwrap();
+        assert!(baseline_history.iter().any(|m| m.role == Role::User && m.content == "plain text"));
+        assert!(baseline_history.iter().all(|m| !m.extra.contains_key(rcode_protocol::IMAGE_ATTACHMENTS_KEY)));
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let baseline_store_history = store.messages(&session.session_id, &root_agent);
+        assert_eq!(baseline_store_history, baseline_history);
+
+        // Both byte and inline image inputs fail with ServiceMissing before admission, LLM dispatch, or persistence.
+        let image_batches = [
+            vec![rcode_protocol::ImageInput::Bytes {
+                mime_type: None,
+                bytes: vec![1].into(),
+            }],
+            vec![rcode_protocol::ImageInput::Inline(rcode_protocol::ImageAttachment {
+                mime_type: "image/png".to_string(),
+                data_base64: "aW1hZ2U=".to_string(),
+            })],
+        ];
+        for (index, images) in image_batches.into_iter().enumerate() {
+            let observer = Arc::new(Observer(AtomicUsize::new(0)));
+            let result = harness.controller.submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new(format!("image-no-context-manager-{index}")),
+                format!("image {index}"),
+                images,
+                "test".to_string(),
+                Some(observer.clone()),
+            ).await;
+            assert!(matches!(result, Err(CoreError::ServiceMissing("ContextManager"))));
+            assert_eq!(observer.0.load(Ordering::SeqCst), 0);
+            assert_eq!(provider.call_count(), 1);
+            assert_eq!(
+                harness.controller.load_session_messages(&session.session_id).await.unwrap(),
+                baseline_history
+            );
+            assert_eq!(store.messages(&session.session_id, &root_agent), baseline_store_history);
+        }
+
+        // Bus TurnSubmittedEvent ingress also fails before admission and reports a Failed terminal without persisting input.
+        let bus_turn_id = TurnId::new("bus-image-no-context-manager");
+        harness.publish(
+            &topics::SESSION_TURN_SUBMITTED,
+            rcode_protocol::TurnSubmittedEvent {
+                session_id: session.session_id.clone(),
+                turn_id: bus_turn_id.clone(),
+                input: "bus image".to_string(),
+                images: vec![rcode_protocol::ImageInput::Bytes {
+                    mime_type: Some("image/png".to_string()),
+                    bytes: vec![1, 2, 3].into(),
+                }],
+                source_frontend: "test".to_string(),
+                source: rcode_protocol::OperationSource::Internal,
+                operation_id: None,
+            },
+        ).await;
+        let terminal = Harness::next_completion(&mut completed, &bus_turn_id).await;
+        assert_eq!(terminal.status, TurnCompletionStatus::Failed);
+        assert!(terminal.error.as_deref().unwrap_or_default().contains("ContextManager"));
+        assert_eq!(provider.call_count(), 1);
+
+        let final_history = harness.controller.load_session_messages(&session.session_id).await.unwrap();
+        assert_eq!(final_history.len(), baseline_history.len());
+        assert_eq!(final_history, baseline_history);
+        assert_eq!(store.messages(&session.session_id, &root_agent), baseline_store_history);
+        harness.stop().await;
+    }).await;
+}
+
 #[tokio::test]
 async fn direct_turn_result_is_returned_without_an_event_receiver() {
     within(async {
@@ -7100,14 +7298,7 @@ async fn direct_turn_result_is_returned_without_an_event_receiver() {
         let (operation, operation_id) = common::operation_context_with_id();
 
         let result = harness
-            .controller
-            .submit_turn_and_wait(
-                operation,
-                &session.session_id,
-                TurnId::new("direct-no-receiver"),
-                "hello".to_string(),
-                "test".to_string(),
-            )
+            .controller.submit_turn_and_wait(operation, &session.session_id, TurnId::new("direct-no-receiver"), "hello".to_string(), Vec::new(), "test".to_string(), None)
             .await
             .expect("direct turn result");
         assert_eq!(result.operation_id, operation_id);
@@ -7164,14 +7355,7 @@ async fn direct_turn_rejections_and_queued_close_waiters_settle_once() {
         let missing_id = SessionId::new("rejected-direct-turn");
         let (rejected_operation, rejected_id) = common::operation_context_with_id();
         let rejected = harness
-            .controller
-            .submit_turn_and_wait(
-                rejected_operation,
-                &missing_id,
-                TurnId::new("rejected"),
-                "not admitted".to_string(),
-                "test".to_string(),
-            )
+            .controller.submit_turn_and_wait(rejected_operation, &missing_id, TurnId::new("rejected"), "not admitted".to_string(), Vec::new(), "test".to_string(), None)
             .await;
         assert!(rejected.is_err());
         let rejected_activity = activity
@@ -7197,27 +7381,14 @@ async fn direct_turn_rejections_and_queued_close_waiters_settle_once() {
         let active_controller = Arc::clone(&harness.controller);
         let active_session = session.session_id.clone();
         let active_task = tokio::spawn(async move {
-            active_controller
-                .submit_turn_and_wait(
-                    active_operation,
-                    &active_session,
-                    TurnId::new("active-direct"),
-                    "active".to_string(),
-                    "test".to_string(),
-                )
+            active_controller.submit_turn_and_wait(active_operation, &active_session, TurnId::new("active-direct"), "active".to_string(), Vec::new(), "test".to_string(), None)
                 .await
         });
         entered.wait().await;
         let (queued_operation, queued_id) = common::operation_context_with_id();
         let queued_controller = Arc::clone(&harness.controller);
         let queued_session = session.session_id.clone();
-        let mut queued = Box::pin(queued_controller.submit_turn_and_wait(
-            queued_operation,
-            &queued_session,
-            TurnId::new("queued-direct"),
-            "queued".to_string(),
-            "test".to_string(),
-        ));
+        let mut queued = Box::pin(queued_controller.submit_turn_and_wait(queued_operation, &queued_session, TurnId::new("queued-direct"), "queued".to_string(), Vec::new(), "test".to_string(), None));
         tokio::select! {
             biased;
             _ = &mut queued => panic!("queued direct turn finished before close"),
@@ -7418,14 +7589,7 @@ async fn direct_provider_panic_returns_one_failed_terminal_and_recovers() {
         let controller = Arc::clone(&harness.controller);
         let session_id = session.session_id.clone();
         let panic_turn = tokio::spawn(async move {
-            controller
-                .submit_turn_and_wait(
-                    operation,
-                    &session_id,
-                    TurnId::new("direct-panic"),
-                    "panic".to_string(),
-                    "test".to_string(),
-                )
+            controller.submit_turn_and_wait(operation, &session_id, TurnId::new("direct-panic"), "panic".to_string(), Vec::new(), "test".to_string(), None)
                 .await
         });
         entered.wait().await;
@@ -7499,6 +7663,916 @@ async fn direct_provider_panic_returns_one_failed_terminal_and_recovers() {
         }
         assert_eq!(provider.call_count(), 2);
         harness.stop().await;
+    })
+    .await;
+}
+
+// Spec: AGT-API-04, PROTO-API-05, PROTO-API-14: typed context-overflow recovery after stream
+// progress, single-retry budget, ContextExecution projection validation, and stable IDs.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverflowProgress {
+    Text,
+    Thinking,
+    PartialToolFragment,
+}
+
+enum OverflowProviderCall {
+    Respond(LlmResponse),
+    Overflow(OverflowProgress),
+}
+
+struct OverflowStreamProvider {
+    id: String,
+    script: Arc<dyn Fn(usize) -> OverflowProviderCall + Send + Sync>,
+    requests: Mutex<Vec<LlmRequest>>,
+    partial_tool_fragments: AtomicUsize,
+}
+
+impl OverflowStreamProvider {
+    fn new(
+        id: &str,
+        script: Arc<dyn Fn(usize) -> OverflowProviderCall + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            script,
+            requests: Mutex::new(Vec::new()),
+            partial_tool_fragments: AtomicUsize::new(0),
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn request(&self, index: usize) -> LlmRequest {
+        self.requests.lock().unwrap()[index].clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for OverflowStreamProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "overflow-tests".to_string(),
+            message: "overflow test provider only streams".to_string(),
+        })
+    }
+
+    async fn stream(&self, scope: &Scope, request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        let index = {
+            let mut requests = self.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push(request.clone());
+            index
+        };
+        let mut events = Vec::new();
+        match (self.script)(index) {
+            OverflowProviderCall::Respond(response) => {
+                if !response.message.content.is_empty() {
+                    events.push(Ok(LlmStreamEvent::TextDelta(
+                        response.message.content.clone(),
+                    )));
+                }
+                events.push(Ok(LlmStreamEvent::Completed(response)));
+            }
+            OverflowProviderCall::Overflow(progress) => {
+                match progress {
+                    OverflowProgress::Text => {
+                        events.push(Ok(LlmStreamEvent::TextDelta(
+                            "partial visible answer".to_string(),
+                        )));
+                    }
+                    OverflowProgress::Thinking => {
+                        events.push(Ok(LlmStreamEvent::ThinkingDelta(
+                            "partial thinking trace".to_string(),
+                        )));
+                    }
+                    // The adapter consumes a partial tool-call fragment internally before the
+                    // overflow SSE error, without a runtime LlmStreamEvent delta of its own.
+                    OverflowProgress::PartialToolFragment => {
+                        self.partial_tool_fragments.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                scope
+                    .require_service::<rcode_protocol::InvocationFailureFeedback>()?
+                    .record(rcode_protocol::ProviderFailure::ContextOverflow);
+                events.push(Err(CoreError::External {
+                    extension: "overflow-tests".to_string(),
+                    message: "simulated context overflow".to_string(),
+                }));
+            }
+        }
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OverflowProjectionBehavior {
+    Compacted,
+    DuplicateMessageId,
+}
+
+struct OverflowRecoveryManager {
+    enabled: bool,
+    behavior: OverflowProjectionBehavior,
+    before_calls: AtomicUsize,
+    overflow_calls: AtomicUsize,
+    overflow_requests: Mutex<Vec<LlmRequest>>,
+    overflow_history_lens: Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::ContextManager for OverflowRecoveryManager {
+    fn normalize_images(
+        &self,
+        _images: &[rcode_protocol::ImageInput],
+    ) -> CoreResult<Vec<rcode_protocol::ImageAttachment>> {
+        Ok(Vec::new())
+    }
+
+    async fn status(
+        &self,
+        _execution: &dyn rcode_protocol::ContextExecution,
+    ) -> CoreResult<rcode_protocol::ContextStatus> {
+        Ok(rcode_protocol::ContextStatus::default())
+    }
+
+    async fn before_dispatch(
+        &self,
+        _execution: &dyn rcode_protocol::ContextExecution,
+        request: &LlmRequest,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<rcode_protocol::ContextProjection> {
+        self.before_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(rcode_protocol::ContextProjection {
+            messages: request.messages.clone(),
+            native: None,
+        })
+    }
+
+    async fn after_response(
+        &self,
+        _execution: &dyn rcode_protocol::ContextExecution,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+        _response: &LlmResponse,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn on_overflow(
+        &self,
+        execution: &dyn rcode_protocol::ContextExecution,
+        request: &LlmRequest,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<Option<rcode_protocol::ContextProjection>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        self.overflow_calls.fetch_add(1, Ordering::SeqCst);
+        self.overflow_requests.lock().unwrap().push(request.clone());
+        let canonical = execution
+            .lease()
+            .load_messages(execution.agent_id())
+            .await?;
+        self.overflow_history_lens
+            .lock()
+            .unwrap()
+            .push(canonical.len());
+        let messages = match self.behavior {
+            OverflowProjectionBehavior::Compacted => {
+                vec![DialogMessage::user("compacted overflow context", 1)]
+            }
+            OverflowProjectionBehavior::DuplicateMessageId => {
+                let mut messages = request.messages.clone();
+                let mut duplicate = DialogMessage::user("duplicate id projection entry", 2);
+                duplicate.id = messages.first().and_then(|m| m.id.clone());
+                messages.push(duplicate);
+                messages
+            }
+        };
+        Ok(Some(rcode_protocol::ContextProjection {
+            messages,
+            native: None,
+        }))
+    }
+}
+
+struct OverflowRecoveryFixture {
+    provider: Arc<OverflowStreamProvider>,
+    fallback: Arc<FakeProvider>,
+    manager: Arc<OverflowRecoveryManager>,
+    executor: Arc<FakeExecutor>,
+}
+
+fn overflow_fixture(
+    behavior: OverflowProjectionBehavior,
+    second_attempt_overflows: bool,
+    progress: OverflowProgress,
+) -> OverflowRecoveryFixture {
+    let provider = OverflowStreamProvider::new(
+        "overflow-primary",
+        Arc::new(move |index| match index {
+            0 => OverflowProviderCall::Respond(common::tool_response(
+                "checking before overflow",
+                vec![common::tool_call("overflow-tool-call", "lookup", &[])],
+            )),
+            1 => OverflowProviderCall::Overflow(progress),
+            2 if second_attempt_overflows => {
+                OverflowProviderCall::Overflow(OverflowProgress::Text)
+            }
+            2 => OverflowProviderCall::Respond(common::text_response("recovered answer")),
+            _ => OverflowProviderCall::Respond(common::text_response("unexpected extra call")),
+        }),
+    );
+    let fallback = FakeProvider::new("overflow-fallback", text_responder("fallback:"));
+    let manager = Arc::new(OverflowRecoveryManager {
+        enabled: true,
+        behavior,
+        before_calls: AtomicUsize::new(0),
+        overflow_calls: AtomicUsize::new(0),
+        overflow_requests: Mutex::new(Vec::new()),
+        overflow_history_lens: Mutex::new(Vec::new()),
+    });
+    let executor = FakeExecutor::new(Arc::new(
+        |_scope: Scope,
+         _batch_id: String,
+         calls: Vec<ToolCallRequest>|
+         -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+            Box::pin(async move { Ok(common::ok_results(&calls)) })
+        },
+    ));
+    OverflowRecoveryFixture {
+        provider,
+        fallback,
+        manager,
+        executor,
+    }
+}
+
+async fn start_overflow_recovery_harness(
+    fixture: &OverflowRecoveryFixture,
+) -> Harness {
+    let config = AgentRuntimeConfig {
+        default_provider: "overflow-primary".to_string(),
+        default_model: "model".to_string(),
+        fallback_models: vec!["overflow-fallback/model:default".to_string()],
+        max_retries: 0,
+        stream_responses: true,
+        ..AgentRuntimeConfig::default()
+    };
+    let provider: Arc<dyn LlmProvider> = fixture.provider.clone();
+    let fallback = fixture.fallback.clone();
+    let manager: Arc<dyn rcode_protocol::ContextManager> = fixture.manager.clone();
+    let executor = fixture.executor.clone();
+    Harness::start(&config, move |root, providers, _tools| {
+        providers.declare_provider(provider);
+        providers.declare_provider(as_provider(fallback));
+        root.register_service::<dyn rcode_protocol::ContextManager>(manager)
+            .unwrap();
+        root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+            .unwrap();
+    })
+    .await
+}
+
+async fn assert_overflow_recovers_once(progress: OverflowProgress) {
+    within(async {
+        let fixture = overflow_fixture(OverflowProjectionBehavior::Compacted, false, progress);
+        let harness = start_overflow_recovery_harness(&fixture).await;
+        let mut text_chunks = harness.subscribe(&topics::LLM_RESPONSE_CHUNK);
+        let mut thinking_chunks = harness.subscribe(&topics::LLM_THINKING_CHUNK);
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-recovery"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            result.outcome.final_content.as_deref(),
+            Some("recovered answer")
+        );
+
+        match progress {
+            OverflowProgress::Text => {
+                let mut observed = None;
+                for _ in 0..4 {
+                    let chunk = text_chunks.recv().await.expect("streamed text chunk");
+                    if chunk.payload.delta == "partial visible answer" {
+                        observed = Some(chunk.payload.delta.clone());
+                        break;
+                    }
+                }
+                assert_eq!(observed.as_deref(), Some("partial visible answer"));
+            }
+            OverflowProgress::Thinking => {
+                let chunk = thinking_chunks.recv().await.expect("streamed thinking chunk");
+                assert_eq!(chunk.payload.delta, "partial thinking trace");
+            }
+            OverflowProgress::PartialToolFragment => {
+                assert_eq!(
+                    fixture.provider.partial_tool_fragments.load(Ordering::SeqCst),
+                    1
+                );
+            }
+        }
+
+        assert_eq!(fixture.provider.call_count(), 3);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.manager.before_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(&*fixture.manager.overflow_history_lens.lock().unwrap(), &[3]);
+
+        let overflow_requests = fixture.manager.overflow_requests.lock().unwrap();
+        let overflow_request = &overflow_requests[0];
+        let failed_attempt_request = fixture.provider.request(1);
+        assert_eq!(overflow_request.messages, failed_attempt_request.messages);
+        assert_eq!(overflow_request.provider, failed_attempt_request.provider);
+        assert_eq!(overflow_request.model, failed_attempt_request.model);
+        assert_eq!(overflow_request.messages.len(), 3);
+        drop(overflow_requests);
+
+        let retry_request = fixture.provider.request(2);
+        assert_eq!(retry_request.messages.len(), 1);
+        assert_eq!(
+            retry_request.messages[0].content,
+            "compacted overflow context"
+        );
+
+        let batches = fixture.executor.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].calls,
+            vec![common::tool_call("overflow-tool-call", "lookup", &[])]
+        );
+
+        let history = harness
+            .controller
+            .load_session_messages(&session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 4);
+        assert!(history.iter().all(|message| {
+            message.content != "partial visible answer"
+                && message.content != "compacted overflow context"
+        }));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_after_text_progress_recovers_once_with_validated_projection() {
+    assert_overflow_recovers_once(OverflowProgress::Text).await;
+}
+
+#[tokio::test]
+async fn context_overflow_after_thinking_progress_recovers_once_with_validated_projection() {
+    assert_overflow_recovers_once(OverflowProgress::Thinking).await;
+}
+
+#[tokio::test]
+async fn context_overflow_after_partial_tool_fragment_recovers_once_with_validated_projection() {
+    assert_overflow_recovers_once(OverflowProgress::PartialToolFragment).await;
+}
+
+#[tokio::test]
+async fn context_overflow_on_retry_does_not_loop_or_fallback() {
+    within(async {
+        let fixture = overflow_fixture(
+            OverflowProjectionBehavior::Compacted,
+            true,
+            OverflowProgress::Text,
+        );
+        let harness = start_overflow_recovery_harness(&fixture).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-twice"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert!(
+            result
+                .outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("simulated context overflow"),
+            "unexpected error: {:?}",
+            result.outcome.error
+        );
+        assert_eq!(fixture.provider.call_count(), 3);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.manager.before_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_invalid_projection_is_rejected_before_retry() {
+    within(async {
+        let fixture = overflow_fixture(
+            OverflowProjectionBehavior::DuplicateMessageId,
+            false,
+            OverflowProgress::Thinking,
+        );
+        let harness = start_overflow_recovery_harness(&fixture).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-invalid-projection"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert!(
+            result
+                .outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("duplicate message ID"),
+            "unexpected error: {:?}",
+            result.outcome.error
+        );
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.provider.call_count(), 2);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn disk_store_error(message: String) -> CoreError {
+    CoreError::External {
+        extension: "disk-session-store".to_string(),
+        message,
+    }
+}
+
+fn persist_test_json<T: serde::Serialize>(path: &std::path::Path, value: &T) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| disk_store_error(error.to_string()))?;
+    }
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| disk_store_error(error.to_string()))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(|error| disk_store_error(error.to_string()))?;
+    std::fs::rename(&tmp, path).map_err(|error| disk_store_error(error.to_string()))
+}
+
+/// Local file-backed SessionStore wrapper over MemoryStore so accepted histories can be
+/// persisted, closed, reopened from disk, and forked without adding dev-dependencies.
+struct DiskSessionStore {
+    inner: Arc<MemoryStore>,
+    dir: PathBuf,
+}
+
+impl DiskSessionStore {
+    fn session_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.dir.join(&session_id.0)
+    }
+
+    async fn persist_meta(&self, session_id: &SessionId) -> CoreResult<()> {
+        let meta = self.inner.load_session(session_id).await?;
+        persist_test_json(&self.session_dir(session_id).join("meta.json"), &meta)
+    }
+
+    async fn open(dir: PathBuf) -> CoreResult<Arc<Self>> {
+        std::fs::create_dir_all(&dir).map_err(|error| disk_store_error(error.to_string()))?;
+        let inner = MemoryStore::new();
+        let entries =
+            std::fs::read_dir(&dir).map_err(|error| disk_store_error(error.to_string()))?;
+        for entry in entries {
+            let session_dir = entry
+                .map_err(|error| disk_store_error(error.to_string()))?
+                .path();
+            if !session_dir.is_dir() {
+                continue;
+            }
+            let meta_bytes = std::fs::read(session_dir.join("meta.json"))
+                .map_err(|error| disk_store_error(error.to_string()))?;
+            let meta: rcode_protocol::SessionMeta = serde_json::from_slice(&meta_bytes)
+                .map_err(|error| disk_store_error(error.to_string()))?;
+            inner.create_session(meta.clone()).await?;
+            let history_dir = session_dir.join("history");
+            if !history_dir.is_dir() {
+                continue;
+            }
+            let lease = inner.lease_session(&meta.session_id).await?;
+            for file in std::fs::read_dir(&history_dir)
+                .map_err(|error| disk_store_error(error.to_string()))?
+            {
+                let path = file
+                    .map_err(|error| disk_store_error(error.to_string()))?
+                    .path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let agent_id = AgentId::new(
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                let bytes =
+                    std::fs::read(&path).map_err(|error| disk_store_error(error.to_string()))?;
+                let messages: Vec<DialogMessage> = serde_json::from_slice(&bytes)
+                    .map_err(|error| disk_store_error(error.to_string()))?;
+                for message in messages {
+                    lease.append_message(&agent_id, message).await?;
+                }
+            }
+            lease.release().await?;
+        }
+        Ok(Arc::new(Self { inner, dir }))
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for DiskSessionStore {
+    async fn create_session(&self, meta: rcode_protocol::SessionMeta) -> CoreResult<()> {
+        self.inner.create_session(meta.clone()).await?;
+        self.persist_meta(&meta.session_id).await
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<rcode_protocol::SessionMeta>> {
+        self.inner.list_sessions().await
+    }
+
+    async fn load_session(&self, session_id: &SessionId) -> CoreResult<rcode_protocol::SessionMeta> {
+        self.inner.load_session(session_id).await
+    }
+
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: std::collections::BTreeMap<String, Option<String>>,
+    ) -> CoreResult<rcode_protocol::SessionMeta> {
+        let meta = self.inner.update_session_metadata(session_id, metadata).await?;
+        self.persist_meta(session_id).await?;
+        Ok(meta)
+    }
+
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: rcode_protocol::SessionModelPatch,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        let outcome = self.inner.patch_session_model(session_id, patch).await?;
+        self.persist_meta(session_id).await?;
+        Ok(outcome)
+    }
+
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn rcode_protocol::SessionSettingsInitializer,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        let outcome = self
+            .inner
+            .initialize_session_settings(session_id, initializer)
+            .await?;
+        self.persist_meta(session_id).await?;
+        Ok(outcome)
+    }
+
+    async fn delete_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<rcode_protocol::StoreDeleteOutcome> {
+        let outcome = self.inner.delete_session(session_id).await?;
+        let _ = std::fs::remove_dir_all(self.session_dir(session_id));
+        Ok(outcome)
+    }
+
+    async fn lease_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn rcode_protocol::SessionLease>> {
+        let inner = self.inner.lease_session(session_id).await?;
+        Ok(Arc::new(DiskSessionLease {
+            inner,
+            session_id: session_id.clone(),
+            session_dir: self.session_dir(session_id),
+        }))
+    }
+}
+
+struct DiskSessionLease {
+    inner: Arc<dyn rcode_protocol::SessionLease>,
+    session_id: SessionId,
+    session_dir: PathBuf,
+}
+
+impl DiskSessionLease {
+    async fn persist_agent(&self, agent_id: &AgentId) -> CoreResult<()> {
+        let messages = self.inner.load_messages(agent_id).await?;
+        persist_test_json(
+            &self
+                .session_dir
+                .join("history")
+                .join(format!("{}.json", agent_id.0)),
+            &messages,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::SessionLease for DiskSessionLease {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    async fn load_agent_blob(
+        &self,
+        agent_id: &AgentId,
+        namespace: &str,
+    ) -> CoreResult<Option<rcode_protocol::AgentBlob>> {
+        self.inner.load_agent_blob(agent_id, namespace).await
+    }
+
+    async fn save_agent_blob(
+        &self,
+        agent_id: &AgentId,
+        namespace: &str,
+        expected_revision: Option<u64>,
+        blob: &rcode_protocol::AgentBlob,
+    ) -> CoreResult<bool> {
+        self.inner
+            .save_agent_blob(agent_id, namespace, expected_revision, blob)
+            .await
+    }
+
+    async fn data_get(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+        self.inner.data_get(owner, namespace, key).await
+    }
+
+    async fn data_contains(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<bool> {
+        self.inner.data_contains(owner, namespace, key).await
+    }
+
+    async fn data_keys(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<Vec<String>> {
+        self.inner.data_keys(owner, namespace).await
+    }
+
+    async fn data_set(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner
+            .data_set(owner, namespace, key, expectation, value)
+            .await
+    }
+
+    async fn data_remove(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner
+            .data_remove(owner, namespace, key, expectation)
+            .await
+    }
+
+    async fn data_clear(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner.data_clear(owner, namespace).await
+    }
+
+    async fn route_metadata(&self) -> CoreResult<rcode_protocol::SessionMeta> {
+        self.inner.route_metadata().await
+    }
+
+    async fn append_message(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()> {
+        self.inner.append_message(agent_id, message).await?;
+        self.persist_agent(agent_id).await
+    }
+
+    async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        self.inner.load_messages(agent_id).await
+    }
+
+    async fn fork_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        self.inner.fork_messages(source_agent, target_agent).await?;
+        self.persist_agent(target_agent).await
+    }
+
+    async fn load_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<rcode_protocol::SessionPromptCache>> {
+        self.inner.load_prompt_cache(agent_id).await
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[rcode_protocol::SessionPromptCache],
+    ) -> CoreResult<bool> {
+        self.inner.store_prompt_cache(agent_id, records).await
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        self.inner.release().await
+    }
+}
+
+fn message_ids(messages: &[DialogMessage]) -> Vec<String> {
+    let ids: Vec<String> = messages
+        .iter()
+        .map(|message| {
+            let id = message.id.as_ref().expect("root message has a MessageId");
+            assert!(!id.as_str().is_empty(), "MessageId must be nonempty");
+            id.as_str().to_string()
+        })
+        .collect();
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "MessageIds must be distinct");
+    ids
+}
+
+#[tokio::test]
+async fn accepted_root_message_ids_survive_persisted_reopen_and_fork() {
+    within(async {
+        let dir = std::env::temp_dir().join(format!(
+            "rcode-turns-message-ids-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config = AgentRuntimeConfig {
+            default_provider: "id-primary".to_string(),
+            default_model: "model".to_string(),
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope,
+             _request: LlmRequest,
+             index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async move {
+                    if index == 0 {
+                        Ok(common::tool_response(
+                            "using lookup",
+                            vec![common::tool_call("id-call-1", "lookup", &[])],
+                        ))
+                    } else {
+                        Ok(common::text_response("lookup complete"))
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("id-primary", responder);
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move { Ok(common::ok_results(&calls)) })
+            },
+        ));
+        let store = DiskSessionStore::open(dir.clone()).await.unwrap();
+        let store_for_setup = store.clone();
+        let provider_for_setup = provider.clone();
+        let executor_for_setup = executor.clone();
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_for_setup));
+            root.register_service::<dyn SessionStore>(store_for_setup)
+                .unwrap();
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+            .unwrap();
+        })
+        .await;
+        let session = harness.create_session().await;
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("ids-persisted"),
+                "find the answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(executor.batches().len(), 1);
+
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let live_history = harness
+            .controller
+            .load_session_messages(&session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(live_history.len(), 4);
+        let live_ids = message_ids(&live_history);
+        harness
+            .controller
+            .close_session(
+                common::operation_context(),
+                &session.session_id,
+                "reopen persisted message IDs".to_string(),
+            )
+            .await
+            .expect("close session before reopen");
+        harness.stop().await;
+
+        let reopened = DiskSessionStore::open(dir.clone()).await.unwrap();
+        let lease = reopened.lease_session(&session.session_id).await.unwrap();
+        let source_history = lease.load_messages(&root_agent).await.unwrap();
+        assert_eq!(source_history.len(), 4);
+        assert_eq!(message_ids(&source_history), live_ids);
+        let fork_agent = AgentId::new(format!("{}.agent-fork", session.session_id.0));
+        lease.fork_messages(&root_agent, &fork_agent).await.unwrap();
+        lease.release().await.unwrap();
+        drop(lease);
+
+        let reopened_again = DiskSessionStore::open(dir.clone()).await.unwrap();
+        let lease = reopened_again.lease_session(&session.session_id).await.unwrap();
+        let forked_history = lease.load_messages(&fork_agent).await.unwrap();
+        assert_eq!(forked_history, source_history);
+        assert_eq!(message_ids(&forked_history), live_ids);
+        lease.release().await.unwrap();
+
+        let _ = std::fs::remove_dir_all(dir);
     })
     .await;
 }

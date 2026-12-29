@@ -1823,13 +1823,10 @@ impl ToolExecutor for ProviderBindingExecutor {
                 "late provider extra after execution return must be rejected"
             );
             let output = format!("out:{tag}");
-            results.push(ToolCallResult {
-                call_id: call.id,
-                name: call.name,
-                output,
-                is_error: false,
-                truncated: false,
-            });
+            results.push(ToolCallResult { call_id: call.id,
+            name: call.name,
+            output,
+            is_error: false, truncated: false, images: Vec::new(),  });
         }
         Ok(results)
     }
@@ -1923,13 +1920,10 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             "render_probe",
             &[("tag", serde_json::json!("child-first"))],
         );
-        let child_result = ToolCallResult {
-            call_id: "child-repeat".to_string(),
-            name: "render_probe".to_string(),
-            output: "out:child-first".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let child_result = ToolCallResult { call_id: "child-repeat".to_string(),
+        name: "render_probe".to_string(),
+        output: "out:child-first".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let child_extra = provider_extra("child-extra", "CHILD_EXTRA_SECRET");
         let child_owner = ToolPresentationOwner::new(ToolPresentation::running(
             session_id.clone(),
@@ -1978,13 +1972,10 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             "render_probe",
             &[("tag", serde_json::json!("child-mismatch"))],
         );
-        let mismatch_result = ToolCallResult {
-            call_id: "child-mismatch".to_string(),
-            name: "render_probe".to_string(),
-            output: "out:child-mismatch".to_string(),
-            is_error: false,
-            truncated: false,
-        };
+        let mismatch_result = ToolCallResult { call_id: "child-mismatch".to_string(),
+        name: "render_probe".to_string(),
+        output: "out:child-mismatch".to_string(),
+        is_error: false, truncated: false, images: Vec::new(),  };
         let mismatch_owner = ToolPresentationOwner::new(ToolPresentation::running(
             session_id.clone(),
             child_agent.clone(),
@@ -2915,26 +2906,20 @@ impl ToolExecutor for PresentedFailedResumeExecutor {
             {
                 Ok(child) => {
                     presentation.add_child(child.child_agent_id.clone());
-                    ToolCallResult {
-                        call_id: call.id,
-                        name: call.name,
-                        output: format!(
-                            "child agent id: {}\nsubagent status: {}\n{}",
-                            child.child_agent_id.0,
-                            resume_status_label(child.status),
-                            child.output
-                        ),
-                        is_error: false,
-                        truncated: false,
-                    }
-                }
-                Err(error) => ToolCallResult {
-                    call_id: call.id,
+                    ToolCallResult { call_id: call.id,
                     name: call.name,
-                    output: error.to_string(),
-                    is_error: true,
-                    truncated: false,
-                },
+                    output: format!(
+                        "child agent id: {}\nsubagent status: {}\n{}",
+                        child.child_agent_id.0,
+                        resume_status_label(child.status),
+                        child.output
+                    ),
+                    is_error: false, truncated: false, images: Vec::new(),  }
+                }
+                Err(error) => ToolCallResult { call_id: call.id,
+                name: call.name,
+                output: error.to_string(),
+                is_error: true, truncated: false, images: Vec::new(),  },
             };
             results.push(result);
         }

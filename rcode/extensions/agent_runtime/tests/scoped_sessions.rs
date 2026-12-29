@@ -152,13 +152,10 @@ async fn execute_probe_calls(
             .lock()
             .unwrap()
             .push((definition.description.clone(), output.clone()));
-        results.push(ToolCallResult {
-            call_id: call.id,
-            name: call.name,
-            output,
-            is_error: false,
-            truncated: false,
-        });
+        results.push(ToolCallResult { call_id: call.id,
+        name: call.name,
+        output,
+        is_error: false, truncated: false, images: Vec::new(),  });
     }
     Ok(results)
 }
@@ -563,13 +560,10 @@ async fn two_agents_bind_distinct_models_and_scoped_discovery_agrees_during_exec
                         );
                         spec.role = Some("reviewer".to_string());
                         let result = spawner.run_subagent(&scope, None, spec).await?;
-                        results.push(ToolCallResult {
-                            call_id: call.id,
-                            name: call.name,
-                            output: result.output,
-                            is_error: false,
-                            truncated: false,
-                        });
+                        results.push(ToolCallResult { call_id: call.id,
+                        name: call.name,
+                        output: result.output,
+                        is_error: false, truncated: false, images: Vec::new(),  });
                     } else {
                         let mut nested =
                             execute_probe_calls(&scope, vec![call], &observed).await?;

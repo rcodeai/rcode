@@ -474,6 +474,7 @@ pub(crate) async fn live_delivery_under_fence(
     commit_guard: AppendCommitGuard,
     recovery: Option<crate::recovery::RecoveryExecution>,
 ) -> CoreResult<()> {
+    let message = crate::runtime_state::assign_dialog_id(message);
     let injection_id = commit_guard.id().to_string();
     let committed_event = ordinary_injection_committed_event(&commit_guard, &message);
     let fallback_message = recovery.is_none().then(|| message.clone());
@@ -544,6 +545,7 @@ async fn report_delivery_under_fence(
     message: DialogMessage,
     commit: Arc<dyn MandatoryReportCommit>,
 ) -> CoreResult<bool> {
+    let message = crate::runtime_state::assign_dialog_id(message);
     if commit.is_committed() {
         return Ok(false);
     }
@@ -880,6 +882,10 @@ fn close_locked(target: &InjectionTarget, state: &mut QueueState) -> bool {
 }
 
 impl InjectionQueue {
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     /// Opens one execution's live injection queue and publishes `Opened` before returning.
     ///
     /// Callers must hold their registry write lock across `open` plus installation so discovery
@@ -2682,13 +2688,10 @@ mod tests {
                 name: "lookup".to_string(),
                 arguments: serde_json::Map::new(),
             },
-            result: (status == BgTaskStatus::Succeeded).then(|| ToolCallResult {
-                call_id: "call-1".to_string(),
-                name: "lookup".to_string(),
-                output: "done".to_string(),
-                is_error: false,
-                truncated: false,
-            }),
+            result: (status == BgTaskStatus::Succeeded).then(|| ToolCallResult { call_id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            output: "done".to_string(),
+            is_error: false, truncated: false, images: Vec::new(),  }),
             provider_extra: None,
             display_eligible: false,
             display_id: None,
@@ -2791,7 +2794,11 @@ mod tests {
             .expect("ordinary delivery");
         let history = lease.load_messages(&agent).await.unwrap();
         assert_eq!(history.len(), 2);
-        assert!(history.iter().any(|candidate| candidate == &message));
+        assert!(history.iter().any(|candidate| {
+            let mut expected = message.clone();
+            expected.id = candidate.id.clone();
+            candidate.id.as_ref().is_some_and(|id| !id.is_empty()) && candidate == &expected
+        }));
         assert!(commit.was_appended());
         assert!(commit.is_committed());
         assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
@@ -2900,7 +2907,12 @@ mod tests {
         let _next_guard = next_boundary.await;
         let history = lease.load_messages(&agent).await.unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0], message);
+        assert!(history[0].id.as_ref().is_some_and(|id| !id.is_empty()));
+        assert_eq!(history[0], {
+            let mut expected = message.clone();
+            expected.id = history[0].id.clone();
+            expected
+        });
         assert!(commit.was_appended());
         assert!(commit.is_committed());
         assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
@@ -2953,7 +2965,12 @@ mod tests {
         standalone.await.expect("standalone append commits after report");
         let history = lease.load_messages(&agent).await.unwrap();
         assert_eq!(history.len(), 2);
-        assert_eq!(history[0], message);
+        assert!(history[0].id.as_ref().is_some_and(|id| !id.is_empty()));
+        assert_eq!(history[0], {
+            let mut expected = message.clone();
+            expected.id = history[0].id.clone();
+            expected
+        });
         assert_eq!(history[1], standalone_message);
         assert!(commit.is_committed());
     }
