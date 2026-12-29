@@ -2,9 +2,8 @@
 
 include!(concat!(env!("OUT_DIR"), "/generated_registry.rs"));
 
-use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport};
 use rcode_core::{
-    CheckpointParticipation, CoreResult, EngineBuilder, HookOutcome, InterruptSignalPayload, Scope,
+    CoreResult, EngineBuilder, HookOutcome, InterruptSignalPayload, Scope,
     HOOK_SIGNAL_INTERRUPT,
 };
 use std::error::Error;
@@ -44,10 +43,8 @@ async fn run() -> AppResult<()> {
 
     let engine = EngineBuilder::new()
         .with_registry(build_generated_registry()?)?
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
-        .register(CheckpointSupport::new(CheckpointNamespace::new("minimal")?)?)?
         .build()?;
 
     let root_scope = engine.root_scope();

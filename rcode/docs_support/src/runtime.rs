@@ -1,9 +1,8 @@
-//! Isolated ephemeral runtime introspection across all 13 official extensions (`DOC-INV-02`).
+//! Isolated ephemeral runtime introspection across official extensions (`DOC-INV-02`).
 
 #![forbid(unsafe_code)]
 
 use crate::model::{CommandDoc, ProtectedPathDoc, StatusPlaceholderDoc};
-use rcode_checkpoint_support::CheckpointNamespace;
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, InputSyntax,
     MemberSelection, PendingObservation, PresentationBatch, PresentationEvidence,
@@ -11,8 +10,7 @@ use rcode_config_contract::{
     PresentationView, ProtectedPathSegment, SourceFlags, UnknownFields,
 };
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, ConfigPath, CoreResult, EngineBuilder,
-    ExtensionRegistry,
+    ConfigDocument, ConfigPath, CoreResult, EngineBuilder, ExtensionRegistry,
 };
 use rcode_protocol::{status_variable_declarations, CommandHistory, CommandRegistry};
 use serde_json::json;
@@ -48,7 +46,7 @@ pub struct RuntimePresentation {
     pub member_schema: Option<MemberSelection>,
 }
 
-/// Initializes an ephemeral engine with all 13 official extensions and collects metadata.
+/// Initializes an ephemeral engine with the official extensions and collects metadata.
 pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
     let temp = TempDir::new()?;
     let temp_root = temp.path().to_path_buf();
@@ -57,8 +55,10 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
     std::fs::create_dir_all(&config_dir)?;
     let empty_toml = config_dir.join("config.toml");
     std::fs::write(&empty_toml, "")?;
-    let checkpoint_dir = temp_home.join(".rcode").join("checkpoints");
-    std::fs::create_dir_all(&checkpoint_dir)?;
+    let data_store_shared = temp_home.join(".rcode").join("shared");
+    let data_store_local = temp_home.join(".rcode").join("local");
+    std::fs::create_dir_all(&data_store_shared)?;
+    std::fs::create_dir_all(&data_store_local)?;
 
     let mut initial = ConfigDocument::new();
     initial.insert(
@@ -68,9 +68,10 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
         }),
     );
     initial.insert(
-        "checkpoint".to_string(),
+        "data_store".to_string(),
         json!({
-            "directory": checkpoint_dir.to_string_lossy(),
+            "shared_dir": data_store_shared.to_string_lossy(),
+            "local_dir": data_store_local.to_string_lossy(),
         }),
     );
     initial.insert(
@@ -95,9 +96,10 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
 
     let mut registry = ExtensionRegistry::new();
     registry.register(rcode_agent_runtime::create_extension()?)?;
-    registry.register(rcode_checkpoint_support::create_extension()?)?;
     registry.register(rcode_config_command::create_extension()?)?;
     registry.register(rcode_config_loader::create_extension()?)?;
+    registry.register(rcode_context_management::create_extension()?)?;
+    registry.register(Arc::new(rcode_data_store::DataStoreExtension::default()))?;
     registry.register(rcode_frontend_cli::create_extension()?)?;
     registry.register(rcode_frontend_daemon::create_extension()?)?;
     registry.register(rcode_llm_balancer::create_extension()?)?;
@@ -112,12 +114,10 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
         .with_registry(registry)?
         .replace(rcode_vault::VaultExtension::new(Some(temp_home.clone())))
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(initial)
         .build()?;
 
     let root = engine.root_scope();
-    root.register_service(Arc::new(CheckpointNamespace::new("docs")?))?;
 
     engine.init().await?;
 

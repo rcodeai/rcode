@@ -1,21 +1,12 @@
 # Minimal Preset (`rcode-minimal`)
 
-`rcode-minimal` is a standalone bare-bones binary template composed of `rcode-core` and the shared `rcode-checkpoint-support` backend. It excludes the checkpoint package from generated discovery and has no auto-discovered extensions by default; it is intended as a starting point for a custom binary.
+`rcode-minimal` is a standalone bare-bones binary template composed of `rcode-core` only. It has no auto-discovered extensions by default and is intended as a starting point for a custom binary.
 
-## Checkpoint behavior
+## Lifecycle behavior
 
-The entry point explicitly registers `CheckpointSupport::new(CheckpointNamespace::new("minimal")?)` before building the engine. `BuildOptions.excluded_packages` excludes the exact Cargo package name `rcode-checkpoint-support` from generated discovery so this is the only registration.
+The entry point builds the engine from the empty generated registry with no explicit extension registration. Engine initialization performs no global lifecycle load or restore. The bootstrap configures a 30,000 ms dedicated graceful-drain timeout and a separate 5,000 ms ordinary run-task shutdown timeout.
 
-Root checkpoint participation is `Stateless`. A missing backend is a terminal startup error (`CoreError::ServiceMissing`); startup also fails closed if the newest checkpoint generation is corrupt or incompatible (`BLD-API-02`, `CSP-API-01`).
-
-Without `rcode-config-loader`, this preset reads no TOML file or environment configuration layer. The checkpoint backend therefore uses its built-in defaults:
-
-- Directory: `~/.rcode/local/checkpoints/minimal` (under the current user's home directory).
-- Retention: 3 complete generations.
-- Checkpoint preparation timeout: 30,000 ms.
-- Ordinary run-task shutdown timeout: 5,000 ms.
-
-A clean natural or graceful shutdown commits one checkpoint generation, and startup restores the newest complete generation before `run` begins.
+Without `rcode-config-loader`, this preset reads no TOML file or environment configuration layer. A clean natural or graceful shutdown runs the core no-op quiesce phases, force-cancels the root work token, drains remaining run tasks, and runs reverse-topological shutdown. A fatal run error or forced cancellation skips graceful drain. No storage, `DataStore`, session store, or global lifecycle state is composed.
 
 ## Adding extensions
 

@@ -11,12 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 rcode-agent-runtime = { path = "../extensions/agent_runtime" }
-rcode-checkpoint-support = { path = "../extensions/checkpoint_support" }
 rcode-command-contract = { path = "../contracts/command" }
 rcode-config-command = { path = "../extensions/config_command" }
 rcode-config-contract = { path = "../contracts/config" }
 rcode-config-loader = { path = "../extensions/config_loader" }
+rcode-context-management = { path = "../extensions/context_management" }
 rcode-core = { path = "../core" }
+rcode-data-store = { path = "../extensions/data_store" }
 rcode-frontend-cli = { path = "../extensions/frontend_cli", features = ["tui"] }
 rcode-frontend-daemon = { path = "../extensions/frontend_daemon" }
 rcode-llm-balancer = { path = "../extensions/llm_balancer" }

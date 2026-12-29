@@ -3,8 +3,7 @@ mod common;
 use common::{MockProvider, ProviderPlugin};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, CoreResult,
-    EngineBuilder, InMemoryCheckpointBackend, Scope, ScopeFilter,
+    ConfigDocument, CoreError, CoreResult, EngineBuilder, Scope, ScopeFilter,
 };
 use rcode_protocol::{
     topics, AgentId, AgentLaunchKind, AgentRecoveryPhase, ContextMode, DialogMessage,
@@ -236,7 +235,6 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
     let data_dir = temporary.path();
     let session_id = rcode_protocol::SessionId::new("chatbot-turn-replay");
     let turn_id = TurnId::new("chatbot-turn-replay-root-turn");
-    let checkpoint_backend = Arc::new(InMemoryCheckpointBackend::new());
 
     let root_provider = Arc::new(RootReplayProvider {
         calls: std::sync::atomic::AtomicUsize::new(0),
@@ -256,15 +254,11 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
         ))))
         .expect("register child replay provider plugin")
         .with_initial_config(turn_replay_config(data_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build initial replay integration engine");
     let root = engine.root_scope();
-    let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend.clone();
-    root.register_service::<dyn CheckpointBackend>(checkpoint_service)
-        .expect("register in-memory checkpoint backend");
 
     let engine = Arc::new(engine);
     engine.init().await.expect("initialize initial replay engine");
@@ -288,6 +282,7 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 input: USER_INPUT.to_string(),
+                images: Vec::new(),
                 source_frontend: "chatbot-turn-replay-test".to_string(),
                 source: OperationSource::Internal,
                 operation_id: None,
@@ -478,17 +473,13 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
         ))))
         .expect("register reopened child replay provider plugin")
         .with_initial_config(turn_replay_config(data_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build reopened replay integration engine");
     let root = engine.root_scope();
-    let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend;
-    root.register_service::<dyn CheckpointBackend>(checkpoint_service)
-        .expect("register in-memory checkpoint backend");
     let engine = Arc::new(engine);
-    engine.init().await.expect("reopen replay app from stored state");
+    engine.init().await.expect("reopen replay app from stored JSONL state");
     let controller = root
         .require_service::<dyn SessionController>()
         .expect("reopened session controller");
@@ -625,15 +616,11 @@ async fn agent_turn_roundtrips_through_jsonl_and_releases_its_lease() {
         .register(ProviderPlugin::new(provider))
         .expect("register mock provider plugin")
         .with_initial_config(initial_config(data_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build integration engine");
     let root = engine.root_scope();
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    root.register_service::<dyn CheckpointBackend>(backend)
-        .expect("register in-memory checkpoint backend");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
 
@@ -663,6 +650,7 @@ async fn agent_turn_roundtrips_through_jsonl_and_releases_its_lease() {
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 input: USER_INPUT.to_string(),
+                images: Vec::new(),
                 source_frontend: "chatbot-preset-test".to_string(),
                 source: OperationSource::Internal,
                 operation_id: None,
@@ -726,7 +714,7 @@ async fn agent_turn_roundtrips_through_jsonl_and_releases_its_lease() {
 }
 
 #[tokio::test]
-async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding() {
+async fn prompt_cache_jsonl_reopens_and_reuses_only_matching_binding() {
     type CacheProviderFuture<'a, T> =
         std::pin::Pin<Box<dyn Future<Output = rcode_core::CoreResult<T>> + Send + 'a>>;
 
@@ -867,6 +855,7 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
                     session_id: session_id.clone(),
                     turn_id: turn_id.clone(),
                     input: input.to_string(),
+                    images: Vec::new(),
                     source_frontend: "chatbot-prompt-cache-test".to_string(),
                     source: OperationSource::Internal,
                     operation_id: None,
@@ -891,8 +880,7 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
 
     let temporary = tempfile::tempdir().expect("create isolated data directory");
     let data_dir = temporary.path();
-    let session_id = rcode_protocol::SessionId::new("chatbot-prompt-cache-checkpoint");
-    let backend = Arc::new(InMemoryCheckpointBackend::new());
+    let session_id = rcode_protocol::SessionId::new("chatbot-prompt-cache-jsonl");
     let invocations = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(CacheProvider {
         invocations: Arc::clone(&invocations),
@@ -906,15 +894,11 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
         .register(ProviderPlugin::new(provider.clone()))
         .expect("register prompt-cache provider plugin")
         .with_initial_config(initial_config(data_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build initial integration engine");
     let root = engine.root_scope();
-    let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-    root.register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register checkpoint backend");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
 
@@ -943,7 +927,7 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
     root.request_shutdown();
     tokio::time::timeout(Duration::from_secs(5), engine_task)
         .await
-        .expect("initial engine checkpoints and shuts down")
+        .expect("initial engine shuts down")
         .expect("initial engine task joins")
         .expect("initial engine lifecycle succeeds");
 
@@ -967,24 +951,6 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
         persisted_record["record"]["binding"]["digest"].as_str(),
         Some(original_digest.as_str())
     );
-    let checkpoint = backend
-        .load_latest()
-        .await
-        .expect("read committed app checkpoint")
-        .expect("app checkpoint committed");
-    let runtime_payload = checkpoint
-        .participants
-        .iter()
-        .find(|snapshot| snapshot.participant_id == "agent_runtime")
-        .expect("runtime checkpoint participant")
-        .payload
-        .clone();
-    let runtime_json: serde_json::Value =
-        serde_json::from_slice(&runtime_payload).expect("parse runtime checkpoint payload");
-    assert!(
-        !runtime_json.to_string().contains("prompt_cache"),
-        "runtime checkpoint does not own JSONL prompt-cache state"
-    );
 
     let engine = EngineBuilder::new()
         .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
@@ -994,29 +960,34 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
         .register(ProviderPlugin::new(provider))
         .expect("register reopened prompt-cache provider plugin")
         .with_initial_config(initial_config(data_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build reopened integration engine");
     let root = engine.root_scope();
-    let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-    root.register_service::<dyn CheckpointBackend>(backend_service)
-        .expect("register checkpoint backend");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
     let engine = Arc::new(engine);
-    engine.init().await.expect("restore reopened engine from checkpoint");
+    engine.init().await.expect("reopen JSONL engine");
     let controller = root
         .require_service::<dyn SessionController>()
-        .expect("restored session controller");
+        .expect("reopened session controller");
     let store = root
         .require_service::<dyn SessionStore>()
-        .expect("restored session store");
+        .expect("reopened session store");
+    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    let attach_operation = OperationContext::new(
+        issuer.issue().expect("issue attach operation identity"),
+    );
+    let attached = controller
+        .attach_session(attach_operation, &session_id)
+        .await
+        .expect("attach reopened session");
+    assert_eq!(attached.outcome.session_id, session_id);
     let initial_metadata = store
         .load_session(&session_id)
         .await
-        .expect("read restored session metadata");
+        .expect("read reopened session metadata");
     let initial_model = format!("{PROVIDER_ID}/chatbot-roundtrip-model:default");
     assert_eq!(
         initial_metadata.metadata.get("model"),
@@ -1053,7 +1024,6 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
     assert_eq!(reopened.final_content.as_deref(), Some(ASSISTANT_RESPONSE));
 
     // PROTO-API-12: the direct metadata mutations carry root operation identities.
-    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
     let seed_operation = OperationContext::new(
         issuer.issue().expect("issue metadata-seed operation identity"),
     );
@@ -1124,7 +1094,7 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
     root.request_shutdown();
     tokio::time::timeout(Duration::from_secs(5), engine_task)
         .await
-        .expect("reopened engine checkpoints and shuts down")
+        .expect("reopened engine shuts down")
         .expect("reopened engine task joins")
         .expect("reopened engine lifecycle succeeds");
 }
@@ -1656,7 +1626,6 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
 
     let interrupted_calls = Arc::new(AtomicUsize::new(0));
     let (child_id, created_at) = {
-        let checkpoint_backend = Arc::new(InMemoryCheckpointBackend::new());
         let engine = EngineBuilder::new()
             .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
             .expect("register agent_runtime")
@@ -1674,15 +1643,11 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
             })))
             .expect("register interrupting child provider plugin")
             .with_initial_config(child_resume_config(data_dir))
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+            .with_drain_timeout(Duration::from_secs(30))
             .with_shutdown_timeout(Duration::from_secs(5))
             .build()
             .expect("build initial child-resume engine");
         let root = engine.root_scope();
-        let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend.clone();
-        root.register_service::<dyn CheckpointBackend>(checkpoint_service)
-            .expect("register in-memory checkpoint backend");
         let engine = Arc::new(engine);
         engine
             .init()
@@ -1704,7 +1669,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
                 &session_id,
                 TurnId::new("child-resume-spawn-turn"),
                 CHILD_RESUME_ROOT_SPAWN_INPUT.to_string(),
+                Vec::new(),
                 "chatbot-child-resume-test".to_string(),
+                None,
             )
             .await
             .expect("initial root turn completes");
@@ -1805,7 +1772,6 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
     } else {
         ChildResumeRetryMode::UnverifiedDurability
     };
-    let checkpoint_backend = Arc::new(InMemoryCheckpointBackend::new());
     let engine = EngineBuilder::new()
         .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
         .expect("register agent_runtime")
@@ -1824,15 +1790,11 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
         })))
         .expect("register retrying child provider plugin")
         .with_initial_config(child_resume_config(data_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build reopened child-resume engine");
     let root = engine.root_scope();
-    let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend.clone();
-    root.register_service::<dyn CheckpointBackend>(checkpoint_service)
-        .expect("register reopened in-memory checkpoint backend");
     let engine = Arc::new(engine);
     engine
         .init()
@@ -1890,7 +1852,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
             &session_id,
             TurnId::new("child-resume-retry-turn"),
             CHILD_RESUME_ROOT_RETRY_INPUT.to_string(),
+            Vec::new(),
             "chatbot-child-resume-test".to_string(),
+            None,
         )
         .await
         .expect("child retry root turn completes");
@@ -2024,7 +1988,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
             &session_id,
             TurnId::new("child-resume-continue-turn"),
             CHILD_RESUME_ROOT_CONTINUE_INPUT.to_string(),
+            Vec::new(),
             "chatbot-child-resume-test".to_string(),
+            None,
         )
         .await
         .expect("child continuation root turn completes");
@@ -2153,7 +2119,9 @@ async fn child_resume_through_registered_tool_runtime_persists_recovery_and_titl
             &session_id,
             TurnId::new("child-resume-refuse-turn"),
             CHILD_RESUME_ROOT_REFUSE_INPUT.to_string(),
+            Vec::new(),
             "chatbot-child-resume-test".to_string(),
+            None,
         )
         .await
         .expect("child refusal root turn completes");

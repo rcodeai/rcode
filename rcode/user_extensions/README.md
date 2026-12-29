@@ -30,11 +30,11 @@ user_extensions/my-guard/
 entry = "create_extension"
 ```
 
-Export a public factory with the required signature and implement `Extension` with a unique name and an explicit `checkpoint_participation()` result.
+Export a public factory with the required signature and implement `Extension` with a unique extension name.
 
-Return `CheckpointParticipation::Stateless` when the extension owns no checkpointed runtime state. If it owns such state, implement a core-owned `CheckpointParticipant` and document its schema version, payload, redaction, compatibility, and fail-closed restore behavior.
+There is no global checkpoint participation or restore backend. An extension owns its persistence directly through the composed root `DataStore` service (`PROTO-API-15`), session-scoped `SessionStore` leases (`PROTO-API-06`), or explicitly configured extension directories.
 
-Config, service registrations, and hooks are rebuilt at startup; do not persist them as checkpoint payloads.
+Config, service registrations, and hooks are rebuilt at startup; do not persist them as extension data.
 
 ### Optional `*-contract` crate
 
@@ -51,7 +51,7 @@ Put the contract in one crate and let both the feature implementation and siblin
 The requirements below summarize [`UEXT-INV-01..06`](spec.md#child-entry-requirements):
 
 1. **`UEXT-INV-01` — layout:** keep each in-repository extension under `user_extensions/<name>/` with a kebab-case child directory, `Cargo.toml`, `Cargo.lock`, root-level `spec.md`, `tasks.md`, `README.md`, and `src/lib.rs`. Each crate is a standalone workspace with explicit dependency versions and path dependencies to project crates.
-2. **`UEXT-INV-02` — discovery and ownership:** implement `rcode_core::Extension`, choose a unique extension name, declare the metadata entry, export the factory, and explicitly choose `Stateless` or a checkpoint participant. Participant IDs must be path-safe and must not collide with the root participant ID.
+2. **`UEXT-INV-02` — discovery and ownership:** implement `rcode_core::Extension`, choose a unique extension name, declare the metadata entry, export the factory, and follow `CTR-INV-11` registration, state ownership, and graceful-drain rules.
 3. **`UEXT-INV-03` — typed collaboration:** depend on `rcode-core`, `rcode-protocol`, and thin `*-contract` crates. Integrate with public registries, service traits, typed hooks, and topics instead of reaching into sibling implementation modules.
 4. **`UEXT-INV-04` — scope and reload safety:**
    - Read owned settings from `Scope::config()`.
@@ -61,24 +61,23 @@ The requirements below summarize [`UEXT-INV-01..06`](spec.md#child-entry-require
    - Activate config-dependent resources in `post_init`, after successful startup validation and the restart-required registry freeze.
 5. **`UEXT-INV-05` — component specification:** document these in root `spec.md`:
    - the purpose and public hooks/events/services,
-   - the config namespace and checkpoint participation,
-   - quiesce/drain behavior and producer and publisher ownership,
-   - restore compatibility and external-state verification,
+   - the config namespace and owned persistence/data lifecycle,
+   - quiesce/drain fencing and producer and publisher ownership,
+   - owner-local finalization and root-owned-publisher strategy,
    - acceptance criteria.
 6. **`UEXT-INV-06` — isolation:**
    - Use `Scope::new_root` for pure unit tests.
-   - Ordinary extensions keep isolated `Engine` tests in memory: register one in-memory `dyn CheckpointBackend` (`InMemoryCheckpointBackend`) and explicitly declare root participation, without importing sibling `rcode-checkpoint-support`.
-   - Test backend implementations themselves in isolation (`CTR-INV-11`).
-   - Do not mutate process environment, current directory, or ports, and do not use a real home directory or production checkpoint path in tests.
+   - Ordinary extensions keep isolated `Engine` tests in memory with no storage or global lifecycle backend, without importing sibling implementation crates.
+   - Do not mutate process environment, current directory, or ports, and do not use a real home directory or production data directory in tests.
 
 The exclusions in [`spec.md`](spec.md#exclusions-must-not) are equally binding:
 
 - **`UEXT-EXC-01`:** a component `spec.md` never lives under `src/` or another internal subdirectory.
 - **`UEXT-EXC-02`:** implementing or integrating a user extension never requires source edits to `core/`, `contracts/protocol/`, or `extensions/*`.
 - **`UEXT-EXC-03`:** follow `CTR-INV-11` and `ARCH-INV-02`:
-  - a user extension never depends on `presets/*`, `build_support/`, official extension internals, `rcode-checkpoint-support`, or another shared runtime component, and never uses dynamic library loading.
-  - implementing a backend does not permit importing sibling implementations such as `rcode-checkpoint-support` or registering an unselected backend.
-  - only a provider explicitly selected by the composition may register the checkpoint backend on its behalf (`CTR-INV-08`, `CTR-INV-11`).
+  - a user extension never depends on `presets/*`, `build_support/`, official extension internals such as `rcode-data-store` or `rcode-session-store`, or another shared runtime component, and never uses dynamic library loading.
+  - a user extension never registers or replaces composition-owned shared services such as the root `DataStore` or `SessionStore`.
+  - a user extension neither provides nor requires a global lifecycle capture/restore backend (`CTR-INV-11`).
 
 ## Configuration, Hooks, and Tools
 
@@ -100,7 +99,7 @@ Captured settings live in reserved `SessionMeta.extra["session_settings_v1"]`, r
 
 `SessionStore::initialize_session_settings` and `SessionSettingsInitializer` fill only missing settings and model selections under one lease (`PROTO-API-06`). For context-dependent tools, override `Tool::definition_scoped`; `definitions_scoped` and `get_with_definition_scoped` sample it once, and `keys::TOOL_PRIMARY_MODEL` carries the current primary target (`PROTO-API-04`). See the [extension guide](../../docs/developer/extensions.md#session-settings-and-scoped-tools).
 
-Extension configuration contributions through `ConfigOverrides` are plain data merged by `rcode-config-loader`; they are never persisted to TOML or checkpoints and cannot change restart-required configuration.
+Extension configuration contributions through `ConfigOverrides` are plain data merged by `rcode-config-loader`; they are never persisted automatically to TOML or extension storage and cannot change restart-required configuration.
 
 A runtime batch that would alter a restart-required raw subtree is rejected without partial installation. On a repeat preparation pass, only the offending owner's contribution for that pass is discarded while its prior accepted contribution is kept and other owners continue.
 
@@ -146,7 +145,7 @@ Omit file headers and range rows for a single file and single hunk, and separate
 
 Use `ToolPresentationHandle::submit_extra` to supply one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored under `DialogMessage.extra.tool_presentation.provider_extra` and excluded from model input, hooks, raw events, DTOs, token accounting, fingerprints, and cache identity. Return a stable `Tool::display_id` so replay can verify the provider before passing saved extra; unmatched or unknown cases produce no frame. See the [provider guide](../../docs/developer/extensions.md#tool-presentation-providers) and [CLI renderer rules](../../docs/configuration/frontend-cli.md#tool-presentation).
 
-Tools MUST NOT use extra, background report data, checkpoints, or other tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
+Tools MUST NOT use extra, background report data, or other persistent tool storage to persist presentation content—rendered Markdown, ANSI styling, preformatted diffs, labels, separators, or other layout fragments—even inside structured fields. Persist only bounded semantic observations needed for reconstruction and generate all formatting in `render_result`.
 
 Every exposed tool, including user extensions, receives the reserved top-level `description` field (required only when `Tool::requires_description` returns true; default false) and the optional reserved `bgtask` object in its provider schema. A supplied description is a nonblank single-line phrase without control characters of at most 32 Unicode scalar values.
 
@@ -222,7 +221,7 @@ The command adds discovered crates as normal direct path dependencies by package
 
 The command rejects ambiguous names, collisions, malformed metadata, and unsupported layouts with actionable diagnostics rather than silently replacing a provider.
 
-Local extensions are trusted Rust code compiled into the binary; inclusion discovers the crate but does not authorize replacing the composition-selected checkpoint backend (`CTR-INV-11`).
+Local extensions are trusted Rust code compiled into the binary; inclusion discovers the crate but does not authorize replacing composition-owned shared services such as the root `DataStore` or `SessionStore` (`CTR-INV-11`).
 
 The generated project lives under `rcode/presets/.local/<preset>/` and has an independent Cargo lockfile, so authored presets and their lockfiles stay unchanged (`PRE-INV-06`). A missing local lock is initialized from the source preset lock when present; an existing local lock is never refreshed from the source preset lock.
 
@@ -236,49 +235,34 @@ Cargo evaluates the build script working directory and `CARGO_MANIFEST_DIR` agai
 
 Ordinary preset `cargo build`, `cargo run`, and `cargo test` commands with `--manifest-path rcode/presets/<preset>/Cargo.toml` are unchanged; local composition happens only through explicit `cargo rcode-preset` invocation.
 
-## Checkpoint Ownership and Composition Setup
+## Data Ownership, Timeouts, and Graceful Drain
 
-An extension declares whether *its own state* participates in checkpointing. Backend selection is independent of participation: a user extension may implement a `dyn CheckpointBackend`, but only a provider explicitly selected by the composition may register it.
+There is no global checkpoint participation, snapshot generation, automatic replay, or import of old checkpoint files. Discovery alone is not authorization: a user extension accesses persistence through the composition-owned root `DataStore` service (`PROTO-API-15`), session-scoped `SessionStore` leases (`PROTO-API-06`), or explicitly configured extension directories, and never installs or replaces those shared services (`CTR-INV-11`).
 
-Discovery alone is not authorization, and ordinary extensions never install or replace the backend (`CTR-INV-08`, `CTR-INV-11`). A composition owns exactly one root `dyn CheckpointBackend`, restore ordering, and the checkpoint namespace.
+An extension that owns persistent state finalizes it inside its own `quiesce` callback after satisfying the phase's ordering obligations; there is no cross-extension atomic snapshot boundary. `shutdown` remains resource release and runs on every path, so it must not be the sole graceful-close persistence point.
 
-Production presets and custom programs using the standard file backend must explicitly register `CheckpointSupport` before `Engine::build()` (see [`checkpoint_support/spec.md`, “Preset and Custom-Program Integration”](../checkpoint_support/spec.md#preset-and-custom-program-integration)).
+Every extension that owns ingress, event or data producers, or observers must implement the three `quiesce` phases (`StopIngress` → `DrainProducers` → `DrainObservers`):
 
-Choose one stable, unique, path-safe namespace per independent composition, such as `my_app`. It is passed to `CheckpointNamespace::new`, never loaded from the extension's configuration. `CheckpointSupport` creates the effective namespace directory under the configured root.
+- Stop external ingress promptly, refuse new external work, and keep trusted in-process entry points open.
+- Keep trusted internal admission open through producer drain, and join the extension's producer and publication futures before returning from `DrainProducers`.
+- Seal internal admission at the start of `DrainObservers` and drain every owned observer to empty; an extension owning an internal gate or consumer-side queue implements this phase for the seal.
 
-With the optional `checkpoint.directory` omitted, the root defaults to `~/.rcode/local/checkpoints`; with the namespace `my_app`, the effective directory is `~/.rcode/local/checkpoints/my_app`. The default retention is **3 complete generations**.
+An extension that owns no ingress, producers, observers, or persistence may keep the default no-op `quiesce`.
 
-The composition may override the directory or retention through the `checkpoint` config section; those settings belong to the selected backend provider (`rcode-checkpoint-support` with the standard file backend), not to an unrelated extension that merely participates in checkpointing.
+A root-owned publisher outside a registered `Extension` must be stopped and joined before calling `request_shutdown()` or encapsulated in an ordered registered extension; the root has no `quiesce` hook (`CTR-INV-02`, `UEXT-INV-05`).
 
-A composition must set checkpoint preparation and ordinary run-task drain timeouts independently. The standard values are **30,000 ms** for checkpoint preparation and **5,000 ms** for the post-checkpoint run-task drain; the latter is not a substitute for the preparation deadline. A typical builder setup is:
+A composition sets the graceful-drain deadline and the ordinary run-task drain timeout independently. The standard values are **30,000 ms** for the bounded `quiesce` drain and **5,000 ms** for the post-root-cancellation run-task drain; the latter is not a substitute for the drain deadline. A typical builder setup is:
 
 ```rust
-use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport};
-use rcode_core::{CheckpointParticipation, EngineBuilder};
+use rcode_core::EngineBuilder;
 use std::time::Duration;
 
 let builder = EngineBuilder::new()
-    .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-    .with_checkpoint_preparation_timeout(Duration::from_millis(30_000))
-    .with_shutdown_timeout(Duration::from_millis(5_000))
-    .register(CheckpointSupport::new(CheckpointNamespace::new("my_app")?)?)?;
+    .with_drain_timeout(Duration::from_millis(30_000))
+    .with_shutdown_timeout(Duration::from_millis(5_000));
 let engine = builder.build()?;
 ```
 
-In an actual preset, compose this with its generated extension registry and other builder configuration. If the root scope owns persistent application state, replace root `Stateless` participation with the root participant instead of silently omitting it.
+In an actual preset, compose this with its generated extension registry and other builder configuration.
 
-When `CheckpointSupport` is the composition-selected provider, do not register a second backend: it activates the backend and registers the single backend service from its `post_init`, after startup validation and the restart-required registry freeze and before restore.
-
-Even when the root or an extension is `Stateless`, every extension that owns event or data producers must implement the three `quiesce` phases (`StopIngress` → `DrainProducers` → `DrainObservers`):
-
-- Stop external ingress.
-- Keep trusted internal admission open through producer drain, and join the extension's producer and publication futures before returning from `DrainProducers`.
-- Seal internal admission at the start of `DrainObservers` and drain observers.
-
-A root-owned publisher outside a registered `Extension` must be stopped and joined before calling `request_shutdown()` or encapsulated in an ordered registered extension; the root has no `quiesce` hook (`CTR-INV-02`, `PRE-INV-03`, `UEXT-INV-05`).
-
-The engine does not auto-install a backend. If no `dyn CheckpointBackend` service is available when `Engine::init` reaches restore, startup fails with `CoreError::ServiceMissing`; tests should match the variant rather than its type-name diagnostic.
-
-For isolated `Engine` tests of an ordinary extension, explicitly register `Arc::new(InMemoryCheckpointBackend::new())` as the single `Arc<dyn CheckpointBackend>` and declare root participation with `with_root_checkpoint_participation`; never import sibling `rcode-checkpoint-support` (`CTR-INV-11`).
-
-A backend implementation's own tests follow `CTR-INV-11` and test it in isolation. Never use `CheckpointSupport`, the production file backend, a real home directory, or a shared checkpoint path in isolated tests.
+For isolated `Engine` tests of an ordinary extension, use an in-memory engine with no storage or global lifecycle backend; never import sibling implementation crates (`CTR-INV-11`). Never use a real home directory or a shared production data path in isolated tests.

@@ -15,8 +15,8 @@ mod provider_plugin;
 use provider_plugin::ProviderPlugin;
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreResult,
-    EngineBuilder, EventReceiver, Extension, InMemoryCheckpointBackend, Scope, ScopeFilter,
+    BoxFuture, ConfigDocument, CoreResult, EngineBuilder, EventReceiver, Extension, Scope,
+    ScopeFilter,
 };
 use rcode_protocol::{
     topics, AgentId, BgTaskId, BgTaskPolicy, BgTaskStatus, DialogMessage, FinishReason,
@@ -233,10 +233,6 @@ impl Extension for ManagedToolPlugin {
         "chatbot_background_scenario_tool_plugin"
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     fn init<'life0, 'life1, 'async_trait>(
         &'life0 self,
         scope: &'life1 Scope,
@@ -421,15 +417,11 @@ async fn start_scenario(
         .register(ManagedToolPlugin::new(Arc::clone(&tool)))
         .expect("register managed tool plugin")
         .with_initial_config(scenario_config(data_dir, auto_after_ms, wake_delay_ms))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build scenario engine");
     let root = engine.root_scope();
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    root.register_service::<dyn CheckpointBackend>(backend)
-        .expect("register checkpoint backend");
     let engine = Arc::new(engine);
     engine.init().await.expect("initialize scenario engine");
     let completed = root
@@ -655,7 +647,9 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
             &session_id,
             initial_turn.clone(),
             INITIAL_INPUT.to_string(),
+            Vec::new(),
             ROOT_SOURCE.to_string(),
+            None,
         ),
     )
     .await
@@ -1136,7 +1130,9 @@ async fn forced_foreground_ignores_auto_threshold_and_never_wakes() {
             &session_id,
             turn_id.clone(),
             INPUT.to_string(),
+            Vec::new(),
             ROOT_SOURCE.to_string(),
+            None,
         ),
     )
     .await
@@ -1318,7 +1314,9 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
             &session_id,
             first_turn.clone(),
             START_INPUT.to_string(),
+            Vec::new(),
             ROOT_SOURCE.to_string(),
+            None,
         ),
     )
     .await
@@ -1386,7 +1384,9 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
                 &second_session,
                 second_turn_id,
                 WAIT_INPUT.to_string(),
+                Vec::new(),
                 ROOT_SOURCE.to_string(),
+                None,
             )
             .await
     });

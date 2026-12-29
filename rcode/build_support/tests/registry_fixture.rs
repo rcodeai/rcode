@@ -6,9 +6,9 @@
 //! extensions that the generated registry actually registered, proving that
 //! discovery follows Cargo's resolved direct dependencies. The mock
 //! `rcode-core` stub keeps this test independent of sibling crates
-//! (`CTR-INV-07`); it models the required checkpoint participation
-//! declaration (`CORE-API-09`) so every generated mock extension explicitly
-//! declares `Stateless` participation.
+//! (`CTR-INV-07`); it models the current extension surface (`CORE-API-01`)
+//! so every generated mock extension compiles against the lifecycle trait
+//! without global checkpoint participation or a restore backend.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -127,10 +127,6 @@ impl rcode_core::Extension for MockExtension {{
     fn name(&self) -> &str {{
         "{extension_name}"
     }}
-
-    fn checkpoint_participation(&self) -> rcode_core::CheckpointParticipation {{
-        rcode_core::CheckpointParticipation::Stateless
-    }}
 }}
 
 pub fn create_extension() -> rcode_core::CoreResult<Arc<dyn rcode_core::Extension>> {{
@@ -244,15 +240,9 @@ impl std::error::Error for CoreError {}
 
 pub type CoreResult<T> = std::result::Result<T, CoreError>;
 
-/// Minimal stand-in for the core checkpoint participation declaration
-/// (`CORE-API-09`): every mock extension in this fixture owns no state.
-pub enum CheckpointParticipation {
-    Stateless,
-}
-
+/// Minimal stand-in for the core extension lifecycle trait (`CORE-API-01`).
 pub trait Extension: Send + Sync {
     fn name(&self) -> &str;
-    fn checkpoint_participation(&self) -> CheckpointParticipation;
 }
 
 #[derive(Default)]

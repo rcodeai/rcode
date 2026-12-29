@@ -12,8 +12,9 @@ rcode-build = { path = "../../build_support" }
 
 [dependencies]
 rcode-core = { path = "../../core" }
-rcode-checkpoint-support = { path = "../../extensions/checkpoint_support" }
+rcode-data-store = { path = "../../extensions/data_store" }
 rcode-agent-runtime = { path = "../../extensions/agent_runtime" }
+rcode-context-management = { path = "../../extensions/context_management" }
 rcode-session-store = { path = "../../extensions/session_store" }
 rcode-llm-providers = { path = "../../extensions/llm_providers" }
 rcode-llm-balancer = { path = "../../extensions/llm_balancer" }

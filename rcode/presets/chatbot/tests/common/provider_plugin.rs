@@ -1,6 +1,6 @@
 //! Shared provider-registration extension for chatbot preset integration tests.
 
-use rcode_core::{BoxFuture, CheckpointParticipation, CoreResult, Extension, Scope};
+use rcode_core::{BoxFuture, CoreResult, Extension, Scope};
 use rcode_protocol::{LlmProvider, ProviderDeclaration, ProviderOwner, ProviderRegistry};
 use std::sync::{Arc, Mutex};
 
@@ -26,10 +26,6 @@ impl ProviderPlugin {
 impl Extension for ProviderPlugin {
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
     }
 
     fn init<'life0, 'life1, 'async_trait>(

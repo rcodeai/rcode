@@ -8,7 +8,6 @@
 - [Shared Configuration Contract (`rcode-config-contract`)](contracts/config/tasks.md)
 - [Shared Command Contract (`rcode-command-contract`)](contracts/command/tasks.md)
 - [Vault Contract (`rcode-vault-contract`)](contracts/vault/tasks.md)
-- [Checkpoint Support (`rcode-checkpoint-support`)](extensions/checkpoint_support/tasks.md)
 - [Configuration Command (`rcode-config-command`)](extensions/config_command/tasks.md)
 - [Agent Runtime (`rcode-agent-runtime`)](extensions/agent_runtime/tasks.md)
 - [Session Store (`rcode-session-store`)](extensions/session_store/tasks.md)
@@ -22,18 +21,18 @@
 
 ## Workspace & Architecture
 
-- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `build_support`, `extensions/*`; contract packages join automatically through path dependencies from real in-workspace consumers, with no `contracts/*` glob, explicit contract-member list, contract-specific exclusion, or placeholder/spec-only packages; `exclude = ["presets", "user_extensions", "vendor"]`; shared `[workspace.dependencies]`, `resolver = "2"`; user extensions are standalone projects with independent lockfiles)
+- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `build_support`, `extensions/*`; `exclude = ["presets", "user_extensions", "vendor"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
 - [x] `rcode/rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets and user extensions declare their own `rust-version`)
 - [x] Workspace dependency audit (`cargo tree`, run from `rcode/`, confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
 - [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace`, run from `rcode/`, passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
-- [x] Shared checkpoint component (`extensions/checkpoint_support/` → `rcode-checkpoint-support` workspace member; the file-backed `CheckpointBackend` is registered exactly once per composition; chatbot and daemon discover `rcode-checkpoint-support`, while minimal excludes it and explicitly registers `CheckpointSupport`; only the `presets/*` → `extensions/checkpoint_support/` → `core/` dependency edge) (`ARCH-INV-02`, `CSP-API-01`)
+- [x] Global checkpoint removed from core, extensions, workspace manifests, and standard preset compositions; local user extensions and generated compositions use ordinary graceful drain
 
 ## Presets (`presets/spec.md`)
 
-- [x] Chatbot preset scaffolding (`presets/chatbot/`, `presets/chatbot/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring); discovers `rcode-config-command` and `rcode-checkpoint-support` and seeds the chatbot checkpoint namespace on the built root scope
-- [x] Daemon preset scaffolding (`presets/daemon/`, `presets/daemon/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring); discovers `rcode-config-command` and `rcode-checkpoint-support` and seeds the daemon checkpoint namespace on the built root scope
-- [x] Minimal template scaffolding (`presets/minimal/`, `presets/minimal/spec.md`, `build.rs` excluding `rcode-checkpoint-support` through `generate_registry_with`); explicitly registers the checkpoint support with the minimal namespace
-- [x] Single-binary static release verification (`cargo build --release` per preset, zero OpenSSL/native-tls)
+- [x] Chatbot preset scaffolding (`presets/chatbot/`, `presets/chatbot/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring, `tui` feature option, and explicit `rcode-data-store` composition)
+- [x] Daemon preset scaffolding (`presets/daemon/`, `presets/daemon/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring, and explicit `rcode-data-store` composition)
+- [x] Minimal template scaffolding (`presets/minimal/`, `presets/minimal/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, core-only direct composition, and no global checkpoint state)
+- [x] Single-binary static release verification for current source (`cargo build --release` and `cargo rcode-preset build` passed for chatbot default/TUI, daemon and minimal; all six release binaries exist and link no external OpenSSL)
 
 ## User Extensions (`user_extensions/spec.md`)
 

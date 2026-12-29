@@ -7,7 +7,7 @@ mod unix {
     use super::provider_test_support::{MockServer, Reply};
     use serde_json::{json, Value};
     use std::net::SocketAddr;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Stdio;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -1034,17 +1034,8 @@ mod unix {
         assert!(activity["params"].get("session_id").is_none());
     }
 
-    fn generation_path(home: &Path, generation: &str) -> PathBuf {
-        home.join(".rcode")
-            .join("local")
-            .join("checkpoints")
-            .join("daemon")
-            .join("generations")
-            .join(generation)
-    }
-
     #[tokio::test]
-    async fn stdio_daemon_serves_jsonrpc_and_commits_restorable_generations() {
+    async fn stdio_daemon_serves_jsonrpc_and_persists_sessions_across_restart() {
         let temp = tempfile::tempdir().expect("create isolated temp directory");
         let home = temp.path().join("home");
         let tmpdir = temp.path().join("tmp");
@@ -1134,21 +1125,50 @@ mod unix {
 
         let first_stdout = first.terminate("-TERM").await;
         assert_response_ids(&first_stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        let generation_one = generation_path(&home, "00000000000000000001");
-        assert!(generation_one.is_dir(), "first clean shutdown must commit generation 1");
+        let first_meta = home
+            .join(".rcode")
+            .join("local")
+            .join("sessions")
+            .join(&first_id)
+            .join("data")
+            .join("meta.json");
+        assert!(
+            first_meta.is_file(),
+            "first clean shutdown leaves JSONL session metadata durable"
+        );
 
         let mut second = StdioDaemon::spawn(&home, &tmpdir, Some(&config), &[]).await;
         let health = second
             .request(br#"{"jsonrpc":"2.0","id":1,"method":"health","params":{}}"#, 1)
             .await;
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
+        let attach_first_request = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session.attach","params":{{"session_id":"{first_id}"}}}}"#
+        );
+        let attached_first = second
+            .request(attach_first_request.as_bytes(), 2)
+            .await;
+        assert_eq!(
+            attached_first["result"]["outcome"]["session_id"].as_str(),
+            Some(first_id.as_str())
+        );
+        let attach_second_request = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"session.attach","params":{{"session_id":"{second_id}"}}}}"#
+        );
+        let attached_second = second
+            .request(attach_second_request.as_bytes(), 3)
+            .await;
+        assert_eq!(
+            attached_second["result"]["outcome"]["session_id"].as_str(),
+            Some(second_id.as_str())
+        );
         let listed = second
-            .request(br#"{"jsonrpc":"2.0","id":2,"method":"session.list","params":{}}"#, 2)
+            .request(br#"{"jsonrpc":"2.0","id":4,"method":"session.list","params":{}}"#, 4)
             .await;
         assert_sessions(&listed, &[&first_id, &second_id]);
         submit_turn(
             &mut second,
-            3,
+            5,
             &first_id,
             "first continuation",
             "first continuation reply",
@@ -1156,7 +1176,7 @@ mod unix {
         .await;
         submit_turn(
             &mut second,
-            4,
+            6,
             &second_id,
             "second continuation",
             "second continuation reply",
@@ -1165,9 +1185,18 @@ mod unix {
         assert_no_notifications(&second.stdout_lines);
 
         let second_stdout = second.terminate("-INT").await;
-        assert_response_ids(&second_stdout, &[1, 2, 3, 4]);
-        let generation_two = generation_path(&home, "00000000000000000002");
-        assert!(generation_two.is_dir(), "SIGINT shutdown must commit generation 2");
+        assert_response_ids(&second_stdout, &[1, 2, 3, 4, 5, 6]);
+        let second_meta = home
+            .join(".rcode")
+            .join("local")
+            .join("sessions")
+            .join(&second_id)
+            .join("data")
+            .join("meta.json");
+        assert!(
+            second_meta.is_file(),
+            "SIGINT shutdown leaves JSONL session metadata durable"
+        );
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 4, "each turn must reach the loopback provider");
@@ -1197,7 +1226,7 @@ mod unix {
     }
 
     #[tokio::test]
-    async fn no_toml_uses_preset_store_defaults_and_excludes_the_same_namespace() {
+    async fn no_toml_uses_preset_store_defaults_without_a_global_namespace_lock() {
         let temp = tempfile::tempdir().expect("create isolated temp directory");
         let home = temp.path().join("home");
         let tmpdir = temp.path().join("tmp");
@@ -1254,20 +1283,13 @@ mod unix {
             "{reload}"
         );
 
-        let contender = daemon_command(&home, &tmpdir, None, &[])
-            .spawn()
-            .expect("spawn competing daemon");
-        let output = tokio::time::timeout(RESPONSE_TIMEOUT, contender.wait_with_output())
-            .await
-            .expect("competing daemon did not fail within the timeout")
-            .expect("wait for competing daemon");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "second daemon unexpectedly acquired the namespace");
-        assert!(
-            stderr.contains("checkpoint namespace is already locked"),
-            "second daemon did not report namespace contention: {stderr}"
-        );
-        assert!(output.stdout.is_empty(), "failed startup must not admit JSON-RPC requests");
+        let mut second_same_home = StdioDaemon::spawn(&home, &tmpdir, None, &[]).await;
+        let health = second_same_home
+            .request(br#"{"jsonrpc":"2.0","id":1,"method":"health","params":{}}"#, 1)
+            .await;
+        assert_eq!(health["result"]["status"].as_str(), Some("ok"));
+        let second_stdout = second_same_home.terminate("-TERM").await;
+        assert_response_ids(&second_stdout, &[1]);
 
         let mut independent = StdioDaemon::spawn(&other_home, &other_tmpdir, None, &[]).await;
         let health = independent
@@ -1276,7 +1298,6 @@ mod unix {
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
         let independent_stdout = independent.terminate("-TERM").await;
         assert_response_ids(&independent_stdout, &[1]);
-        assert!(generation_path(&other_home, "00000000000000000001").is_dir());
 
         let health = first
             .request(br#"{"jsonrpc":"2.0","id":4,"method":"health","params":{}}"#, 4)
@@ -1284,7 +1305,17 @@ mod unix {
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
         let first_stdout = first.terminate("-TERM").await;
         assert_response_ids(&first_stdout, &[1, 2, 3, 4]);
-        assert!(generation_path(&home, "00000000000000000001").is_dir());
+        let meta_path = home
+            .join(".rcode")
+            .join("local")
+            .join("sessions")
+            .join(&session_id)
+            .join("data")
+            .join("meta.json");
+        assert!(
+            meta_path.is_file(),
+            "default JSONL session metadata remains after clean shutdown"
+        );
     }
 
     #[tokio::test]

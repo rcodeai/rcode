@@ -2,9 +2,8 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigSnapshot,
-    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
-    HOOK_CONFIG_VALIDATE,
+    BoxFuture, ConfigDiagnostic, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult,
+    Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
     hooks, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, TurnInputHookPayload,
@@ -193,10 +192,6 @@ impl Extension for StarterTemplateExtension {
         &["config_loader", "tool_runtime"]
     }
 
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         read_config(&scope.config())?;
         scope
@@ -310,9 +305,8 @@ mod tests {
         create_extension, StarterTemplateExtension, EMPTY_TURN_REPLY, ECHO_NOTE_TOOL, NAMESPACE,
     };
     use rcode_core::{
-        CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigReloadStatus,
-        ConfigValidationPayload, CoreError, EngineBuilder, Extension, HookOutcome,
-        InMemoryCheckpointBackend, Scope, HOOK_CONFIG_VALIDATE,
+        ConfigDocument, ConfigReloadStatus, ConfigValidationPayload, CoreError, EngineBuilder,
+        Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
     };
     use rcode_protocol::{
         hooks, FilePolicy, SessionId, ShellPolicy, ToolRegistry, TurnId, TurnInputHookPayload,
@@ -363,10 +357,6 @@ mod tests {
         assert_eq!(extension.name(), "starter_template");
         assert!(extension.depends_on().is_empty());
         assert_eq!(extension.after(), &["config_loader", "tool_runtime"]);
-        assert!(matches!(
-            extension.checkpoint_participation(),
-            CheckpointParticipation::Stateless
-        ));
 
         let scope = Scope::new_root(ConfigDocument::new());
         extension.init(&scope).await.unwrap();
@@ -596,46 +586,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_initializes_with_explicit_in_memory_backend_without_committing() {
-        let backend = Arc::new(InMemoryCheckpointBackend::new());
-        let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
+    async fn engine_initializes_and_shuts_down_without_global_lifecycle_state() {
         let engine = EngineBuilder::new()
             .register(StarterTemplateExtension)
             .unwrap()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
             .build()
-            .unwrap();
-        engine
-            .root_scope()
-            .register_service::<dyn CheckpointBackend>(backend_service)
             .unwrap();
 
         engine.init().await.unwrap();
         let registry = engine.root_scope().service::<ToolRegistry>().unwrap();
         assert!(registry.get(ECHO_NOTE_TOOL).is_some());
         engine.shutdown().await.unwrap();
-        assert_eq!(backend.latest_generation(), None);
     }
 
     #[tokio::test]
-    async fn stateless_extension_is_omitted_from_graceful_checkpoint() {
-        let backend = Arc::new(InMemoryCheckpointBackend::new());
-        let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
+    async fn graceful_drain_completes_without_global_checkpoint_state() {
         let engine = EngineBuilder::new()
             .register(StarterTemplateExtension)
             .unwrap()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
             .build()
-            .unwrap();
-        engine
-            .root_scope()
-            .register_service::<dyn CheckpointBackend>(backend_service)
             .unwrap();
 
         engine.root_scope().request_shutdown();
         tokio::time::timeout(std::time::Duration::from_secs(5), engine.run_lifecycle())
             .await
-            .expect("stateless lifecycle must complete")
+            .expect("extension lifecycle must complete")
             .unwrap();
         assert!(engine
             .root_scope()
@@ -643,14 +618,6 @@ mod tests {
             .unwrap()
             .get(ECHO_NOTE_TOOL)
             .is_some());
-
-        let checkpoint = backend
-            .load_latest()
-            .await
-            .unwrap()
-            .expect("graceful shutdown must commit a generation");
-        assert_eq!(checkpoint.generation, 1);
-        assert!(checkpoint.participants.is_empty());
     }
-
+}
 }

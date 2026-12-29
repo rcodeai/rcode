@@ -1,35 +1,33 @@
 include!(concat!(env!("OUT_DIR"), "/generated_registry.rs"));
 
-use rcode_checkpoint_support::CheckpointNamespace;
-use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, EngineBuilder, ExtensionRegistry,
-};
+use rcode_core::{ConfigDocument, EngineBuilder, ExtensionRegistry};
 use rcode_protocol::{
     complete_input_with_sources, CommandCaller, CommandCompletionContext, CommandContext,
-    CommandHistory, CommandRegistry,
+    CommandHistory, CommandRegistry, DataStore,
 };
 use serde_json::json;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-fn checkpoint_config(directory: &Path) -> ConfigDocument {
+fn data_store_config(shared_dir: &Path, local_dir: &Path) -> ConfigDocument {
     let mut config = ConfigDocument::new();
     config.insert(
-        "checkpoint".to_string(),
+        "data_store".to_string(),
         json!({
-            "directory": directory.to_string_lossy(),
-            "retention": 1
+            "shared_dir": shared_dir.to_string_lossy(),
+            "local_dir": local_dir.to_string_lossy()
         }),
     );
     config
 }
 
 #[tokio::test]
-async fn generated_registry_discovers_config_and_checkpoint_with_generic_command_inputs() {
+async fn generated_registry_discovers_config_and_data_store_with_generic_command_inputs() {
     let generated = build_generated_registry().expect("build daemon generated registry");
     // BAL-API-01: the stock daemon includes the virtual-provider owner.
     assert_eq!(generated.iter().filter(|extension| extension.name() == "llm_balancer").count(), 1);
+    // CTX-API-01: the stock preset includes the context manager.
+    assert_eq!(generated.iter().filter(|extension| extension.name() == "context_management").count(), 1);
     assert_eq!(
         generated
             .iter()
@@ -45,7 +43,7 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
     assert_eq!(
         generated
             .iter()
-            .filter(|extension| extension.name() == "checkpoint_support")
+            .filter(|extension| extension.name() == "data_store")
             .count(),
         1
     );
@@ -60,34 +58,31 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
     isolated
         .register(
             generated
-                .get("checkpoint_support")
-                .expect("discovered checkpoint support"),
+                .get("data_store")
+                .expect("discovered data store"),
         )
-        .expect("register discovered checkpoint support");
+        .expect("register discovered data store");
 
-    let temporary = tempfile::tempdir().expect("create isolated checkpoint directory");
-    let checkpoint_directory = temporary.path().join("checkpoints");
+    let temporary = tempfile::tempdir().expect("create isolated data-store directory");
+    let shared_dir = temporary.path().join("shared");
+    let local_dir = temporary.path().join("local");
     let engine = EngineBuilder::new()
         .with_registry(isolated)
         .expect("install isolated generated extensions")
-        .with_initial_config(checkpoint_config(&checkpoint_directory))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_initial_config(data_store_config(&shared_dir, &local_dir))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build isolated composition");
     let root = engine.root_scope();
-    root.register_service(Arc::new(
-        CheckpointNamespace::new("daemon").expect("validate daemon namespace"),
-    ))
-    .expect("seed daemon namespace");
     engine.init().await.expect("initialize isolated composition");
 
     assert!(
-        root.service::<dyn CheckpointBackend>().is_some(),
-        "discovered checkpoint support installs the backend"
+        root.service::<dyn DataStore>().is_some(),
+        "discovered data store installs the shared service"
     );
-    assert!(checkpoint_directory.join("daemon").join("lock").is_file());
+    assert!(shared_dir.is_dir(), "shared data root is activated");
+    assert!(local_dir.is_dir(), "local data root is activated");
 
     let commands = root
         .service::<CommandRegistry>()
@@ -102,12 +97,12 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
         1
     );
     let invocation = commands
-        .parse("/config set checkpoint.retention 1")
+        .parse("/config set data_store.shared_dir \"value\"")
         .expect("parse valid config command grammar");
     assert_eq!(invocation.command_name, "/config");
-    assert!(commands.parse("/config set checkpoint.retention").is_err());
+    assert!(commands.parse("/config set data_store.shared_dir").is_err());
 
-    let completion_input = "/config set checkpoint.";
+    let completion_input = "/config set data_store.";
     let inputs = commands.command_inputs(&root, completion_input).await;
     let completion_sources = inputs.completion_sources(completion_input);
     let completion = complete_input_with_sources(
@@ -121,50 +116,43 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
     assert!(completion
         .candidates
         .iter()
-        .any(|candidate| candidate.label == "checkpoint.retention"));
+        .any(|candidate| candidate.label == "data_store.shared_dir"));
     assert!(completion
         .candidates
         .iter()
-        .any(|candidate| candidate.label == "checkpoint.directory"));
+        .any(|candidate| candidate.label == "data_store.local_dir"));
     assert!(!completion
         .candidates
         .iter()
-        .any(|candidate| candidate.label == "checkpoint.unverified"));
-
+        .any(|candidate| candidate.label == "data_store.unverified"));
 
     assert_eq!(
         inputs.history(
-            "/config show checkpoint.retention",
+            "/config show data_store.shared_dir",
             CommandHistory::Persistent
         ),
         CommandHistory::Persistent
     );
     assert_eq!(
         inputs.history(
-            "/config show checkpoint.unverified",
+            "/config show data_store.unverified",
             CommandHistory::Persistent
         ),
         CommandHistory::Process
     );
     assert_eq!(
         inputs.history(
-            "/config set checkpoint.retention secret-value",
+            "/config set data_store.shared_dir secret-value",
             CommandHistory::Persistent
         ),
         CommandHistory::Process
     );
 
-    for (input, field, expected_default) in [
-        (
-            "/config show checkpoint.retention",
-            "retention",
-            "3",
-        ),
-        (
-            "/config show checkpoint.directory",
-            "directory",
-            ".rcode/local/checkpoints",
-        ),
+    let shared_text = shared_dir.to_string_lossy().into_owned();
+    let local_text = local_dir.to_string_lossy().into_owned();
+    for (input, field) in [
+        ("/config show data_store.shared_dir", "shared_dir"),
+        ("/config show data_store.local_dir", "local_dir"),
     ] {
         let prepared = commands
             .prepare(input)
@@ -207,21 +195,16 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
             "{input} should show the owner-attested default: {content}"
         );
         assert!(
-            content.contains(expected_default),
-            "{input} should show its built-in default without Loader evidence: {content}"
-        );
-        assert!(
             content.contains("; apply: <withheld>; source: <withheld>)"),
             "{input} should withhold apply and source evidence: {content}"
         );
         assert!(
-            !content.contains("retention = 1")
-                && !content.contains(checkpoint_directory.to_string_lossy().as_ref()),
-            "{input} disclosed an effective checkpoint value without Loader evidence: {content}"
+            !content.contains(&shared_text) && !content.contains(&local_text),
+            "{input} disclosed an effective configured data-store path without Loader evidence: {content}"
         );
     }
 
-    let input = "/config show checkpoint.unverified";
+    let input = "/config show data_store.unverified";
     let prepared = commands
         .prepare(input)
         .expect("prepare a syntactically valid config path");
@@ -247,14 +230,12 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
         "{input} should return the path-specific private response: {content}"
     );
     assert!(
-        content.contains("Field: checkpoint.unverified"),
+        content.contains("Field: data_store.unverified"),
         "{input} should identify the exact requested field: {content}"
     );
     assert!(
-        !content.contains("3")
-            && !content.contains(checkpoint_directory.to_string_lossy().as_ref())
-            && !content.contains(".rcode/local/checkpoints"),
-        "{input} disclosed a checkpoint value or root without Loader evidence: {content}"
+        !content.contains(&shared_text) && !content.contains(&local_text),
+        "{input} disclosed a data-store root without Loader evidence: {content}"
     );
 
     engine.shutdown().await.expect("shut down isolated composition");

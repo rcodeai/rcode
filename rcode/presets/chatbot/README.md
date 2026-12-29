@@ -4,6 +4,7 @@
 
 - `rcode-agent-runtime`
 - `rcode-session-store`
+- `rcode-data-store`
 - `rcode-vault`
 - `rcode-llm-providers`
 - `rcode-llm-balancer`
@@ -13,7 +14,6 @@
 - `rcode-provider-command`
 - `rcode-frontend-cli`
 - `rcode-observability`
-- `rcode-checkpoint-support`
 
 The plain line-oriented CLI is enabled by default. TUI support is opt-in with `--features tui`, which forwards the feature to `rcode-frontend-cli`.
 
@@ -63,7 +63,7 @@ It never reports success while cleanup is unresolved.
 
 The encrypted database protects a database copy that is separated from its key. It does not hide record counts, approximate sizes, or update patterns, and does not provide rollback detection, whole-record deletion detection, or secure deletion. It does not protect against a compromised process or local account.
 
-## Configuration and checkpoints
+## Configuration, data storage, and graceful drain
 
 Before initialization, the preset registers one `PresetDefaults` service containing only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It omits `data_dir`, allowing user TOML and `RCODE__*` environment overrides to take precedence.
 
@@ -71,13 +71,9 @@ The preset also explicitly selects the discovered `config_loader` instance as th
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions also cannot change restart-required configuration.
 
-`rcode-checkpoint-support` is auto-discovered. Before engine initialization, the preset provides `CheckpointNamespace::new("chatbot")`; the extension activates its file backend with that namespace.
+`rcode-data-store` is auto-discovered and owns the root `DataStore` service plus the shared/local global data roots. `data_store.shared_dir` defaults to `~/.rcode/shared` and `data_store.local_dir` defaults to `~/.rcode/local`; both are restart-required. The preset adds no `data_store` default override and does not migrate data between directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
 
-It uses `checkpoint.directory` when configured, or defaults to `~/.rcode/local/checkpoints/chatbot` with retention of three generations. The root declares `CheckpointParticipation::Stateless`; startup restores the newest complete generation before the CLI admits input. A missing checkpoint backend is a startup error (`CoreError::ServiceMissing`).
-
-Checkpoint preparation has a 30,000 ms timeout, separate from the 5,000 ms ordinary run-task drain timeout. Graceful `/exit`, EOF, `SIGTERM`, or an unhandled `SIGINT` completes checkpoint preparation and commit before ordinary shutdown.
-
-Restoring a checkpoint never automatically retries interrupted turns or resumes children. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work.
+The preset configures a 30,000 ms dedicated graceful-drain timeout, separate from the 5,000 ms ordinary run-task shutdown timeout. Graceful `/exit`, EOF, `SIGTERM`, or an unhandled `SIGINT` requests graceful shutdown intent; extensions perform owner-local persistence in `quiesce`, and no global snapshot/capture/restore exists. Interrupted turns and children are never automatically replayed. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work.
 
 Model defaults, edit mode/rules, and any selected main role use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields from one effective snapshot into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected and reloads affect future captures only.
 
@@ -85,7 +81,7 @@ A selected main role freezes its name and validated configuration, including pro
 
 `/model reset` never changes captured settings; it uses current global defaults for unroled sessions and frozen role-adjusted defaults for roled sessions.
 
-Older stored sessions initialize missing settings on attach without adding or re-resolving a role selection, and checkpoints preserve metadata verbatim (`PROTO-API-06`).
+Older stored sessions initialize missing settings on attach without adding or re-resolving a role selection, and stored metadata is preserved verbatim (`PROTO-API-06`).
 
 The settings object contains no credentials, is not conversation content, and never enters model requests.
 

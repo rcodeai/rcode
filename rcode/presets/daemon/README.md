@@ -1,6 +1,6 @@
 # rcode-daemon
 
-`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `vault`, `llm_providers`, `llm_balancer`, `tool_runtime`, `config_loader`, `config_command`, `provider_command`, `frontend_daemon`, `observability`, and `checkpoint_support`. It has no CLI or TUI dependency.
+`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `data_store`, `vault`, `llm_providers`, `llm_balancer`, `tool_runtime`, `config_loader`, `config_command`, `provider_command`, `frontend_daemon`, and `observability`. It has no CLI or TUI dependency.
 
 `/config` is registered by the separately discovered `rcode-config-command` extension and is the same shared caller-bound command used by the chatbot. It is exposed through `command.list`, `command.complete`, and `command.execute` on every accepted daemon stream, whether configured or injected; it is not a separate configuration-editor RPC.
 
@@ -82,11 +82,9 @@ The preset explicitly selects the discovered `config_loader` instance as the con
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions also cannot change restart-required configuration.
 
-The preset auto-discovers `rcode-checkpoint-support` and supplies `CheckpointNamespace::new("daemon")` before initialization. Its default checkpoint root is `~/.rcode/local/checkpoints/daemon`.
+The preset auto-discovers `rcode-data-store`, which owns the root `DataStore` service and shared/local global data roots. `data_store.shared_dir` defaults to `~/.rcode/shared` and `data_store.local_dir` defaults to `~/.rcode/local`; both are restart-required. The preset adds no `data_store` default override and does not migrate data between directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
 
-Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. A missing checkpoint backend fails startup with `CoreError::ServiceMissing`; initialization restores the newest complete generation before the daemon admits requests.
-
-Restoring a checkpoint never automatically retries interrupted turns or resumes children. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
+The preset configures a 30,000 ms dedicated graceful-drain deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. No global snapshot/capture/restore exists; extensions perform owner-local persistence in `quiesce`, and interrupted turns or children are never automatically replayed. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
 
 Model defaults, edit mode/rules, and any selected main role use `NewSession` timing (`CQC-INV-90`). Sessions capture them and other registered `NewSession` fields into immutable `SessionMeta.extra["session_settings_v1"]` settings; caller injection is rejected and hot reload affects future captures only.
 
@@ -94,7 +92,7 @@ Creation accepts a main role via `/new --role` or `session.create.role`. It free
 
 `/model reset` never changes captured settings; it uses current global defaults for unroled sessions and frozen role-adjusted defaults for roled sessions.
 
-Older stored sessions initialize missing settings on attach without adding or re-resolving a role selection, and checkpoints preserve metadata verbatim (`PROTO-API-06`).
+Older stored sessions initialize missing settings on attach without adding or re-resolving a role selection, and stored metadata is preserved verbatim (`PROTO-API-06`).
 
 The settings object contains no credentials, is not conversation content, and never enters model requests.
 

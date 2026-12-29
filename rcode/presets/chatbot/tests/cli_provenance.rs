@@ -2,11 +2,7 @@ mod common;
 
 use common::{MockProvider, ProviderPlugin};
 use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_checkpoint_support::CheckpointNamespace;
-use rcode_core::{
-    CheckpointParticipation, ConfigDocument, EngineBuilder, ExtensionRegistry, HookOutcome,
-    ScopeFilter,
-};
+use rcode_core::{ConfigDocument, EngineBuilder, ExtensionRegistry, HookOutcome, ScopeFilter};
 use rcode_frontend_cli::{CliIo, FrontendCliExtension};
 use rcode_protocol::{
     hooks, topics, FrontendOutputDisplayEvent, ToolRegistry, TurnCompletionStatus,
@@ -29,7 +25,12 @@ const USER_INPUT_SENTINEL: &str = "USER_INPUT_SENTINEL sk-provenance-test";
 const PROMPT: &str = "rcode> ";
 const WAIT: Duration = Duration::from_secs(5);
 
-fn initial_config(data_dir: &Path, history_file: &Path, checkpoint_dir: &Path) -> ConfigDocument {
+fn initial_config(
+    data_dir: &Path,
+    history_file: &Path,
+    data_store_shared: &Path,
+    data_store_local: &Path,
+) -> ConfigDocument {
     let agent_runtime = AgentRuntimeConfig {
         default_provider: PROVIDER_ID.to_string(),
         default_model: "chatbot-provenance-model".to_string(),
@@ -50,12 +51,15 @@ fn initial_config(data_dir: &Path, history_file: &Path, checkpoint_dir: &Path) -
         }),
     );
     config.insert(
-        "frontend".to_string(),
-        serde_json::json!({"cli": {"history_file": history_file.to_string_lossy()}}),
+        "data_store".to_string(),
+        serde_json::json!({
+            "shared_dir": data_store_shared.to_string_lossy(),
+            "local_dir": data_store_local.to_string_lossy()
+        }),
     );
     config.insert(
-        "checkpoint".to_string(),
-        serde_json::json!({"directory": checkpoint_dir.to_string_lossy()}),
+        "frontend".to_string(),
+        serde_json::json!({"cli": {"history_file": history_file.to_string_lossy()}}),
     );
     config.insert(
         "llm_providers".to_string(),
@@ -79,12 +83,12 @@ fn initial_config(data_dir: &Path, history_file: &Path, checkpoint_dir: &Path) -
 }
 
 fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(directory).expect("checkpoint directory is readable") {
-        let entry = entry.expect("checkpoint entry is readable");
+    for entry in fs::read_dir(directory).expect("persisted directory is readable") {
+        let entry = entry.expect("persisted entry is readable");
         let path = entry.path();
-        if entry.file_type().expect("checkpoint entry type is readable").is_dir() {
+        if entry.file_type().expect("persisted entry type is readable").is_dir() {
             collect_files(&path, files);
-        } else if entry.file_type().expect("checkpoint entry type is readable").is_file() {
+        } else if entry.file_type().expect("persisted entry type is readable").is_file() {
             files.push(path);
         }
     }
@@ -153,11 +157,12 @@ async fn next_matching_completion(
 }
 
 #[tokio::test]
-async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_data() {
+async fn cli_graceful_close_keeps_user_history_and_excludes_rendered_and_managed_data() {
     let temporary = tempfile::tempdir().expect("create unique provenance test directory");
     let data_dir = temporary.path().join("sessions-data");
     let history_file = temporary.path().join("cli-history.jsonl");
-    let checkpoint_dir = temporary.path().join("checkpoints");
+    let data_store_shared = temporary.path().join("data-store-shared");
+    let data_store_local = temporary.path().join("data-store-local");
 
     let (input_reader, mut input_writer) = tokio::io::duplex(4096);
     let (output_reader, output_writer) = tokio::io::duplex(4096);
@@ -177,14 +182,14 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         .register(rcode_session_store::create_extension().expect("session_store factory"))
         .expect("register session_store");
     registry
+        .register(Arc::new(rcode_data_store::DataStoreExtension::default()))
+        .expect("register data_store");
+    registry
         .register(Arc::new(FrontendCliExtension::with_io(io)))
         .expect("register injectable frontend_cli");
     registry
         .register(rcode_observability::create_extension().expect("observability factory"))
         .expect("register observability");
-    registry
-        .register(rcode_checkpoint_support::create_extension().expect("checkpoint support factory"))
-        .expect("register file checkpoint support");
     registry
         .register(Arc::new(ProviderPlugin::new(Arc::new(provider))))
         .expect("register mock provider plugin");
@@ -192,17 +197,17 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
     let engine = EngineBuilder::new()
         .with_registry(registry)
         .expect("install integration extensions")
-        .with_initial_config(initial_config(&data_dir, &history_file, &checkpoint_dir))
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_initial_config(initial_config(
+            &data_dir,
+            &history_file,
+            &data_store_shared,
+            &data_store_local,
+        ))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build provenance integration engine");
     let root = engine.root_scope();
-    root.register_service(Arc::new(
-        CheckpointNamespace::new("chatbot").expect("namespace"),
-    ))
-    .expect("register checkpoint namespace");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
 
@@ -225,7 +230,7 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
         .expect("subscribe to turn completions");
     let engine = Arc::new(engine);
-    engine.init().await.expect("initialize engine and file checkpoint backend");
+    engine.init().await.expect("initialize engine and data store");
     let run_engine = Arc::clone(&engine);
     let engine_task = tokio::spawn(async move {
         let run_result = run_engine.run().await;
@@ -302,7 +307,7 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
     drop(input_writer);
     tokio::time::timeout(WAIT, engine_task)
         .await
-        .expect("CLI exit commits its checkpoint and shuts down")
+        .expect("CLI exit drains and shuts down")
         .expect("engine task joins")
         .expect("engine lifecycle succeeds");
     let output_bytes = tokio::time::timeout(WAIT, output_task)
@@ -314,38 +319,19 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
     assert!(output.contains(ASSISTANT_RESPONSE));
     assert!(output.contains(FINAL_ASSISTANT_RESPONSE));
 
-    let generations_dir = checkpoint_dir.join("chatbot").join("generations");
-    assert!(generations_dir.is_dir(), "checkpoint generation directory exists");
-    let generation_dirs: Vec<PathBuf> = fs::read_dir(&generations_dir)
-        .expect("checkpoint generations are readable")
-        .map(|entry| entry.expect("generation entry is readable"))
-        .filter(|entry| entry.file_type().expect("generation entry type is readable").is_dir())
-        .map(|entry| entry.path())
-        .collect();
-    assert_eq!(generation_dirs.len(), 1, "a fresh namespace commits one generation");
-    let generation_dir = &generation_dirs[0];
-    let manifest_path = generation_dir.join("manifest.json");
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest_path).expect("read checkpoint manifest"))
-            .expect("parse checkpoint manifest");
-    assert_eq!(manifest["generation"].as_u64(), Some(1));
-    let participants = manifest["participants"]
-        .as_array()
-        .expect("manifest lists checkpoint participants");
-    for participant in ["agent_runtime", "frontend_cli", "observability", "session_store"] {
-        assert!(
-            participants
-                .iter()
-                .any(|entry| entry["id"].as_str() == Some(participant)),
-            "manifest contains {participant}"
-        );
-    }
-
-    let mut committed_files = Vec::new();
-    collect_files(&generations_dir, &mut committed_files);
-    assert!(committed_files.len() >= 2, "manifest and participant payloads are committed");
-    for path in &committed_files {
-        let contents = fs::read(path).expect("read committed checkpoint artifact");
+    let session_root = data_dir
+        .join("sessions")
+        .join(&submitted_event.session_id.0);
+    let mut persisted_files = Vec::new();
+    collect_files(&session_root, &mut persisted_files);
+    collect_files(&data_store_shared, &mut persisted_files);
+    collect_files(&data_store_local, &mut persisted_files);
+    assert!(
+        !persisted_files.is_empty(),
+        "graceful close persists session history and any permitted local state"
+    );
+    for path in &persisted_files {
+        let contents = fs::read(path).expect("read persisted artifact");
         for sentinel in [
             ASSISTANT_RESPONSE,
             RENDERED_DISPLAY_SENTINEL,
@@ -360,57 +346,16 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         }
     }
 
-    let frontend_payload = fs::read(
-        generation_dir
-            .join("payloads")
-            .join("frontend_cli.bin"),
-    )
-    .expect("read frontend_cli participant payload");
-    for sentinel in [ASSISTANT_RESPONSE, FINAL_ASSISTANT_RESPONSE] {
-        assert!(
-            !contains_bytes(&frontend_payload, sentinel),
-            "frontend_cli payload excludes {sentinel}"
-        );
-    }
+    let history_path = session_root
+        .join("agents")
+        .join(format!("{}.agent-0.jsonl", submitted_event.session_id.0));
+    let history = fs::read(&history_path).expect("read persisted session history");
     assert!(
-        contains_bytes(&frontend_payload, USER_INPUT_SENTINEL),
-        "frontend_cli payload preserves the user input verbatim"
-    );
-
-    let session_payload = fs::read(generation_dir.join("payloads").join("session_store.bin"))
-        .expect("read session_store participant payload");
-    let session_payload: serde_json::Value =
-        serde_json::from_slice(&session_payload).expect("parse session_store participant payload");
-    assert_eq!(session_payload["backend"].as_str(), Some("jsonl"));
-    let session = session_payload["sessions"]
-        .as_array()
-        .expect("checkpoint contains sessions")
-        .iter()
-        .find(|session| {
-            session["meta"]["session_id"].as_str() == Some(submitted_event.session_id.0.as_str())
-        })
-        .expect("checkpoint contains the submitted session");
-    let agent = session["agents"]
-        .as_array()
-        .expect("checkpoint contains agents")
-        .iter()
-        .find(|agent| agent["agent_id"].as_str() == Some(completion.agent_id.0.as_str()))
-        .expect("checkpoint contains the completing agent");
-    let messages = agent["messages"]
-        .as_array()
-        .expect("checkpoint contains the agent's messages");
-    assert!(
-        messages.iter().any(|message| {
-            message["role"].as_str() == Some("user")
-                && message["content"].as_str() == Some(USER_INPUT_SENTINEL)
-        }),
-        "session_store payload preserves the user message verbatim"
+        contains_bytes(&history, USER_INPUT_SENTINEL),
+        "session history preserves the user input verbatim"
     );
     assert!(
-        messages.iter().any(|message| {
-            message["role"].as_str() == Some("assistant")
-                && message["content"].as_str() == Some(FINAL_ASSISTANT_RESPONSE)
-        }),
-        "session_store payload preserves the completed assistant message"
+        contains_bytes(&history, FINAL_ASSISTANT_RESPONSE),
+        "session history preserves the completed assistant message"
     );
 }

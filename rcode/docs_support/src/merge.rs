@@ -16,10 +16,11 @@ const CANONICAL_SECTION_ORDER: &[&str] = &[
     "llm_balancer",
     "vault",
     "agent_runtime",
+    "context_management",
     "tool_runtime",
     "shell",
     "session_store",
-    "checkpoint",
+    "data_store",
     "frontend",
     "frontend.cli",
     "frontend.daemon",
@@ -49,9 +50,10 @@ fn extension_for_section(section: &str) -> Option<&'static str> {
         "llm_balancer" => Some("llm_balancer"),
         "vault" => Some("vault"),
         "agent_runtime" => Some("agent_runtime"),
+        "context_management" => Some("context_management"),
         "tool_runtime" | "shell" => Some("tool_runtime"),
         "session_store" => Some("session_store"),
-        "checkpoint" => Some("checkpoint_support"),
+        "data_store" => Some("data_store"),
         "frontend" | "frontend.cli" => Some("frontend_cli"),
         "frontend.daemon" => Some("frontend_daemon"),
         "config_loader" => Some("config_loader"),
@@ -66,10 +68,11 @@ fn root_struct_for_section(section: &str) -> &'static [&'static str] {
         "llm_balancer" => &["BalancerConfig", "Config"],
         "vault" => &["VaultConfig", "VaultSettings"],
         "agent_runtime" => &["AgentRuntimeConfig"],
+        "context_management" => &["ContextConfig"],
         "tool_runtime" => &["ToolRuntimeConfig"],
         "shell" => &["ShellConfig"],
         "session_store" => &["SessionStoreConfig"],
-        "checkpoint" => &["CheckpointConfig"],
+        "data_store" => &["DataStoreConfig"],
         "frontend" => &["FrontendConfig", "SharedFrontendConfig", "SharedFrontendTemplates"],
         "frontend.cli" => &["CliConfig", "FrontendCliConfig"],
         "frontend.daemon" => &["DaemonConfig"],
@@ -579,8 +582,8 @@ mod tests {
             "\"~/.rcode/shared/config.toml\""
         );
         assert_eq!(
-            normalize_host_paths(r#""C:\Users\alice\.rcode\checkpoints""#, &prefixes),
-            "\"~/.rcode/checkpoints\""
+            normalize_host_paths(r#""C:\Users\alice\.rcode\local""#, &prefixes),
+            "\"~/.rcode/local\""
         );
     }
 }

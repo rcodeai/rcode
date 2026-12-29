@@ -2,11 +2,10 @@
 
 include!(concat!(env!("OUT_DIR"), "/generated_registry.rs"));
 
-use rcode_checkpoint_support::CheckpointNamespace;
 use rcode_config_loader::PresetDefaults;
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, CoreResult, EngineBuilder, HookOutcome,
-    InterruptSignalPayload, Scope, HOOK_SIGNAL_INTERRUPT,
+    ConfigDocument, CoreResult, EngineBuilder, HookOutcome, InterruptSignalPayload,
+    Scope, HOOK_SIGNAL_INTERRUPT,
 };
 use serde_json::json;
 use std::error::Error;
@@ -54,13 +53,11 @@ async fn run() -> AppResult<()> {
         .with_registry(build_generated_registry()?)?
         .replace(vault)
         .with_config_source_coordinator("config_loader")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()?;
 
     let root_scope = engine.root_scope();
-    root_scope.register_service(Arc::new(CheckpointNamespace::new("daemon")?))?;
     let mut defaults = ConfigDocument::new();
     defaults.insert(
         "session_store".to_string(),
@@ -238,10 +235,9 @@ async fn handle_interrupt(root_scope: Scope, count: u64) -> CoreResult<()> {
 }
 #[cfg(test)]
 mod vault_composition_tests {
-    use super::{CheckpointParticipation, EngineBuilder};
-    use rcode_core::{CheckpointBackend, ExtensionRegistry, InMemoryCheckpointBackend};
+    use super::EngineBuilder;
+    use rcode_core::ExtensionRegistry;
     use rcode_vault_contract::Vault;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn replaces_discovered_vault_with_injected_home_without_opening_storage() {
@@ -257,13 +253,9 @@ mod vault_composition_tests {
             .replace(rcode_vault::VaultExtension::new(Some(
                 home.path().to_path_buf(),
             )))
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
             .build()
             .expect("build engine with replaced vault");
         let root = engine.root_scope();
-        let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-        root.register_service::<dyn CheckpointBackend>(backend)
-            .expect("register in-memory checkpoint backend");
 
         engine.init().await.expect("initialize composed vault");
         let _vault = root
