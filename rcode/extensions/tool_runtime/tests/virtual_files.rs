@@ -5,19 +5,22 @@ mod common;
 use async_trait::async_trait;
 use common::{call, caller, config_document, execute, init, initialized, section_with};
 use omp_edit::store::file_hash;
-use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope};
+use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
-    hooks, ToolResultHookPayload,
+    hooks, topics, ToolResultHookPayload,
     keys, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId, BgTaskInvocation, BgTaskOwner,
     BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitOutcome,
     BgTaskWaitRequest, BgTaskWork, BGTASK_RECORD_VERSION,
-    ApprovalBroker, ApprovalOperation, FileOperation, SessionId, ToolCallResult,
+    AgentId, ApprovalBroker, ApprovalOperation, ApprovalOwner, ApprovalRequest, DialogMessage,
+    FileAction, FileOperation, SessionId, ToolCallRequest, ToolCallResult, ToolExecutor,
+    ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, ToolResultDisplay, TurnId,
     VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
-    VirtualFileFeedback, VirtualFileProvider, VirtualFileRegistry, VirtualFileRequest,
-    VirtualFileSnapshot, VirtualFileVersion,
+    VirtualFileFeedback, VirtualFilePolicy, VirtualFileProvider, VirtualFileRegistry,
+    VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::time::Duration;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -31,6 +34,9 @@ struct ProviderState {
     snapshot_feedback: HashMap<String, VirtualFileFeedback>,
     commit_feedback: HashMap<String, VirtualFileFeedback>,
     actual_text_once: HashMap<String, String>,
+    default_action: Option<FileAction>,
+    default_action_calls: Vec<VirtualFileRequest>,
+    withheld: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -134,7 +140,8 @@ impl VirtualFileProvider for TextProvider {
         let next = state.files.get(&request.path).map_or(1, |(_, version)| version + 1);
         let feedback = state.commit_feedback.get(&request.path).cloned();
         let is_delete = matches!(&commit.change, VirtualFileChange::Delete);
-        let override_text = if is_delete { None } else { state.actual_text_once.remove(&request.path) };
+        let content_withheld = state.withheld.contains(&request.path);
+        let override_text = if is_delete || content_withheld { None } else { state.actual_text_once.remove(&request.path) };
         let version = match commit.change {
             VirtualFileChange::Put { text } => {
                 let stored = override_text.clone().unwrap_or(text);
@@ -152,7 +159,13 @@ impl VirtualFileProvider for TextProvider {
                 Some(VirtualFileVersion(next.to_string()))
             }
         };
-        Ok(VirtualFileCommitResult { version, actual_text: override_text, feedback })
+        Ok(VirtualFileCommitResult { version, actual_text: override_text, content_withheld, feedback })
+    }
+
+    async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
+        let mut state = self.0.lock().unwrap();
+        state.default_action_calls.push(request.clone());
+        state.default_action.unwrap_or(FileAction::Ask)
     }
 }
 
@@ -188,6 +201,149 @@ async fn fixture(rules: Value) -> (TempDir, Scope, Arc<TextProvider>) {
 
 async fn run(scope: &Scope, name: &str, args: Value) -> ToolCallResult {
     execute(scope, vec![call("call-1", name, args)]).await.remove(0)
+}
+
+struct OwnedRun {
+    result: ToolCallResult,
+    presentation: ToolPresentation,
+    message: DialogMessage,
+}
+
+/// Runs one invocation through the real executor with an owned presentation handle and persists
+/// the sealed metadata exactly like the invocation owner, so live and replay projections can be
+/// compared without guessing internal provenance.
+async fn execute_owned(root: &Scope, scope: &Scope, request: ToolCallRequest) -> OwnedRun {
+    let registry = common::registry(root);
+    let tool = registry.get(&request.name).expect("registered tool");
+    let owner = ToolPresentationOwner::new(ToolPresentation::running(
+        SessionId::new("session-1"),
+        AgentId::new("agent-1"),
+        TurnId::new("turn-1"),
+        format!("{}-exec", request.id),
+        None,
+        true,
+        &request,
+    ));
+    let handle = owner.handle();
+    handle.bind_provider(Arc::clone(&tool), request.clone());
+    let executor = scope
+        .require_service::<dyn ToolExecutor>()
+        .expect("tool executor service");
+    let mut results = executor
+        .execute_batch_presented(
+            scope,
+            "owned-batch".to_string(),
+            vec![request.clone()],
+            vec![handle.clone()],
+        )
+        .await
+        .expect("presented batch");
+    let result = results.pop().expect("one result");
+    let status = if result.is_error {
+        ToolPresentationStatus::Failed
+    } else {
+        ToolPresentationStatus::Succeeded
+    };
+    let presentation = owner.finish(status, Some(&result)).expect("seal presentation");
+    let mut message = DialogMessage::tool_result(&result, 2);
+    owner.write_metadata(&mut message);
+    OwnedRun {
+        result,
+        presentation,
+        message,
+    }
+}
+
+fn replay_owned_summary(request: &ToolCallRequest, owned: &OwnedRun) -> ToolPresentation {
+    let session = SessionId::new("session-1");
+    let messages = vec![
+        DialogMessage::assistant("calling", vec![request.clone()], 1),
+        owned.message.clone(),
+    ];
+    ToolPresentation::history_summaries(&session, &messages)
+        .into_iter()
+        .find(|presentation| presentation.call_id == request.id)
+        .expect("replayed presentation summary")
+}
+
+fn replay_owned_display(
+    root: &Scope,
+    request: &ToolCallRequest,
+    owned: &OwnedRun,
+) -> Option<ToolResultDisplay> {
+    let registry = common::registry(root);
+    let session = SessionId::new("session-1");
+    let messages = vec![
+        DialogMessage::assistant("calling", vec![request.clone()], 1),
+        owned.message.clone(),
+    ];
+    ToolPresentation::history_results(&session, &messages, registry.as_ref())
+        .get(&1)
+        .cloned()
+}
+
+enum ApprovalResponse {
+    Allow,
+    Deny(Option<String>),
+}
+
+async fn execute_with_approval<F>(
+    scope: &Scope,
+    owner: &ApprovalOwner,
+    calls: Vec<ToolCallRequest>,
+    respond: F,
+) -> (Vec<ToolCallResult>, Vec<ApprovalRequest>)
+where
+    F: Fn(&ApprovalRequest) -> ApprovalResponse,
+{
+    let scope = scope.clone();
+    let mut task = tokio::spawn(async move { execute(&scope, calls).await });
+    let mut observed = Vec::new();
+    let mut responded = HashSet::new();
+    let mut revision = owner.revision();
+    let mut owner_closed = false;
+    let results = loop {
+        for request in owner.snapshot() {
+            if responded.insert(request.request_id.clone()) {
+                observed.push(request.clone());
+                match respond(&request) {
+                    ApprovalResponse::Allow => owner
+                        .respond(&request.request_id, true, None)
+                        .expect("allow approval"),
+                    ApprovalResponse::Deny(advice) => owner
+                        .respond(&request.request_id, false, advice)
+                        .expect("deny approval"),
+                }
+            }
+        }
+        if owner_closed {
+            break task.await.expect("tool execution task");
+        }
+        tokio::select! {
+            joined = &mut task => break joined.expect("tool execution task"),
+            changed = owner.wait_for_change(revision) => match changed {
+                Some(next) => revision = next,
+                None => owner_closed = true,
+            },
+        }
+    };
+    (results, observed)
+}
+
+fn drain<T: Clone + Send + Sync + 'static>(receiver: &mut EventReceiver<T>) -> Vec<T> {
+    receiver
+        .drain_observer_snapshot()
+        .expect("observer subscription")
+        .into_iter()
+        .map(|envelope| (*envelope.payload).clone())
+        .collect()
+}
+
+fn virtual_policy(rules: Value) -> VirtualFilePolicy {
+    let policy: VirtualFilePolicy = serde_json::from_value(json!({"rules": rules}))
+        .expect("deserialize virtual file policy");
+    policy.validate().expect("valid virtual file policy");
+    policy
 }
 
 #[tokio::test]
@@ -1357,4 +1513,904 @@ async fn symlink_workspace_merges_alias_policy_denial_without_exposing_canonical
     assert!(!result.output.contains(canonical.to_str().unwrap()), "{}", result.output);
     assert_eq!(std::fs::read_to_string(workspace.join("real.txt")).unwrap(), "changed\n");
     assert_eq!(provider.0.lock().unwrap().files["note"].0, "after\n");
+}
+
+#[test]
+fn virtual_policy_matches_prefix_literal_star_and_ordering_returns_optional() {
+    let prefix = virtual_policy(json!([
+        {"path": "mem://values/tool_runtime.*", "action": "allow"}
+    ]));
+    assert_eq!(prefix.action("mem://values/tool_runtime.", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(prefix.action("mem://values/tool_runtime.max_output_bytes", FileOperation::Write), Some(FileAction::Allow));
+    assert_eq!(prefix.action("MEM://values/tool_runtime.max_output_bytes", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(prefix.action("mem://values/tool_runtimeX", FileOperation::Read), None);
+    assert_eq!(prefix.action("mem://values/Tool_Runtime.max_output_bytes", FileOperation::Read), None);
+    assert_eq!(prefix.action("mem://other", FileOperation::Read), None);
+
+    let all = virtual_policy(json!([
+        {"path": "mem://*", "operation": "write", "action": "deny"}
+    ]));
+    assert_eq!(all.action("mem://a/b/c", FileOperation::Write), Some(FileAction::Deny));
+    assert_eq!(all.action("mem://a/b/c", FileOperation::Read), None);
+
+    let terminal = virtual_policy(json!([
+        {"path": "mem://values/tool_runtime.\\*", "action": "allow"}
+    ]));
+    assert_eq!(terminal.action("mem://values/tool_runtime.*", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(terminal.action("mem://values/tool_runtime.max", FileOperation::Read), None);
+    assert_eq!(terminal.action("mem://values/tool_runtime.", FileOperation::Read), None);
+
+    let internal = virtual_policy(json!([
+        {"path": "mem://values/*/key", "action": "allow"}
+    ]));
+    assert_eq!(internal.action("mem://values/*/key", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(internal.action("mem://values/a/key", FileOperation::Read), None);
+    assert_eq!(internal.action("mem://values/a/b/key", FileOperation::Read), None);
+
+    let slash = virtual_policy(json!([
+        {"path": "mem://values/", "action": "allow"}
+    ]));
+    assert_eq!(slash.action("mem://values/", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(slash.action("mem://values", FileOperation::Read), None);
+    assert_eq!(slash.action("mem://values/a", FileOperation::Read), None);
+
+    let ordered = virtual_policy(json!([
+        {"path": "mem://values/tool_runtime.\\*", "action": "deny"},
+        {"path": "mem://values/tool_runtime.*", "action": "allow"}
+    ]));
+    assert_eq!(ordered.action("mem://values/tool_runtime.*", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(ordered.action("mem://values/tool_runtime.max", FileOperation::Read), Some(FileAction::Allow));
+
+    let reversed = virtual_policy(json!([
+        {"path": "mem://values/*", "action": "allow"},
+        {"path": "mem://values/tool_runtime.*", "operation": "read", "action": "deny"}
+    ]));
+    assert_eq!(reversed.action("mem://values/tool_runtime.max", FileOperation::Read), Some(FileAction::Allow));
+
+    let operations = virtual_policy(json!([
+        {"path": "mem://key", "operation": "write", "action": "deny"},
+        {"path": "mem://key", "operation": "read", "action": "allow"}
+    ]));
+    assert_eq!(operations.action("mem://key", FileOperation::Write), Some(FileAction::Deny));
+    assert_eq!(operations.action("mem://key", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(operations.action("mem://key", FileOperation::Edit), None);
+
+    let distinction = virtual_policy(json!([
+        {"path": "mem://ask", "operation": "read", "action": "ask"}
+    ]));
+    assert_eq!(distinction.action("mem://ask", FileOperation::Read), Some(FileAction::Ask));
+    assert_eq!(distinction.action("mem://ask", FileOperation::Write), None);
+    assert_eq!(distinction.action("mem://other", FileOperation::Read), None);
+}
+
+#[tokio::test]
+async fn explicit_rules_override_provider_default_action_for_all_actions() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://allowed", "action": "allow"},
+        {"path": "mem://denied", "action": "deny"},
+        {"path": "mem://asked", "action": "ask"},
+        {"path": "mem://ops", "operation": "read", "action": "allow"}
+    ])).await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Deny);
+        for path in ["allowed", "denied", "asked", "ops"] {
+            state.files.insert(path.into(), ("old\n".into(), 1));
+        }
+    }
+    let scope = caller(&root);
+
+    let allowed = run(&scope, "read", json!({"path": "mem://allowed"})).await;
+    envelope(&allowed, "success", &["mem://allowed"]);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 0, "matched allow must not call default_action");
+        assert_eq!(state.requests.len(), 1);
+    }
+
+    let asked = run(&scope, "write", json!({"path": "mem://asked", "content": "nope"})).await;
+    envelope(&asked, "failure", &["mem://asked"]);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 0, "matched ask must not call default_action");
+        assert_eq!(state.requests.len(), 1);
+        assert!(state.commits.is_empty());
+    }
+
+    let ops_read = run(&scope, "read", json!({"path": "mem://ops"})).await;
+    envelope(&ops_read, "success", &["mem://ops"]);
+    assert_eq!(provider.0.lock().unwrap().default_action_calls.len(), 0);
+
+    provider.0.lock().unwrap().default_action = Some(FileAction::Allow);
+    let denied = run(&scope, "write", json!({"path": "mem://denied", "content": "nope"})).await;
+    envelope(&denied, "failure", &["mem://denied"]);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 0, "matched deny must not call default_action");
+        assert_eq!(state.requests.len(), 2, "matched deny performs no provider read or commit");
+        assert!(state.commits.is_empty());
+    }
+
+    provider.0.lock().unwrap().default_action = Some(FileAction::Deny);
+    let ops_write = run(&scope, "write", json!({"path": "mem://ops", "content": "nope"})).await;
+    envelope(&ops_write, "failure", &["mem://ops"]);
+    {
+        let state = provider.0.lock().unwrap();
+        let calls = &state.default_action_calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].intent, FileOperation::Write);
+        assert_eq!(calls[0].path, "ops");
+        assert!(state.commits.is_empty());
+    }
+
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    provider.0.lock().unwrap().default_action = Some(FileAction::Deny);
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("asked-write", "write", json!({"path": "mem://asked", "content": "yes"}))],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    envelope(&results[0], "success", &["mem://asked"]);
+    assert_eq!(approvals.len(), 1);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 1, "explicit ask never calls default_action");
+        assert_eq!(state.files["asked"].0, "yes");
+    }
+}
+
+#[tokio::test]
+async fn provider_default_action_allow_authorizes_unmatched_requests_with_trusted_context() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Allow);
+        state.files.insert("read".into(), ("read-body\n".into(), 1));
+        state.files.insert("write".into(), ("old\n".into(), 1));
+        state.files.insert("edit".into(), ("old\n".into(), 1));
+    }
+    let scope = caller(&root);
+    let read = run(&scope, "read", json!({"path": "mem://read"})).await;
+    let value = envelope(&read, "success", &["mem://read"]);
+    assert!(value["results"][0]["output"].as_str().unwrap().contains("read-body"));
+    let written = run(&scope, "write", json!({"path": "mem://write", "content": "new\n"})).await;
+    let value = envelope(&written, "success", &["mem://write"]);
+    assert!(value["results"][0]["output"].as_str().is_some_and(|output| output.contains("mem://write")));
+    let input = "*** Begin Patch\n*** Update File: mem://edit\n@@\n-old\n+new\n*** End Patch\n";
+    let edited = run(&scope, "edit", json!({"input": input})).await;
+    envelope(&edited, "success", &["mem://edit"]);
+    let state = provider.0.lock().unwrap();
+    let calls: Vec<_> = state
+        .default_action_calls
+        .iter()
+        .map(|request| (request.intent, request.path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (FileOperation::Read, "read"),
+            (FileOperation::Write, "write"),
+            (FileOperation::Edit, "edit"),
+        ]
+    );
+    for request in &state.default_action_calls {
+        assert_eq!(request.agent.session_id, SessionId::new("session-1"));
+        assert_eq!(request.agent.agent_id.0, "agent-1");
+        assert_eq!(request.turn.session_id, request.agent.session_id);
+        assert_eq!(request.turn.agent_id, request.agent.agent_id);
+        assert_eq!(request.turn.turn_id.0, "turn-1");
+    }
+    assert_eq!(state.files["write"], ("new\n".into(), 2));
+    assert_eq!(state.files["edit"], ("new\n".into(), 2));
+    assert_eq!(
+        state.requests.iter().filter(|request| request.intent == FileOperation::Edit).count(),
+        2,
+        "edit preimage read and commit retain Edit intent"
+    );
+}
+
+#[tokio::test]
+async fn provider_default_action_deny_rejects_unmatched_requests_without_provider_access() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Deny);
+        state.files.insert("read".into(), ("body\n".into(), 1));
+        state.files.insert("write".into(), ("old\n".into(), 1));
+        state.files.insert("edit".into(), ("old\n".into(), 1));
+    }
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let read = run(&scope, "read", json!({"path": "mem://read"})).await;
+    envelope(&read, "failure", &["mem://read"]);
+    let write = run(&scope, "write", json!({"path": "mem://write", "content": "new\n"})).await;
+    envelope(&write, "failure", &["mem://write"]);
+    let input = "*** Begin Patch\n*** Update File: mem://edit\n@@\n-old\n+new\n*** End Patch\n";
+    let edit = run(&scope, "edit", json!({"input": input})).await;
+    envelope(&edit, "failure", &["mem://edit"]);
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.default_action_calls.len(), 3);
+    assert_eq!(
+        state.default_action_calls.iter().map(|request| request.intent).collect::<Vec<_>>(),
+        vec![FileOperation::Read, FileOperation::Write, FileOperation::Edit]
+    );
+    assert!(state.requests.is_empty());
+    assert!(state.commits.is_empty());
+    assert!(owner.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn provider_default_action_ask_denies_without_responder_and_obeys_approval() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("read".into(), ("read-body\n".into(), 1));
+        state.files.insert("write".into(), ("old\n".into(), 1));
+        state.files.insert("edit".into(), ("old\n".into(), 1));
+    }
+    let scope = caller(&root);
+    let read = run(&scope, "read", json!({"path": "mem://read"})).await;
+    envelope(&read, "failure", &["mem://read"]);
+    assert!(read.output.to_ascii_lowercase().contains("approval"), "{}", read.output);
+    let write = run(&scope, "write", json!({"path": "mem://write", "content": "new\n"})).await;
+    envelope(&write, "failure", &["mem://write"]);
+    let input = "*** Begin Patch\n*** Update File: mem://edit\n@@\n-old\n+new\n*** End Patch\n";
+    let edit = run(&scope, "edit", json!({"input": input})).await;
+    envelope(&edit, "failure", &["mem://edit"]);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 3);
+        assert!(state.requests.is_empty());
+        assert!(state.commits.is_empty());
+    }
+
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    provider.0.lock().unwrap().default_action_calls.clear();
+    let provider_for_check = provider.clone();
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("default-ask-read", "read", json!({"path": "mem://read"}))],
+        move |request| {
+            let state = provider_for_check.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "provider content must not be read before approval");
+            assert_eq!(state.default_action_calls.len(), 1);
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile { action, path, destination } => {
+                    assert_eq!(*action, FileOperation::Read);
+                    assert_eq!(path, "mem://read");
+                    assert!(destination.is_none());
+                }
+                other => panic!("unexpected approval: {other:?}"),
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    envelope(&results[0], "success", &["mem://read"]);
+    assert_eq!(approvals.len(), 1);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 1);
+        assert_eq!(state.default_action_calls[0].intent, FileOperation::Read);
+        assert_eq!(state.requests.len(), 1);
+        assert_eq!(state.requests[0].intent, FileOperation::Read);
+    }
+
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.requests.clear();
+        state.default_action_calls.clear();
+    }
+    let provider_for_denial = provider.clone();
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("default-ask-write", "write", json!({"path": "mem://write", "content": "new\n"}))],
+        move |request| {
+            let state = provider_for_denial.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "provider content must not be read before approval");
+            assert_eq!(state.default_action_calls.len(), 1);
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile { action, path, .. } => {
+                    assert_eq!(*action, FileOperation::Write);
+                    assert_eq!(path, "mem://write");
+                }
+                other => panic!("unexpected approval: {other:?}"),
+            }
+            ApprovalResponse::Deny(Some("do not write".into()))
+        },
+    )
+    .await;
+    envelope(&results[0], "failure", &["mem://write"]);
+    assert_eq!(approvals.len(), 1);
+    let value: Value = serde_json::from_str(&results[0].output).unwrap();
+    assert!(
+        value["results"][0]["error"].as_str().is_some_and(|error| error.contains("do not write")),
+        "{}",
+        results[0].output
+    );
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 1);
+        assert_eq!(state.default_action_calls[0].intent, FileOperation::Write);
+        assert!(state.requests.is_empty(), "denied write must not read provider content");
+        assert!(state.commits.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn virtual_prefix_rules_apply_through_tools_and_fallback_to_default_action() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://notes/*", "action": "allow"},
+        {"path": "mem://star.\\*", "action": "allow"},
+        {"path": "mem://literal/*/key", "action": "allow"},
+        {"path": "mem://ordered/*", "action": "allow"},
+        {"path": "mem://ordered/deny", "action": "deny"},
+        {"path": "mem://blocked/*", "operation": "write", "action": "deny"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Deny);
+        state.files.insert("notes/deep/note".into(), ("hello\n".into(), 1));
+        state.files.insert("star.*".into(), ("star\n".into(), 1));
+        state.files.insert("literal/*/key".into(), ("key\n".into(), 1));
+        state.files.insert("ordered/deny".into(), ("ordered\n".into(), 1));
+        state.files.insert("blocked/read".into(), ("blocked\n".into(), 1));
+    }
+    let scope = caller(&root);
+    for (path, body) in [
+        ("mem://notes/deep/note", "hello"),
+        ("MEM://notes/deep/note", "hello"),
+        ("mem://star.*", "star"),
+        ("mem://literal/*/key", "key"),
+        ("mem://ordered/deny", "ordered"),
+    ] {
+        let result = run(&scope, "read", json!({"path": path})).await;
+        let value = envelope(&result, "success", &[path]);
+        assert!(
+            value["results"][0]["output"].as_str().unwrap().contains(body),
+            "{}",
+            result.output
+        );
+    }
+    assert_eq!(provider.0.lock().unwrap().default_action_calls.len(), 0);
+
+    let miss = run(&scope, "read", json!({"path": "mem://literal/x/key"})).await;
+    envelope(&miss, "failure", &["mem://literal/x/key"]);
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.default_action_calls.len(), 1);
+        assert_eq!(state.default_action_calls[0].intent, FileOperation::Read);
+        assert_eq!(state.default_action_calls[0].path, "literal/x/key");
+        assert_eq!(state.requests.len(), 5, "denied default action performs no provider read");
+    }
+
+    let slash = run(&scope, "read", json!({"path": "mem://notes"})).await;
+    envelope(&slash, "failure", &["mem://notes"]);
+    assert_eq!(provider.0.lock().unwrap().default_action_calls.len(), 2);
+
+    let star = run(&scope, "read", json!({"path": "mem://star.max"})).await;
+    envelope(&star, "failure", &["mem://star.max"]);
+    assert_eq!(provider.0.lock().unwrap().default_action_calls.len(), 3);
+
+    let denied = run(&scope, "write", json!({"path": "mem://blocked/read", "content": "x"})).await;
+    envelope(&denied, "failure", &["mem://blocked/read"]);
+    assert_eq!(provider.0.lock().unwrap().default_action_calls.len(), 3);
+}
+
+#[tokio::test]
+async fn move_prechecks_explicit_deny_before_default_action() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://destination", "action": "deny"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Allow);
+        state.files.insert("source".into(), ("old\n".into(), 1));
+    }
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: mem://source\n*** Move to: mem://destination\n@@\n-old\n+new\n*** End Patch\n";
+    let result = run(&scope, "edit", json!({"input": input})).await;
+    let value: Value = serde_json::from_str(&result.output).unwrap();
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(value["status"], "failure");
+    let state = provider.0.lock().unwrap();
+    assert!(
+        state.default_action_calls.is_empty(),
+        "explicit deny must be prechecked before default_action: {:?}",
+        state.default_action_calls
+    );
+    assert!(state.requests.is_empty());
+    assert!(state.commits.is_empty());
+    assert_eq!(state.files["source"], ("old\n".into(), 1));
+    assert!(!state.files.contains_key("destination"));
+}
+
+#[tokio::test]
+async fn move_unmatched_default_action_allow_authorizes_both_endpoints_without_approval() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Allow);
+        state.files.insert("source".into(), ("old\n".into(), 1));
+    }
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: mem://source\n*** Move to: mem://destination\n@@\n-old\n+new\n*** End Patch\n";
+    let result = run(&scope, "edit", json!({"input": input})).await;
+    envelope(&result, "success", &["mem://source", "mem://destination"]);
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.default_action_calls.len(), 2);
+    assert!(state.default_action_calls.iter().all(|request| request.intent == FileOperation::Edit));
+    assert!(state.default_action_calls.iter().any(|request| request.path == "source"));
+    assert!(state.default_action_calls.iter().any(|request| request.path == "destination"));
+    assert!(!state.files.contains_key("source"));
+    assert_eq!(state.files["destination"], ("new\n".into(), 2));
+    assert_eq!(state.commits.len(), 1);
+    assert!(matches!(
+        &state.commits[0].change,
+        VirtualFileChange::Move { destination, .. } if destination == "destination"
+    ));
+}
+
+#[tokio::test]
+async fn move_unmatched_default_action_deny_rejects_without_provider_access() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://source", "action": "allow"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Deny);
+        state.files.insert("source".into(), ("old\n".into(), 1));
+    }
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: mem://source\n*** Move to: mem://destination\n@@\n-old\n+new\n*** End Patch\n";
+    let result = run(&scope, "edit", json!({"input": input})).await;
+    let value: Value = serde_json::from_str(&result.output).unwrap();
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(value["status"], "failure");
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.default_action_calls.len(), 1);
+    assert_eq!(state.default_action_calls[0].intent, FileOperation::Edit);
+    assert_eq!(state.default_action_calls[0].path, "destination");
+    assert!(state.requests.is_empty());
+    assert!(state.commits.is_empty());
+    assert_eq!(state.files["source"], ("old\n".into(), 1));
+    assert!(!state.files.contains_key("destination"));
+}
+
+#[tokio::test]
+async fn move_combines_unmatched_ask_endpoints_into_one_approval() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    provider.0.lock().unwrap().files.insert("source".into(), ("old\n".into(), 1));
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let provider_for_check = provider.clone();
+    let input = "*** Begin Patch\n*** Update File: mem://source\n*** Move to: mem://destination\n@@\n-old\n+new\n*** End Patch\n";
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("move-ask", "edit", json!({"input": input}))],
+        move |request| {
+            let state = provider_for_check.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "no provider reads before move approval");
+            assert_eq!(state.default_action_calls.len(), 2, "both endpoints resolve before approval");
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile { action, path, destination } => {
+                    assert_eq!(*action, FileOperation::Edit);
+                    assert_eq!(path, "mem://source");
+                    assert_eq!(destination.as_deref(), Some("mem://destination"));
+                }
+                other => panic!("unexpected approval: {other:?}"),
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    envelope(&results[0], "success", &["mem://source", "mem://destination"]);
+    assert_eq!(approvals.len(), 1, "both ask endpoints combine into one approval request");
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.default_action_calls.len(), 2);
+    assert!(state
+        .default_action_calls
+        .iter()
+        .all(|request| request.intent == FileOperation::Edit));
+    assert!(state.default_action_calls.iter().any(|request| request.path == "source"));
+    assert!(state.default_action_calls.iter().any(|request| request.path == "destination"));
+    assert!(!state.files.contains_key("source"));
+    assert_eq!(state.files["destination"], ("new\n".into(), 2));
+    assert_eq!(state.commits.len(), 1);
+}
+
+#[tokio::test]
+async fn move_combines_explicit_and_default_ask_without_calling_default_for_matched_endpoint() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://source", "operation": "edit", "action": "ask"}
+    ]))
+    .await;
+    provider.0.lock().unwrap().files.insert("source".into(), ("old\n".into(), 1));
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let provider_for_check = provider.clone();
+    let input = "*** Begin Patch\n*** Update File: mem://source\n*** Move to: mem://destination\n@@\n-old\n+new\n*** End Patch\n";
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call("mixed-ask-move", "edit", json!({"input": input}))],
+        move |request| {
+            let state = provider_for_check.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "no provider reads before move approval");
+            assert_eq!(state.default_action_calls.len(), 1);
+            assert_eq!(state.default_action_calls[0].path, "destination");
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile { action, path, destination } => {
+                    assert_eq!(*action, FileOperation::Edit);
+                    assert_eq!(path, "mem://source");
+                    assert_eq!(destination.as_deref(), Some("mem://destination"));
+                }
+                other => panic!("unexpected approval: {other:?}"),
+            }
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    envelope(&results[0], "success", &["mem://source", "mem://destination"]);
+    assert_eq!(approvals.len(), 1);
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.default_action_calls.len(), 1);
+    assert_eq!(state.default_action_calls[0].path, "destination");
+    assert!(!state.files.contains_key("source"));
+    assert_eq!(state.files["destination"], ("new\n".into(), 2));
+    assert_eq!(state.commits.len(), 1);
+}
+
+#[tokio::test]
+async fn move_unmatched_ask_without_responder_denies_without_effects() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    provider.0.lock().unwrap().files.insert("source".into(), ("old\n".into(), 1));
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: mem://source\n*** Move to: mem://destination\n@@\n-old\n+new\n*** End Patch\n";
+    let result = run(&scope, "edit", json!({"input": input})).await;
+    let value: Value = serde_json::from_str(&result.output).unwrap();
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(value["status"], "failure");
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.default_action_calls.len(), 2);
+    assert!(state.requests.is_empty());
+    assert!(state.commits.is_empty());
+    assert_eq!(state.files["source"], ("old\n".into(), 1));
+    assert!(!state.files.contains_key("destination"));
+}
+
+#[tokio::test]
+async fn content_withheld_write_suppresses_raw_presentation_output_and_byte_counts() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://vault/write-target", "action": "allow"}
+    ]))
+    .await;
+    let submitted = "sensitive submitted body\n";
+    let feedback = VirtualFileFeedback {
+        message: Some("accepted".into()),
+        data: Some(json!({"status": "accepted"})),
+        warnings: Vec::new(),
+        suggestions: Vec::new(),
+    };
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("vault/write-target".into(), ("old\n".into(), 1));
+        state.withheld.insert("vault/write-target".into());
+        state.commit_feedback.insert("vault/write-target".into(), feedback.clone());
+    }
+    let scope = caller(&root);
+    let mut events = scope
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let result = run(
+        &scope,
+        "write",
+        json!({"path": "mem://vault/write-target", "content": submitted}),
+    )
+    .await;
+    let value = envelope(&result, "success", &["mem://vault/write-target"]);
+    let target = &value["results"][0];
+    assert!(target["output"].is_null(), "withheld write output must be null: {}", result.output);
+    assert_eq!(target["feedback"], serde_json::to_value(&feedback).unwrap());
+    assert!(!result.output.contains("sensitive"), "{}", result.output);
+    assert!(!result.output.contains("submitted body"), "{}", result.output);
+    assert!(
+        !result.output.to_ascii_lowercase().contains("byte"),
+        "withheld write must not claim byte counts: {}",
+        result.output
+    );
+    assert!(target.get("actual_text").is_none(), "{}", result.output);
+    let completed = drain(&mut events);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    assert!(
+        completed[0].result_markdown.is_none(),
+        "withheld write must suppress content presentation: {:?}",
+        completed[0].result_markdown
+    );
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.files["vault/write-target"], (submitted.to_string(), 2));
+        assert_eq!(state.commits.len(), 1);
+        assert_eq!(state.requests.len(), 2, "one write preimage and one conditional commit");
+        assert!(state.requests.iter().all(|request| request.intent == FileOperation::Write));
+    }
+
+    provider.0.lock().unwrap().withheld.remove("vault/write-target");
+    let normal = run(
+        &scope,
+        "write",
+        json!({"path": "mem://vault/write-target", "content": "normal body\n"}),
+    )
+    .await;
+    envelope(&normal, "success", &["mem://vault/write-target"]);
+    assert!(!normal.output.contains("normal body"), "{}", normal.output);
+    let completed = drain(&mut events);
+    assert_eq!(completed.len(), 1);
+    if let Some(markdown) = completed[0].result_markdown.as_deref() {
+        assert!(!markdown.contains("normal body"), "virtual write rendered requested content: {markdown}");
+        assert!(!markdown.contains("+normal"), "virtual write rendered raw additions diff: {markdown}");
+    }
+}
+
+#[tokio::test]
+async fn content_withheld_edit_suppresses_diff_output_and_presentation() {
+    let (_temp, root, provider) = fixture(json!([])).await;
+    let feedback = VirtualFileFeedback {
+        message: Some("accepted".into()),
+        data: Some(json!({"status": "accepted"})),
+        warnings: Vec::new(),
+        suggestions: Vec::new(),
+    };
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.default_action = Some(FileAction::Allow);
+        state.files.insert("vault/edit-target".into(), ("classified-old\n".into(), 1));
+        state.withheld.insert("vault/edit-target".into());
+        state.commit_feedback.insert("vault/edit-target".into(), feedback.clone());
+    }
+    let scope = caller(&root);
+    let mut completed = scope
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let input = "*** Begin Patch\n*** Update File: mem://vault/edit-target\n@@\n-classified-old\n+classified-new\n*** End Patch\n";
+    let result = run(&scope, "edit", json!({"input": input})).await;
+    let value = envelope(&result, "success", &["mem://vault/edit-target"]);
+    let target = &value["results"][0];
+    assert!(target["output"].is_null(), "withheld edit output must be null: {}", result.output);
+    assert_eq!(target["feedback"], serde_json::to_value(&feedback).unwrap());
+    assert!(!result.output.contains("classified-old"), "{}", result.output);
+    assert!(!result.output.contains("classified-new"), "{}", result.output);
+    assert!(!result.output.contains("-classified"), "{}", result.output);
+    assert!(!result.output.contains("+classified"), "{}", result.output);
+    assert!(
+        !result.output.to_ascii_lowercase().contains("byte"),
+        "withheld edit must not claim byte counts: {}",
+        result.output
+    );
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    if let Some(markdown) = completed[0].result_markdown.as_deref() {
+        assert!(!markdown.contains("classified-old"), "withheld edit rendered diff: {markdown}");
+        assert!(!markdown.contains("classified-new"), "withheld edit rendered diff: {markdown}");
+        assert!(!markdown.contains("-classified"), "withheld edit rendered diff: {markdown}");
+        assert!(!markdown.contains("+classified"), "withheld edit rendered diff: {markdown}");
+        assert!(
+            !markdown.to_ascii_lowercase().contains("byte"),
+            "withheld edit presentation claimed byte counts: {markdown}"
+        );
+    }
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.files["vault/edit-target"], ("classified-new\n".into(), 2));
+    assert_eq!(state.commits.len(), 1);
+    assert!(state.requests.iter().all(|request| request.intent == FileOperation::Edit));
+    assert_eq!(
+        state.default_action_calls.len(),
+        1,
+        "default_action Allow does not override content_withheld"
+    );
+}
+
+#[tokio::test]
+async fn virtual_read_empty_config_uri_guides_agent_and_presents_short_non_json_heading() {
+    let (_temp, root, _provider) = fixture(json!([])).await;
+    let registry = root
+        .get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
+    let config = Arc::new(TextProvider::default());
+    registry.register("config", config.clone()).unwrap();
+    let scope = caller(&root);
+    let request = call("config-empty", "read", json!({ "path": "config://" }));
+    let owned = execute_owned(&root, &scope, request.clone()).await;
+
+    let value = envelope(&owned.result, "failure", &["config://"]);
+    let error = value["results"][0]["error"]
+        .as_str()
+        .expect("agent guidance error");
+    let lines: Vec<&str> = error.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "malformed virtual target guidance must be two lines: {error:?}"
+    );
+    let heading = lines[0].trim();
+    let guidance = lines[1].trim();
+    assert!(!heading.is_empty());
+    assert!(!heading.starts_with('{'), "heading must be plain text: {heading:?}");
+    assert!(
+        !heading.contains("\"status\""),
+        "heading must not expose JSON: {heading:?}"
+    );
+    assert!(
+        heading.contains("config://"),
+        "heading must name the invalid target: {heading:?}"
+    );
+    let lower = heading.to_ascii_lowercase();
+    assert!(
+        lower.contains("suffix") || lower.contains("missing") || lower.contains("invalid"),
+        "heading must state the defect: {heading:?}"
+    );
+    assert!(
+        guidance.contains("prefix://nonempty-suffix"),
+        "guidance must explain the generic recovery syntax: {guidance:?}"
+    );
+    assert!(
+        guidance.contains("config://groups/"),
+        "registered config provider should expose the config recovery example: {guidance:?}"
+    );
+    assert!(config.0.lock().unwrap().requests.is_empty());
+    assert!(config.0.lock().unwrap().commits.is_empty());
+
+    let live = &owned.presentation;
+    assert_eq!(live.status, ToolPresentationStatus::Failed);
+    assert_eq!(
+        live.summary, heading,
+        "summary must be the short non-JSON failure heading"
+    );
+    assert!(!live.summary.contains('\n'));
+    assert!(!live.summary.starts_with('{'));
+    assert!(!live.summary.contains("\"results\""));
+    assert!(
+        live.result_markdown.is_none(),
+        "malformed virtual read must not render the JSON envelope: {:?}",
+        live.result_markdown
+    );
+    assert!(live.result_header_suffix.is_none());
+
+    let replay = replay_owned_summary(&request, &owned);
+    assert_eq!(replay.status, ToolPresentationStatus::Failed);
+    assert_eq!(replay.summary, live.summary);
+    let replay_display =
+        replay_owned_display(&root, &request, &owned).expect("reason-only replay display");
+    let replay_reason = replay_display
+        .failure_reason
+        .as_deref()
+        .expect("direct replay failure reason");
+    assert_eq!(
+        replay_reason, heading,
+        "replay must expose the short non-JSON failure reason"
+    );
+    assert!(!replay_reason.contains('\n'));
+    assert!(!replay_reason.starts_with('{'));
+    assert!(!replay_reason.contains("\"results\""));
+    assert!(
+        replay_display.markdown.is_empty(),
+        "reason-only replay must not render the JSON envelope: {:?}",
+        replay_display.markdown
+    );
+    assert!(replay_display.max_lines.is_none());
+    assert!(replay_display.header_suffix.is_none());
+}
+
+#[tokio::test]
+async fn virtual_partial_edit_presents_reason_count_and_retained_diff_without_envelope() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://note", "action": "allow"},
+        {"path": "mem://other", "action": "allow"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("note".into(), ("old\n".into(), 1));
+        state.files.insert("other".into(), ("keep\n".into(), 1));
+    }
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: mem://note\n@@\n-old\n+new\n*** Update File: mem://other\n@@\n-missing\n+changed\n*** End Patch\n";
+    let request = call("partial-edit", "edit", json!({ "input": input }));
+    let owned = execute_owned(&root, &scope, request.clone()).await;
+
+    let value = envelope(&owned.result, "partial", &["mem://note", "mem://other"]);
+    assert_eq!(value["results"][0]["status"], "success");
+    assert_eq!(value["results"][1]["status"], "failure");
+    let failure_heading = value["results"][1]["error"]
+        .as_str()
+        .expect("failing target error")
+        .lines()
+        .next()
+        .expect("failing target heading")
+        .trim();
+    let collapsed_heading = failure_heading
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!collapsed_heading.is_empty());
+    {
+        let state = provider.0.lock().unwrap();
+        assert_eq!(state.files["note"], ("new\n".into(), 2));
+        assert_eq!(state.files["other"], ("keep\n".into(), 1));
+    }
+
+    let live = &owned.presentation;
+    assert_eq!(live.status, ToolPresentationStatus::Failed);
+    assert!(!live.summary.contains('\n'));
+    assert!(!live.summary.starts_with('{'));
+    assert!(!live.summary.contains("\"results\""));
+    assert!(!live.summary.contains("\"status\""));
+    assert_ne!(live.summary, "failed");
+    assert!(
+        live.summary.contains("1 of 2 targets failed"),
+        "partial count missing from summary: {}",
+        live.summary
+    );
+    assert!(
+        live.summary.contains(&collapsed_heading),
+        "partial summary must keep the failing reason: {}",
+        live.summary
+    );
+
+    let markdown = live
+        .result_markdown
+        .as_deref()
+        .expect("confirmed diff must be retained");
+    assert_eq!(live.result_max_lines, NonZeroU16::new(8));
+    assert!(markdown.contains("```diff"), "{markdown}");
+    assert!(markdown.contains("-old"), "{markdown}");
+    assert!(markdown.contains("+new"), "{markdown}");
+    assert!(!markdown.contains("-missing"), "unapplied change advertised: {markdown}");
+    assert!(!markdown.contains("+changed"), "unapplied change advertised: {markdown}");
+    assert!(!markdown.contains("\"results\""), "envelope body leaked: {markdown}");
+    assert!(!markdown.contains("\"status\""), "envelope body leaked: {markdown}");
+    assert!(!markdown.contains("\"error\""), "envelope body leaked: {markdown}");
+    assert!(!markdown.contains("{\""), "envelope body leaked: {markdown}");
+
+    let replay_presentation = replay_owned_summary(&request, &owned);
+    assert_eq!(replay_presentation.status, ToolPresentationStatus::Failed);
+    assert_eq!(replay_presentation.summary, live.summary);
+    let replay_display = replay_owned_display(&root, &request, &owned).expect("replayed edit display");
+    assert_eq!(replay_display.markdown, markdown);
+    assert_eq!(replay_display.max_lines, NonZeroU16::new(8));
 }

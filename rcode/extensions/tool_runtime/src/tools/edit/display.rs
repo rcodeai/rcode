@@ -26,6 +26,11 @@ pub(super) struct EditObservation {
     pub(super) rejections: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) truncated: bool,
+    /// Trusted actual virtual-aware file-tool dispatch provenance for this invocation.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-06
+    #[serde(default, rename = "virtual", skip_serializing_if = "is_false")]
+    pub(super) virtual_dispatch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +112,13 @@ impl EditDisplay {
 
     pub(super) fn into_extra(self) -> Option<Map<String, Value>> {
         encode_extra(self.observation, self.omitted_confirmed)
+    }
+
+    /// Records trusted actual virtual/mixed dispatch provenance for this invocation.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-06
+    pub(super) fn mark_virtual(&mut self) {
+        self.observation.virtual_dispatch = true;
     }
 
     pub(super) fn record(&mut self, file: &StagedFile) {
@@ -199,6 +211,7 @@ impl EditDisplay {
             None,
             None,
             self.observation.truncated,
+            self.observation.virtual_dispatch,
         ) > MAX_EXTRA_BYTES
         {
             self.observation.truncated = true;
@@ -271,6 +284,7 @@ impl EditDisplay {
             None,
             None,
             self.observation.truncated,
+            self.observation.virtual_dispatch,
         ) > MAX_EXTRA_BYTES
         {
             self.observation.truncated = true;
@@ -312,6 +326,7 @@ impl EditDisplay {
                 None,
                 None,
                 self.observation.truncated,
+                self.observation.virtual_dispatch,
             ) <= MAX_EXTRA_BYTES
             {
                 let file = self
@@ -332,6 +347,7 @@ impl EditDisplay {
                     None,
                     None,
                     true,
+                    self.observation.virtual_dispatch,
                 );
                 if empty_total <= MAX_EXTRA_BYTES {
                     let extra_budget = MAX_EXTRA_BYTES - empty_total;
@@ -486,6 +502,7 @@ fn top_level_len(
     warnings: Option<usize>,
     rejections: Option<usize>,
     truncated: bool,
+    virtual_dispatch: bool,
 ) -> usize {
     let mut count = 0usize;
     let mut sum = 0usize;
@@ -505,6 +522,10 @@ fn top_level_len(
         count += 1;
         sum += 11 + 1 + 4;
     }
+    if virtual_dispatch {
+        count += 1;
+        sum += 9 + 1 + 4;
+    }
     2 + sum + count.saturating_sub(1)
 }
 
@@ -515,7 +536,7 @@ fn encode_extra(
 ) -> Option<Map<String, Value>> {
     let had_files = !observation.files.is_empty();
     let allow_empty = allow_empty_truncated || had_files;
-    if !had_files && !(allow_empty && observation.truncated) {
+    if !had_files && !observation.virtual_dispatch && !(allow_empty && observation.truncated) {
         return None;
     }
     let mut files_len = array_len_of(&observation.files, file_len);
@@ -528,10 +549,17 @@ fn encode_extra(
         warnings_len,
         rejections_len,
         observation.truncated,
+        observation.virtual_dispatch,
     );
     if total > MAX_EXTRA_BYTES {
         observation.truncated = true;
-        total = top_level_len(files_len, warnings_len, rejections_len, true);
+        total = top_level_len(
+            files_len,
+            warnings_len,
+            rejections_len,
+            true,
+            observation.virtual_dispatch,
+        );
 
         while total > MAX_EXTRA_BYTES {
             let Some(file_index) = observation
@@ -611,7 +639,13 @@ fn encode_extra(
                 } else {
                     Some(warnings_len.expect("warnings length") - 1 - len)
                 };
-                total = top_level_len(files_len, warnings_len, rejections_len, true);
+                total = top_level_len(
+                    files_len,
+                    warnings_len,
+                    rejections_len,
+                    true,
+                    observation.virtual_dispatch,
+                );
                 continue;
             }
             if let Some(rejection) = observation.rejections.pop() {
@@ -621,7 +655,13 @@ fn encode_extra(
                 } else {
                     Some(rejections_len.expect("rejections length") - 1 - len)
                 };
-                total = top_level_len(files_len, warnings_len, rejections_len, true);
+                total = top_level_len(
+                    files_len,
+                    warnings_len,
+                    rejections_len,
+                    true,
+                    observation.virtual_dispatch,
+                );
                 continue;
             }
             break;
@@ -635,10 +675,16 @@ fn encode_extra(
             } else {
                 Some(files_len.expect("files length") - 1 - len)
             };
-            total = top_level_len(files_len, warnings_len, rejections_len, true);
+            total = top_level_len(
+                files_len,
+                warnings_len,
+                rejections_len,
+                true,
+                observation.virtual_dispatch,
+            );
         }
     }
-    if observation.files.is_empty() && !(allow_empty && observation.truncated) {
+    if observation.files.is_empty() && !observation.virtual_dispatch && !(allow_empty && observation.truncated) {
         return None;
     }
     let value = serde_json::to_value(&observation).ok()?;
@@ -677,4 +723,25 @@ pub(super) fn decode_extra(extra: &Map<String, Value>) -> Option<EditObservation
         return None;
     }
     Some(observation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_extra, EditDisplay};
+
+    #[test]
+    fn virtual_only_observation_encodes_and_decodes_provenance() {
+        let mut display = EditDisplay::default();
+        display.mark_virtual();
+        let extra = display.into_extra().expect("virtual provenance extra");
+        assert_eq!(extra.get("virtual"), Some(&serde_json::Value::Bool(true)));
+        let decoded = decode_extra(&extra).expect("valid observation");
+        assert!(decoded.virtual_dispatch);
+        assert!(decoded.files.is_empty());
+    }
+
+    #[test]
+    fn disk_only_empty_observation_omits_extra() {
+        assert!(EditDisplay::default().into_extra().is_none());
+    }
 }

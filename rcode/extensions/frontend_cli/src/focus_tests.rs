@@ -1171,6 +1171,7 @@ struct SurfaceLog {
     timeline: Vec<String>,
     catalog_syncs: Vec<(usize, Vec<String>)>,
     sync_count: usize,
+    completion_draft: Option<(String, usize)>,
     #[cfg(feature = "tui")]
     completion_source_keys: Vec<Vec<String>>,
 }
@@ -1189,6 +1190,9 @@ impl Surface for TestSurface {
     fn accepts_input_while_busy(&self) -> bool { true }
     fn isolates_session_transcripts(&self) -> bool { true }
     fn supports_status_bar(&self) -> bool { self.status_bar }
+    fn completion_draft(&self) -> Option<(String, usize)> {
+        self.log.lock().expect("surface lock").completion_draft.clone()
+    }
     fn set_input_preview_generation(&mut self, generation: Option<u64>) {
         let mut log = self.log.lock().expect("surface lock");
         log.preview_generations.push(generation);
@@ -5706,6 +5710,42 @@ async fn caller_confirmation_is_bound_to_command_origin_and_displayed_generation
     }
 }
 
+// CLI-API-06: reload reacquires the active cursor's sources without retaining stale IDs.
+#[tokio::test]
+async fn config_reload_refreshes_unchanged_completion_draft() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let registry = Arc::new(CommandRegistry::new());
+    scope.register_service::<CommandRegistry>(Arc::clone(&registry)).unwrap();
+    let available = Arc::new(AtomicBool::new(true));
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    registry.register_caller(Arc::new(GenericHistoryInputCaller::new(
+        "/vault",
+        PRIVATE_HISTORY_SOURCE,
+        "private",
+        Arc::clone(&available),
+        Arc::clone(&refreshes),
+        Arc::new(AtomicUsize::new(0)),
+    ))).unwrap();
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let draft = "/vault set pri trailing";
+    let cursor = "/vault set pri".len();
+    log.lock().unwrap().completion_draft = Some((draft.to_string(), cursor));
+    let mut ui = generic_confirmation_ui(&scope, Arc::clone(&log));
+    ui.handle_input(InputEvent::InputChanged { input: draft.to_string(), cursor }).await.unwrap();
+    assert_eq!(ui.command_inputs.completion_sources(draft).len(), 1);
+
+    available.store(false, Ordering::SeqCst);
+    ui.handle_event(BusEvent::ConfigReloaded).await.unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(ui.command_inputs_key, Some((draft.to_string(), cursor)));
+    assert!(ui.command_inputs.completion_sources(draft).is_empty());
+
+    available.store(true, Ordering::SeqCst);
+    ui.handle_event(BusEvent::ConfigReloaded).await.unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 3);
+    assert_eq!(ui.command_inputs.completion_sources(draft).len(), 1);
+}
+
 #[tokio::test]
 async fn late_registered_caller_refreshes_only_its_inputs_and_history() {
     let scope = Scope::new_root(ConfigDocument::new());
@@ -5750,7 +5790,7 @@ async fn late_registered_caller_refreshes_only_its_inputs_and_history() {
     assert_eq!(vault_refreshes.load(Ordering::SeqCst), 0);
     assert_eq!(other_refreshes.load(Ordering::SeqCst), 0);
 
-    ui.handle_input(InputEvent::InputChanged("/vault set ".to_string()))
+    ui.handle_input(InputEvent::InputChanged { input: "/vault set ".to_string(), cursor: "/vault set ".len() })
         .await
         .expect("selected completion sources refresh");
     assert!(ui.command_view.is_registered_caller_spelling("/vault"));

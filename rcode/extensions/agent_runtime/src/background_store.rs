@@ -419,8 +419,11 @@ impl ReportStore {
             }
             let entry = self.ack_entry(&key);
             wait_for_ack(&entry).await?;
-            let message =
-                report_message_with_links(&report, &consumed_report_execution_ids)?;
+            let message = report_message_with_links(
+                &report,
+                &consumed_report_execution_ids,
+                Some(provider.as_ref()),
+            )?;
             let registry = scope.require_service::<crate::settlement::SettlementRegistry>()?;
             let commit = self.delivery_commit(
                 runtime,
@@ -620,8 +623,9 @@ pub(crate) fn report_message(report: &BgTaskReport) -> CoreResult<DialogMessage>
     Ok(message)
 }
 
-/// Builds the persisted report message carrying compact runtime-owned presentation metadata for
-/// consumed report links when a backgrounded wait settled with accepted consumption.
+/// Builds the persisted report message with compact runtime-owned presentation metadata from the
+/// shared report projection, including consumed report links when a backgrounded wait settled
+/// with accepted consumption.
 ///
 /// The model-visible System body and private report provenance remain unchanged; the compact
 /// metadata is display-only, stripped from provider requests and preserved for replay hydration.
@@ -630,37 +634,37 @@ pub(crate) fn report_message(report: &BgTaskReport) -> CoreResult<DialogMessage>
 fn report_message_with_links(
     report: &BgTaskReport,
     consumed_report_execution_ids: &[String],
+    provider: Option<&dyn Tool>,
 ) -> CoreResult<DialogMessage> {
     let mut message = report_message(report)?;
-    if consumed_report_execution_ids.is_empty() {
-        return Ok(message);
-    }
     let Some(mut presentation) = ToolPresentation::from_bg_task_report(
         report,
         &report.origin.session_id,
         &report.origin.agent_id,
-        None,
+        provider,
     ) else {
         tracing::warn!(
             task = %report.task_id.0,
-            "skipped consumed report links with invalid report presentation provenance"
+            "skipped invalid report presentation provenance for persisted report metadata"
         );
         return Ok(message);
     };
-    if let Err(error) =
-        presentation.set_consumed_report_execution_ids(consumed_report_execution_ids.to_vec())
-    {
-        tracing::warn!(
-            task = %report.task_id.0,
-            error = %error.diagnostic(),
-            "skipped invalid consumed report links on persisted report metadata"
-        );
-        return Ok(message);
+    if !consumed_report_execution_ids.is_empty() {
+        if let Err(error) =
+            presentation.set_consumed_report_execution_ids(consumed_report_execution_ids.to_vec())
+        {
+            tracing::warn!(
+                task = %report.task_id.0,
+                error = %error.diagnostic(),
+                "skipped invalid consumed report links on persisted report metadata"
+            );
+            return Ok(message);
+        }
     }
     if !presentation.write_report_replay_metadata(&mut message) {
         tracing::warn!(
             task = %report.task_id.0,
-            "failed to write consumed report links on persisted report metadata"
+            "failed to write persisted report presentation metadata"
         );
     }
     Ok(message)
@@ -733,8 +737,8 @@ mod tests {
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
         AgentContextState, AgentMailbox, BgTaskOrigin, BgTaskPolicy, ContextMode, SessionMeta,
-        SessionStore, ToolCallRequest, ToolCallResult, ToolDefinition, TurnId, WorkspacePolicy,
-        BGTASK_RECORD_VERSION,
+        SessionStore, ToolCallRequest, ToolCallResult, ToolDefinition, ToolResultDisplay, TurnId,
+        WorkspacePolicy, BGTASK_RECORD_VERSION,
     };
     use crate::background::TaskBook;
     use crate::runtime::{
@@ -762,6 +766,48 @@ mod tests {
             _args: serde_json::Map<String, serde_json::Value>,
         ) -> CoreResult<String> {
             Ok("done".to_string())
+        }
+    }
+
+    struct FailureReasonTool;
+
+    #[async_trait]
+    impl Tool for FailureReasonTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "lookup".to_string(),
+                description: "lookup".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: None,
+            }
+        }
+
+        fn display_id(&self) -> Option<&str> {
+            Some("stable-display")
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &WorkspacePolicy,
+            _args: serde_json::Map<String, serde_json::Value>,
+        ) -> CoreResult<String> {
+            Ok("done".to_string())
+        }
+
+        fn render_result(
+            &self,
+            _call: &ToolCallRequest,
+            _result: &ToolCallResult,
+            _extra: Option<&serde_json::Map<String, serde_json::Value>>,
+            _hook_rewritten: bool,
+        ) -> Option<ToolResultDisplay> {
+            Some(ToolResultDisplay {
+                markdown: "useful confirmed body".to_string(),
+                max_lines: None,
+                header_suffix: None,
+                failure_reason: Some("provider failure reason".to_string()),
+            })
         }
     }
 
@@ -985,6 +1031,40 @@ mod tests {
             DialogMessage::assistant("working", vec![call], 2),
             tool_message,
         ]
+    }
+
+    #[test]
+    fn persisted_report_metadata_keeps_direct_failure_reason_without_body() {
+        let ack = make_ack("job-failure-summary");
+        let mut report = report_from_ack(&ack, BgTaskStatus::Failed, "");
+        report.result = Some(ToolCallResult {
+            call_id: ack.origin.call_id.clone(),
+            name: ack.origin.tool_name.clone(),
+            output: "{\"targets\":[{\"error\":\"structured detail\"}]}".to_string(),
+            is_error: true,
+            truncated: false,
+        });
+        report.display_eligible = true;
+        report.display_id = Some("stable-display".to_string());
+        report.validate().expect("valid failed report");
+        let message = report_message_with_links(&report, &[], Some(&FailureReasonTool))
+            .expect("failed report message");
+        let metadata = message
+            .extra
+            .get(rcode_protocol::TOOL_PRESENTATION_KEY)
+            .expect("persisted report metadata");
+        assert_eq!(
+            metadata.get("summary").and_then(serde_json::Value::as_str),
+            Some("provider failure reason")
+        );
+        assert_eq!(
+            metadata.get("failure_reason_trusted"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(metadata.get("content").is_none());
+        let encoded = serde_json::to_string(metadata).expect("metadata json");
+        assert!(!encoded.contains("useful confirmed body"));
+        assert!(!encoded.contains("structured detail"));
     }
 
     #[tokio::test]
@@ -1327,7 +1407,8 @@ mod tests {
             "bgtask-report:job-a@exec-1".to_string(),
             "bgtask-report:job-b@exec-2".to_string(),
         ];
-        let message = report_message_with_links(&report, &links).expect("linked report message");
+        let message =
+            report_message_with_links(&report, &links, None).expect("linked report message");
         assert_eq!(message.content, report_content(&report));
         assert_eq!(message.bg_task_report(), Some(report.clone()));
         assert_eq!(

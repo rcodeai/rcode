@@ -43,7 +43,7 @@ pub(super) fn register_editor(scope: &Scope, core: Arc<LoaderCore>) -> CoreResul
 }
 
 /// Rejects editor work after Core has latched an observer panic or root cancellation.
-fn preflight_terminal(scope: &Scope) -> Result<(), EditorError> {
+pub(super) fn preflight_terminal(scope: &Scope) -> Result<(), EditorError> {
     if let Some(CoreError::ConfigObserverPanicked {
         observer_id,
         version,
@@ -62,7 +62,7 @@ fn preflight_terminal(scope: &Scope) -> Result<(), EditorError> {
 
 /// Enters Loader quiescence tracking before preflight or source-serialization waiting, then
 /// repeats the terminal check after obtaining the one transaction guard (`CFG-API-07`).
-async fn enter_editor(
+pub(super) async fn enter_locked_transaction(
     core: &LoaderCore,
     scope: &Scope,
 ) -> Result<(ReloadPermit, OwnedMutexGuard<()>), EditorError> {
@@ -73,6 +73,13 @@ async fn enter_editor(
     let transaction = Arc::clone(&core.transaction).lock_owned().await;
     preflight_terminal(scope)?;
     Ok((permit, transaction))
+}
+
+async fn enter_editor(
+    core: &LoaderCore,
+    scope: &Scope,
+) -> Result<(ReloadPermit, OwnedMutexGuard<()>), EditorError> {
+    enter_locked_transaction(core, scope).await
 }
 
 fn issue_operation(
@@ -104,7 +111,7 @@ async fn publish_override_conflicts(
 
 
 /// Parses exactly one TOML value expression, then rejects executable strings at every depth.
-fn parse_toml_value(raw: &str) -> Result<toml::Value, EditorError> {
+pub(super) fn parse_toml_value(raw: &str) -> Result<toml::Value, EditorError> {
     let expression = raw
         .parse::<toml_edit::Value>()
         .map_err(|_| EditorError::InvalidInput)?;
@@ -295,6 +302,32 @@ where
     result
 }
 
+/// Spawns one Loader-owned detached settlement task that retains its admission permit and
+/// transaction guard for the full lifetime of `work` (`CFG-API-11`). `work` receives the guard
+/// so it can drop it only after accepted snapshot capture, before unlocked rendering.
+pub(super) async fn detached_task<T, F, Fut>(
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+    work: F,
+) -> Result<T, EditorError>
+where
+    T: Send + 'static,
+    F: FnOnce(OwnedMutexGuard<()>) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let result = tokio::spawn(async move {
+        let result = work(transaction).await;
+        drop(permit);
+        result
+    })
+    .await;
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) if error.is_cancelled() => Err(EditorError::Cancelled),
+        Err(_) => Err(EditorError::SaveFailed),
+    }
+}
+
 /// Detaches the owner task before awaiting admitted work, so caller cancellation cannot release
 /// Loader's guards or completion authority.
 async fn detached_action<T, F, C, M>(
@@ -470,7 +503,7 @@ impl ConfigEditor for EditorService {
         Box::pin(async move {
             let (core, scope) = self.core_and_scope()?;
             preflight_terminal(&scope)?;
-            core.complete_editor_path(&scope, prefix)
+            core.complete_editor_path(&scope, prefix).await
         })
     }
 

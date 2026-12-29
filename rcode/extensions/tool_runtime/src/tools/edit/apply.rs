@@ -98,6 +98,7 @@ pub(super) struct EndpointEffects {
     pub attempted: Vec<String>,
     pub committed: Vec<String>,
     pub feedback: Option<FeedbackEffect>,
+    pub content_withheld: bool,
 }
 
 

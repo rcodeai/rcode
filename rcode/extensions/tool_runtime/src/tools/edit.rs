@@ -444,6 +444,64 @@ mod credit_tests {
     }
 }
 
+#[cfg(test)]
+mod virtual_presentation_tests {
+    use super::render_edit_display;
+    use rcode_protocol::ToolCallResult;
+    use serde_json::{json, Map, Value};
+
+    #[test]
+    fn virtual_envelope_failure_omits_raw_json_and_keeps_confirmed_diff() {
+        let extra = json!({
+            "virtual": true,
+            "files": [{
+                "path": "mem://a",
+                "operation": "update",
+                "hunks": [{
+                    "old_start": 1,
+                    "old_lines": 1,
+                    "new_start": 1,
+                    "new_lines": 1,
+                    "lines": [
+                        {"kind": "removed", "text": "old"},
+                        {"kind": "added", "text": "new"}
+                    ]
+                }]
+            }]
+        });
+        let result = ToolCallResult {
+            call_id: "c".into(),
+            name: "edit".into(),
+            output: "{\"status\":\"partial\",\"results\":[{\"path\":\"mem://a\",\"status\":\"success\",\"output\":\"ok\",\"error\":null,\"truncated\":false},{\"path\":\"mem://b\",\"status\":\"failure\",\"output\":null,\"error\":\"denied\",\"truncated\":false}]}".into(),
+            is_error: true,
+            truncated: false,
+        };
+        let markdown = render_edit_display(&result, Some(extra.as_object().unwrap()), false)
+            .expect("partial virtual edit renders confirmed diff");
+        assert!(markdown.contains("mem://a"));
+        assert!(markdown.contains("-old"));
+        assert!(markdown.contains("+new"));
+        assert!(!markdown.contains("\"results\""));
+        assert!(!markdown.contains("denied"));
+    }
+
+    #[test]
+    fn disk_failure_keeps_plain_error_even_when_output_is_envelope_shaped() {
+        let mut extra = Map::new();
+        extra.insert("virtual".into(), Value::Bool(false));
+        let result = ToolCallResult {
+            call_id: "c".into(),
+            name: "edit".into(),
+            output: "{\"status\":\"failure\",\"results\":[{\"path\":\"mem://a\",\"status\":\"failure\",\"output\":null,\"error\":\"denied\",\"truncated\":false}]}".into(),
+            is_error: true,
+            truncated: false,
+        };
+        let markdown = render_edit_display(&result, Some(&extra), false)
+            .expect("disk failure retains fenced error body");
+        assert!(markdown.contains("\"results\""));
+    }
+}
+
 fn credit_read(store: &EditStore, location: &Location, text: &str, lines: &[u32]) {
     if lines.is_empty() {
         // Line 0 is never an anchor and keeps the version's seen set restrictive.
@@ -978,11 +1036,20 @@ impl Tool for EditTool {
         extra: Option<&Map<String, Value>>,
         hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
-        let markdown = render_edit_display(result, extra, hook_rewritten)?;
+        let failure_reason = result
+            .is_error
+            .then(|| crate::virtual_output::virtual_failure_reason(&result.output, extra))
+            .flatten();
+        let markdown = render_edit_display(result, extra, hook_rewritten);
+        if markdown.is_none() && failure_reason.is_none() {
+            return None;
+        }
+        let max_lines = markdown.as_ref().and_then(|_| NonZeroU16::new(8));
         Some(ToolResultDisplay {
-            markdown,
-            max_lines: NonZeroU16::new(8),
+            markdown: markdown.unwrap_or_default(),
+            max_lines,
             header_suffix: None,
+            failure_reason,
         })
     }
 
@@ -1014,6 +1081,8 @@ fn render_edit_display(
     hook_rewritten: bool,
 ) -> Option<String> {
     let observation = decode_extra(extra?)?;
+    let virtual_envelope =
+        observation.virtual_dispatch && crate::virtual_output::is_envelope(&result.output);
     let mut sections: Vec<String> = Vec::new();
     if let Some(diff) = render_display_files(&observation.files, hook_rewritten, result.is_error) {
         sections.push(diff_fence(&diff));
@@ -1033,7 +1102,7 @@ fn render_edit_display(
     if observation.truncated {
         sections.push("[truncated]".to_string());
     }
-    if result.is_error && !result.output.is_empty() {
+    if result.is_error && !result.output.is_empty() && !virtual_envelope {
         sections.push(fenced_literal_markdown(&result.output)?);
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))

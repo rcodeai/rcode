@@ -1092,6 +1092,7 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     parsed_config_snapshot: Arc<ConfigSnapshot>,
     command_inputs: Arc<CommandInputs>,
+    command_inputs_key: Option<(String, usize)>,
     #[cfg(feature = "tui")]
     model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     #[cfg(feature = "tui")]
@@ -1403,6 +1404,7 @@ impl Ui {
             #[cfg(feature = "tui")]
             parsed_config_snapshot: config_snapshot,
             command_inputs: Arc::new(CommandInputs::default()),
+            command_inputs_key: None,
             #[cfg(feature = "tui")]
             model_catalog,
             #[cfg(feature = "tui")]
@@ -1826,7 +1828,7 @@ impl Ui {
                 }
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
-                    self.refresh_command_view()?;
+                    self.refresh_completion_after_reload().await?;
                     self.apply_history_change().await?;
                     #[cfg(feature = "tui")]
                     self.configure_local_state().await?;
@@ -2812,10 +2814,11 @@ impl Ui {
             .map(|_| self.command_registry.as_ref());
         self.command_view = crate::commands::command_view(visible_registry, tui);
         self.command_inputs = Arc::new(CommandInputs::default());
+        self.command_inputs_key = None;
         Ok(())
     }
 
-    async fn update_completion_inputs(&mut self, input: &str) -> CoreResult<()> {
+    async fn update_completion_inputs(&mut self, input: &str, cursor: usize) -> CoreResult<()> {
         self.refresh_command_view()?;
         if self
             .command_view
@@ -2824,11 +2827,20 @@ impl Ui {
         {
             self.command_inputs = Arc::new(
                 self.command_registry
-                    .command_inputs(&self.scope, input)
+                    .command_inputs_at(&self.scope, input, cursor)
                     .await,
             );
         }
+        self.command_inputs_key = Some((input.to_string(), cursor));
         Ok(())
+    }
+
+    async fn refresh_completion_after_reload(&mut self) -> CoreResult<()> {
+        if let Some((input, cursor)) = self.surface.completion_draft() {
+            self.update_completion_inputs(&input, cursor).await
+        } else {
+            self.refresh_command_view()
+        }
     }
 
     async fn initialize_history(&mut self) -> CoreResult<()> {
@@ -3243,6 +3255,8 @@ impl Ui {
             #[cfg(feature = "tui")]
             command_inputs: Arc::clone(&self.command_inputs),
             #[cfg(feature = "tui")]
+            command_inputs_key: self.command_inputs_key.clone(),
+            #[cfg(feature = "tui")]
             main_roles: &[],
 
             sessions: &[],
@@ -3327,6 +3341,8 @@ impl Ui {
             model_catalog: Arc::clone(&self.model_catalog),
             #[cfg(feature = "tui")]
             command_inputs: Arc::clone(&self.command_inputs),
+            #[cfg(feature = "tui")]
+            command_inputs_key: self.command_inputs_key.clone(),
             #[cfg(feature = "tui")]
             main_roles: &main_roles,
 
@@ -6546,7 +6562,7 @@ impl Ui {
             }
             BusEvent::ConfigReloaded => {
                 self.apply_config()?;
-                self.refresh_command_view()?;
+                self.refresh_completion_after_reload().await?;
                 self.apply_history_change().await?;
                 self.refresh_model_catalog_projection(None);
                 Ok(false)
@@ -6679,8 +6695,8 @@ impl Ui {
                 self.respond_approval(request_id, allow, advice).await?;
                 return Ok(LineOutcome::Continue);
             }
-            InputEvent::InputChanged(input) => {
-                self.update_completion_inputs(&input).await?;
+            InputEvent::InputChanged { input, cursor } => {
+                self.update_completion_inputs(&input, cursor).await?;
                 return Ok(LineOutcome::Continue);
             }
             InputEvent::Line(line) => self.handle_line(&line).await,
@@ -7640,7 +7656,7 @@ impl Ui {
                     WaitStep::ConfigChanged(true) => {
                         let result = async {
                             self.apply_config()?;
-                            self.refresh_command_view()?;
+                            self.refresh_completion_after_reload().await?;
                             self.apply_history_change().await?;
                             #[cfg(feature = "tui")]
                             self.configure_local_state().await?;
@@ -9095,7 +9111,7 @@ impl Ui {
         history_failure_generation: u64,
     ) -> CoreResult<()> {
         self.apply_config()?;
-        self.refresh_command_view()?;
+        self.refresh_completion_after_reload().await?;
         let history_change_failure = self.apply_history_change_admitted().await;
         self.report_history_failure(history_change_failure).await?;
         if self.history_failure_generation != history_failure_generation {

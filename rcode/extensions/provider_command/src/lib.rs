@@ -9,7 +9,7 @@ use rcode_core::{CheckpointParticipation, CoreError, CoreResult, Extension, Scop
 use rcode_protocol::{operation_message_kinds as kinds, topics, ActivityStatus, CallerCommand,
     CallerCommandResult, CommandAlternative, CommandArgCardinality as Cardinality, CommandArgKind,
     CommandArgSpec, CommandCaller, CommandCandidateSource, CommandContext, CommandGrammar,
-    CommandInputSource, CommandInvocation, CommandOutput,
+    CommandInputContext, CommandInputSource, CommandInvocation, CommandOutput,
     CommandRegistry, CommandSpec, OperationContext, OperationIdIssuer, OperationMessage,
     Presentation, SegmentedCandidate};
 use rcode_provider_auth_contract::{validate_method, AuthReporter, Family, ProviderAuth, ProviderAuthRegistry};
@@ -286,8 +286,8 @@ struct ProviderCommand { spec: CommandSpec, root: Weak<Scope> }
 impl CallerCommand for ProviderCommand {
     fn spec(&self) -> &CommandSpec { &self.spec }
     fn checkpoint_sources(&self, scope: &Scope) -> Vec<CommandInputSource> { inputs(scope, &[]) }
-    fn checkpoint_sources_for_input(&self, scope: &Scope, preceding: &[String]) -> Vec<CommandInputSource> { inputs(scope, preceding) }
-    async fn input_sources_for_input(&self, scope: &Scope, preceding: &[String]) -> Vec<CommandInputSource> { inputs(scope, preceding) }
+    fn checkpoint_sources_for_input(&self, scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> { inputs(scope, &context.preceding) }
+    async fn input_sources_for_input(&self, scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> { inputs(scope, &context.preceding) }
     async fn execute(&self, scope: &Scope, caller: &mut CommandCaller, _operation: Option<OperationContext>, _ctx: &CommandContext, invocation: &CommandInvocation) -> CoreResult<CallerCommandResult> {
         let registry = scope.require_service::<ProviderAuthRegistry>()?;
         let action = argument(invocation, "action");

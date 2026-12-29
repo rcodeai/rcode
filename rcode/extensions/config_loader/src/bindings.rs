@@ -5,7 +5,7 @@ use super::{
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy,
     FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
-    InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
+    InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
     PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
     PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
 };
@@ -184,7 +184,7 @@ pub(super) fn register(
             [PATH_DEFAULT.id(), PATH_VALUE.id()],
             [PATH_FIELD],
         )
-        .with_syntax(InputSyntax::String),
+        .with_syntax(InputSyntax::ConstrainedString("nonempty file path; expands home; no trailing separator or final . or ..")),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -195,12 +195,21 @@ pub(super) fn register(
         )
         .with_syntax(InputSyntax::Bool),
     )?;
-    owner.register_presentation(PresentationDeclaration::new(
-        DEBOUNCE_MS_PRESENTATION,
-        "coalesce file-change events before reloading",
-        [DEBOUNCE_MS_DEFAULT.id(), DEBOUNCE_MS_VALUE.id()],
-        [DEBOUNCE_MS_FIELD],
-    ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            DEBOUNCE_MS_PRESENTATION,
+            "coalesce file-change events before reloading",
+            [DEBOUNCE_MS_DEFAULT.id(), DEBOUNCE_MS_VALUE.id()],
+            [DEBOUNCE_MS_FIELD],
+        )
+        .with_syntax(InputSyntax::OneOf(&OneOfSyntax {
+            alternatives: &[
+                InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: None, rule: Some("milliseconds") }),
+                InputSyntax::ConstrainedString("nonnegative decimal integer followed by ms, s, m, h, or d; exact checked conversion to milliseconds"),
+            ],
+            rule: None,
+        })),
+    )?;
     owner.register_presentation(
         PresentationDeclaration::new(
             ENV_PREFIX_PRESENTATION,

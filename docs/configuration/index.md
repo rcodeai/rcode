@@ -108,7 +108,7 @@ These sections support partial TOML tables: include only the values you want to 
 - `[vault]`
 - `[observability]`
 
-`[tool_runtime]` and `[shell]` use built-in defaults when omitted and support partial tables; omitted fields use defaults, and unknown keys and null sections are rejected. Ordered file rules use `[[tool_runtime.file_policy]]` tables. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable examples.
+`[tool_runtime]` and `[shell]` use built-in defaults when omitted and support partial tables; omitted fields use defaults, and unknown keys and null sections are rejected. Ordered file rules use `[[tool_runtime.file_policy]]` tables, and ordered virtual-target rules use `[[tool_runtime.virtual_files]]` tables. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable examples.
 
 `[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only `data_dir`.
 

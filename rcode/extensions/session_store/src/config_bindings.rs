@@ -95,7 +95,7 @@ impl OwnerBindings {
                 [DATA_DIR_VALUE.id(), DATA_DIR_DEFAULT.id()],
                 [DATA_DIR_FIELD],
             )
-            .with_syntax(InputSyntax::String),
+            .with_syntax(InputSyntax::ConstrainedString("directory path; expands home")),
         )?;
         registration.register_presentation(
             PresentationDeclaration::new(

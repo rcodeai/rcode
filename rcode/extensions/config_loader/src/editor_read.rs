@@ -2,9 +2,10 @@ use super::{LoaderCore, Scope};
 use crate::provenance::AcceptedProof;
 pub(super) use rcode_config_contract::parse_editor_path;
 use rcode_config_contract::{
-    parse_editor_show_path, AuxiliaryRole, BindingRegistry, EditorError, EditorStatus,
-    EvidenceSet, Inspection, InspectionUnavailable, OverrideHint, PendingObservation,
-    PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
+    parse_editor_show_path, AuxiliaryRole, BindingRegistry, Disclosure, EditorError, EditorStatus,
+    EvidenceSet, InputSyntax, Inspection, InspectionUnavailable, MapKeyCompletion,
+    NestedMemberInspection, OverrideHint, PendingObservation, PresentationBatch,
+    PresentationEvidence, PresentationInput, PresentationMetadata, PresentationRequest,
     PresentationView, SafePathCandidate, SaveStatus,
 };
 use rcode_core::{ConfigPath, ConfigSnapshot, CoreError};
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 /// Verifies the shared binding graph, treating an absent registry as the empty graph.
 /// (`CQC-API-02`, `CFG-API-09`)
-fn verified_graph(
+pub(super) fn verified_graph(
     scope: &Scope,
 ) -> Result<rcode_config_contract::BindingGraph, EditorError> {
     let graph = match scope.service::<BindingRegistry>() {
@@ -33,6 +34,57 @@ fn capture_matching_proof(
         .filter(|proof| proof.pending_matches_sampled(pending_paths))
 }
 
+/// Builds the canonical selected-`Effective` input for one exact key (`CQC-API-02`, `CFG-API-11`).
+///
+/// Shared by editor inspection and the `config://` released projection so both bind one
+/// snapshot identity, the complete pending observation, and the same auxiliary evidence.
+pub(super) fn presentation_input(
+    selected: &Arc<ConfigSnapshot>,
+    pending_paths: &[ConfigPath],
+    metadata: &PresentationMetadata,
+    accepted: Option<&AcceptedProof>,
+    include_origin: bool,
+) -> PresentationInput {
+    let view = PresentationView::Effective;
+    let evidence = match accepted.and_then(|proof| {
+        proof.evidence_for(selected, metadata, pending_paths)
+    }) {
+        Some(fields) => {
+            let pending = Some(PendingObservation::from_core_admission(
+                Arc::clone(selected),
+                pending_paths.to_vec(),
+            ));
+            if metadata.member_selection().is_some() {
+                PresentationEvidence::from_member_selection(
+                    Arc::clone(selected),
+                    metadata,
+                    view,
+                    fields,
+                    pending,
+                )
+            } else {
+                PresentationEvidence::from_exact_view(
+                    Arc::clone(selected),
+                    EvidenceSet::new(fields, pending),
+                )
+            }
+        }
+        None => PresentationEvidence::unknown(),
+    };
+    let mut input = PresentationInput::from_selected_view(view, Arc::clone(selected), evidence);
+    if let Some(proof) = accepted {
+        if let Some(auxiliary) = proof.pending_auxiliary(selected, metadata, pending_paths) {
+            input = input.with_auxiliary(AuxiliaryRole::Pending, auxiliary);
+        }
+        if include_origin {
+            if let Some(auxiliary) = proof.origin_auxiliary(selected, metadata) {
+                input = input.with_auxiliary(AuxiliaryRole::Origin, auxiliary);
+            }
+        }
+    }
+    input
+}
+
 impl LoaderCore {
     /// Presents the selected exact safe keys through one canonical batch dispatch.
     /// (`CFG-API-09`, `CQC-API-02`, `CFG-ACC-26`)
@@ -45,13 +97,75 @@ impl LoaderCore {
             .map(|raw| parse_editor_show_path(&raw).map(|path| path.segments().to_vec()))
             .transpose()?
             .unwrap_or_default();
+        let graph = verified_graph(scope)?;
+        if !selector.is_empty() && graph.select_presentation_metadata(&selector).is_empty() {
+            let ancestor = graph.select_presentation_metadata(&[])
+                .into_iter()
+                .filter(|metadata| {
+                    let path = metadata.key().path().segments();
+                    path.len() < selector.len()
+                        && path.iter().zip(&selector).all(|(left, right)| *left == right.as_str())
+                })
+                .max_by_key(|metadata| metadata.key().path().segments().len());
+            if let Some(ancestor) = ancestor {
+                let key = *ancestor.key();
+                let depth = key.path().segments().len();
+                let ancestor_path = key.path().segments().iter().map(|segment| (*segment).to_owned()).collect();
+                let inspection = self.inspect_editor_selected(scope, ancestor_path, true).await?;
+                let Some(row) = inspection.rows.into_iter().find(|row| row.key == key) else {
+                    return Ok(Inspection {
+                        rows: Vec::new(),
+                        protected: Vec::new(),
+                        unavailable: Some(InspectionUnavailable::Withheld),
+                        nested: None,
+                    });
+                };
+                let Disclosure::Known(value) = row.effective else {
+                    return Ok(Inspection {
+                        rows: Vec::new(),
+                        protected: Vec::new(),
+                        unavailable: Some(InspectionUnavailable::Withheld),
+                        nested: None,
+                    });
+                };
+                let mut member = Some(&value);
+                for segment in &selector[depth..] {
+                    member = member.and_then(|value| value.table_entries())
+                        .and_then(|entries| entries.iter().find(|(name, _)| name == segment))
+                        .map(|(_, value)| value);
+                }
+                let nested = member.map(|value| NestedMemberInspection {
+                    path: ConfigPath::new(selector.clone()).expect("parsed show path"),
+                    ancestor: key,
+                    value: value.clone(),
+                });
+                return Ok(Inspection {
+                    rows: Vec::new(),
+                    protected: Vec::new(),
+                    unavailable: if nested.is_some() { None } else { Some(InspectionUnavailable::Unregistered) },
+                    nested,
+                });
+            }
+        }
+        self.inspect_editor_selected(scope, selector, false).await
+    }
+
+    async fn inspect_editor_selected(
+        &self,
+        scope: &Scope,
+        selector: Vec<String>,
+        exact: bool,
+    ) -> Result<Inspection, EditorError> {
         let store = scope.config_store();
         if !store.is_startup_frozen() {
             return Err(EditorError::SourceUnavailable);
         }
 
         let graph = verified_graph(scope)?;
-        let metadata = graph.select_presentation_metadata(&selector);
+        let mut metadata = graph.select_presentation_metadata(&selector);
+        if exact {
+            metadata.retain(|entry| entry.key().path().segments() == selector.as_slice());
+        }
 
         let selected = store.current();
         let (identity_matches, pending_paths) = store
@@ -67,61 +181,31 @@ impl LoaderCore {
         } else {
             None
         };
-        let protected = graph.select_inventory_filtered(
-            accepted.as_ref().map(|_| selected.document()),
-            &selector,
-            |path| {
-                accepted
-                    .as_ref()
-                    .is_some_and(|proof| proof.inventory_path_allowed(path))
-            },
-        );
+        let protected = if exact {
+            Vec::new()
+        } else {
+            graph.select_inventory_filtered(
+                accepted.as_ref().map(|_| selected.document()),
+                &selector,
+                |path| {
+                    accepted
+                        .as_ref()
+                        .is_some_and(|proof| proof.inventory_path_allowed(path))
+                },
+            )
+        };
 
         let selected_count = metadata.len();
         let view = PresentationView::Effective;
         let mut entries = Vec::with_capacity(metadata.len());
         for metadata in metadata {
-            let evidence = match accepted.as_ref().and_then(|proof| {
-                proof.evidence_for(&selected, &metadata, &pending_paths)
-            }) {
-                Some(fields) => {
-                    let pending = Some(PendingObservation::from_core_admission(
-                        Arc::clone(&selected),
-                        pending_paths.clone(),
-                    ));
-                    if metadata.member_selection().is_some() {
-                        PresentationEvidence::from_member_selection(
-                            Arc::clone(&selected),
-                            &metadata,
-                            view,
-                            fields,
-                            pending,
-                        )
-                    } else {
-                        PresentationEvidence::from_exact_view(
-                            Arc::clone(&selected),
-                            EvidenceSet::new(fields, pending),
-                        )
-                    }
-                }
-                None => PresentationEvidence::unknown(),
-            };
-            let input =
-                PresentationInput::from_selected_view(view, Arc::clone(&selected), evidence);
-            let input = if let Some(proof) = accepted.as_ref() {
-                let mut input = input;
-                if let Some(auxiliary) =
-                    proof.pending_auxiliary(&selected, &metadata, &pending_paths)
-                {
-                    input = input.with_auxiliary(AuxiliaryRole::Pending, auxiliary);
-                }
-                if let Some(auxiliary) = proof.origin_auxiliary(&selected, &metadata) {
-                    input = input.with_auxiliary(AuxiliaryRole::Origin, auxiliary);
-                }
-                input
-            } else {
-                input
-            };
+            let input = presentation_input(
+                &selected,
+                &pending_paths,
+                &metadata,
+                accepted.as_ref(),
+                !exact,
+            );
             entries.push((PresentationRequest { view, metadata }, input));
         }
         let batch = PresentationBatch::new(entries, graph).map_err(map_read_error)?;
@@ -136,6 +220,7 @@ impl LoaderCore {
         Ok(Inspection {
             rows,
             protected,
+            nested: None,
             unavailable,
         })
     }
@@ -178,7 +263,7 @@ impl LoaderCore {
         })
     }
 
-    pub(super) fn complete_editor_path(
+    pub(super) async fn complete_editor_path(
         &self,
         scope: &Scope,
         prefix: &[String],
@@ -196,7 +281,30 @@ impl LoaderCore {
                 key,
                 syntax: metadata.syntax(),
                 description: metadata.description(),
+                configured_keys: Vec::new(),
             });
+        }
+        for candidate in &mut candidates {
+            if candidate.path.segments() != prefix
+                || !matches!(candidate.syntax, Some(InputSyntax::Map(map))
+                    if map.key_completion == MapKeyCompletion::ConfiguredIds)
+            {
+                continue;
+            }
+            if let Ok(inspection) = self.inspect_editor_selected(scope, prefix.to_vec(), true).await {
+                if let Some(Disclosure::Known(value)) = inspection.rows.into_iter()
+                    .find(|row| row.key == candidate.key)
+                    .map(|row| row.effective)
+                {
+                    if let Some(entries) = value.table_entries() {
+                        candidate.configured_keys = entries.iter()
+                            .map(|(key, _)| key.to_string())
+                            .collect();
+                        candidate.configured_keys.sort_unstable();
+                        candidate.configured_keys.dedup();
+                    }
+                }
+            }
         }
         Ok(candidates)
     }
@@ -319,6 +427,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(core
             .complete_editor_path(&scope, &[])
+            .await
             .expect("complete without presentations")
             .is_empty());
         let status = core.status_editor(&scope).expect("read empty editor status");
@@ -364,6 +473,144 @@ mod tests {
             inspection.unavailable,
             Some(InspectionUnavailable::Withheld)
         ));
+    }
+
+    // CFG-API-09: configured keys come only from the exact released Effective row.
+    #[tokio::test]
+    async fn completion_enriches_only_exact_released_opted_in_map() {
+        use rcode_config_contract::{
+            ApplyTiming, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
+            FieldDeclaration, FieldKey, FieldNull, FieldPath, MapKeySyntax, MapSyntax,
+            OwnerDeclaration, PartialSection, PersistenceSensitivity, PresentationDeclaration,
+            PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull,
+            UnknownFields,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        const FIELD: FieldKey = FieldKey::new("providers");
+        const FACT: FactKey<u32> = FactKey::new("demo.providers.fact");
+        const KEY: PresentationKey = PresentationKey::new(
+            "demo.providers", FieldPath::new(&["demo", "providers"]),
+        );
+        fn fact(
+            _: &rcode_config_contract::Candidate<'_>,
+            _: &rcode_config_contract::DeclaredInputs<'_>,
+        ) -> rcode_core::CoreResult<u32> {
+            Ok(1)
+        }
+        let core = LoaderCore::new();
+        let initial = serde_json::json!({"demo": {"providers": {"raw-only": {}}}})
+            .as_object().unwrap().clone();
+        let scope = Scope::new_root(initial.clone());
+        let registry = Arc::new(BindingRegistry::new());
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "demo", "demo", "demo.validate", SectionAbsent::Reject, SectionNull::Reject,
+            PartialSection::RequireComplete, UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                FIELD, FieldPath::new(&["demo", "providers"]), FACT.id(), None,
+                FieldAbsent::Required, FieldNull::Reject, ApplyTiming::Immediate, None,
+                DisclosurePolicy::OwnerSafeProjection, PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        owner.register_fact(FactDeclaration::new(
+            FACT, ConfigResolutionContext::new(None), [FIELD], [], fact,
+        )).unwrap();
+        owner.register_presentation(PresentationDeclaration::new(
+            KEY, "configured providers", [FACT.id()], [FIELD],
+        ).with_syntax(InputSyntax::Map(&MapSyntax {
+            key: MapKeySyntax { non_empty: true, rule: None },
+            value: InputSyntax::String,
+            key_completion: MapKeyCompletion::ConfiguredIds,
+            rule: None,
+        }))).unwrap();
+        scope.register_service::<BindingRegistry>(registry).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(true));
+        let owner = Arc::new(owner);
+        let hook_calls = Arc::clone(&calls);
+        let hook_release = Arc::clone(&release);
+        scope.hooks().register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_scope, batch| {
+            let owner = Arc::clone(&owner);
+            let calls = Arc::clone(&hook_calls);
+            let release = Arc::clone(&hook_release);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if release.load(Ordering::SeqCst) {
+                    batch.for_owner(&owner, |payload| {
+                        let Some(_) = payload.evaluation(&owner, &KEY, &FACT)? else {
+                            return Ok(());
+                        };
+                        let field = payload.request().metadata.field_closure().iter()
+                            .find(|field| *field.key() == FIELD).unwrap();
+                        let Disclosure::Known(source) = payload.evidence().source(field) else {
+                            return Ok(());
+                        };
+                        payload.push(&owner, PresentationRow::new(
+                            KEY, Disclosure::Known(None),
+                            Disclosure::Known(SafeDisplayValue::inline_table(vec![
+                                ("z".into(), SafeDisplayValue::string("one")),
+                                ("a.b".into(), SafeDisplayValue::string("two")),
+                            ])),
+                            Disclosure::Known(ApplyTiming::Immediate), Disclosure::Known(source),
+                        ))
+                    })?;
+                }
+                Ok(HookOutcome::Continue)
+            })
+        }).unwrap();
+        scope.config_store().freeze_startup().unwrap();
+        let prefix = vec!["demo".to_owned(), "providers".to_owned()];
+
+        let no_proof = core.complete_editor_path(&scope, &prefix).await.unwrap();
+        assert!(no_proof[0].configured_keys.is_empty());
+        let unavailable = core.inspect_editor(&scope, Some(r#"demo.providers."a.b""#.into())).await.unwrap();
+        assert!(unavailable.nested.is_none());
+        assert!(matches!(unavailable.unavailable, Some(InspectionUnavailable::Withheld)));
+
+        let selected = scope.config_store().current();
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&initial, SourceLayer::File);
+        provenance.matches_document(&initial);
+        let participation =
+            SnapshotParticipation::from_provenance(Arc::clone(&selected), &provenance);
+        {
+            let mut state = super::super::lock(&core.state);
+            state.scope = Some(scope.clone());
+            state.proof = Some(SnapshotProof::new(Arc::clone(&selected), provenance));
+            state.participation = Some(participation);
+        }
+        let before = calls.load(Ordering::SeqCst);
+        let above = core.complete_editor_path(&scope, &["demo".into()]).await.unwrap();
+        assert!(above[0].configured_keys.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let below = core.complete_editor_path(&scope, &["demo".into(), "providers".into(), "a".into()]).await.unwrap();
+        assert!(below.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let exact = core.complete_editor_path(&scope, &prefix).await.unwrap();
+        assert_eq!(exact[0].configured_keys, vec!["a.b", "z"]);
+        // CFG-ACC-40: literal dotted keys traverse only the released effective projection.
+        let nested = core.inspect_editor(&scope, Some(r#"demo.providers."a.b"."#.into())).await.unwrap();
+        assert!(nested.rows.is_empty() && nested.protected.is_empty());
+        assert!(nested.unavailable.is_none());
+        let member = nested.nested.unwrap();
+        assert_eq!(member.path.segments(), &["demo", "providers", "a.b"]);
+        assert_eq!(member.ancestor, KEY);
+        assert_eq!(member.value.as_str(), r#""two""#);
+        for path in ["demo.providers.raw-only", r#"demo.providers."a.b".child"#] {
+            let missing = core.inspect_editor(&scope, Some(path.into())).await.unwrap();
+            assert!(missing.nested.is_none());
+            assert!(matches!(missing.unavailable, Some(InspectionUnavailable::Unregistered)));
+        }
+        let registered = core.inspect_editor(&scope, Some("demo.providers".into())).await.unwrap();
+        assert!(registered.nested.is_none());
+        assert_eq!(registered.rows.len(), 1);
+        release.store(false, Ordering::SeqCst);
+        let withheld = core.complete_editor_path(&scope, &prefix).await.unwrap();
+        assert!(withheld[0].configured_keys.is_empty());
+        assert_eq!(withheld[0].syntax, exact[0].syntax);
+        let unavailable = core.inspect_editor(&scope, Some(r#"demo.providers."a.b""#.into())).await.unwrap();
+        assert!(unavailable.nested.is_none());
+        assert!(matches!(unavailable.unavailable, Some(InspectionUnavailable::Withheld)));
     }
     #[tokio::test]
     async fn inspect_inventory_uses_admitted_snapshot_names_and_selector() {

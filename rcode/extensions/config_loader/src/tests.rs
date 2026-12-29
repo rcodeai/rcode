@@ -7658,7 +7658,13 @@ async fn complete_path_returns_only_safe_exact_static_owner_names() {
             ConfigPath::new(["config_loader", "debounce_ms"]).unwrap(),
             "config_loader.debounce_ms".to_string(),
             "coalesce file-change events before reloading",
-            None,
+            Some(InputSyntax::OneOf(&rcode_config_contract::OneOfSyntax {
+                alternatives: &[
+                    InputSyntax::Integer(&rcode_config_contract::IntegerSyntax { min: Some(0), max: None, rule: Some("milliseconds") }),
+                    InputSyntax::ConstrainedString("nonnegative decimal integer followed by ms, s, m, h, or d; exact checked conversion to milliseconds"),
+                ],
+                rule: None,
+            })),
         ),
         (
             ConfigPath::new(["config_loader", "env_prefix"]).unwrap(),
@@ -7670,7 +7676,7 @@ async fn complete_path_returns_only_safe_exact_static_owner_names() {
             ConfigPath::new(["config_loader", "path"]).unwrap(),
             "config_loader.path".to_string(),
             "select the TOML configuration file",
-            Some(InputSyntax::String),
+            Some(InputSyntax::ConstrainedString("nonempty file path; expands home; no trailing separator or final . or ..")),
         ),
         (
             ConfigPath::new(["config_loader", "watch_enabled"]).unwrap(),
@@ -8094,3 +8100,6 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
     assert_eq!(status.save.saved_but_masked_entries, 0);
     assert_save_status_paths(&status.save, &[], &[]);
 }
+
+#[path = "virtual_files_tests.rs"]
+mod virtual_files;

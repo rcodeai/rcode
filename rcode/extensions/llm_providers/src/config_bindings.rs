@@ -9,6 +9,7 @@ use rcode_config_contract::{
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
     SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
+use rcode_config_contract::{ArraySyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
 use rcode_core::{
     ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, DurationResolver, DurationUnit,
     HookOutcome, Scope,
@@ -70,6 +71,52 @@ const PROVIDERS_SELECTION: MemberSelection = MemberSelection::Map(&MemberSelecti
     ("native_context_scope", MemberSelection::Hidden),
     ("extra_headers", MemberSelection::Hidden),
 ]));
+
+// Spec: LLM-API-02, CQC-API-02
+const NONNEGATIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: None, rule: None });
+const POSITIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None });
+const PROVIDERS_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
+    key: MapKeySyntax { non_empty: true, rule: Some("exact provider registration ID") },
+    key_completion: MapKeyCompletion::ConfiguredIds, rule: None,
+    value: InputSyntax::Object(&ObjectSyntax {
+        unknown_fields: UnknownFields::Ignore,
+        rule: Some("chat_protocol applies only to openai_compat; thinking_source applies only to openai; kind-specific defaults, required fields, URLs and credentials remain owner-validated"),
+        fields: &[
+            ObjectFieldSyntax { name: "kind", required: true, syntax: InputSyntax::Enum(&["openai", "anthropic", "openai_compat", "deepseek_responses"]) },
+            ObjectFieldSyntax { name: "chat_protocol", required: false, syntax: InputSyntax::Enum(&["generic", "deepseek", "kimi"]) },
+            ObjectFieldSyntax { name: "thinking_source", required: false, syntax: InputSyntax::Enum(&["live_first", "prefer_summary"]) },
+            ObjectFieldSyntax { name: "auto_discover", required: false, syntax: InputSyntax::Bool },
+            ObjectFieldSyntax { name: "default_timeout_ms", required: false, syntax: InputSyntax::OneOf(&OneOfSyntax {
+                alternatives: &[POSITIVE, InputSyntax::ConstrainedString("strict duration in ms, s, m, h or d; converted milliseconds must be positive")], rule: None,
+            }) },
+            ObjectFieldSyntax { name: "default_max_retries", required: false, syntax: NONNEGATIVE },
+            ObjectFieldSyntax { name: "prompt_cache", required: false, syntax: InputSyntax::Object(&ObjectSyntax {
+                fields: &[ObjectFieldSyntax { name: "explicit_writes", required: false, syntax: InputSyntax::Bool }],
+                unknown_fields: UnknownFields::Reject, rule: Some("a nonempty owner-hidden label is required when present"),
+            }) },
+            ObjectFieldSyntax { name: "models", required: false, syntax: InputSyntax::Array(&ArraySyntax {
+                items: InputSyntax::Object(&ObjectSyntax {
+                    fields: &[
+                        ObjectFieldSyntax { name: "id", required: true, syntax: InputSyntax::ConstrainedString("nonempty model ID without control characters") },
+                        ObjectFieldSyntax { name: "display_name", required: false, syntax: InputSyntax::ConstrainedString("display name without control characters") },
+                        ObjectFieldSyntax { name: "context_window", required: false, syntax: POSITIVE },
+                        ObjectFieldSyntax { name: "max_output_tokens", required: false, syntax: POSITIVE },
+                        ObjectFieldSyntax { name: "thinking_levels", required: false, syntax: InputSyntax::Array(&ArraySyntax {
+                            items: InputSyntax::ConstrainedString("thinking level: none, minimal, low, medium, high, xhigh, max, or a nonempty custom token without whitespace, controls, colon or comma; default and auto are reserved"), min_items: None, max_items: None, unique: false, rule: None,
+                        }) },
+                        ObjectFieldSyntax { name: "vision", required: false, syntax: InputSyntax::Bool },
+                        ObjectFieldSyntax { name: "tool_calling", required: false, syntax: InputSyntax::Bool },
+                    ],
+                    unknown_fields: UnknownFields::Reject, rule: None,
+                }),
+                min_items: None, max_items: None, unique: false, rule: Some("manual model IDs must be unique and contain no control characters"),
+            }) },
+        ],
+    }),
+});
+const USAGE_SYNTAX: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(0), max: None, rule: Some("seconds; zero disables reuse"),
+});
 pub(crate) const GRAPH_REJECTION: &str =
     "llm_providers: configuration binding graph is invalid";
 
@@ -134,11 +181,11 @@ pub(crate) fn register(
     owner.register_presentation(
         PresentationDeclaration::new(
             USAGE_PRESENTATION, "set quota observation cache duration in seconds", [], [],
-        ).with_member_selection(MemberSelection::Scalar),
+        ).with_member_selection(MemberSelection::Scalar).with_syntax(USAGE_SYNTAX),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(PRESENTATION_KEY, PRESENTATION_DESCRIPTION, [], [])
-            .with_member_selection(PROVIDERS_SELECTION),
+            .with_member_selection(PROVIDERS_SELECTION).with_syntax(PROVIDERS_SYNTAX),
     )?;
     Ok((registry, owner))
 }
@@ -588,3 +635,31 @@ fn project_thinking_levels(value: &MemberValue<'_>) -> Option<SafeDisplayValue> 
 
 
 
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    // Spec: LLM-API-02, LLM-ACC-04, CQC-API-02
+    #[test]
+    fn provider_syntax_is_public_and_verified() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let (registry, _) = register(&scope).unwrap();
+        let graph = registry.verify().unwrap();
+        let syntax = graph.presentation_metadata_iter()
+            .find(|metadata| *metadata.key() == PRESENTATION_KEY).unwrap().syntax().unwrap();
+        let InputSyntax::Map(map) = syntax else { panic!("expected map") };
+        assert_eq!(map.key_completion, MapKeyCompletion::ConfiguredIds);
+        let InputSyntax::Object(provider) = map.value else { panic!("expected provider object") };
+        let names: Vec<_> = provider.fields.iter().map(|field| field.name).collect();
+        assert_eq!(names, ["kind", "chat_protocol", "thinking_source", "auto_discover", "default_timeout_ms", "default_max_retries", "prompt_cache", "models"]);
+        let InputSyntax::Object(cache) = provider.fields.iter().find(|field| field.name == "prompt_cache").unwrap().syntax else { panic!("expected cache object") };
+        assert_eq!(cache.fields.len(), 1);
+        assert_eq!(cache.fields[0].name, "explicit_writes");
+        let InputSyntax::Array(models) = provider.fields.iter().find(|field| field.name == "models").unwrap().syntax else { panic!("expected models array") };
+        let InputSyntax::Object(model) = models.items else { panic!("expected model object") };
+        assert!(model.fields.iter().any(|field| field.name == "id" && field.required));
+        assert_eq!(model.unknown_fields, UnknownFields::Reject);
+        assert_eq!(graph.presentation_metadata_iter().find(|metadata| *metadata.key() == USAGE_PRESENTATION).unwrap().syntax(), Some(USAGE_SYNTAX));
+    }
+}

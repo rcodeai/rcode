@@ -11,10 +11,10 @@ use crate::bindings::{
 };
 use crate::shell_config::{self, ShellConfig, NAMESPACE};
 use rcode_config_contract::{
-    BindingGraph, BindingGraphError, BindingRegistry, Candidate, ConfigPresentationPayload,
-    DeclaredInputs, FactKey, FieldAbsent, FieldKey, FieldPath, InputSyntax, OwnerDeclaration,
-    OwnerRegistration, PartialSection, PresentationBatch, PresentationKey, SafeDisplayValue,
-    SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, ConfigPresentationPayload,
+    DeclaredInputs, FactKey, FieldAbsent, FieldKey, FieldPath, InputSyntax, ObjectFieldSyntax,
+    ObjectSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PresentationBatch,
+    PresentationKey, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
     ConfigDiagnostic, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, HookOutcome,
@@ -77,8 +77,24 @@ const DEFAULT_ACTION_PRESENTATION: PresentationKey =
 const EXECUTE_POLICY_PRESENTATION: PresentationKey =
     PresentationKey::new("shell.execute_policy", EXECUTE_POLICY_PATH);
 
-const BACKEND_SYNTAX: &[&str] = &["managed", "native"];
+const BACKEND_SYNTAX: &[&str] = &["managed"];
 const ACTION_SYNTAX: &[&str] = &["allow", "deny", "ask"];
+
+// Spec: TOOL-API-02, CQC-API-02
+const EXECUTE_POLICY_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::Object(&ObjectSyntax {
+        fields: &[
+            ObjectFieldSyntax { name: "kind", required: true, syntax: InputSyntax::Enum(&["external", "builtin", "function", "source", "redirect"]) },
+            ObjectFieldSyntax { name: "target", required: true, syntax: InputSyntax::ConstrainedString("nonempty command or file target") },
+            ObjectFieldSyntax { name: "args", required: false, syntax: InputSyntax::Array(&ArraySyntax { items: InputSyntax::String, min_items: None, max_items: None, unique: false, rule: Some("omitted matches any arguments; an empty array matches zero arguments") }) },
+            ObjectFieldSyntax { name: "match", required: false, syntax: InputSyntax::Enum(&["exact", "glob"]) },
+            ObjectFieldSyntax { name: "action", required: true, syntax: InputSyntax::Enum(ACTION_SYNTAX) },
+        ],
+        unknown_fields: UnknownFields::Reject,
+        rule: Some("first match wins; omitted args matches any arguments, empty args matches none; match defaults to exact; glob uses * and ? within tokens and final ** for remaining arguments"),
+    }),
+    min_items: None, max_items: None, unique: false, rule: None,
+});
 
 /// Owner-bound shell configuration registration and exact-candidate evaluation.
 #[derive(Clone)]
@@ -418,7 +434,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         NATIVE_EXECUTABLE_PRESENTATION,
         "select the executable for the native shell backend",
-        Some(InputSyntax::String),
+        Some(InputSyntax::ConstrainedString("nonempty executable path without NUL")),
         NATIVE_EXECUTABLE_FIELD,
         NATIVE_EXECUTABLE_DEFAULT,
         NATIVE_EXECUTABLE_FINAL,
@@ -454,7 +470,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         EXECUTE_POLICY_PRESENTATION,
         "allow, deny, or ask shell operations by ordered rule",
-        None,
+        Some(EXECUTE_POLICY_SYNTAX),
         EXECUTE_POLICY_FIELD,
         EXECUTE_POLICY_DEFAULT,
         EXECUTE_POLICY_FINAL,
@@ -854,6 +870,21 @@ mod tests {
     }
 
     #[test]
+    fn shell_policy_syntax_distinguishes_optional_arguments_and_required_fields() {
+        // Spec: TOOL-API-02, CQC-API-02
+        let scope = scope(None);
+        let owner = owner(&scope);
+        let metadata = owner.registry.presentation_metadata().expect("verified metadata");
+        let syntax = metadata.iter().find(|item| item.key().name() == "shell.execute_policy").unwrap().syntax();
+        let Some(InputSyntax::Array(array)) = syntax else { panic!("expected array"); };
+        let InputSyntax::Object(object) = array.items else { panic!("expected object"); };
+        assert_eq!(object.unknown_fields, UnknownFields::Reject);
+        assert_eq!(object.fields.iter().filter(|field| field.required).map(|field| field.name).collect::<Vec<_>>(), ["kind", "target", "action"]);
+        assert!(object.fields.iter().any(|field| field.name == "args" && !field.required && matches!(field.syntax, InputSyntax::Array(array) if array.items == InputSyntax::String)));
+        assert_eq!(metadata.iter().find(|item| item.key().name() == "shell.backend").unwrap().syntax(), Some(InputSyntax::Enum(&["managed"])));
+    }
+
+    #[test]
     fn shell_owner_fields_and_presentation_metadata_are_stable() {
         let declaration = declaration();
         assert_eq!(declaration.owner, "shell");
@@ -892,7 +923,7 @@ mod tests {
         ));
         assert!(matches!(
             syntax("shell.native_executable"),
-            Some(InputSyntax::String)
+            Some(InputSyntax::ConstrainedString(_))
         ));
         assert!(matches!(syntax("shell.load_profile"), Some(InputSyntax::Bool)));
         assert!(matches!(syntax("shell.load_bashrc"), Some(InputSyntax::Bool)));
@@ -900,7 +931,7 @@ mod tests {
             syntax("shell.default_action"),
             Some(InputSyntax::Enum(values)) if values == ACTION_SYNTAX
         ));
-        assert!(syntax("shell.execute_policy").is_none());
+        assert_eq!(syntax("shell.execute_policy"), Some(EXECUTE_POLICY_SYNTAX));
     }
 
     #[tokio::test]

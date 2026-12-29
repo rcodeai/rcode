@@ -92,6 +92,7 @@ fn aggregate_endpoints(
     feedbacks: &mut [Option<VirtualFileFeedback>],
     target_feedback: Option<&str>,
     feedback: Option<&VirtualFileFeedback>,
+    content_withheld: bool,
     active_results: &mut HashSet<usize>,
     failed: &mut HashSet<String>,
 ) {
@@ -107,8 +108,14 @@ fn aggregate_endpoints(
         };
         match result {
             Ok(output) => {
-                if let Some(existing) = results[index].output.as_mut() { existing.push_str("\n\n"); existing.push_str(output); }
-                else { results[index].output = Some(output.clone()); }
+                if content_withheld {
+                    results[index].output = None;
+                } else if let Some(existing) = results[index].output.as_mut() {
+                    existing.push_str("\n\n");
+                    existing.push_str(output);
+                } else {
+                    results[index].output = Some(output.clone());
+                }
                 feedbacks[index] = last_feedback;
             }
             Err(_) if was_committed => { feedbacks[index] = last_feedback; }
@@ -150,6 +157,18 @@ pub(super) fn plan_contains_virtual(units: &[EditUnit<'_>]) -> bool {
     })
 }
 
+/// Replaces malformed-virtual-target failures with the two-line actionable diagnostic.
+///
+/// Spec: TOOL-API-06, PROTO-API-04
+fn enrich_malformed_results(scope: &Scope, mut results: Vec<TargetResult>) -> Vec<TargetResult> {
+    for result in &mut results {
+        if result.status == "failure" && parse_virtual_target(&result.path).is_err() {
+            result.error = Some(crate::virtual_access::malformed_target_message(scope, &result.path));
+        }
+    }
+    results
+}
+
 pub(super) async fn execute(
     state: &EditState,
     scope: &Scope,
@@ -168,12 +187,21 @@ pub(super) async fn execute(
     let execution_id = presentation.map(|handle| handle.snapshot().execution_id)
         .unwrap_or_else(|| format!("virtual-edit-direct-{}", DIRECT_EDIT_ID.fetch_add(1, Ordering::Relaxed)));
     let mut display = presentation.map(|_| EditDisplay::default());
+    if let Some(display) = display.as_mut() {
+        display.mark_virtual();
+    }
     let units = match plan {
         Ok(units) => units,
         Err(error) => {
             let mut seen = HashSet::new();
             let results = inspection.paths.iter().filter(|path| seen.insert(key(path, &path_policy)))
                 .map(|path| TargetResult { path: path.clone(), status: "failure".into(), output: None, error: Some(error.to_string()), truncated: false, feedback: None }).collect();
+            let results = enrich_malformed_results(scope, results);
+            if let (Some(presentation), Some(display)) = (presentation, display) {
+                if let Some(extra) = display.into_extra() {
+                    let _ = presentation.submit_extra(extra);
+                }
+            }
             return Ok(envelope(results, workspace.max_output_bytes));
         }
     };
@@ -327,13 +355,11 @@ pub(super) async fn execute(
             aliases.get(&identity).cloned().unwrap_or(identity)
         });
         let feedback_value = feedback.as_ref().and_then(|effect| effect.feedback.as_ref());
-        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &result_indices, &mut results, &mut feedbacks, feedback_target.as_deref(), feedback_value, &mut active_results, &mut failed);
+        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &result_indices, &mut results, &mut feedbacks, feedback_target.as_deref(), feedback_value, effects.content_withheld, &mut active_results, &mut failed);
     }
     if let (Some(presentation), Some(display)) = (presentation, display) {
-        if display.has_observation() {
-            if let Some(extra) = display.into_extra() {
-                let _ = presentation.submit_extra(extra);
-            }
+        if let Some(extra) = display.into_extra() {
+            let _ = presentation.submit_extra(extra);
         }
     }
     let results = results.into_iter().zip(feedbacks).enumerate()
@@ -341,6 +367,7 @@ pub(super) async fn execute(
             (active_results.contains(&index) && !hidden_results.contains(&index))
                 .then(|| result.with_feedback(feedback))
         }).collect();
+    let results = enrich_malformed_results(scope, results);
     let output = envelope(results, workspace.max_output_bytes);
     if direct {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&output) {
@@ -400,13 +427,53 @@ mod tests {
         let mut failed = HashSet::new();
         let mut feedbacks = vec![None; results.len()];
         let result = Err(policy::tool_error("destination written; source removal failed"));
-        aggregate_endpoints(vec!["source".into(), "destination".into()], "source", &HashSet::from(["destination".into()]), &committed, &result, &indices, &mut results, &mut feedbacks, None, None, &mut active, &mut failed);
+        aggregate_endpoints(vec!["source".into(), "destination".into()], "source", &HashSet::from(["destination".into()]), &committed, &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
         assert_eq!(results[0].status, "failure");
         assert!(results[0].error.as_deref().unwrap().contains("source removal failed"));
         assert_eq!(results[1].status, "success");
         assert!(results[1].error.is_none());
         assert_eq!(active, HashSet::from([0, 1]));
         assert_eq!(failed, HashSet::from(["source".into()]));
+    }
+
+    #[test]
+    fn virtual_files_withheld_aggregation_clears_content_and_keeps_destination_feedback() {
+        let mut results = vec![target("mem://source"), target("mem://destination")];
+        results[0].output = Some("stale source diff".into());
+        results[1].output = Some("stale destination diff".into());
+        let indices = HashMap::from([("source".into(), 0), ("destination".into(), 1)]);
+        let committed = HashSet::from(["source".into(), "destination".into()]);
+        let mut active = HashSet::new();
+        let mut failed = HashSet::new();
+        let mut feedbacks = vec![None; results.len()];
+        let feedback = VirtualFileFeedback {
+            message: Some("accepted".into()),
+            ..VirtualFileFeedback::default()
+        };
+        let result = Ok("staged diff".into());
+        aggregate_endpoints(
+            vec!["source".into(), "destination".into()],
+            "source",
+            &HashSet::new(),
+            &committed,
+            &result,
+            &indices,
+            &mut results,
+            &mut feedbacks,
+            Some("destination"),
+            Some(&feedback),
+            true,
+            &mut active,
+            &mut failed,
+        );
+        assert_eq!(active, HashSet::from([0, 1]));
+        assert!(results[0].output.is_none());
+        assert!(results[1].output.is_none());
+        assert!(feedbacks[0].is_none());
+        assert_eq!(
+            feedbacks[1].as_ref().and_then(|value| value.message.as_deref()),
+            Some("accepted")
+        );
     }
 
     #[test]
@@ -418,7 +485,7 @@ mod tests {
         let mut failed = HashSet::new();
         let mut feedbacks = vec![None; results.len()];
         let result = Ok("moved".into());
-        aggregate_endpoints(vec!["source".into(), "staged".into(), "inspected".into()], "source", &HashSet::from(["inspected".into()]), &committed, &result, &indices, &mut results, &mut feedbacks, None, None, &mut active, &mut failed);
+        aggregate_endpoints(vec!["source".into(), "staged".into(), "inspected".into()], "source", &HashSet::from(["inspected".into()]), &committed, &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
         assert_eq!(active, HashSet::from([0, 1]));
         assert_eq!(results[1].output.as_deref(), Some("moved"));
         assert!(results[2].output.is_none());
@@ -448,7 +515,7 @@ mod alias_regression_tests {
         let mut failed = HashSet::new();
         let mut feedbacks = vec![None; results.len()];
         let result = Err(policy::tool_error("hunk did not match"));
-        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &indices, &mut results, &mut feedbacks, None, None, &mut active, &mut failed);
+        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
         assert_eq!(results[0].status, "failure");
         assert!(results[0].error.as_deref().unwrap().contains("hunk did not match"));
         assert_eq!(active, HashSet::from([0]));
@@ -469,7 +536,7 @@ mod alias_regression_tests {
         let mut failed = HashSet::new();
         let mut feedbacks = vec![None; results.len()];
         let result = Err(policy::tool_error("source removal failed"));
-        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &indices, &mut results, &mut feedbacks, None, None, &mut active, &mut failed);
+        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
         assert_eq!(results[0].status, "failure");
         assert_eq!(results[1].status, "success");
         assert_eq!(active, HashSet::from([0, 1]));
@@ -486,7 +553,7 @@ mod alias_regression_tests {
         let mut failed = HashSet::new();
         let mut feedbacks = vec![None; results.len()];
         let result = Err(error);
-        aggregate_endpoints(vec!["/source".into(), "memory://outside".into(), "/same-domain".into()], "/source", &rejected.into_iter().collect(), &HashSet::new(), &result, &indices, &mut results, &mut feedbacks, None, None, &mut active, &mut failed);
+        aggregate_endpoints(vec!["/source".into(), "memory://outside".into(), "/same-domain".into()], "/source", &rejected.into_iter().collect(), &HashSet::new(), &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
         assert_eq!(active, HashSet::from([0, 1]));
         assert_eq!(results[0].status, "failure");
         assert_eq!(results[1].status, "failure");
@@ -512,6 +579,7 @@ mod attempted_endpoint_tests {
             attempted: vec!["mem://source".into(), "mem://actual".into()],
             committed: Vec::new(),
             feedback: None,
+            content_withheld: false,
         };
         let paths = ["mem://source", "mem://actual", "mem://later"];
         let keys: Vec<_> = paths.iter().map(|path| key(path, &policy)).collect();
@@ -524,7 +592,7 @@ mod attempted_endpoint_tests {
         let mut active = HashSet::new();
         let mut failed = HashSet::new();
         let result = Err(policy::tool_error("version conflict"));
-        aggregate_endpoints(keys, &key(&unit.path, &policy), &destinations, &HashSet::new(), &result, &indices, &mut results, &mut feedbacks, None, None, &mut active, &mut failed);
+        aggregate_endpoints(keys, &key(&unit.path, &policy), &destinations, &HashSet::new(), &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
         assert_eq!(active, HashSet::from([0, 1]));
         assert_eq!(results[0].status, "failure");
         assert_eq!(results[1].status, "failure");

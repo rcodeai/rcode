@@ -282,7 +282,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             LOG_FILTER_PRESENTATION,
             "filter diagnostic log output",
-            InputSyntax::String,
+            InputSyntax::ConstrainedString("valid EnvFilter directive syntax"),
             LOG_FILTER.id(),
             DEFAULT_LOG_FILTER.id(),
             LOG_FILTER_FIELD,
@@ -298,7 +298,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             LOG_FILE_PRESENTATION,
             "write diagnostic logs to a file",
-            InputSyntax::String,
+            InputSyntax::ConstrainedString("file path; expands home; no trailing separator or final . or .."),
             LOG_FILE.id(),
             DEFAULT_LOG_FILE.id(),
             LOG_FILE_FIELD,

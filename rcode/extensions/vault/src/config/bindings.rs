@@ -61,6 +61,7 @@ const SYSTEM_STORAGE_DESCRIPTION: &str =
     "select OS credential storage or a local key file for vault key custody";
 const STORE_PATH_DESCRIPTION: &str = "set the local encrypted vault database file path";
 const KEY_PATH_DESCRIPTION: &str = "set the local fallback vault key file path";
+const PATH_SYNTAX_RULE: &str = "absolute or home-relative ~/ file path; expands home; store and key paths must differ";
 
 fn context_copy(context: &ConfigResolutionContext) -> ConfigResolutionContext {
     ConfigResolutionContext::new(context.home_dir().map(Path::to_path_buf))
@@ -189,7 +190,7 @@ pub(crate) fn register(
             [STORE_PATH_VALUE.id(), STORE_PATH_DEFAULT.id()],
             [STORE_PATH_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::String),
+        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE)),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -198,7 +199,7 @@ pub(crate) fn register(
             [KEY_PATH_VALUE.id(), KEY_PATH_DEFAULT.id()],
             [KEY_PATH_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::String),
+        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE)),
     )?;
 
     Ok(owner)
@@ -825,12 +826,12 @@ mod tests {
             (
                 STORE_PATH_FIELD,
                 STORE_PATH_DESCRIPTION,
-                InputSyntax::String,
+                InputSyntax::ConstrainedString(PATH_SYNTAX_RULE),
             ),
             (
                 KEY_PATH_FIELD,
                 KEY_PATH_DESCRIPTION,
-                InputSyntax::String,
+                InputSyntax::ConstrainedString(PATH_SYNTAX_RULE),
             ),
         ] {
             let path = ConfigPath::new([CONFIG_NAMESPACE, field]).expect("field path");

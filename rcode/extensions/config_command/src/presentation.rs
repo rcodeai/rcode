@@ -1,7 +1,7 @@
 use crate::completion::display_path;
 use rcode_config_contract::{
     parse_editor_path, parse_editor_show_path, BindingRegistry, ConfigEditor, Disclosure,
-    DisplayRole, EditorError, EditorStatus, Inspection, InspectionUnavailable,
+    DisplayRole, EditorError, EditorStatus, Inspection, InspectionUnavailable, NestedMemberInspection,
     PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
     PresentationRow, PresentationView, ProtectedEntry, ProtectedPathSegment, SafeDisplayValue,
     SaveWarning,
@@ -353,6 +353,9 @@ fn render_inspection(
     path_supplied: bool,
     field: Option<&str>,
 ) -> Rendered {
+    if let Some(nested) = &inspection.nested {
+        return render_nested_member(nested);
+    }
     if inspection.rows.is_empty() && inspection.protected.is_empty() {
         return match inspection.unavailable {
             Some(InspectionUnavailable::Unregistered) => unregistered_output(path_supplied, field),
@@ -367,6 +370,37 @@ fn render_inspection(
             &mut rendered.presentation,
             "Some registered settings were withheld because their configuration evidence is unavailable.",
             Role::Warning,
+        );
+    }
+    rendered
+}
+
+// Spec: CCM-API-01/02. The member is already released by the editor.
+fn render_nested_member(nested: &NestedMemberInspection) -> Rendered {
+    let mut rendered = Rendered::popup();
+    rendered.presentation.quote_blocks = true;
+    push_role(&mut rendered.presentation, "Safe configuration settings:", Role::Heading);
+    push_static(&mut rendered.presentation, "\n\n");
+    let segments = nested.path.segments();
+    let Some((key, parent)) = segments.split_last() else { return rendered };
+    if !parent.is_empty() {
+        push_section_header(&mut rendered.presentation, parent.iter().map(String::as_str));
+        push_static(&mut rendered.presentation, "\n");
+    }
+    push_role(&mut rendered.presentation, &display_path([key]), Role::Key);
+    push_role(&mut rendered.presentation, " = ", Role::Delimiter);
+    push_projected_value(&mut rendered.presentation, &nested.value);
+    if has_quoted_sections(&nested.value) {
+        push_static(&mut rendered.presentation, "\n\n");
+        let mut path = segments.to_vec();
+        render_view_value(
+            &mut rendered.presentation,
+            &mut path,
+            "(effective)",
+            "(effective)",
+            &nested.value,
+            1,
+            &mut false,
         );
     }
     rendered
@@ -1449,6 +1483,7 @@ extra = <hidden>
                 rows: Vec::new(),
                 protected: Vec::new(),
                 unavailable: Some(InspectionUnavailable::Unregistered),
+                nested: None,
             },
             true,
             Some(&canonical),
@@ -1458,6 +1493,7 @@ extra = <hidden>
                 rows: Vec::new(),
                 protected: Vec::new(),
                 unavailable: Some(InspectionUnavailable::Withheld),
+                nested: None,
             },
             true,
             Some(&canonical),
@@ -1475,11 +1511,67 @@ extra = <hidden>
                 rows: Vec::new(),
                 protected: Vec::new(),
                 unavailable: Some(InspectionUnavailable::Unregistered),
+                nested: None,
             },
             true,
             None,
         );
         assert!(!missing_field.presentation.plain_text().contains("Field:"));
+    }
+
+    #[test]
+    fn nested_inspection_renders_only_released_effective_member() {
+        // Spec: CCM-API-01/02.
+        let inspection = Inspection {
+            rows: Vec::new(),
+            protected: Vec::new(),
+            unavailable: None,
+            nested: Some(NestedMemberInspection {
+                path: ConfigPath::new(["providers", "é.key", "settings"]).unwrap(),
+                ancestor: PresentationKey::new("provider", FieldPath::new(&["providers"])),
+                value: SafeDisplayValue::inline_table(vec![
+                    ("safe".to_string(), SafeDisplayValue::string("value{test}")),
+                ]),
+            }),
+        };
+        let result = render_inspection(&inspection, true, None);
+        let text = result.presentation.plain_text();
+        assert!(result.presentation.quote_blocks);
+        assert!(text.contains("[providers.\"é.key\"]"));
+        assert!(text.contains("settings = <table>"));
+        assert!(text.contains("[providers.\"é.key\".settings] (effective)"));
+        assert!(text.contains("safe = \"value{test}\""));
+        assert!(!text.contains("default:"));
+        assert!(!text.contains("source:"));
+        assert!(!text.contains("Protected settings"));
+    }
+
+    #[test]
+    fn nested_inspection_table_array_has_only_effective_labels() {
+        // Spec: CCM-API-02.
+        let inspection = Inspection {
+            rows: Vec::new(),
+            protected: Vec::new(),
+            unavailable: None,
+            nested: Some(NestedMemberInspection {
+                path: ConfigPath::new(["section", "servers"]).unwrap(),
+                ancestor: PresentationKey::new("section", FieldPath::new(&["section"])),
+                value: SafeDisplayValue::array(vec![
+                    SafeDisplayValue::inline_table(vec![
+                        ("host".to_string(), SafeDisplayValue::string("a\u{001b}b")),
+                    ]),
+                    SafeDisplayValue::inline_table(vec![
+                        ("host".to_string(), SafeDisplayValue::string("second")),
+                    ]),
+                ]),
+            }),
+        };
+        let rendered = render_inspection(&inspection, true, None);
+        let text = rendered.presentation.plain_text();
+        assert!(text.contains("servers = <array of tables>"));
+        assert_eq!(text.matches("[[section.servers]] (effective)").count(), 2);
+        assert!(!text.contains('\u{001b}'));
+        assert!(!text.contains("source:"));
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn insert_nested(document: &mut ConfigDocument, path: &[String], value: Value) {
     }
 }
 
-fn valid_overlay_path(path: &[String]) -> bool {
+pub(super) fn valid_overlay_path(path: &[String]) -> bool {
     if path.is_empty() || path.iter().any(String::is_empty) {
         return false;
     }
@@ -1521,6 +1521,7 @@ impl LoaderCore {
         let mut state_guard = lock(&state);
         {
             let state = &mut *state_guard;
+            state.virtual_files.advance_epoch();
             if state.accepted_source_observation.as_ref() != Some(&published) {
                 state.accepted_source_generation =
                     state.accepted_source_generation.wrapping_add(1);

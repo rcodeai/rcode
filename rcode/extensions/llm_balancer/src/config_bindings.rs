@@ -1,6 +1,7 @@
 //! Owner-local configuration metadata and presentation (BAL-API-01).
 use std::sync::Arc;
 use rcode_config_contract::{ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, MemberScalar, MemberSelection, MemberValue, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
+use rcode_config_contract::{ArraySyntax, FloatSyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax};
 use rcode_core::{ConfigResolutionContext, CoreResult, HookOutcome, Scope};
 use crate::config::{self, Config};
 
@@ -30,6 +31,54 @@ const GROUPS: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
     ])),
 ]));
 
+// Spec: BAL-API-01, CQC-API-02
+const PATTERN: InputSyntax = InputSyntax::ConstrainedString("nonempty pattern without control characters");
+const MAPPINGS: InputSyntax = InputSyntax::Map(&MapSyntax {
+    key: MapKeySyntax { non_empty: true, rule: Some("member pattern without control characters") },
+    value: InputSyntax::ConstrainedString("nonempty physical model name without control characters"),
+    key_completion: MapKeyCompletion::None, rule: Some("at least one member mapping is required"),
+});
+const GROUP_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
+    key: MapKeySyntax { non_empty: true, rule: Some("nonempty group ID without control characters or wildcard characters; existing ID validation") },
+    key_completion: MapKeyCompletion::ConfiguredIds, rule: None,
+    value: InputSyntax::Object(&ObjectSyntax {
+        unknown_fields: UnknownFields::Reject, rule: Some("member patterns select enabled physical provider IDs"),
+        fields: &[
+            ObjectFieldSyntax { name: "members", required: true, syntax: InputSyntax::Array(&ArraySyntax { items: PATTERN, min_items: Some(1), max_items: None, unique: false, rule: Some("control-free patterns of enabled physical provider IDs") }) },
+            ObjectFieldSyntax { name: "exclude", required: false, syntax: InputSyntax::Array(&ArraySyntax { items: PATTERN, min_items: None, max_items: None, unique: false, rule: Some("control-free patterns of enabled physical provider IDs") }) },
+            ObjectFieldSyntax { name: "strategy", required: false, syntax: InputSyntax::Enum(&["least_sessions"]) },
+            ObjectFieldSyntax { name: "models", required: false, syntax: InputSyntax::Map(&MapSyntax {
+                key: MapKeySyntax { non_empty: true, rule: Some("model alias without control characters") },
+                value: MAPPINGS, key_completion: MapKeyCompletion::None, rule: None,
+            }) },
+            ObjectFieldSyntax { name: "failover", required: false, syntax: InputSyntax::Object(&ObjectSyntax {
+                unknown_fields: UnknownFields::Reject, rule: None,
+                fields: &[
+                    ObjectFieldSyntax { name: "http_status", required: false, syntax: InputSyntax::Array(&ArraySyntax {
+                        items: InputSyntax::Integer(&IntegerSyntax { min: Some(400), max: Some(599), rule: None }),
+                        min_items: None, max_items: None, unique: false, rule: None,
+                    }) },
+                    ObjectFieldSyntax { name: "network_error", required: false, syntax: InputSyntax::Bool },
+                    ObjectFieldSyntax { name: "timeout", required: false, syntax: InputSyntax::Bool },
+                    ObjectFieldSyntax { name: "cooldown_secs", required: false, syntax: InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: None, rule: None }) },
+                    ObjectFieldSyntax { name: "respect_retry_after", required: false, syntax: InputSyntax::Bool },
+                    ObjectFieldSyntax { name: "usage", required: false, syntax: InputSyntax::Array(&ArraySyntax {
+                        min_items: None, max_items: None, unique: false, rule: None,
+                        items: InputSyntax::Object(&ObjectSyntax {
+                            unknown_fields: UnknownFields::Reject, rule: Some("exactly one remaining threshold is required"),
+                            fields: &[
+                                ObjectFieldSyntax { name: "limit", required: true, syntax: PATTERN },
+                                ObjectFieldSyntax { name: "remaining_ratio_below", required: false, syntax: InputSyntax::Float(&FloatSyntax { min: Some("0.0"), max: Some("1.0"), finite: true, rule: None }) },
+                                ObjectFieldSyntax { name: "remaining_below", required: false, syntax: InputSyntax::Float(&FloatSyntax { min: Some("0.0"), max: None, finite: true, rule: None }) },
+                            ],
+                        }),
+                    }) },
+                ],
+            }) },
+        ],
+    }),
+});
+
 pub(crate) fn register(scope: &Scope) -> CoreResult<()> {
     let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
     let owner = registry.register_owner(OwnerDeclaration::new(
@@ -47,7 +96,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<()> {
             None => inputs.get(&DEFAULT).map(|value| value.as_ref().clone()),
         })
     }))?;
-    owner.register_presentation(PresentationDeclaration::new(PRESENTATION, "configure virtual provider groups and routing policy", [], []).with_member_selection(GROUPS))?;
+    owner.register_presentation(PresentationDeclaration::new(PRESENTATION, "configure virtual provider groups and routing policy", [], []).with_member_selection(GROUPS).with_syntax(GROUP_SYNTAX))?;
     scope.hooks().register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_, batch: &mut PresentationBatch| {
         let owner = owner.clone();
         Box::pin(async move {
@@ -93,5 +142,34 @@ fn project(value: MemberValue<'_>) -> Option<SafeDisplayValue> {
             let entries = fields.into_iter().filter(|(_, value)| !matches!(value, MemberValue::Absent)).map(|(key, value)| Some((key.to_owned(), project(value)?))).collect::<Option<_>>()?;
             Some(SafeDisplayValue::inline_table(entries))
         }
+    }
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    // Spec: BAL-API-01, BAL-ACC-01, CQC-API-02
+    #[test]
+    fn balancer_syntax_limits_configured_keys_to_root() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        register(&scope).unwrap();
+        let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+        let graph = registry.verify().unwrap();
+        let syntax = graph.presentation_metadata_iter()
+            .find(|metadata| *metadata.key() == PRESENTATION).unwrap().syntax().unwrap();
+        let InputSyntax::Map(root) = syntax else { panic!("expected map") };
+        assert_eq!(root.key_completion, MapKeyCompletion::ConfiguredIds);
+        let InputSyntax::Object(group) = root.value else { panic!("expected group") };
+        let InputSyntax::Map(aliases) = group.fields.iter().find(|field| field.name == "models").unwrap().syntax else { panic!("expected aliases") };
+        assert_eq!(aliases.key_completion, MapKeyCompletion::None);
+        let InputSyntax::Map(mappings) = aliases.value else { panic!("expected mappings") };
+        assert_eq!(mappings.key_completion, MapKeyCompletion::None);
+        let InputSyntax::Object(failover) = group.fields.iter().find(|field| field.name == "failover").unwrap().syntax else { panic!("expected failover") };
+        let InputSyntax::Array(usage) = failover.fields.iter().find(|field| field.name == "usage").unwrap().syntax else { panic!("expected usage") };
+        let InputSyntax::Object(rule) = usage.items else { panic!("expected usage rule") };
+        assert!(rule.rule.unwrap().contains("exactly one"));
+        let InputSyntax::Float(ratio) = rule.fields.iter().find(|field| field.name == "remaining_ratio_below").unwrap().syntax else { panic!("expected ratio") };
+        assert_eq!((ratio.min, ratio.max, ratio.finite), (Some("0.0"), Some("1.0"), true));
     }
 }

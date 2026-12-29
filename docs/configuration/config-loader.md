@@ -149,6 +149,24 @@ For this loader owner, the public fields are `path`, `watch_enabled`, `debounce_
 
 Save protections are unchanged: only explicitly submitted raw overlay literals are written to the active selected TOML file, with sensitive/credential/unknown warnings and confirmation; `!command`, environment-derived, default/source/effective-derived values are never serialized.
 
+## Configuration virtual files
+
+When `config_loader` is composed, it registers one `config://` provider on the canonical root `VirtualFileRegistry` during `init` (`CFG-API-11`, `PROTO-API-04`). It recognizes only three lowercase, case-sensitive routes: `values/<canonical TOML dotted key>`, `groups/` or `groups/<canonical dotted prefix>`, and `definitions/<canonical key>`.
+
+Dotted keys and prefixes use exact canonical TOML dotted-key syntax. A segment is bare only when every byte is ASCII alphanumeric, `_`, or `-`; other segments use one TOML basic-quoted key, such as `providers."a.b"`. Input must match that canonical rendering exactly, with no whitespace, quote aliases, trailing dots, percent or URI decoding, normalization, query, or fragment.
+
+`config://values/<key>` reads one declared setting as a single canonical TOML literal with a stable opaque version. Declared keys remain readable from released owner defaults even when unset. `write` and ordinary `edit` accept one nonexecutable TOML value expression, apply replacement `set` semantics to the shared temporary overlay, and reject `Delete`, `Move`, executable `!command` values, and overrides of `config_loader.path`, `config_loader.env_prefix`, or their ancestors. Escaped `\!` remains literal.
+
+The `groups` and `definitions` routes are read-only JSON metadata. `groups/` returns a sorted JSON array of public `key`, `path`, and `description` objects; `groups/<prefix>` limits it to keys whose decoded path segments start with that prefix. `definitions/<key>` returns `key`, `path`, `description`, and `syntax` (or `null`), or no entry for a well-formed unregistered key. Neither route returns values, defaults, examples, source flags, closures, or schemas, invokes presentation callbacks, or accepts `Write`, `Edit`, `Delete`, or `Move`.
+
+`Sensitive` and `Credential` settings are hard-coded write-only, even when policy allows or an approval authorizes `Read` or `Edit`. Any enclosing aggregate or subtree containing such a path is also write-only. A blind `Write` preimage returns empty text and a metadata-only opaque token without leaking existence or value. `Missing` commits, `Delete`, `Move`, and unknown, withheld, unproven, or command-derived reads fail closed.
+
+A virtual `Write` or ordinary `Edit` changes only the shared temporary overlay and never writes TOML, creates files, or calls save. Accepted entries join ordinary overlay state with no special save exclusion and are saved only by explicit `/config save`, using its all-entry plan, plaintext warnings, and one-shot confirmation. For proven ordinary settings, commit success returns the released canonical TOML literal and applied or pending status.
+
+When the committed body is unavailable, withheld, or unproven, including `Sensitive` and `Credential` writes, the result sets `content_withheld = true` and returns only value-free feedback such as `accepted` and any authorized `pending` flag. Runtime then suppresses diffs, snapshots, and read credit.
+
+When no `tool_runtime.virtual_files` rule matches, the provider's `default_action` returns `allow` only for metadata `Read` of valid `groups` and `definitions` routes. It returns `ask` for every other request, including all `values` access and every write or edit. Explicit user rules always take precedence over this default.
+
 ## Extension-provided configuration
 
 The Loader collects extension overrides through Core's asynchronous `prepare_sources` pass, before any extension's `init` and once on every full reload.

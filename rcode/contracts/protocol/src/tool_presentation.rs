@@ -41,7 +41,7 @@ pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of one terminal-safe single-line result header suffix.
 pub const TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES: usize = 256;
 const TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
-const TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES: usize = TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
+const TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_SCALARS: usize = 240;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -140,7 +140,8 @@ pub struct ToolPreview {
 /// preserved only with nonempty Markdown and never triggers a server-side line cut.
 /// `header_suffix` is terminal-safe single-line plain text within
 /// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES`] UTF-8 bytes and may stand alone with
-/// empty Markdown.
+/// empty Markdown. `failure_reason` is an optional direct tool-owned failure reason selected
+/// only for confirmed failures and never rendered as Markdown body or header suffix.
 ///
 /// Spec: PROTO-API-13
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,10 +152,12 @@ pub struct ToolResultDisplay {
     pub max_lines: Option<NonZeroU16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 impl ToolResultDisplay {
-    /// Creates a Markdown-only display with no line hint or header suffix.
+    /// Creates a Markdown-only display with no line hint, header suffix or direct reason.
     ///
     /// Spec: PROTO-API-13
     pub fn markdown(markdown: String) -> Self {
@@ -162,6 +165,7 @@ impl ToolResultDisplay {
             markdown,
             max_lines: None,
             header_suffix: None,
+            failure_reason: None,
         }
     }
 }
@@ -287,6 +291,7 @@ impl ToolPresentation {
             markdown,
             max_lines,
             header_suffix,
+            ..
         }) = display
         else {
             return;
@@ -349,6 +354,15 @@ impl ToolPresentation {
         let provider_extra = display
             .and_then(|display| display.provider_extra.as_ref())
             .filter(|extra| !backgrounded && provider_extra_within_budget(extra));
+        let failure_reason_trusted = self.status == ToolPresentationStatus::Failed
+            && trusted_failure_summary_valid(&self.summary)
+            && confirmed_failure_output(message).is_some_and(|output| {
+                self.summary != generic_failure_summary(output)
+                    && match display {
+                        Some(record) => record.failure_reason_trusted,
+                        None => self.summary != ToolPresentationStatus::Failed.label(),
+                    }
+            });
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -372,6 +386,7 @@ impl ToolPresentation {
             display_eligible,
             display_id,
             provider_extra,
+            failure_reason_trusted,
         };
         if let Ok(value) = serde_json::to_value(metadata) {
             message
@@ -430,6 +445,7 @@ impl ToolPresentation {
         } else {
             self.consumed_report_execution_ids.clone()
         };
+        let failure_reason_trusted = report_failure_reason_trusted(self, message);
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -453,6 +469,7 @@ impl ToolPresentation {
             display_eligible: None,
             display_id: None,
             provider_extra: None,
+            failure_reason_trusted,
         };
         let Ok(value) = serde_json::to_value(metadata) else {
             return false;
@@ -764,6 +781,7 @@ struct SealedDisplayRecord {
     eligible: bool,
     display_id: Option<String>,
     provider_extra: Option<Map<String, Value>>,
+    failure_reason_trusted: bool,
 }
 
 #[derive(Clone)]
@@ -1251,6 +1269,7 @@ impl ToolPresentationOwner {
                     eligible: false,
                     display_id: None,
                     provider_extra: None,
+                    failure_reason_trusted: false,
                 });
             (inner.presentation.clone(), record)
         };
@@ -1288,6 +1307,7 @@ impl ToolPresentationOwner {
                     eligible: false,
                     display_id: None,
                     provider_extra: None,
+                    failure_reason_trusted: false,
                 });
             (inner.presentation.clone(), record)
         };
@@ -1367,6 +1387,7 @@ impl ToolPresentationOwner {
             staged,
             had_preview,
             pre_render_eligible,
+            confirmed_failure,
         ) = {
             let mut inner = self.handle.lock();
             if inner.sealed || inner.finishing {
@@ -1386,17 +1407,10 @@ impl ToolPresentationOwner {
                     result.call_id == inner.presentation.call_id
                         && result.name == inner.presentation.name
                 });
-            let failure_summary = match result {
-                Some(result)
-                    if !backgrounded
-                        && status == ToolPresentationStatus::Failed
-                        && matches_result
-                        && result.is_error =>
-                {
-                    failure_summary_reason(&result.output)
-                }
-                _ => None,
-            };
+            let confirmed_failure = !backgrounded
+                && status == ToolPresentationStatus::Failed
+                && matches_result
+                && result.is_some_and(|result| result.is_error);
             let pre_render_eligible = !backgrounded
                 && status != ToolPresentationStatus::OutcomeUnknown
                 && matches_result
@@ -1423,9 +1437,7 @@ impl ToolPresentationOwner {
                 staged.content = None;
             } else {
                 staged.status = status;
-                if let Some(reason) = failure_summary {
-                    staged.summary = reason;
-                } else if inner.summary_override.is_none() {
+                if inner.summary_override.is_none() {
                     staged.summary = status.label().to_string();
                 }
                 match result {
@@ -1456,6 +1468,7 @@ impl ToolPresentationOwner {
                 staged,
                 had_preview,
                 pre_render_eligible,
+                confirmed_failure,
             )
         };
         let hook_rewritten = staged.hook_rewritten;
@@ -1489,7 +1502,19 @@ impl ToolPresentationOwner {
                 return None;
             }
             let mut finalized = staged;
-            finalized.set_result_display(if rendered_eligible { rendered } else { None });
+            let rendered = if rendered_eligible { rendered } else { None };
+            let mut failure_reason_trusted = false;
+            if confirmed_failure {
+                let (summary, trusted) = projected_failure_summary(
+                    result.map(|result| result.output.as_str()).unwrap_or_default(),
+                    rendered
+                        .as_ref()
+                        .and_then(|display| display.failure_reason.as_deref()),
+                );
+                finalized.summary = summary;
+                failure_reason_trusted = trusted;
+            }
+            finalized.set_result_display(rendered);
             inner.presentation = finalized;
             inner.sealed = true;
             inner.finishing = false;
@@ -1508,6 +1533,7 @@ impl ToolPresentationOwner {
                 } else {
                     None
                 },
+                failure_reason_trusted,
             });
             let notifier = if had_preview {
                 inner.preview_notifier.clone()
@@ -2107,18 +2133,23 @@ fn normalize_result_display(display: ToolResultDisplay) -> Option<ToolResultDisp
         markdown,
         max_lines,
         header_suffix,
+        failure_reason,
     } = display;
     let markdown = normalize_result_markdown(markdown);
     let header_suffix = header_suffix
         .as_deref()
         .and_then(sanitize_result_header_suffix);
-    if markdown.is_none() && header_suffix.is_none() {
+    let failure_reason = failure_reason
+        .as_deref()
+        .and_then(sanitize_failure_reason);
+    if markdown.is_none() && header_suffix.is_none() && failure_reason.is_none() {
         return None;
     }
     Some(ToolResultDisplay {
         max_lines: if markdown.is_some() { max_lines } else { None },
         markdown: markdown.unwrap_or_default(),
         header_suffix,
+        failure_reason,
     })
 }
 
@@ -2246,6 +2277,82 @@ fn apply_report_consumed_report_execution_ids(
     }
 }
 
+fn apply_report_trusted_summary(
+    presentation: &mut ToolPresentation,
+    message: &DialogMessage,
+    report: &BgTaskReport,
+    expected_session: &SessionId,
+    expected_agent: &AgentId,
+) {
+    if presentation.status != ToolPresentationStatus::Failed {
+        return;
+    }
+    if report.validate().is_err()
+        || report.status != BgTaskStatus::Failed
+        || !report_owner_matches(report, expected_session, expected_agent)
+        || !report.result.as_ref().is_some_and(|result| {
+            result.is_error
+                && result.call_id == report.request.id
+                && result.name == report.request.name
+        })
+    {
+        return;
+    }
+    let Some(value) = message.extra.get(TOOL_PRESENTATION_KEY) else {
+        return;
+    };
+    let Ok(metadata) = serde_json::from_value::<ToolPresentationMetadata>(value.clone()) else {
+        return;
+    };
+    if metadata.version != 1
+        || !metadata.failure_reason_trusted
+        || metadata.session_id != presentation.session_id
+        || metadata.agent_id != presentation.agent_id
+        || metadata.turn_id != presentation.turn_id
+        || metadata.execution_id != presentation.execution_id
+        || metadata.call_id != presentation.call_id
+        || metadata.name != presentation.name
+        || metadata.is_root != presentation.is_root
+        || metadata.parent_execution_id != presentation.parent_execution_id
+        || metadata.status != ToolPresentationStatus::Failed
+        || metadata._display_eligible.is_some()
+        || metadata._display_id.is_some()
+        || metadata._provider_extra.is_some()
+        || !trusted_failure_summary_valid(&metadata.summary)
+    {
+        return;
+    }
+    presentation.summary = metadata.summary;
+}
+
+fn report_failure_reason_trusted(
+    presentation: &ToolPresentation,
+    message: &DialogMessage,
+) -> bool {
+    if presentation.status != ToolPresentationStatus::Failed
+        || !trusted_failure_summary_valid(&presentation.summary)
+        || presentation.summary == ToolPresentationStatus::Failed.label()
+    {
+        return false;
+    }
+    let Some(report) = message.bg_task_report() else {
+        return false;
+    };
+    if report.validate().is_err() || report.status != BgTaskStatus::Failed {
+        return false;
+    }
+    let Some(result) = report.result.as_ref() else {
+        return false;
+    };
+    if !result.is_error
+        || result.call_id != report.request.id
+        || result.name != report.request.name
+    {
+        return false;
+    }
+    presentation.summary != generic_failure_summary(&result.output)
+}
+
 fn append_utf8_tail(target: &mut String, text: &str, max_bytes: usize) {
     if text.len() >= max_bytes {
         let mut start = text.len() - max_bytes;
@@ -2297,6 +2404,8 @@ struct ToolPresentationMetadataRef<'a> {
     display_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_extra: Option<&'a Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    failure_reason_trusted: bool,
 }
 
 #[derive(Deserialize)]
@@ -2334,6 +2443,8 @@ struct ToolPresentationMetadata {
     _display_id: Option<Value>,
     #[serde(default, rename = "provider_extra")]
     _provider_extra: Option<Value>,
+    #[serde(default)]
+    failure_reason_trusted: bool,
 }
 
 struct DecodedMetadata {
@@ -2466,6 +2577,7 @@ fn report_presentation_inner(
         return None;
     }
     let status = report.presentation_status();
+    let rendered = provider.and_then(|provider| report_result_display(report, provider));
     let mut presentation = ToolPresentation::running(
         report.origin.session_id.clone(),
         report.origin.agent_id.clone(),
@@ -2477,7 +2589,7 @@ fn report_presentation_inner(
     );
     presentation.title = report.description.clone();
     presentation.status = status;
-    presentation.summary = report_summary(report, status);
+    presentation.summary = report_summary(report, status, rendered.as_ref());
     presentation.revision = 1;
     presentation.truncated = report.result.as_ref().is_some_and(|result| result.truncated);
     presentation.duration_ms = report.duration_ms;
@@ -2487,8 +2599,8 @@ fn report_presentation_inner(
             presentation.content = Some(result.output.clone());
         }
     }
-    if let Some(provider) = provider {
-        presentation.set_result_display(report_result_display(report, provider));
+    if let Some(display) = rendered {
+        presentation.set_result_display(Some(display));
     }
     Some(presentation)
 }
@@ -2515,6 +2627,13 @@ pub(crate) fn report_projection(
             None,
             include_body,
         )?;
+        apply_report_trusted_summary(
+            &mut presentation,
+            message,
+            &report,
+            expected_session,
+            expected_agent,
+        );
         apply_report_consumed_report_execution_ids(&mut presentation, message);
         return Some(presentation);
     }
@@ -2544,6 +2663,13 @@ fn report_detail_projection(
             None,
             false,
         )?;
+        apply_report_trusted_summary(
+            &mut presentation,
+            message,
+            &report,
+            expected_session,
+            expected_agent,
+        );
         apply_report_consumed_report_execution_ids(&mut presentation, message);
         let body = report.result.as_ref().map(|result| result.output.clone());
         return Some((presentation, body));
@@ -2575,7 +2701,7 @@ fn system_report_metadata_presentation(
     {
         return None;
     }
-    let presentation = ToolPresentation {
+    let mut presentation = ToolPresentation {
         session_id: metadata.session_id,
         agent_id: metadata.agent_id,
         turn_id: metadata.turn_id,
@@ -2601,7 +2727,16 @@ fn system_report_metadata_presentation(
         result_header_suffix: None,
         hook_rewritten: metadata.hook_rewritten,
     };
-    presentation.is_valid_linkage().then_some(presentation)
+    if !presentation.is_valid_linkage() {
+        return None;
+    }
+    if presentation.status == ToolPresentationStatus::Failed
+        && !(metadata.failure_reason_trusted
+            && trusted_failure_summary_valid(&presentation.summary))
+    {
+        presentation.summary = ToolPresentationStatus::Failed.label().to_string();
+    }
+    Some(presentation)
 }
 
 fn report_ordered_provenance_valid(
@@ -2677,15 +2812,26 @@ fn report_original_call_matches(call: &ToolCallRequest, request: &ToolCallReques
         })
 }
 
-fn report_summary(report: &BgTaskReport, status: ToolPresentationStatus) -> String {
-    if status == ToolPresentationStatus::Failed {
-        if let Some(result) = report.result.as_ref().filter(|result| result.is_error) {
-            if let Some(reason) = failure_summary_reason(&result.output) {
-                return reason;
-            }
-        }
+fn report_summary(
+    report: &BgTaskReport,
+    status: ToolPresentationStatus,
+    rendered: Option<&ToolResultDisplay>,
+) -> String {
+    if status != ToolPresentationStatus::Failed {
+        return status.label().to_string();
     }
-    status.label().to_string()
+    let Some(result) = report.result.as_ref().filter(|result| {
+        result.is_error
+            && result.call_id == report.request.id
+            && result.name == report.request.name
+    }) else {
+        return status.label().to_string();
+    };
+    projected_failure_summary(
+        &result.output,
+        rendered.and_then(|display| display.failure_reason.as_deref()),
+    )
+    .0
 }
 
 fn report_result_display(report: &BgTaskReport, provider: &dyn Tool) -> Option<ToolResultDisplay> {
@@ -2897,8 +3043,16 @@ fn metadata_details(
         return None;
     }
     let failure_output = presentation_failure_output(&presentation, message);
-    if let Some(reason) = failure_output.and_then(failure_summary_reason) {
-        presentation.summary = reason;
+    if presentation.status == ToolPresentationStatus::Failed {
+        if let Some(output) = failure_output {
+            if !(metadata.failure_reason_trusted
+                && trusted_failure_summary_valid(&presentation.summary))
+            {
+                presentation.summary = generic_failure_summary(output);
+            }
+        } else {
+            presentation.summary = ToolPresentationStatus::Failed.label().to_string();
+        }
     }
     if include_body
         && presentation.status != ToolPresentationStatus::Backgrounded
@@ -2947,7 +3101,7 @@ fn legacy_presentation(
     let status = legacy_status(message);
     let summary = if status == ToolPresentationStatus::Failed {
         confirmed_failure_output(message)
-            .and_then(failure_summary_reason)
+            .map(generic_failure_summary)
             .unwrap_or_else(|| status.label().to_string())
     } else {
         status.label().to_string()
@@ -3030,32 +3184,106 @@ fn presentation_failure_output<'a>(
     confirmed_failure_output(message)
 }
 
-fn failure_summary_reason(output: &str) -> Option<String> {
-    let mut reason = String::new();
+fn projected_failure_summary(output: &str, direct: Option<&str>) -> (String, bool) {
+    if let Some(reason) = direct.and_then(sanitize_failure_reason) {
+        return (reason, true);
+    }
+    (generic_failure_summary(output), false)
+}
+
+fn generic_failure_summary(output: &str) -> String {
+    if serde_json::from_str::<Value>(output).is_ok_and(|value| {
+        matches!(value, Value::Object(_) | Value::Array(_))
+    }) {
+        return ToolPresentationStatus::Failed.label().to_string();
+    }
+    sanitize_failure_reason(output)
+        .unwrap_or_else(|| ToolPresentationStatus::Failed.label().to_string())
+}
+
+fn sanitize_failure_reason(raw: &str) -> Option<String> {
+    raw.split('\n').find_map(|line| {
+        let line = sanitize_failure_line(line);
+        (!line.is_empty()).then(|| {
+            clip_failure_scalars(&line, TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_SCALARS)
+        })
+    })
+}
+
+fn sanitize_failure_line(line: &str) -> String {
+    let mut output = String::new();
     let mut pending_space = false;
-    for character in output.chars() {
-        if character.is_control() || character.is_whitespace() {
-            pending_space = !reason.is_empty();
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            match characters.peek().copied() {
+                Some('[') => {
+                    characters.next();
+                    for next in characters.by_ref() {
+                        if matches!(next, '\u{40}'..='\u{7e}') {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    characters.next();
+                    while let Some(next) = characters.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' {
+                            if characters.peek() == Some(&'\\') {
+                                characters.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if character.is_whitespace() {
+            pending_space = !output.is_empty();
+        } else if character.is_control() {
+            continue;
         } else {
             if pending_space {
-                reason.push(' ');
+                output.push(' ');
                 pending_space = false;
             }
-            reason.push(character);
+            output.push(character);
         }
     }
-    if reason.is_empty() {
-        return None;
+    output
+}
+
+fn clip_failure_scalars(text: &str, max_scalars: usize) -> String {
+    if max_scalars == 0 {
+        return String::new();
     }
-    if reason.len() > TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES {
-        let budget = TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES.saturating_sub('…'.len_utf8());
-        truncate_utf8_prefix(&mut reason, budget);
-        while reason.ends_with(' ') {
-            reason.pop();
-        }
-        reason.push('…');
+    if text.chars().count() <= max_scalars {
+        return text.to_string();
     }
-    Some(reason)
+    let mut clipped: String = text.chars().take(max_scalars - 1).collect();
+    while clipped.ends_with(' ') {
+        clipped.pop();
+    }
+    clipped.push('…');
+    clipped
+}
+
+fn trusted_failure_summary_valid(summary: &str) -> bool {
+    if summary.is_empty()
+        || summary.trim() != summary
+        || summary.chars().count() > TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_SCALARS
+        || summary.contains("  ")
+    {
+        return false;
+    }
+    summary
+        .chars()
+        .all(|character| !character.is_control() && (!character.is_whitespace() || character == ' '))
 }
 
 #[cfg(test)]
@@ -3678,6 +3906,7 @@ mod tests {
             markdown: " \n\t ".to_string(),
             max_lines: NonZeroU16::new(12),
             header_suffix: Some("  line\t1\nline 2\u{1b}[31m  ".to_string()),
+            failure_reason: None,
         }));
         assert_eq!(presentation.result_markdown, None);
         assert_eq!(
@@ -3697,6 +3926,7 @@ mod tests {
             markdown: many_lines.clone(),
             max_lines: NonZeroU16::new(3),
             header_suffix: Some("8 lines".to_string()),
+            failure_reason: None,
         }));
         assert_eq!(presentation.result_markdown.as_deref(), Some(many_lines.as_str()));
         assert_eq!(presentation.result_max_lines, NonZeroU16::new(3));
@@ -3712,6 +3942,7 @@ mod tests {
             markdown: String::new(),
             max_lines: NonZeroU16::new(8),
             header_suffix: Some(long_suffix),
+            failure_reason: None,
         }));
         assert_eq!(presentation.result_markdown, None);
         assert_eq!(presentation.result_max_lines, None);
@@ -3729,6 +3960,7 @@ mod tests {
             markdown: huge_markdown,
             max_lines: NonZeroU16::new(8),
             header_suffix: Some("kept".to_string()),
+            failure_reason: None,
         }));
         let markdown = presentation
             .result_markdown
@@ -3744,6 +3976,7 @@ mod tests {
             markdown: String::new(),
             max_lines: None,
             header_suffix: Some("lines 1-10 of 10".to_string()),
+            failure_reason: None,
         }));
         assert_eq!(presentation.result_markdown, None);
         assert_eq!(
@@ -3760,6 +3993,7 @@ mod tests {
             markdown: "**bridge**".to_string(),
             max_lines: NonZeroU16::new(8),
             header_suffix: Some("bridge hint".to_string()),
+            failure_reason: None,
         }));
         assert_eq!(presentation.result_markdown, None);
         assert_eq!(presentation.result_max_lines, None);
@@ -3785,6 +4019,7 @@ mod tests {
                         markdown: "**1-8 of 8**".to_string(),
                         max_lines: NonZeroU16::new(8),
                         header_suffix: Some("8 lines".to_string()),
+                        failure_reason: None,
                     })
                 }),
         );
@@ -3830,6 +4065,7 @@ mod tests {
                 markdown: "**1-8 of 8**".to_string(),
                 max_lines: NonZeroU16::new(8),
                 header_suffix: Some("8 lines".to_string()),
+                failure_reason: None,
             })
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2, "live and replay each invoke once");

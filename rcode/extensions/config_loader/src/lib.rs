@@ -25,6 +25,7 @@ mod override_warning;
 mod overrides;
 mod runtime;
 mod lower;
+mod virtual_files;
 
 #[cfg(test)]
 mod tests;
@@ -381,6 +382,8 @@ struct LoaderState {
     pending_save: Option<transaction::PendingSave>,
     /// Pending debounce deadline; `StopIngress` clears it under the same latch (`CFG-API-07`).
     debounce_deadline: Option<Instant>,
+    /// Stable per-accepted-epoch opaque tokens for the `config://` provider (`CFG-API-11`).
+    virtual_files: virtual_files::VirtualFileTokenCache,
 }
 
 #[cfg(test)]
@@ -847,6 +850,7 @@ impl LoaderCore {
                 own_published_source: None,
                 pending_save: None,
                 debounce_deadline: None,
+                virtual_files: virtual_files::VirtualFileTokenCache::default(),
             })),
             reload_idle: Arc::new(Notify::new()),
             ingress,
@@ -2361,6 +2365,12 @@ impl Extension for ConfigLoaderExtension {
 
         let status_registry = scope.get_or_init_service(|| Arc::new(StatusBarRegistry::default()));
         if let Err(error) = status_registry.register(Arc::new(ConfigVersionProvider)) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+        // CFG-API-11: final fallible init step registers the `config://` provider on the
+        // canonical root registry, independent of tool_runtime init order.
+        if let Err(error) = virtual_files::register_provider(scope, &self.core) {
             self.core.shutdown_cleanup();
             return Err(error);
         }

@@ -11,7 +11,7 @@ The `rcode-docs-support` package (`docs_support/`) is a non-runtime workspace bi
 ## Responsibilities
 
 - Initialize an ephemeral `Engine` containing all official extensions using isolated temporary paths, in-memory session storage, and `CheckpointParticipation::Stateless` so no user files, ports, network endpoints, or keychains are touched.
-- Collect verified `BindingGraph` metadata, presentation defaults, effective projections, `ApplyTiming`, `RestartDeclaration`, `PersistenceSensitivity`, protected-name entries, registered shared commands, status placeholders, and `operation_message_kinds`.
+- Collect verified `BindingGraph` metadata, presentation defaults, effective projections, static recursive `InputSyntax` definitions and constraints (including `MapKeyCompletion::ConfiguredIds` flags), `ApplyTiming`, `RestartDeclaration`, `PersistenceSensitivity`, protected-name entries, registered shared commands, status placeholders, and `operation_message_kinds`. Emit each verified public presentation's complete recursive kind-discriminated syntax tree (fields, map keys/rules, items, alternatives, bounds, unknown-fields policy, rule text, and completion flags) without flattening it to a label and enum-value list; retain `null` when an owner omits a syntax hint.
 - Parse official extension Rust sources (`syn`) for config struct/enum fields, `#[serde(...)]` renames, `///` doc comments, `OwnerDeclaration` section policies, fallback `FieldDeclaration` timings, extension manifests, and preset `PresetDefaults` overrides.
 - Emit deterministic sorted pretty-printed JSON with a trailing newline, and support drift verification via `--check`.
 
@@ -44,7 +44,7 @@ Invoked from the repository root as `cargo rcode-docs [--check] [--out <path>]` 
 
 ## Acceptance / Verification
 
-- **`DOC-ACC-01`**: Unit and integration tests verify path normalization, `syn` doc/enum/rename extraction, full 13-extension introspection with `BindingGraph::verify()`, expected restart-required fields, nested `llm_providers.providers` / `llm_balancer.providers` schemas, and `--check` pass/drift exit codes.
+- **`DOC-ACC-01`**: Unit and integration tests verify path normalization, `syn` doc/enum/rename extraction, full 13-extension introspection with `BindingGraph::verify()`, expected restart-required fields, nested `llm_providers.providers` / `llm_balancer.providers` schemas including static recursive `InputSyntax` definitions, constraints, and configured-ID map-key completion flags, and `--check` pass/drift exit codes. Full official-composition acceptance requires every verified public main-project presentation — including TUI/frontend public presentations — to carry a non-null recursive `InputSyntax` definition without pinning an exact count or key list; `null` remains valid only for external/user-owner presentations that omit hints. The generated reference data preserves each definition's complete recursive kind-discriminated syntax tree (object fields, map keys/rules, array items, one-of alternatives, bounds, unknown-fields policy, rule text, and key-completion flags) rather than flattening it to a label and enum-value list.
 - **`DOC-ACC-02`**: `cargo rcode-docs --check` exits `0` against the generated `docs/.vitepress/data/reference.json`, and the file contains zero `/Users/`, `/home/`, or `C:\Users` host path leaks.
 
 ## Decisions

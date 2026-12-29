@@ -6,7 +6,7 @@ use crate::config::{self, CheckpointConfig};
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
-    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax, OwnerDeclaration,
+    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax, IntegerSyntax, OwnerDeclaration,
     OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationDeclaration,
     PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags,
     UnknownFields,
@@ -127,14 +127,21 @@ pub(crate) fn register(
             [DIRECTORY_VALUE.id(), DIRECTORY_DEFAULT.id()],
             [DIRECTORY_FIELD],
         )
-        .with_syntax(InputSyntax::String),
+        .with_syntax(InputSyntax::ConstrainedString("absolute path or home-relative ~ or ~/ path; expands home")),
     )?;
-    owner.register_presentation(PresentationDeclaration::new(
-        RETENTION_PRESENTATION,
-        "set how many complete checkpoint generations to retain",
-        [RETENTION_VALUE.id(), RETENTION_DEFAULT.id()],
-        [RETENTION_FIELD],
-    ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            RETENTION_PRESENTATION,
+            "set how many complete checkpoint generations to retain",
+            [RETENTION_VALUE.id(), RETENTION_DEFAULT.id()],
+            [RETENTION_FIELD],
+        )
+        .with_syntax(InputSyntax::Integer(&IntegerSyntax {
+            min: Some(1),
+            max: None,
+            rule: None,
+        })),
+    )?;
 
     Ok(owner)
 }
@@ -466,6 +473,23 @@ mod tests {
             document.insert("checkpoint".to_string(), serde_json::Value::Object(section));
         }
         ConfigStore::new(document).current()
+    }
+
+    // Spec: CSP-API-02, CQC-API-02
+    #[test]
+    fn presentation_syntax_exposes_retention_lower_bound() {
+        let registry = BindingRegistry::new();
+        register(&registry, &ConfigResolutionContext::new(None)).unwrap();
+        let path = rcode_core::ConfigPath::new(["checkpoint", "retention"]).unwrap();
+        let metadata = registry.presentation_for_path(&path).unwrap().unwrap();
+        assert_eq!(
+            metadata.syntax(),
+            Some(InputSyntax::Integer(&IntegerSyntax {
+                min: Some(1),
+                max: None,
+                rule: None,
+            }))
+        );
     }
 
 

@@ -3010,7 +3010,7 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
     );
     assert_eq!(
         syntax_for("session_store.data_dir"),
-        Some(InputSyntax::String)
+        Some(InputSyntax::ConstrainedString("directory path; expands home"))
     );
     assert_eq!(
         syntax_for("session_store.fsync_on_append"),

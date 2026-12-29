@@ -1761,7 +1761,7 @@ fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
     });
     handle.add_child(AgentId::new("child-failed"));
     let output = "first failure é😀\nsecond\tline";
-    let reason = "first failure é😀 second line";
+    let reason = "first failure é😀";
     let result = result_for("call-failed-ref", "spawn_subagent", output, true, true);
     let finished = owner
         .finish(ToolPresentationStatus::Failed, Some(&result))
@@ -1969,7 +1969,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
 fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
     let session = session_id();
     let canonical = "canonical legacy-meta error\nsecond line";
-    let reason = "canonical legacy-meta error second line";
+    let reason = "canonical legacy-meta error";
     let result = result_for("call-stale-meta", "spawn_subagent", canonical, true, false);
     let call = tool_call("call-stale-meta", "spawn_subagent");
     let mut stale = running_root(&call, "exec-stale-meta");
@@ -2016,7 +2016,7 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
     let legacy_summaries = ToolPresentation::history_summaries(&session, &legacy_messages);
     assert_eq!(legacy_summaries.len(), 1);
     assert_eq!(legacy_summaries[0].status, ToolPresentationStatus::Failed);
-    assert_eq!(legacy_summaries[0].summary, "legacy boom full detail");
+    assert_eq!(legacy_summaries[0].summary, "legacy boom");
     assert_eq!(legacy_summaries[0].content, None);
     let legacy_id = legacy_summaries[0].execution_id.clone();
     let legacy_detail = ToolPresentation::history_detail(
@@ -2028,7 +2028,7 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
     )
     .expect("legacy failed detail")
     .expect("legacy failed row");
-    assert_eq!(legacy_detail.presentation.summary, "legacy boom full detail");
+    assert_eq!(legacy_detail.presentation.summary, "legacy boom");
     assert_eq!(legacy_detail.presentation.content.as_deref(), Some("legacy"));
     assert_eq!(legacy_detail.next_offset, Some(6));
 
@@ -2067,7 +2067,7 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
     let huge_finished = huge_owner
         .finish(ToolPresentationStatus::Failed, Some(&huge_result))
         .expect("huge failure seals");
-    assert!(huge_finished.summary.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+    assert!(huge_finished.summary.chars().count() <= 240);
     assert!(huge_finished.summary.ends_with('…'));
     assert!(!huge_finished
         .summary
@@ -2086,11 +2086,17 @@ fn tool_result_display_serde_and_sanitation_contract() {
         markdown: "**md**".to_string(),
         max_lines: NonZeroU16::new(8),
         header_suffix: Some("8 lines".to_string()),
+        failure_reason: Some("disk write failed".to_string()),
     };
     let encoded = serde_json::to_value(&display).expect("serialize display");
     assert_eq!(
         encoded,
-        json!({"markdown": "**md**", "max_lines": 8, "header_suffix": "8 lines"})
+        json!({
+            "markdown": "**md**",
+            "max_lines": 8,
+            "header_suffix": "8 lines",
+            "failure_reason": "disk write failed"
+        })
     );
     assert_eq!(
         serde_json::from_value::<ToolResultDisplay>(encoded).expect("decode display"),
@@ -2100,6 +2106,7 @@ fn tool_result_display_serde_and_sanitation_contract() {
         serde_json::from_value(json!({"markdown": "legacy"})).expect("decode legacy display");
     assert_eq!(legacy.max_lines, None);
     assert_eq!(legacy.header_suffix, None);
+    assert_eq!(legacy.failure_reason, None);
 
     let call = tool_call("call-display", "read_file");
     let mut presentation = running_root(&call, "exec-display");
@@ -2108,6 +2115,7 @@ fn tool_result_display_serde_and_sanitation_contract() {
         markdown: "  \n".to_string(),
         max_lines: NonZeroU16::new(8),
         header_suffix: Some("line\t1\nline 2".to_string()),
+        failure_reason: None,
     }));
     assert_eq!(presentation.result_markdown, None);
     assert_eq!(presentation.result_max_lines, None);
@@ -2135,6 +2143,7 @@ fn tool_result_display_serde_and_sanitation_contract() {
         markdown: huge,
         max_lines: NonZeroU16::new(8),
         header_suffix: Some(format!("{}TAIL", "é".repeat(200))),
+        failure_reason: None,
     }));
     let markdown = presentation
         .result_markdown
@@ -2393,4 +2402,621 @@ fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
         *observed.lock().unwrap(),
         vec![("report".to_string(), true)]
     );
+}
+
+struct FailureProbeTool {
+    display_id: Option<&'static str>,
+    reason: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Tool for FailureProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "failure_probe".to_string(),
+            description: "returns a direct failure reason for projection tests".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        self.display_id
+    }
+
+    async fn execute(
+        &self,
+        _scope: &rcode_core::Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _args: Map<String, Value>,
+    ) -> rcode_core::CoreResult<String> {
+        Ok(String::new())
+    }
+
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        _result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
+    ) -> Option<ToolResultDisplay> {
+        Some(ToolResultDisplay {
+            markdown: "**detail body**".to_string(),
+            max_lines: NonZeroU16::new(8),
+            header_suffix: Some("frame suffix".to_string()),
+            failure_reason: self.reason.clone(),
+        })
+    }
+}
+
+struct ReasonOnlyProbeTool {
+    reason: String,
+}
+
+#[async_trait::async_trait]
+impl Tool for ReasonOnlyProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "failure_probe".to_string(),
+            description: "returns a reason-only direct failure display".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("failure-probe-v1")
+    }
+
+    async fn execute(
+        &self,
+        _scope: &rcode_core::Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _args: Map<String, Value>,
+    ) -> rcode_core::CoreResult<String> {
+        Ok(String::new())
+    }
+
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        _result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+        _hook_rewritten: bool,
+    ) -> Option<ToolResultDisplay> {
+        Some(ToolResultDisplay {
+            markdown: String::new(),
+            max_lines: NonZeroU16::new(8),
+            header_suffix: None,
+            failure_reason: Some(self.reason.clone()),
+        })
+    }
+}
+
+fn report_for_failure(
+    session: &SessionId,
+    agent: &AgentId,
+    call: &ToolCallRequest,
+    result: &ToolCallResult,
+    provider_extra: Option<Map<String, Value>>,
+    display_id: Option<&str>,
+) -> BgTaskReport {
+    let display_eligible = display_id.is_some();
+    let report = BgTaskReport {
+        version: BGTASK_RECORD_VERSION,
+        task_id: BgTaskId::new("failure-probe-1"),
+        description: "probe failure".to_string(),
+        policy: BgTaskPolicy::Always,
+        status: BgTaskStatus::Failed,
+        origin: BgTaskOrigin {
+            session_id: session.clone(),
+            agent_id: agent.clone(),
+            turn_id: TurnId::new("turn-failure"),
+            execution_id: "exec-failure".to_string(),
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            is_root: true,
+            parent_execution_id: None,
+        },
+        request: call.clone(),
+        result: Some(result.clone()),
+        provider_extra,
+        display_eligible,
+        display_id: display_id.map(str::to_string),
+        hook_rewritten: false,
+        duration_ms: Some(4),
+    };
+    report.validate().expect("valid failure report");
+    report
+}
+
+#[test]
+fn confirmed_failure_prefers_direct_reason_and_bounds_scalar_limits() {
+    let session = session_id();
+    let call = tool_call("call-direct", "failure_probe");
+    let result = result_for("call-direct", "failure_probe", "canonical error", true, false);
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-direct"));
+    let handle = owner.handle();
+    let tool: Arc<dyn Tool> = Arc::new(FailureProbeTool {
+        display_id: Some("failure-probe-v1"),
+        reason: Some("\n \u{1b}[31mfirst\t line  \u{1b}[0m\nsecond guidance".to_string()),
+    });
+    handle.bind_provider(tool, call.clone());
+    let finished = owner
+        .finish(ToolPresentationStatus::Failed, Some(&result))
+        .expect("direct failure seals");
+    assert_eq!(finished.summary, "first line");
+    assert_eq!(
+        finished.result_header_suffix.as_deref(),
+        Some("frame suffix")
+    );
+    assert!(!finished.summary.contains("**detail body**"));
+    assert!(!finished.summary.contains("frame suffix"));
+
+    let mut message = DialogMessage::tool_result(&result, 10);
+    owner.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("metadata written");
+    assert_eq!(metadata["summary"], json!("first line"));
+    assert_eq!(metadata["failure_reason_trusted"], json!(true));
+    assert!(metadata.get("result_markdown").is_none());
+
+    let messages = vec![message];
+    let summaries = ToolPresentation::history_summaries(&session, &messages);
+    assert_eq!(summaries[0].summary, "first line");
+    let history = ToolPresentation::history(&session, &messages);
+    assert_eq!(history[0].summary, "first line");
+    assert_eq!(history[0].content.as_deref(), Some("canonical error"));
+    let page = tool_presentation_page(&history, None, 10).expect("page");
+    assert_eq!(page.items[0].summary, "first line");
+    let detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("detail")
+    .expect("row");
+    assert_eq!(detail.presentation.summary, "first line");
+    assert_eq!(detail.presentation.content.as_deref(), Some("canonical error"));
+
+    let long_reason = "é".repeat(300);
+    let long_call = tool_call("call-long", "failure_probe");
+    let long_result = result_for("call-long", "failure_probe", "plain", true, false);
+    let long_owner = ToolPresentationOwner::new(running_root(&long_call, "exec-long"));
+    long_owner.handle().bind_provider(
+        Arc::new(FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: Some(long_reason.clone()),
+        }),
+        long_call,
+    );
+    let long_finished = long_owner
+        .finish(ToolPresentationStatus::Failed, Some(&long_result))
+        .expect("long reason seals");
+    assert_eq!(long_finished.summary.chars().count(), 240);
+    assert!(long_finished.summary.ends_with('…'));
+
+    for (status, result) in [
+        (
+            ToolPresentationStatus::Cancelled,
+            result_for("call-direct", "failure_probe", "cancelled error", true, false),
+        ),
+        (
+            ToolPresentationStatus::Succeeded,
+            result_for("call-direct", "failure_probe", "succeeded body", false, false),
+        ),
+    ] {
+        let owner = ToolPresentationOwner::new(running_root(&call, "exec-not-failure"));
+        owner.handle().bind_provider(
+            Arc::new(FailureProbeTool {
+                display_id: Some("failure-probe-v1"),
+                reason: Some("must not be used".to_string()),
+            }),
+            call.clone(),
+        );
+        let finished = owner
+            .finish(status, Some(&result))
+            .expect("non-failure seals");
+        assert_eq!(finished.summary, status_label(status));
+    }
+}
+
+fn status_label(status: ToolPresentationStatus) -> &'static str {
+    match status {
+        ToolPresentationStatus::Running => "running",
+        ToolPresentationStatus::Succeeded => "succeeded",
+        ToolPresentationStatus::Failed => "failed",
+        ToolPresentationStatus::Cancelled => "cancelled",
+        ToolPresentationStatus::OutcomeUnknown => "outcome_unknown",
+        ToolPresentationStatus::Backgrounded => "backgrounded",
+    }
+}
+
+#[test]
+fn arbitrary_virtual_extra_never_extracts_structured_fields() {
+    let session = session_id();
+    let agent = AgentId::new("session-presentation.agent-0");
+    let call = tool_call("call-virtual", "failure_probe");
+    let envelope = json!({
+        "status": "partial",
+        "results": [
+            {
+                "path": "config://values/a",
+                "status": "failure",
+                "output": null,
+                "error": "must not be mined\nsecond guidance line",
+                "truncated": false
+            },
+            {
+                "path": "config://values/b",
+                "status": "success",
+                "output": "ok",
+                "error": null,
+                "truncated": false
+            }
+        ]
+    })
+    .to_string();
+    let result = result_for("call-virtual", "failure_probe", &envelope, true, false);
+
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-virtual"));
+    owner.handle().bind_provider(
+        Arc::new(FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: None,
+        }),
+        call.clone(),
+    );
+    owner
+        .handle()
+        .submit_extra(json!({"virtual": true}).as_object().cloned().unwrap())
+        .expect("arbitrary extra accepted");
+    let finished = owner
+        .finish(ToolPresentationStatus::Failed, Some(&result))
+        .expect("failure seals");
+    assert_eq!(finished.summary, "failed");
+    assert!(!finished.summary.contains("config://"));
+    assert!(!finished.summary.contains("mined"));
+
+    let mut message = DialogMessage::tool_result(&result, 20);
+    owner.write_metadata(&mut message);
+    assert!(message.extra[TOOL_PRESENTATION_KEY]
+        .get("failure_reason_trusted")
+        .is_none());
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, &[message])[0].summary,
+        "failed"
+    );
+
+    let report = report_for_failure(
+        &session,
+        &agent,
+        &call,
+        &result,
+        Some(json!({"virtual": true}).as_object().cloned().unwrap()),
+        Some("failure-probe-v1"),
+    );
+    let report_presentation = ToolPresentation::from_bg_task_report(
+        &report,
+        &session,
+        &agent,
+        Some(&FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: None,
+        }),
+    )
+    .expect("report projection");
+    assert_eq!(report_presentation.summary, "failed");
+
+    let direct_call = tool_call("call-direct-virtual", "failure_probe");
+    let direct_result = result_for(
+        "call-direct-virtual",
+        "failure_probe",
+        &envelope,
+        true,
+        false,
+    );
+    let direct_owner = ToolPresentationOwner::new(running_root(&direct_call, "exec-direct-virtual"));
+    direct_owner.handle().bind_provider(
+        Arc::new(FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: Some("tool-owned direct reason".to_string()),
+        }),
+        direct_call.clone(),
+    );
+    direct_owner
+        .handle()
+        .submit_extra(json!({"virtual": true}).as_object().cloned().unwrap())
+        .expect("arbitrary extra accepted");
+    let direct_finished = direct_owner
+        .finish(ToolPresentationStatus::Failed, Some(&direct_result))
+        .expect("direct failure seals");
+    assert_eq!(direct_finished.summary, "tool-owned direct reason");
+    let mut direct_message = DialogMessage::tool_result(&direct_result, 21);
+    direct_owner.write_metadata(&mut direct_message);
+    assert_eq!(
+        direct_message.extra[TOOL_PRESENTATION_KEY]["failure_reason_trusted"],
+        json!(true)
+    );
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, &[direct_message])[0].summary,
+        "tool-owned direct reason"
+    );
+}
+
+#[test]
+fn reason_only_direct_display_is_retained_sanitized_and_replayed() {
+    let session = session_id();
+    let call = tool_call("call-reason-only", "failure_probe");
+    let result = result_for(
+        "call-reason-only",
+        "failure_probe",
+        r#"{"status":"failure","results":[{"error":"structured detail"}]}"#,
+        true,
+        false,
+    );
+    let tool = Arc::new(ReasonOnlyProbeTool {
+        reason: "\n \u{1b}[31m  only\t reason  \u{1b}[0m\nignored".to_string(),
+    });
+    let registered: Arc<dyn Tool> = tool.clone();
+    let registry = Arc::new(ToolRegistry::new());
+    registry
+        .register(registered.clone())
+        .expect("register failure probe");
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-reason-only"));
+    owner.handle().submit_extra(json!({"virtual": true}).as_object().cloned().unwrap()).expect("extra accepted");
+    owner.handle().bind_provider(registered, call.clone());
+    let finished = owner
+        .finish(ToolPresentationStatus::Failed, Some(&result))
+        .expect("reason-only failure seals");
+    assert_eq!(finished.summary, "only reason");
+    assert_eq!(finished.result_markdown, None);
+    assert_eq!(finished.result_max_lines, None);
+    assert_eq!(finished.result_header_suffix, None);
+
+    let mut message = DialogMessage::tool_result(&result, 22);
+    owner.write_metadata(&mut message);
+    let messages = vec![
+        DialogMessage::assistant("calling", vec![call], 21),
+        message,
+    ];
+    let replayed = ToolPresentation::history_results(&session, &messages, &registry);
+    let display = replayed.get(&1).expect("reason-only display replayed");
+    assert_eq!(display.markdown, "");
+    assert_eq!(display.max_lines, None);
+    assert_eq!(display.header_suffix, None);
+    assert_eq!(display.failure_reason.as_deref(), Some("only reason"));
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, &messages)[0].summary,
+        "only reason"
+    );
+
+    let long_call = tool_call("call-reason-only-long", "failure_probe");
+    let long_result = result_for(
+        "call-reason-only-long",
+        "failure_probe",
+        "canonical",
+        true,
+        false,
+    );
+    let long_tool = Arc::new(ReasonOnlyProbeTool {
+        reason: "é".repeat(300),
+    });
+    let long_owner = ToolPresentationOwner::new(running_root(&long_call, "exec-reason-only-long"));
+    long_owner
+        .handle()
+        .bind_provider(long_tool.clone(), long_call);
+    let long_finished = long_owner
+        .finish(ToolPresentationStatus::Failed, Some(&long_result))
+        .expect("long reason-only failure seals");
+    assert_eq!(long_finished.summary.chars().count(), 240);
+    assert!(long_finished.summary.ends_with('…'));
+}
+
+#[test]
+fn canonical_error_projection_handles_plain_json_legacy_metadata_and_reports() {
+    let session = session_id();
+    let agent = AgentId::new("session-presentation.agent-0");
+    let plain_call = tool_call("call-plain", "failure_probe");
+    let plain_result = result_for(
+        "call-plain",
+        "failure_probe",
+        "\n \n \u{1b}[31m  first\tline  \u{1b}[0m\nsecond\nthird",
+        true,
+        false,
+    );
+    let plain_owner = ToolPresentationOwner::new(running_root(&plain_call, "exec-plain"));
+    plain_owner.handle().bind_provider(
+        Arc::new(FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: None,
+        }),
+        plain_call.clone(),
+    );
+    let plain_finished = plain_owner
+        .finish(ToolPresentationStatus::Failed, Some(&plain_result))
+        .expect("plain failure seals");
+    assert_eq!(plain_finished.summary, "first line");
+    let mut plain_message = DialogMessage::tool_result(&plain_result, 30);
+    plain_owner.write_metadata(&mut plain_message);
+    assert!(plain_message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .and_then(|value| value.get("failure_reason_trusted"))
+        .is_none());
+
+    let mut stale = plain_message.clone();
+    stale.extra[TOOL_PRESENTATION_KEY]
+        .as_object_mut()
+        .unwrap()
+        .insert("summary".to_string(), json!("status-only failed"));
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, std::slice::from_ref(&stale))[0].summary,
+        "first line",
+        "metadata without the marker recomputes the generic canonical projection"
+    );
+
+    for output in [
+        r#"{"detail":"secret"}"#,
+        r#"["secret"]"#,
+        "   \n\t  ",
+        "",
+    ] {
+        let legacy_result = result_for("call-json", "failure_probe", output, true, false);
+        let legacy_message = DialogMessage::tool_result(&legacy_result, 31);
+        let legacy_summaries =
+            ToolPresentation::history_summaries(&session, &[legacy_message]);
+        assert_eq!(legacy_summaries[0].summary, "failed");
+    }
+
+    let plain_report = report_for_failure(
+        &session,
+        &agent,
+        &plain_call,
+        &plain_result,
+        None,
+        None,
+    );
+    let report_presentation =
+        ToolPresentation::from_bg_task_report(&plain_report, &session, &agent, None)
+            .expect("report projection");
+    assert_eq!(report_presentation.summary, "first line");
+    let mut report_message = DialogMessage::system("report", 32);
+    plain_report
+        .write_to_message(&mut report_message)
+        .expect("report provenance");
+    assert!(report_presentation.write_report_replay_metadata(&mut report_message));
+    assert!(report_message.extra[TOOL_PRESENTATION_KEY]
+        .get("failure_reason_trusted")
+        .is_none());
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, std::slice::from_ref(&report_message))[0]
+            .summary,
+        "first line"
+    );
+    let mut metadata_only = report_message.clone();
+    metadata_only.extra.remove(BGTASK_REPORT_KEY);
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, &[metadata_only])[0].summary,
+        "failed",
+        "generic report reasons are not persisted as trusted metadata"
+    );
+
+    let virtual_extra = json!({"virtual": true}).as_object().cloned().unwrap();
+    let virtual_result = result_for(
+        "call-plain",
+        "failure_probe",
+        &json!({
+            "status": "failure",
+            "results": [{
+                "path": "config://x",
+                "status": "failure",
+                "output": null,
+                "error": "provider rejected target",
+                "truncated": false
+            }]
+        })
+        .to_string(),
+        true,
+        false,
+    );
+    let virtual_report = report_for_failure(
+        &session,
+        &agent,
+        &plain_call,
+        &virtual_result,
+        Some(virtual_extra),
+        Some("failure-probe-v1"),
+    );
+    let virtual_report_presentation = ToolPresentation::from_bg_task_report(
+        &virtual_report,
+        &session,
+        &agent,
+        Some(&FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: None,
+        }),
+    )
+    .expect("report projection");
+    assert_eq!(virtual_report_presentation.summary, "failed");
+    let mut virtual_message = DialogMessage::system("report", 34);
+    virtual_report
+        .write_to_message(&mut virtual_message)
+        .expect("virtual report provenance");
+    assert!(virtual_report_presentation.write_report_replay_metadata(&mut virtual_message));
+    assert!(virtual_message.extra[TOOL_PRESENTATION_KEY]
+        .get("failure_reason_trusted")
+        .is_none());
+
+    let direct_report = report_for_failure(
+        &session,
+        &agent,
+        &plain_call,
+        &plain_result,
+        None,
+        Some("failure-probe-v1"),
+    );
+    let direct_report_presentation = ToolPresentation::from_bg_task_report(
+        &direct_report,
+        &session,
+        &agent,
+        Some(&FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: Some("direct report reason".to_string()),
+        }),
+    )
+    .expect("direct report projection");
+    assert_eq!(direct_report_presentation.summary, "direct report reason");
+    let mut direct_message = DialogMessage::system("report", 33);
+    direct_report
+        .write_to_message(&mut direct_message)
+        .expect("direct report provenance");
+    assert!(direct_report_presentation.write_report_replay_metadata(&mut direct_message));
+    assert_eq!(
+        direct_message.extra[TOOL_PRESENTATION_KEY]["failure_reason_trusted"],
+        json!(true)
+    );
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, std::slice::from_ref(&direct_message))[0]
+            .summary,
+        "direct report reason"
+    );
+    let mut direct_metadata_only = direct_message.clone();
+    direct_metadata_only.extra.remove(BGTASK_REPORT_KEY);
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, &[direct_metadata_only])[0].summary,
+        "direct report reason"
+    );
+
+    let mut tampered = plain_message.clone();
+    {
+        let metadata = tampered.extra[TOOL_PRESENTATION_KEY]
+            .as_object_mut()
+            .expect("metadata object");
+        metadata.insert("failure_reason_trusted".to_string(), json!(true));
+        metadata.insert("summary".to_string(), json!("multi\nline"));
+    }
+    assert_eq!(
+        ToolPresentation::history_summaries(&session, &[tampered])[0].summary,
+        "first line",
+        "malformed trusted summaries fall back to generic projection"
+    );
+
+    let missing_call = tool_call("call-missing", "failure_probe");
+    let missing_owner = ToolPresentationOwner::new(running_root(&missing_call, "exec-missing"));
+    missing_owner.handle().bind_provider(
+        Arc::new(FailureProbeTool {
+            display_id: Some("failure-probe-v1"),
+            reason: Some("must not be used".to_string()),
+        }),
+        missing_call,
+    );
+    let missing_finished = missing_owner
+        .finish(ToolPresentationStatus::Failed, None)
+        .expect("missing result seals");
+    assert_eq!(missing_finished.summary, "failed");
 }

@@ -526,7 +526,7 @@ pub trait CallerCommand: Send + Sync {
     fn checkpoint_sources_for_input(
         &self,
         scope: &Scope,
-        _preceding: &[String],
+        _context: &CommandInputContext,
     ) -> Vec<CommandInputSource> {
         self.checkpoint_sources(scope)
     }
@@ -535,7 +535,7 @@ pub trait CallerCommand: Send + Sync {
     async fn input_sources_for_input(
         &self,
         scope: &Scope,
-        _preceding: &[String],
+        _context: &CommandInputContext,
     ) -> Vec<CommandInputSource> {
         self.input_sources(scope).await
     }
@@ -546,6 +546,22 @@ pub trait CallerCommand: Send + Sync {
 
     async fn raw_syntax_sources(&self, scope: &Scope) -> Vec<CommandRawSyntaxSource> {
         self.checkpoint_raw_syntax_sources(scope)
+    }
+
+    fn checkpoint_raw_syntax_sources_for_input(
+        &self,
+        scope: &Scope,
+        _context: &CommandInputContext,
+    ) -> Vec<CommandRawSyntaxSource> {
+        self.checkpoint_raw_syntax_sources(scope)
+    }
+
+    async fn raw_syntax_sources_for_input(
+        &self,
+        scope: &Scope,
+        _context: &CommandInputContext,
+    ) -> Vec<CommandRawSyntaxSource> {
+        self.raw_syntax_sources(scope).await
     }
 
     fn refine_history(
@@ -933,11 +949,15 @@ impl CommandRegistry {
             commands: self
                 .caller_handlers()
                 .into_iter()
-                .map(|command| CommandInputEntry {
-                    sources: command.checkpoint_sources(scope),
-                    preceding: None,
-                    raw_syntax_sources: command.checkpoint_raw_syntax_sources(scope),
-                    command,
+                .map(|command| {
+                    let sources = command.checkpoint_sources(scope);
+                    CommandInputEntry {
+                        history_sources: sources.clone(),
+                        sources,
+                        context: None,
+                        raw_syntax_sources: command.checkpoint_raw_syntax_sources(scope),
+                        command,
+                    }
                 })
                 .collect(),
         }
@@ -962,14 +982,16 @@ impl CommandRegistry {
         else {
             return CommandInputs::default();
         };
-        let preceding = completion::preceding_words(input, cursor);
-        let sources = command.input_sources_for_input(scope, &preceding).await;
-        let raw_syntax_sources = command.raw_syntax_sources(scope).await;
+        let context = input_context(input, cursor, command.spec());
+        let history_sources = command.checkpoint_sources(scope);
+        let sources = command.input_sources_for_input(scope, &context).await;
+        let raw_syntax_sources = command.raw_syntax_sources_for_input(scope, &context).await;
         CommandInputs {
             scope: Some(scope.clone()),
             commands: vec![CommandInputEntry {
                 command,
-                preceding: Some(preceding),
+                context: Some(context),
+                history_sources,
                 sources,
                 raw_syntax_sources,
             }],
@@ -1313,14 +1335,118 @@ pub struct SegmentedSource<'a> {
 /// Protocol does not depend on configuration types; callers project their own safe
 /// syntax declarations into this generic form. Never serialized.
 /// Spec: PROTO-API-08
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawSyntax {
     Bool,
     String,
+    ConstrainedString(&'static str),
     Enum(&'static [&'static str]),
     BoolArray,
     StringArray,
     EnumArray(&'static [&'static str]),
+    Integer(RawIntegerSyntax),
+    Float(RawFloatSyntax),
+    Array(RawArraySyntax),
+    Map(RawMapSyntax),
+    Object(RawObjectSyntax),
+    OneOf(RawOneOfSyntax),
+}
+
+/// Static numeric constraints. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawIntegerSyntax {
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub rule: Option<&'static str>,
+}
+
+/// Static decimal constraints. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFloatSyntax {
+    pub min: Option<&'static str>,
+    pub max: Option<&'static str>,
+    pub finite: bool,
+    pub rule: Option<&'static str>,
+}
+
+/// Recursive array syntax. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawArraySyntax {
+    pub items: Box<RawSyntax>,
+    pub min_items: Option<usize>,
+    pub max_items: Option<usize>,
+    pub unique: bool,
+    pub rule: Option<&'static str>,
+}
+
+/// Public object field syntax. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawObjectFieldSyntax {
+    pub name: &'static str,
+    pub required: bool,
+    pub syntax: RawSyntax,
+}
+
+/// Unknown object field policy. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawUnknownFields {
+    Reject,
+    Ignore,
+    OwnerSpecific(&'static str),
+}
+
+/// Recursive object syntax. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawObjectSyntax {
+    pub fields: Vec<RawObjectFieldSyntax>,
+    pub unknown_fields: RawUnknownFields,
+    pub rule: Option<&'static str>,
+}
+
+/// Static map key constraints. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMapKeySyntax {
+    pub non_empty: bool,
+    pub rule: Option<&'static str>,
+}
+
+/// Owner opt-in for released configured map keys. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawMapKeyCompletion {
+    None,
+    ConfiguredIds,
+}
+
+/// Recursive map syntax. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMapSyntax {
+    pub key: RawMapKeySyntax,
+    pub value: Box<RawSyntax>,
+    pub key_completion: RawMapKeyCompletion,
+    pub rule: Option<&'static str>,
+}
+
+/// Ordered syntax alternatives. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawOneOfSyntax {
+    pub alternatives: Vec<RawSyntax>,
+    pub rule: Option<&'static str>,
+}
+
+/// Decoded cursor-local command input. Spec: PROTO-API-08
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandInputContext {
+    pub preceding: Vec<String>,
+    pub active: Option<String>,
+    pub raw_root_key: Option<CommandRawRootKey>,
+}
+
+/// Selected immediate raw root key slot. Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRawRootKey {
+    pub source_key: String,
+    pub key_argument: String,
+    pub key_value: String,
 }
 
 /// One decoded preceding-argument key and its static raw syntax.
@@ -1330,6 +1456,7 @@ pub enum RawSyntax {
 pub struct RawSyntaxEntry {
     pub key: String,
     pub syntax: RawSyntax,
+    pub configured_keys: Vec<String>,
 }
 
 /// Caller-scoped static raw-syntax sources keyed by the declared preceding argument value.
@@ -1360,7 +1487,8 @@ pub struct CommandInputs {
 #[derive(Clone)]
 struct CommandInputEntry {
     command: Arc<dyn CallerCommand>,
-    preceding: Option<Vec<String>>,
+    context: Option<CommandInputContext>,
+    history_sources: Vec<CommandInputSource>,
     sources: Vec<CommandInputSource>,
     raw_syntax_sources: Vec<CommandRawSyntaxSource>,
 }
@@ -1376,11 +1504,12 @@ impl CommandInputs {
         let Some(entry) = self.entry_for_input(prefix) else {
             return Self::default();
         };
-        let preceding = completion::preceding_words(input, cursor);
+        let context = input_context(input, cursor, entry.command.spec());
         let mut entry = entry.clone();
-        if entry.preceding.as_ref() != Some(&preceding) {
-            entry.sources = entry.command.checkpoint_sources_for_input(scope, &preceding);
-            entry.preceding = Some(preceding);
+        if entry.context.as_ref() != Some(&context) {
+            entry.sources = entry.command.checkpoint_sources_for_input(scope, &context);
+            entry.raw_syntax_sources = entry.command.checkpoint_raw_syntax_sources_for_input(scope, &context);
+            entry.context = Some(context);
         }
         Self { commands: vec![entry], scope: Some(scope.clone()) }
     }
@@ -1459,9 +1588,32 @@ impl CommandInputs {
                 let available = restrictive_history(eligibility, policy);
                 let refined = entry
                     .command
-                    .refine_history(input, &entry.sources, available);
+                    .refine_history(input, &entry.history_sources, available);
                 restrictive_history(history, restrictive_history(available, refined))
             })
+    }
+}
+
+fn input_context(input: &str, cursor: usize, spec: &CommandSpec) -> CommandInputContext {
+    let cursor = completion::clamp_cursor(input, cursor);
+    let prefix = &input[..cursor];
+    let mut active = None;
+    if let Some(start) = lexer::raw_initial_slash_start(prefix) {
+        if let Ok(Some(command)) = lexer::next_word(prefix, start, lexer::WordMode::Tolerant) {
+            let mut from = command.span.end;
+            while let Ok(Some(word)) = lexer::next_word(prefix, from, lexer::WordMode::Tolerant) {
+                from = word.span.end;
+                if word.span.end == cursor || word.ambiguity_start.is_some() {
+                    active = Some(word.decoded.into_owned());
+                    break;
+                }
+            }
+        }
+    }
+    CommandInputContext {
+        preceding: completion::preceding_words(input, cursor),
+        active,
+        raw_root_key: completion::raw_root_key(input, cursor, spec),
     }
 }
 

@@ -5,12 +5,13 @@ use super::{
     TRANSPORT_COMPARATOR_ID,
 };
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
+    ApplyTiming, ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
-    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, MemberSelection,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
+    IntegerSyntax, MemberSelection, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
-    PresentationDeclaration,
-    PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
+    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
+    SectionNull, UnknownFields,
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
@@ -104,6 +105,68 @@ const SCHEDULES_MEMBER_SCHEMA: MemberSelection =
         ("prompt", MemberSelection::Scalar),
         ("enabled", MemberSelection::Scalar),
     ]));
+
+const POSITIVE_INTEGER: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(1), max: None, rule: Some("Must fit the platform integer range"),
+});
+const POSITIVE_U32: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(1), max: Some(u32::MAX as i64), rule: None,
+});
+const FRAME_SIZE: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        InputSyntax::Integer(&IntegerSyntax { min: Some(1024), max: None, rule: Some("Must fit the platform integer range") }),
+        InputSyntax::ConstrainedString("Byte size with B, KB, MB, GB, TB, KiB, MiB, GiB, or TiB unit; at least 1024 bytes"),
+    ],
+    rule: None,
+});
+const INTERVAL: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None }),
+        InputSyntax::ConstrainedString("Duration with ms, s, m, h, or d unit; exactly representable in seconds and at least one second"),
+    ],
+    rule: None,
+});
+const SCHEDULES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::Object(&ObjectSyntax {
+        fields: &[
+            ObjectFieldSyntax { name: "id", required: true, syntax: InputSyntax::String },
+            ObjectFieldSyntax { name: "session_id", required: true, syntax: InputSyntax::String },
+            ObjectFieldSyntax { name: "interval_secs", required: true, syntax: INTERVAL },
+            ObjectFieldSyntax { name: "prompt", required: true, syntax: InputSyntax::String },
+            ObjectFieldSyntax { name: "enabled", required: true, syntax: InputSyntax::Bool },
+        ],
+        unknown_fields: UnknownFields::Ignore,
+        rule: None,
+    }),
+    min_items: None, max_items: None, unique: false, rule: None,
+});
+const STDIO_SYNTAX: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &[ObjectFieldSyntax { name: "type", required: true, syntax: InputSyntax::Enum(&["stdio_ndjson"]) }],
+    unknown_fields: UnknownFields::Ignore, rule: None,
+});
+const TCP_SYNTAX: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &[
+        ObjectFieldSyntax { name: "type", required: true, syntax: InputSyntax::Enum(&["tcp_loopback"]) },
+        ObjectFieldSyntax { name: "port", required: true, syntax: InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: Some(65535), rule: None }) },
+    ],
+    unknown_fields: UnknownFields::Ignore, rule: None,
+});
+#[cfg(unix)]
+const UNIX_SYNTAX: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &[
+        ObjectFieldSyntax { name: "type", required: true, syntax: InputSyntax::Enum(&["unix_socket"]) },
+        ObjectFieldSyntax { name: "path", required: true, syntax: InputSyntax::String },
+    ],
+    unknown_fields: UnknownFields::Ignore, rule: None,
+});
+#[cfg(unix)]
+const TRANSPORT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[STDIO_SYNTAX, TCP_SYNTAX, UNIX_SYNTAX], rule: None,
+});
+#[cfg(not(unix))]
+const TRANSPORT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[STDIO_SYNTAX, TCP_SYNTAX], rule: None,
+});
 
 #[derive(Clone)]
 pub(crate) struct DaemonConfigBindings {
@@ -300,26 +363,28 @@ impl DaemonConfigBindings {
                 [TRANSPORT_FINAL.id(), TRANSPORT_DEFAULT.id()],
                 [TRANSPORT_FIELD],
             )
-            .with_member_schema(TRANSPORT_MEMBER_SCHEMA),
+            .with_member_schema(TRANSPORT_MEMBER_SCHEMA)
+            .with_syntax(TRANSPORT_SYNTAX),
             PresentationDeclaration::new(
                 SCHEDULES_PRESENTATION,
                 "configure periodic daemon session triggers",
                 [SCHEDULES_FINAL.id(), SCHEDULES_DEFAULT.id()],
                 [SCHEDULES_FIELD],
             )
-            .with_member_schema(SCHEDULES_MEMBER_SCHEMA),
+            .with_member_schema(SCHEDULES_MEMBER_SCHEMA)
+            .with_syntax(SCHEDULES_SYNTAX),
             PresentationDeclaration::new(
                 MAX_CONNECTIONS_PRESENTATION,
                 "limit simultaneous daemon client connections",
                 [MAX_CONNECTIONS_FINAL.id(), MAX_CONNECTIONS_DEFAULT.id()],
                 [MAX_CONNECTIONS_FIELD],
-            ),
+            ).with_syntax(POSITIVE_INTEGER),
             PresentationDeclaration::new(
                 MAX_FRAME_BYTES_PRESENTATION,
                 "limit incoming daemon JSON-RPC frame size",
                 [MAX_FRAME_BYTES_FINAL.id(), MAX_FRAME_BYTES_DEFAULT.id()],
                 [MAX_FRAME_BYTES_FIELD],
-            ),
+            ).with_syntax(FRAME_SIZE),
             PresentationDeclaration::new(
                 MAX_REQUESTS_PER_SECOND_PRESENTATION,
                 "limit the per-connection daemon request rate",
@@ -328,13 +393,13 @@ impl DaemonConfigBindings {
                     MAX_REQUESTS_PER_SECOND_DEFAULT.id(),
                 ],
                 [MAX_REQUESTS_PER_SECOND_FIELD],
-            ),
+            ).with_syntax(POSITIVE_U32),
             PresentationDeclaration::new(
                 MAX_REQUEST_BURST_PRESENTATION,
                 "limit the per-connection daemon request burst capacity",
                 [MAX_REQUEST_BURST_FINAL.id(), MAX_REQUEST_BURST_DEFAULT.id()],
                 [MAX_REQUEST_BURST_FIELD],
-            ),
+            ).with_syntax(POSITIVE_U32),
         ] {
             owner.register_presentation(declaration)?;
         }
@@ -797,6 +862,7 @@ fn project_schedules(value: &Vec<ScheduledTrigger>) -> SafeDisplayValue {
 mod tests {
     use super::{
         DaemonConfigBindings, SCHEDULES_MEMBER_SCHEMA, TRANSPORT_MEMBER_SCHEMA,
+        SCHEDULES_SYNTAX, TRANSPORT_SYNTAX, FRAME_SIZE, POSITIVE_U32,
     };
     use rcode_config_contract::BindingRegistry;
     use rcode_core::{ConfigDocument, ConfigResolutionContext, Scope};
@@ -824,5 +890,10 @@ mod tests {
         let schedules = find("frontend.daemon.schedules");
         assert_eq!(schedules.member_schema(), Some(&SCHEDULES_MEMBER_SCHEMA));
         assert!(schedules.member_selection().is_none());
+        // CQC-API-02: recursive input hints retain tagged variants and schedule members.
+        assert_eq!(transport.syntax(), Some(TRANSPORT_SYNTAX));
+        assert_eq!(schedules.syntax(), Some(SCHEDULES_SYNTAX));
+        assert_eq!(find("frontend.daemon.max_frame_bytes").syntax(), Some(FRAME_SIZE));
+        assert_eq!(find("frontend.daemon.max_request_burst").syntax(), Some(POSITIVE_U32));
     }
 }

@@ -2046,7 +2046,7 @@ fn tool_activity_presentation_slot(
     }
 }
 
-fn tool_presentation_status_label(status: ToolPresentationStatus) -> &'static str {
+pub(crate) fn tool_presentation_status_label(status: ToolPresentationStatus) -> &'static str {
     match status {
         ToolPresentationStatus::Running => "running",
         ToolPresentationStatus::Succeeded => "succeeded",
@@ -5069,6 +5069,7 @@ mod tests {
             markdown: "abcdefghij".to_string(),
             max_lines: std::num::NonZeroU16::new(8),
             header_suffix: Some("suffix".to_string()),
+            failure_reason: None,
         }));
         presentation.hook_rewritten = true;
         presentation

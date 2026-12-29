@@ -1,13 +1,49 @@
+use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use rcode_core::CoreResult;
 use rcode_protocol::*;
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = Box::pin(future);
+    let mut context = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("test future did not complete immediately"),
+    }
+}
+
+fn trusted_request(intent: FileOperation, path: &str) -> VirtualFileRequest {
+    VirtualFileRequest {
+        agent: AgentContextState {
+            session_id: SessionId::new("session-1"),
+            agent_id: AgentId::new("agent-1"),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+        turn: TurnState {
+            session_id: SessionId::new("session-1"),
+            agent_id: AgentId::new("agent-1"),
+            turn_id: TurnId::new("turn-1"),
+            iteration: 0,
+            provider: "test".into(),
+            model: "test:default".into(),
+            started_at_ms: 1,
+        },
+        intent,
+        path: path.into(),
+    }
+}
 
 struct Provider;
 #[async_trait::async_trait]
 impl VirtualFileProvider for Provider {
     async fn read(&self, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> { Ok(None) }
     async fn commit(&self, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
-        Ok(VirtualFileCommitResult { version: None, actual_text: None, feedback: None })
+        Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
     }
 }
 
@@ -44,7 +80,7 @@ fn unregister_drops_provider_after_unlocking_registry() {
     impl VirtualFileProvider for ReentrantProvider {
         async fn read(&self, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> { Ok(None) }
         async fn commit(&self, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
-            Ok(VirtualFileCommitResult { version: None, actual_text: None, feedback: None })
+            Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
         }
     }
     let registry = Arc::new(VirtualFileRegistry::new());
@@ -84,10 +120,87 @@ fn parser_and_policy_preserve_exact_opaque_paths() {
         VirtualFileRule { path: "NOTES://a/../%2f".into(), operation: None, action: FileAction::Allow },
     ] };
     policy.validate().unwrap();
-    assert_eq!(policy.action("Notes://a/../%2f", FileOperation::Read), FileAction::Ask);
-    assert_eq!(policy.action("Notes://a/../%2f", FileOperation::Write), FileAction::Allow);
-    assert_eq!(policy.action("notes://a/../%2F", FileOperation::Read), FileAction::Deny);
+    assert_eq!(policy.action("Notes://a/../%2f", FileOperation::Read), Some(FileAction::Ask));
+    assert_eq!(policy.action("Notes://a/../%2f", FileOperation::Write), Some(FileAction::Allow));
+    assert_eq!(policy.action("notes://a/../%2F", FileOperation::Read), None);
+    assert_eq!(policy.action("notes://", FileOperation::Read), None);
     assert!(VirtualFilePolicy { rules: vec![VirtualFileRule { path: "https://x".into(), operation: None, action: FileAction::Allow }] }.validate().is_err());
+}
+
+#[test]
+fn virtual_policy_ordered_explicit_matches_and_config_wildcard() {
+    let policy = VirtualFilePolicy { rules: vec![
+        VirtualFileRule { path: "config://values/tool_runtime.*".into(), operation: Some(FileOperation::Read), action: FileAction::Ask },
+        VirtualFileRule { path: "config://values/tool_runtime.timeout".into(), operation: None, action: FileAction::Deny },
+        VirtualFileRule { path: "config://values/tool_runtime.*".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://*".into(), operation: None, action: FileAction::Deny },
+    ] };
+    policy.validate().unwrap();
+    assert_eq!(policy.action("config://values/tool_runtime.timeout", FileOperation::Read), Some(FileAction::Ask));
+    assert_eq!(policy.action("CONFIG://values/tool_runtime.timeout", FileOperation::Edit), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://values/tool_runtime.debug", FileOperation::Write), Some(FileAction::Allow));
+    assert_eq!(policy.action("config://values/other", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://anything", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("notes://values/tool_runtime.timeout", FileOperation::Read), None);
+    assert_eq!(policy.action("config://", FileOperation::Read), None);
+}
+
+#[test]
+fn virtual_policy_terminal_escape_matches_one_literal_star() {
+    let policy = VirtualFilePolicy { rules: vec![
+        VirtualFileRule { path: "config://values/tool_runtime.\\*".into(), operation: None, action: FileAction::Allow },
+    ] };
+    policy.validate().unwrap();
+    assert_eq!(policy.action("config://values/tool_runtime.*", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(policy.action("config://values/tool_runtime.", FileOperation::Read), None);
+    assert_eq!(policy.action("config://values/tool_runtime.*suffix", FileOperation::Read), None);
+    assert_eq!(policy.action("config://values/tool_runtime.\\plain", FileOperation::Read), None);
+    assert_eq!(policy.action("config://values/tool_runtime.\\*", FileOperation::Read), None);
+    let exact_star = VirtualFilePolicy { rules: vec![
+        VirtualFileRule { path: "config://\\*".into(), operation: None, action: FileAction::Allow },
+    ] };
+    exact_star.validate().unwrap();
+    assert_eq!(exact_star.action("config://*", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(exact_star.action("config://anything", FileOperation::Read), None);
+}
+
+#[test]
+fn virtual_policy_internal_star_and_trailing_slash_are_literal() {
+    let policy = VirtualFilePolicy { rules: vec![
+        VirtualFileRule { path: "config://values/*/key".into(), operation: None, action: FileAction::Ask },
+        VirtualFileRule { path: "config://values/".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://values/*".into(), operation: None, action: FileAction::Deny },
+    ] };
+    policy.validate().unwrap();
+    assert_eq!(policy.action("config://values/*/key", FileOperation::Read), Some(FileAction::Ask));
+    assert_eq!(policy.action("config://values/a/key", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://values/", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(policy.action("config://values/other", FileOperation::Read), Some(FileAction::Deny));
+    assert_eq!(policy.action("config://values/*/key/extra", FileOperation::Read), Some(FileAction::Deny));
+}
+
+#[test]
+fn virtual_rule_validation_accepts_match_text_and_rejects_reserved_schemes() {
+    VirtualFilePolicy { rules: vec![
+        VirtualFileRule { path: "config://*".into(), operation: None, action: FileAction::Allow },
+        VirtualFileRule { path: "config://values/tool_runtime.*".into(), operation: Some(FileOperation::Write), action: FileAction::Ask },
+        VirtualFileRule { path: "config://values/tool_runtime.\\*".into(), operation: None, action: FileAction::Deny },
+        VirtualFileRule { path: "config://values/*/key".into(), operation: None, action: FileAction::Allow },
+    ] }.validate().unwrap();
+    for path in ["https://*", "config://", "x://*", "config:/suffix", "bad_scheme://x"] {
+        assert!(
+            VirtualFilePolicy { rules: vec![VirtualFileRule { path: path.into(), operation: None, action: FileAction::Allow }] }
+                .validate().is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn provider_default_action_defaults_to_ask() {
+    let request = trusted_request(FileOperation::Read, "values/key");
+    let provider: Arc<dyn VirtualFileProvider> = Arc::new(Provider);
+    assert_eq!(block_on(provider.default_action(&request)), FileAction::Ask);
 }
 
 #[test]
@@ -107,31 +220,8 @@ fn virtual_rules_are_captured_and_legacy_policy_defaults_empty() {
 
 #[test]
 fn request_intent_and_feedback_contract() {
-    let agent = AgentContextState {
-        session_id: SessionId::new("session-1"),
-        agent_id: AgentId::new("agent-1"),
-        parent_agent_id: None,
-        depth: 0,
-        context_mode: ContextMode::Isolated,
-        allowed_tools: None,
-        role: None,
-    };
-    let turn = TurnState {
-        session_id: SessionId::new("session-1"),
-        agent_id: AgentId::new("agent-1"),
-        turn_id: TurnId::new("turn-1"),
-        iteration: 0,
-        provider: "test".into(),
-        model: "test:default".into(),
-        started_at_ms: 1,
-    };
     for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
-        let request = VirtualFileRequest {
-            agent: agent.clone(),
-            turn: turn.clone(),
-            intent,
-            path: "a/../%2f".into(),
-        };
+        let request = trusted_request(intent, "a/../%2f");
         assert_eq!(request.intent, intent);
         assert_eq!(request.path, "a/../%2f");
     }
@@ -174,6 +264,7 @@ fn request_intent_and_feedback_contract() {
     let committed = VirtualFileCommitResult {
         version: Some(VirtualFileVersion("v2".into())),
         actual_text: Some("persisted".into()),
+        content_withheld: false,
         feedback: Some(feedback),
     };
     assert_eq!(committed.actual_text.as_deref(), Some("persisted"));

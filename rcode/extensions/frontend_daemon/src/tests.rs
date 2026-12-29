@@ -2223,6 +2223,7 @@ impl CallerCommand for RpcRawSyntaxCommand {
             entries: vec![RawSyntaxEntry {
                 key: "theme.color".to_string(),
                 syntax: RawSyntax::String,
+                configured_keys: Vec::new(),
             }],
         }]
     }

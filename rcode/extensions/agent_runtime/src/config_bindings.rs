@@ -8,10 +8,12 @@ use crate::config::{
 use rcode_config_contract::{
     session_setting, ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry,
     ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey,
-    FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax, MemberSelection,
-    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
-    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
-    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    ArraySyntax, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax,
+    InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, MemberSelection,
+    ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration,
+    PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
+    PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
+    CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
     BoxFuture, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValue, CoreError,
@@ -314,6 +316,56 @@ define_field!(
     PersistenceSensitivity::Ordinary,
     decode_json, "limit unread messages buffered for each agent"
 );
+
+// Static input hints describe AGT-API-02 validation without changing it.
+const MODEL_TARGET: InputSyntax = InputSyntax::ConstrainedString(
+    "Use a complete provider/model:level model target.",
+);
+const MODEL_TARGETS: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: MODEL_TARGET, min_items: None, max_items: None, unique: false, rule: None,
+});
+const POSITIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(1), max: None, rule: None,
+});
+const U32_NONNEGATIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(0), max: Some(u32::MAX as i64), rule: None,
+});
+const U32_POSITIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(1), max: Some(u32::MAX as i64), rule: None,
+});
+const TEMPERATURE: InputSyntax = InputSyntax::Float(&FloatSyntax {
+    min: None, max: None, finite: true, rule: None,
+});
+const DURATION: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        InputSyntax::Integer(&IntegerSyntax { min: Some(100), max: None, rule: None }),
+        InputSyntax::ConstrainedString("Use ASCII digits followed by ms, s, m, h, or d; the converted value must be at least 100 milliseconds and fit in u64."),
+    ],
+    rule: None,
+});
+const ROLE_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
+    key: MapKeySyntax {
+        non_empty: true,
+        rule: Some("Use lowercase ASCII letters, digits, underscore, or hyphen."),
+    },
+    value: InputSyntax::Object(&ObjectSyntax {
+        fields: &[
+            ObjectFieldSyntax { name: "scope", required: false, syntax: InputSyntax::Enum(&["main", "subagent", "all"]) },
+            ObjectFieldSyntax { name: "description", required: true, syntax: InputSyntax::ConstrainedString("Use a nonblank description.") },
+            ObjectFieldSyntax { name: "model", required: false, syntax: MODEL_TARGET },
+            ObjectFieldSyntax { name: "fallback_models", required: false, syntax: MODEL_TARGETS },
+            ObjectFieldSyntax { name: "system_prompt", required: false, syntax: InputSyntax::String },
+            ObjectFieldSyntax { name: "allowed_tools", required: false, syntax: InputSyntax::StringArray },
+            ObjectFieldSyntax { name: "max_iterations", required: false, syntax: U32_POSITIVE },
+            ObjectFieldSyntax { name: "temperature", required: false, syntax: TEMPERATURE },
+            ObjectFieldSyntax { name: "max_tokens", required: false, syntax: U32_NONNEGATIVE },
+        ],
+        unknown_fields: UnknownFields::Reject,
+        rule: None,
+    }),
+    key_completion: MapKeyCompletion::None,
+    rule: None,
+});
 
 const ROLES_MEMBER_SCHEMA: MemberSelection =
     MemberSelection::Map(&MemberSelection::Fields(&[
@@ -842,7 +894,7 @@ macro_rules! register_presentation {
             [$field::KEY],
         ))?
     };
-    ($owner:expr, $field:ident, member_schema: $schema:expr) => {
+    ($owner:expr, $field:ident, member_schema: $schema:expr, $syntax:expr) => {
         $owner.register_presentation(
             PresentationDeclaration::new(
                 $field::PRESENTATION,
@@ -850,7 +902,8 @@ macro_rules! register_presentation {
                 [$field::FINAL.id(), $field::DEFAULT.id()],
                 [$field::KEY],
             )
-            .with_member_schema($schema),
+            .with_member_schema($schema)
+            .with_syntax($syntax),
         )?
     };
     ($owner:expr, $field:ident, $syntax:expr) => {
@@ -976,25 +1029,25 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
         validate_session_roles,
     )?;
 
-    register_presentation!(owner, default_provider, InputSyntax::String);
-    register_presentation!(owner, default_model, InputSyntax::String);
-    register_presentation!(owner, default_thinking_level, InputSyntax::String);
-    register_presentation!(owner, fallback_models, InputSyntax::StringArray);
-    register_presentation!(owner, roles, member_schema: ROLES_MEMBER_SCHEMA);
+    register_presentation!(owner, default_provider, InputSyntax::ConstrainedString("Use a nonempty provider name without whitespace or slash."));
+    register_presentation!(owner, default_model, InputSyntax::ConstrainedString("Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level."));
+    register_presentation!(owner, default_thinking_level, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
+    register_presentation!(owner, fallback_models, MODEL_TARGETS);
+    register_presentation!(owner, roles, member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
     register_presentation!(owner, system_prompt, InputSyntax::String);
-    register_presentation!(owner, temperature);
-    register_presentation!(owner, max_tokens);
-    register_presentation!(owner, request_timeout_ms);
-    register_presentation!(owner, streaming_timeout_ms);
-    register_presentation!(owner, max_retries);
+    register_presentation!(owner, temperature, TEMPERATURE);
+    register_presentation!(owner, max_tokens, U32_NONNEGATIVE);
+    register_presentation!(owner, request_timeout_ms, DURATION);
+    register_presentation!(owner, streaming_timeout_ms, DURATION);
+    register_presentation!(owner, max_retries, U32_NONNEGATIVE);
     register_presentation!(owner, stream_responses, InputSyntax::Bool);
-    register_presentation!(owner, max_tool_iterations);
-    register_presentation!(owner, max_concurrent_sessions);
-    register_presentation!(owner, max_subagent_depth);
-    register_presentation!(owner, max_concurrent_subagents);
-    register_presentation!(owner, tool_batch_timeout_ms);
+    register_presentation!(owner, max_tool_iterations, U32_POSITIVE);
+    register_presentation!(owner, max_concurrent_sessions, POSITIVE);
+    register_presentation!(owner, max_subagent_depth, U32_NONNEGATIVE);
+    register_presentation!(owner, max_concurrent_subagents, POSITIVE);
+    register_presentation!(owner, tool_batch_timeout_ms, DURATION);
     register_presentation!(owner, auto_create_session, InputSyntax::Bool);
-    register_presentation!(owner, mailbox_capacity);
+    register_presentation!(owner, mailbox_capacity, POSITIVE);
 
     let presentation_owner = owner.clone();
     scope
@@ -1560,49 +1613,37 @@ mod tests {
 
     #[test]
     fn presentation_metadata_declares_static_input_syntax() {
+        // AGT-ACC-35, CQC-API-02: every public field has static syntax.
         let (bindings, _) = register_bindings(ConfigDocument::new());
-        let metadata = bindings
-            .registry
-            .presentation_metadata()
-            .expect("verified safe presentation metadata");
-        let syntax = |name: &str| {
-            metadata
-                .iter()
-                .find(|item| item.key().name() == name)
-                .expect("presentation metadata")
-                .syntax()
+        let metadata = bindings.registry.presentation_metadata().expect("verified metadata");
+        assert_eq!(metadata.len(), 19);
+        assert!(metadata.iter().all(|item| item.syntax().is_some()));
+        let roles = metadata.iter().find(|item| item.key().name() == "agent_runtime.roles")
+            .expect("roles metadata");
+        let Some(rcode_config_contract::InputSyntax::Map(map)) = roles.syntax() else {
+            panic!("roles must be a map");
         };
-        assert!(matches!(
-            syntax("agent_runtime.default_provider"),
-            Some(rcode_config_contract::InputSyntax::String)
-        ));
-        assert!(matches!(
-            syntax("agent_runtime.default_model"),
-            Some(rcode_config_contract::InputSyntax::String)
-        ));
-        assert!(matches!(
-            syntax("agent_runtime.default_thinking_level"),
-            Some(rcode_config_contract::InputSyntax::String)
-        ));
-        assert!(matches!(
-            syntax("agent_runtime.fallback_models"),
-            Some(rcode_config_contract::InputSyntax::StringArray)
-        ));
-        assert!(matches!(
-            syntax("agent_runtime.system_prompt"),
-            Some(rcode_config_contract::InputSyntax::String)
-        ));
-        assert!(syntax("agent_runtime.roles").is_none());
-        assert!(matches!(
-            syntax("agent_runtime.stream_responses"),
-            Some(rcode_config_contract::InputSyntax::Bool)
-        ));
-        assert!(matches!(
-            syntax("agent_runtime.auto_create_session"),
-            Some(rcode_config_contract::InputSyntax::Bool)
-        ));
-        assert!(syntax("agent_runtime.temperature").is_none());
-        assert!(syntax("agent_runtime.request_timeout_ms").is_none());
+        assert!(map.key.non_empty);
+        assert!(map.key.rule.is_some());
+        assert_eq!(map.key_completion, rcode_config_contract::MapKeyCompletion::None);
+        let rcode_config_contract::InputSyntax::Object(object) = map.value else {
+            panic!("role must be an object");
+        };
+        assert_eq!(object.unknown_fields, rcode_config_contract::UnknownFields::Reject);
+        assert_eq!(object.fields.len(), 9);
+        let field = |name| object.fields.iter().find(|field| field.name == name).expect("role field");
+        assert!(field("description").required);
+        assert!(matches!(field("description").syntax, rcode_config_contract::InputSyntax::ConstrainedString(_)));
+        assert!(matches!(field("scope").syntax, rcode_config_contract::InputSyntax::Enum(&["main", "subagent", "all"])));
+        assert!(matches!(field("model").syntax, rcode_config_contract::InputSyntax::ConstrainedString(_)));
+        assert!(matches!(field("fallback_models").syntax, rcode_config_contract::InputSyntax::Array(_)));
+        assert!(matches!(field("system_prompt").syntax, rcode_config_contract::InputSyntax::String));
+        assert!(matches!(field("allowed_tools").syntax, rcode_config_contract::InputSyntax::StringArray));
+        assert!(matches!(field("max_iterations").syntax, rcode_config_contract::InputSyntax::Integer(value) if value.min == Some(1)));
+        assert!(matches!(field("temperature").syntax, rcode_config_contract::InputSyntax::Float(value) if value.finite));
+        assert!(matches!(field("max_tokens").syntax, rcode_config_contract::InputSyntax::Integer(value) if value.min == Some(0)));
+        assert!(object.fields.iter().filter(|field| field.name != "description").all(|field| !field.required));
+        assert!(metadata.iter().all(|item| !matches!(item.syntax(), Some(rcode_config_contract::InputSyntax::Map(map)) if map.key_completion != rcode_config_contract::MapKeyCompletion::None)));
     }
 
     #[test]

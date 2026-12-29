@@ -469,6 +469,77 @@ pub enum InputSyntax {
     BoolArray,
     StringArray,
     EnumArray(&'static [&'static str]),
+    ConstrainedString(&'static str),
+    Integer(&'static IntegerSyntax),
+    Float(&'static FloatSyntax),
+    Array(&'static ArraySyntax),
+    Map(&'static MapSyntax),
+    Object(&'static ObjectSyntax),
+    OneOf(&'static OneOfSyntax),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegerSyntax {
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub rule: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatSyntax {
+    pub min: Option<&'static str>,
+    pub max: Option<&'static str>,
+    pub finite: bool,
+    pub rule: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArraySyntax {
+    pub items: InputSyntax,
+    pub min_items: Option<usize>,
+    pub max_items: Option<usize>,
+    pub unique: bool,
+    pub rule: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectFieldSyntax {
+    pub name: &'static str,
+    pub required: bool,
+    pub syntax: InputSyntax,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectSyntax {
+    pub fields: &'static [ObjectFieldSyntax],
+    pub unknown_fields: UnknownFields,
+    pub rule: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapKeySyntax {
+    pub non_empty: bool,
+    pub rule: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapKeyCompletion {
+    None,
+    ConfiguredIds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapSyntax {
+    pub key: MapKeySyntax,
+    pub value: InputSyntax,
+    pub key_completion: MapKeyCompletion,
+    pub rule: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneOfSyntax {
+    pub alternatives: &'static [InputSyntax],
+    pub rule: Option<&'static str>,
 }
 
 /// Owner-static description and roots for one safe presentation row (`CQC-API-02`).
@@ -1595,7 +1666,18 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
             let has_declared_path = declaration.fields.iter().any(|field| field.path == key.path());
             if key.name().is_empty() || !key.path.is_valid()
                 || !presentation_description_is_valid(presentation.description)
-                || presentation.syntax.is_some_and(|syntax| !input_syntax_is_valid(syntax))
+                || presentation.syntax.is_some_and(|syntax| {
+                    !input_syntax_is_valid(syntax)
+                        || !syntax_matches_selection(syntax, presentation.member_selection.as_ref())
+                        || owners.iter().flat_map(|owner| &owner.declaration.fields).any(|field| {
+                            let target = key.path().segments();
+                            let path = field.path.segments();
+                            field_is_independently_hidden(field)
+                                && path.len() > target.len()
+                                && path.starts_with(target)
+                                && syntax_reaches(syntax, &path[target.len()..])
+                        })
+                })
                 || !path_is_in_namespace(key.path(), declaration.namespace)
                 || !has_declared_path
             {
@@ -3277,6 +3359,51 @@ mod tests {
         let field_error = verify_roots(FIRST_FACT.id(), SECOND_FIELD);
         assert_eq!(field_error.kind(), BindingGraphErrorKind::InvalidDeclaration);
         assert!(field_error.ids().contains(&SECOND_FIELD.name().to_string()));
+    }
+
+    #[test]
+    fn recursive_syntax_rejects_cycles_bounds_and_hidden_members() {
+        // Spec: CQC-API-02
+        static CYCLE: ArraySyntax = ArraySyntax {
+            items: InputSyntax::Array(&CYCLE),
+            min_items: None,
+            max_items: None,
+            unique: false,
+            rule: None,
+        };
+        static BAD_BOUNDS: IntegerSyntax = IntegerSyntax { min: Some(2), max: Some(1), rule: None };
+        static BAD_FLOAT: FloatSyntax = FloatSyntax { min: Some("NaN"), max: None, finite: true, rule: None };
+        static CHILD: ArraySyntax = ArraySyntax {
+            items: InputSyntax::String, min_items: None, max_items: None, unique: false, rule: None,
+        };
+        static SHARED: OneOfSyntax = OneOfSyntax {
+            alternatives: &[InputSyntax::Array(&CHILD), InputSyntax::Array(&CHILD)], rule: None,
+        };
+        static FIELDS: &[ObjectFieldSyntax] = &[
+            ObjectFieldSyntax { name: "visible", required: true, syntax: InputSyntax::String },
+            ObjectFieldSyntax { name: "secret", required: false, syntax: InputSyntax::String },
+        ];
+        static OPT_IN: MapSyntax = MapSyntax {
+            key: MapKeySyntax { non_empty: true, rule: None },
+            value: InputSyntax::String,
+            key_completion: MapKeyCompletion::ConfiguredIds,
+            rule: None,
+        };
+        static NESTED: ArraySyntax = ArraySyntax {
+            items: InputSyntax::Map(&OPT_IN), min_items: None, max_items: None, unique: false, rule: None,
+        };
+        static OBJECT: ObjectSyntax = ObjectSyntax { fields: FIELDS, unknown_fields: UnknownFields::Reject, rule: None };
+        static SELECTION: MemberSelection = MemberSelection::Fields(&[
+            ("visible", MemberSelection::Scalar), ("secret", MemberSelection::Hidden),
+        ]);
+        assert!(!input_syntax_is_valid(InputSyntax::Array(&CYCLE)));
+        assert!(!input_syntax_is_valid(InputSyntax::Integer(&BAD_BOUNDS)));
+        assert!(!input_syntax_is_valid(InputSyntax::Float(&BAD_FLOAT)));
+        assert!(input_syntax_is_valid(InputSyntax::OneOf(&SHARED)));
+        assert!(input_syntax_is_valid(InputSyntax::Map(&OPT_IN)));
+        assert!(!input_syntax_is_valid(InputSyntax::Array(&NESTED)));
+        assert!(!syntax_matches_selection(InputSyntax::Object(&OBJECT), Some(&SELECTION)));
+        assert!(syntax_reaches(InputSyntax::Object(&OBJECT), &["secret"]));
     }
 
     #[test]
@@ -5973,24 +6100,118 @@ fn member_only_presentation_target(
 }
 
 fn input_syntax_is_valid(syntax: InputSyntax) -> bool {
-    fn choices_are_valid(choices: &'static [&'static str]) -> bool {
-        !choices.is_empty()
-            && choices.iter().all(|choice| {
-                !choice.trim().is_empty()
-                    && !choice.chars().any(|character| {
-                        character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
-                    })
-            })
-            && choices.iter().enumerate().all(|(index, choice)| {
-                !choices[..index].iter().any(|earlier| earlier == choice)
-            })
+    fn rule(rule: Option<&str>) -> bool {
+        rule.is_none_or(presentation_description_is_valid)
     }
+    fn decimal(text: &str) -> Option<f64> {
+        let bytes = text.as_bytes();
+        let mut i = usize::from(bytes.first() == Some(&b'-'));
+        if bytes.get(i) == Some(&b'0') {
+            i += 1;
+            if bytes.get(i).is_some_and(u8::is_ascii_digit) { return None; }
+        } else {
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+            if i == start { return None; }
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+            if i == start { return None; }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) { i += 1; }
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+            if i == start { return None; }
+        }
+        if i != bytes.len() { return None; }
+        text.parse::<f64>().ok().filter(|value| value.is_finite())
+    }
+    fn walk(syntax: InputSyntax, root: bool, path: &mut BTreeSet<usize>) -> bool {
+        let address = match syntax {
+            InputSyntax::Array(node) => Some(node as *const ArraySyntax as usize),
+            InputSyntax::Map(node) => Some(node as *const MapSyntax as usize),
+            InputSyntax::Object(node) => Some(node as *const ObjectSyntax as usize),
+            InputSyntax::OneOf(node) => Some(node as *const OneOfSyntax as usize),
+            _ => None,
+        };
+        if address.is_some_and(|address| !path.insert(address)) { return false; }
+        let valid = match syntax {
+            InputSyntax::Bool | InputSyntax::String | InputSyntax::BoolArray | InputSyntax::StringArray => true,
+            InputSyntax::Enum(choices) | InputSyntax::EnumArray(choices) => {
+                !choices.is_empty() && choices.iter().enumerate().all(|(i, choice)| {
+                    presentation_description_is_valid(choice) && !choices[..i].contains(choice)
+                })
+            }
+            InputSyntax::ConstrainedString(text) => presentation_description_is_valid(text),
+            InputSyntax::Integer(node) => rule(node.rule) && node.min.zip(node.max).is_none_or(|(a, b)| a <= b),
+            InputSyntax::Float(node) => {
+                let min = node.min.map(decimal);
+                let max = node.max.map(decimal);
+                rule(node.rule) && min.is_none_or(|v| v.is_some()) && max.is_none_or(|v| v.is_some())
+                    && min.flatten().zip(max.flatten()).is_none_or(|(a, b)| a <= b)
+            }
+            InputSyntax::Array(node) => rule(node.rule)
+                && node.min_items.zip(node.max_items).is_none_or(|(a, b)| a <= b)
+                && walk(node.items, false, path),
+            InputSyntax::Map(node) => rule(node.rule) && rule(node.key.rule)
+                && (root || node.key_completion == MapKeyCompletion::None)
+                && walk(node.value, false, path),
+            InputSyntax::Object(node) => rule(node.rule)
+                && !unknown_fields_id_is_empty(node.unknown_fields)
+                && match node.unknown_fields {
+                    UnknownFields::OwnerSpecific(text) => presentation_description_is_valid(text),
+                    _ => true,
+                }
+                && node.fields.iter().enumerate().all(|(i, field)| {
+                    presentation_description_is_valid(field.name)
+                        && !node.fields[..i].iter().any(|earlier| earlier.name == field.name)
+                        && walk(field.syntax, false, path)
+                }),
+            InputSyntax::OneOf(node) => rule(node.rule) && !node.alternatives.is_empty()
+                && node.alternatives.iter().all(|child| walk(*child, false, path)),
+        };
+        if let Some(address) = address { path.remove(&address); }
+        valid
+    }
+    walk(syntax, true, &mut BTreeSet::new())
+}
+
+fn syntax_matches_selection(syntax: InputSyntax, selection: Option<&MemberSelection>) -> bool {
+    let Some(selection) = selection else { return true; };
+    if let InputSyntax::OneOf(node) = syntax {
+        return node.alternatives.iter().all(|child| syntax_matches_selection(*child, Some(selection)));
+    }
+    match (syntax, selection) {
+        (_, MemberSelection::Hidden) => false,
+        (InputSyntax::Object(node), MemberSelection::Fields(fields)) => node.fields.iter().all(|field| {
+            fields.iter().find(|(name, _)| *name == field.name)
+                .is_some_and(|(_, child)| syntax_matches_selection(field.syntax, Some(child)))
+        }),
+        (InputSyntax::Map(node), MemberSelection::Map(child)) => syntax_matches_selection(node.value, Some(child)),
+        (InputSyntax::Array(node), MemberSelection::Array(child)) => syntax_matches_selection(node.items, Some(child)),
+        (InputSyntax::BoolArray | InputSyntax::StringArray | InputSyntax::EnumArray(_), MemberSelection::Array(child)) => {
+            matches!(**child, MemberSelection::Scalar)
+        }
+        (InputSyntax::Bool | InputSyntax::String | InputSyntax::Enum(_) | InputSyntax::ConstrainedString(_)
+            | InputSyntax::Integer(_) | InputSyntax::Float(_), MemberSelection::Scalar) => true,
+        _ => false,
+    }
+}
+
+fn syntax_reaches(syntax: InputSyntax, segments: &[&str]) -> bool {
+    if segments.is_empty() { return true; }
     match syntax {
-        InputSyntax::Bool
-        | InputSyntax::String
-        | InputSyntax::BoolArray
-        | InputSyntax::StringArray => true,
-        InputSyntax::Enum(choices) | InputSyntax::EnumArray(choices) => choices_are_valid(choices),
+        InputSyntax::Object(node) => node.fields.iter().any(|field| {
+            field.name == segments[0] && syntax_reaches(field.syntax, &segments[1..])
+        }),
+        InputSyntax::Map(node) => syntax_reaches(node.value, &segments[1..]),
+        InputSyntax::Array(node) => syntax_reaches(node.items, segments),
+        InputSyntax::OneOf(node) => node.alternatives.iter().any(|child| syntax_reaches(*child, segments)),
+        _ => true,
     }
 }
 

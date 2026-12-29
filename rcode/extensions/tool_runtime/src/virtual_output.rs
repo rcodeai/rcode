@@ -3,9 +3,142 @@
 //! Spec: PROTO-API-04, TOOL-API-06
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::future::Future;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use rcode_protocol::{ToolCallResult, VirtualFileFeedback};
+
+/// Reserved provider display-extra key recording trusted actual virtual-aware file-tool dispatch.
+///
+/// Only tool runtime virtual-aware paths submit this marker; protocol projections never infer it
+/// from tool names, argument text or JSON-shaped output.
+///
+/// Spec: PROTO-API-13, TOOL-API-06
+pub(crate) const VIRTUAL_EXTRA: &str = "virtual";
+
+/// Whether the accepted provider display extra records trusted actual virtual-aware dispatch.
+///
+/// Spec: PROTO-API-13, TOOL-API-06
+pub(crate) fn trusted_virtual_extra(extra: Option<&Map<String, Value>>) -> bool {
+    extra.is_some_and(|extra| extra.get(VIRTUAL_EXTRA) == Some(&Value::Bool(true)))
+}
+
+/// Bounds the direct virtual/mixed failure reason to the same scalar budget as the shared
+/// projection so partial counts remain intact after projection normalization.
+///
+/// Spec: PROTO-API-13, TOOL-API-03
+const FAILURE_REASON_MAX_SCALARS: usize = 240;
+
+/// Derives the direct failure reason for a trusted virtual/mixed result from its typed envelope.
+///
+/// Returns `None` for untrusted extras, valid successes and non-envelope output. A confirmed
+/// `failure` uses the first failing target error's first sanitized line (or `failed`), while
+/// `partial` appends `(<failed> of <total> targets failed)` within the shared scalar budget.
+///
+/// Spec: TOOL-API-03, PROTO-API-13, TOOL-API-06
+pub(crate) fn virtual_failure_reason(
+    output: &str,
+    extra: Option<&Map<String, Value>>,
+) -> Option<String> {
+    if !trusted_virtual_extra(extra) {
+        return None;
+    }
+    let envelope = parse(output)?;
+    if envelope.status == "success" {
+        return None;
+    }
+    let reason = envelope
+        .results
+        .iter()
+        .filter(|result| result.status == "failure")
+        .filter_map(|result| result.error.as_deref())
+        .find_map(first_failure_line);
+    if envelope.status == "partial" {
+        let failed = envelope
+            .results
+            .iter()
+            .filter(|result| result.status != "success")
+            .count();
+        let counts = format!("{failed} of {} targets failed", envelope.results.len());
+        if let Some(reason) = reason {
+            let suffix = format!(" ({counts})");
+            let budget = FAILURE_REASON_MAX_SCALARS.saturating_sub(suffix.chars().count());
+            return Some(format!("{}{suffix}", clip_failure_reason(&reason, budget)));
+        }
+        return Some(clip_failure_reason(&counts, FAILURE_REASON_MAX_SCALARS));
+    }
+    Some(reason.unwrap_or_else(|| "failed".to_string()))
+}
+
+fn first_failure_line(error: &str) -> Option<String> {
+    error.split('\n').find_map(|line| {
+        let line = sanitize_failure_line(line);
+        (!line.is_empty()).then_some(line)
+    })
+}
+
+fn sanitize_failure_line(line: &str) -> String {
+    let mut output = String::new();
+    let mut pending_space = false;
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            match characters.peek().copied() {
+                Some('[') => {
+                    characters.next();
+                    for next in characters.by_ref() {
+                        if matches!(next, '\u{40}'..='\u{7e}') {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    characters.next();
+                    while let Some(next) = characters.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' {
+                            if characters.peek() == Some(&'\\') {
+                                characters.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if character.is_whitespace() {
+            pending_space = !output.is_empty();
+        } else if character.is_control() {
+            continue;
+        } else {
+            if pending_space {
+                output.push(' ');
+                pending_space = false;
+            }
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn clip_failure_reason(text: &str, max_scalars: usize) -> String {
+    if max_scalars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_scalars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_scalars - 1).collect();
+    while clipped.ends_with(' ') {
+        clipped.pop();
+    }
+    clipped.push('…');
+    clipped
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,12 +287,20 @@ pub(crate) fn envelope(results: Vec<TargetResult>, max_bytes: usize) -> String {
     bounded(value, max_bytes)
 }
 
+/// A confirmed success without output has unavailable content, including withheld commits and
+/// budget-omitted bodies. Hooks may hide more or mark truncation, but cannot restore or fabricate
+/// content for such a target.
+fn content_unavailable(result: &TargetResult) -> bool {
+    result.status == "success" && result.output.is_none()
+}
+
 fn settle_with_replacement(original: &str, replacement: &str, max_bytes: usize) -> (String, bool) {
     let Some(authoritative) = parse(original) else { return (original.to_owned(), false) };
     let accepted = parse(replacement).filter(|candidate| {
         candidate.status == authoritative.status && candidate.results.len() == authoritative.results.len()
             && candidate.results.iter().zip(&authoritative.results).all(|(a, b)| {
                 a.path == b.path && a.status == b.status && a.feedback == b.feedback
+                    && (!content_unavailable(b) || a.output.is_none())
                     && (!b.truncated || a.truncated)
                     && (b.status != "failure" || b.error.as_deref().is_none_or(str::is_empty)
                         || a.truncated || a.error.as_deref().is_some_and(|error| !error.is_empty()))
@@ -528,5 +669,90 @@ mod tests {
         let output = envelope(vec![bodyless.with_feedback(Some(feedback("credit line\n")))], usize::MAX);
         assert_eq!(read_output(&output), None);
         assert_eq!(edit_outputs(&output), Some(vec![("mem://a".into(), None, false)]));
+    }
+
+    #[test]
+    fn virtual_files_withheld_success_rejects_hook_restored_content() {
+        let mut withheld = target("");
+        withheld.output = None;
+        withheld.feedback = Some(feedback("accepted"));
+        let original = envelope(vec![withheld], usize::MAX);
+        assert!(is_envelope(&original));
+        assert!(parse(&original).unwrap().results[0].output.is_none());
+
+        let restored = replace_output(&original, 0, "secret content\n");
+        let (output, replaced) = settle_with_replacement(&original, &restored, usize::MAX);
+        assert_eq!(output, original);
+        assert!(!replaced);
+
+        let restored_truncated = restored.replace("\"truncated\":false", "\"truncated\":true");
+        assert_eq!(settle(&original, &restored_truncated, usize::MAX), original);
+
+        let hidden = original.replace("\"truncated\":false", "\"truncated\":true");
+        let (output, replaced) = settle_with_replacement(&original, &hidden, usize::MAX);
+        assert!(!replaced);
+        assert!(parse(&output).unwrap().results[0].output.is_none());
+        assert!(is_truncated(&output));
+    }
+
+    #[test]
+    fn virtual_files_withheld_success_grants_no_read_or_edit_credit() {
+        let mut withheld = target("");
+        withheld.output = None;
+        withheld.feedback = Some(VirtualFileFeedback {
+            message: Some("accepted\nrow-1\n".into()),
+            ..VirtualFileFeedback::default()
+        });
+        let output = envelope(vec![withheld], usize::MAX);
+        assert_eq!(read_output(&output), None);
+        assert_eq!(edit_outputs(&output), Some(vec![
+            ("mem://a".into(), None, false),
+        ]));
+    }
+
+    fn virtual_extra() -> Map<String, Value> {
+        let mut extra = Map::new();
+        extra.insert(VIRTUAL_EXTRA.into(), Value::Bool(true));
+        extra
+    }
+
+    #[test]
+    fn virtual_failure_reason_uses_first_error_line_and_partial_counts() {
+        let mut first = target("ok");
+        first.output = Some("ok".into());
+        let mut second = target("");
+        second.path = "mem://b".into();
+        second.status = "failure".into();
+        second.output = None;
+        second.error = Some("denied\nUse prefix://nonempty-suffix.".into());
+        let output = envelope(vec![first, second], usize::MAX);
+        assert_eq!(
+            virtual_failure_reason(&output, Some(&virtual_extra())),
+            Some("denied (1 of 2 targets failed)".into())
+        );
+        assert_eq!(virtual_failure_reason(&output, None), None);
+    }
+
+    #[test]
+    fn virtual_failure_reason_falls_back_neutral_without_target_error() {
+        let mut first = target("ok");
+        first.output = None;
+        let mut second = target("");
+        second.path = "mem://b".into();
+        second.status = "failure".into();
+        second.output = None;
+        let output = envelope(vec![first, second], usize::MAX);
+        assert_eq!(
+            virtual_failure_reason(&output, Some(&virtual_extra())),
+            Some("1 of 2 targets failed".into())
+        );
+        let mut failed = target("");
+        failed.status = "failure".into();
+        failed.output = None;
+        let output = envelope(vec![failed], usize::MAX);
+        assert_eq!(
+            virtual_failure_reason(&output, Some(&virtual_extra())),
+            Some("failed".into())
+        );
     }
 }

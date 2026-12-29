@@ -1,11 +1,12 @@
 use crate::config::{self, EditMode, EditRule, ToolRuntimeConfig, NAMESPACE};
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
+    ApplyTiming, ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
     FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
-    InputDeclaration, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
-    PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
-    SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    InputDeclaration, IntegerSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
+    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::{FileRule, VirtualFileRule};
 use rcode_core::{
@@ -158,6 +159,67 @@ const ENABLE_CUSTOM_SUBAGENT_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_custom_subagent", ENABLE_CUSTOM_SUBAGENT_PATH);
 
 const EDIT_MODE_SYNTAX: &[&str] = &["replace", "patch", "apply_patch", "hashline", "sloppy"];
+
+// Spec: TOOL-API-02, TOOL-API-06, CQC-API-02
+const NONNEGATIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: None, rule: None });
+const DURATION: InputSyntax = InputSyntax::ConstrainedString("ASCII decimal integer followed by ms, s, m, h, or d; conversion must be exact and fit milliseconds");
+const DURATION_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[NONNEGATIVE, DURATION], rule: None,
+});
+const TIMEOUT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[InputSyntax::Integer(&IntegerSyntax { min: Some(50), max: None, rule: None }), DURATION],
+    rule: Some("converted duration must be at least 50 milliseconds"),
+});
+const OUTPUT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        InputSyntax::Integer(&IntegerSyntax { min: Some(256), max: None, rule: None }),
+        InputSyntax::ConstrainedString("ASCII decimal integer followed by B, KB, MB, GB, TB, KiB, MiB, GiB, or TiB; conversion must fit bytes"),
+    ],
+    rule: Some("converted size must be at least 256 bytes"),
+});
+const FILE_OPERATIONS: &[&str] = &["read", "write", "edit"];
+const ACTIONS: &[&str] = &["allow", "deny", "ask"];
+const SELECTOR: InputSyntax = InputSyntax::ConstrainedString("nonempty case-sensitive selector; * matches zero or more characters");
+const EDIT_RULES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::Object(&ObjectSyntax {
+        fields: &[
+            ObjectFieldSyntax { name: "mode", required: true, syntax: InputSyntax::Enum(EDIT_MODE_SYNTAX) },
+            ObjectFieldSyntax { name: "agent", required: false, syntax: InputSyntax::Enum(&["main", "subagent"]) },
+            ObjectFieldSyntax { name: "role", required: false, syntax: SELECTOR },
+            ObjectFieldSyntax { name: "provider", required: false, syntax: SELECTOR },
+            ObjectFieldSyntax { name: "model", required: false, syntax: SELECTOR },
+            ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::ConstrainedString("nonempty canonical thinking token or wildcard selector; default denotes no explicit level") },
+        ],
+        unknown_fields: UnknownFields::Reject,
+        rule: Some("first conjunctive match wins; missing attributes do not match selectors"),
+    }),
+    min_items: None, max_items: None, unique: false, rule: None,
+});
+const FILE_POLICY_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::Object(&ObjectSyntax {
+        fields: &[
+            ObjectFieldSyntax { name: "path", required: true, syntax: InputSyntax::ConstrainedString("nonempty path without NUL, absolute or relative to the original policy root") },
+            ObjectFieldSyntax { name: "operation", required: false, syntax: InputSyntax::Enum(FILE_OPERATIONS) },
+            ObjectFieldSyntax { name: "recursive", required: false, syntax: InputSyntax::Bool },
+            ObjectFieldSyntax { name: "action", required: true, syntax: InputSyntax::Enum(ACTIONS) },
+        ],
+        unknown_fields: UnknownFields::Reject,
+        rule: Some("first matching rule wins; omitted operation matches all operations"),
+    }),
+    min_items: None, max_items: None, unique: false, rule: None,
+});
+const VIRTUAL_FILES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::Object(&ObjectSyntax {
+        fields: &[
+            ObjectFieldSyntax { name: "path", required: true, syntax: InputSyntax::ConstrainedString("valid unreserved virtual URI scheme and nonempty suffix; trailing * matches a prefix and trailing backslash-star matches a literal star") },
+            ObjectFieldSyntax { name: "operation", required: false, syntax: InputSyntax::Enum(FILE_OPERATIONS) },
+            ObjectFieldSyntax { name: "action", required: true, syntax: InputSyntax::Enum(ACTIONS) },
+        ],
+        unknown_fields: UnknownFields::Reject,
+        rule: Some("first matching rule wins; omitted operation matches all operations"),
+    }),
+    min_items: None, max_items: None, unique: false, rule: None,
+});
 
 #[derive(Clone)]
 pub(crate) struct OwnerBindings {
@@ -592,7 +654,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         WORKSPACE_ROOT_PRESENTATION,
         "set the workspace boundary for file and command access",
-        Some(InputSyntax::String),
+        Some(InputSyntax::ConstrainedString("nonempty path without NUL; leading ~ expands using the configured home")),
         WORKSPACE_ROOT_FIELD,
         WORKSPACE_ROOT_DEFAULT,
         WORKSPACE_ROOT_FINAL,
@@ -601,7 +663,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         DEFAULT_TIMEOUT_MS_PRESENTATION,
         "limit the duration of each tool call",
-        None,
+        Some(TIMEOUT_SYNTAX),
         DEFAULT_TIMEOUT_MS_FIELD,
         DEFAULT_TIMEOUT_MS_DEFAULT,
         DEFAULT_TIMEOUT_MS_FINAL,
@@ -610,7 +672,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         BGTASK_AUTO_AFTER_MS_PRESENTATION,
         "move long-running tool calls to background execution after this delay",
-        None,
+        Some(DURATION_SYNTAX),
         BGTASK_AUTO_AFTER_MS_FIELD,
         BGTASK_AUTO_AFTER_MS_DEFAULT,
         BGTASK_AUTO_AFTER_MS_FINAL,
@@ -619,7 +681,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         BGTASK_WAKE_DELAY_MS_PRESENTATION,
         "wait for quiet before waking an owner for background task completion",
-        None,
+        Some(DURATION_SYNTAX),
         BGTASK_WAKE_DELAY_MS_FIELD,
         BGTASK_WAKE_DELAY_MS_DEFAULT,
         BGTASK_WAKE_DELAY_MS_FINAL,
@@ -628,7 +690,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         MAX_OUTPUT_BYTES_PRESENTATION,
         "limit returned output bytes for each tool call",
-        None,
+        Some(OUTPUT_SYNTAX),
         MAX_OUTPUT_BYTES_FIELD,
         MAX_OUTPUT_BYTES_DEFAULT,
         MAX_OUTPUT_BYTES_FINAL,
@@ -637,7 +699,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         MAX_PARALLEL_CALLS_PRESENTATION,
         "limit concurrent tool calls in a batch",
-        None,
+        Some(InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None })),
         MAX_PARALLEL_CALLS_FIELD,
         MAX_PARALLEL_CALLS_DEFAULT,
         MAX_PARALLEL_CALLS_FINAL,
@@ -664,7 +726,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         EDIT_RULES_PRESENTATION,
         "override the edit tool grammar by ordered selector rules",
-        None,
+        Some(EDIT_RULES_SYNTAX),
         EDIT_RULES_FIELD,
         EDIT_RULES_DEFAULT,
         EDIT_RULES_FINAL,
@@ -673,14 +735,14 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         FILE_POLICY_PRESENTATION,
         "allow, deny, or ask file operations by ordered rule",
-        None,
+        Some(FILE_POLICY_SYNTAX),
         FILE_POLICY_FIELD,
         FILE_POLICY_DEFAULT,
         FILE_POLICY_FINAL,
     )?;
     register_presentation(
         registration, VIRTUAL_FILES_PRESENTATION,
-        "allow, deny, or ask virtual file operations by ordered rule", None,
+        "allow, deny, or ask virtual file operations by ordered rule", Some(VIRTUAL_FILES_SYNTAX),
         VIRTUAL_FILES_FIELD, VIRTUAL_FILES_DEFAULT, VIRTUAL_FILES_FINAL,
     )?;
     register_presentation(
@@ -1643,9 +1705,32 @@ mod tests {
     }
 
     #[test]
+    fn policy_syntax_exposes_required_members_and_numeric_bounds() {
+        // Spec: TOOL-API-02, TOOL-API-06, CQC-API-02
+        let scope = scope(None);
+        let owner = owner(&scope);
+        let metadata = owner.registry.presentation_metadata().expect("verified metadata");
+        for (name, required) in [
+            ("tool_runtime.edit_rules", &["mode"][..]),
+            ("tool_runtime.file_policy", &["path", "action"][..]),
+            ("tool_runtime.virtual_files", &["path", "action"][..]),
+        ] {
+            let syntax = metadata.iter().find(|item| item.key().name() == name).unwrap().syntax();
+            let Some(InputSyntax::Array(array)) = syntax else { panic!("expected array"); };
+            let InputSyntax::Object(object) = array.items else { panic!("expected object"); };
+            assert_eq!(object.unknown_fields, UnknownFields::Reject);
+            assert_eq!(object.fields.iter().filter(|field| field.required).map(|field| field.name).collect::<Vec<_>>(), required);
+        }
+        let syntax = metadata.iter().find(|item| item.key().name() == "tool_runtime.default_timeout_ms").unwrap().syntax();
+        let Some(InputSyntax::OneOf(one_of)) = syntax else { panic!("expected alternatives"); };
+        assert!(matches!(one_of.alternatives[0], InputSyntax::Integer(IntegerSyntax { min: Some(50), .. })));
+        assert!(matches!(one_of.alternatives[1], InputSyntax::ConstrainedString(_)));
+    }
+
+    #[test]
     fn edit_session_fields_are_new_session_and_other_fields_are_next_use() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 12);
+        assert_eq!(declaration.fields.len(), 13);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
         assert!(declaration.fields.iter().all(|field| {
@@ -1684,7 +1769,7 @@ mod tests {
         };
         assert!(matches!(
             syntax("tool_runtime.workspace_root"),
-            Some(InputSyntax::String)
+            Some(InputSyntax::ConstrainedString(_))
         ));
         for name in [
             "tool_runtime.enable_builtin_fs",
@@ -1697,13 +1782,14 @@ mod tests {
             syntax("tool_runtime.edit_mode"),
             Some(InputSyntax::Enum(values)) if values == EDIT_MODE_SYNTAX
         ));
-        assert!(syntax("tool_runtime.edit_rules").is_none());
-        assert!(syntax("tool_runtime.file_policy").is_none());
-        assert!(syntax("tool_runtime.default_timeout_ms").is_none());
-        assert!(syntax("tool_runtime.bgtask_auto_after_ms").is_none());
-        assert!(syntax("tool_runtime.bgtask_wake_delay_ms").is_none());
-        assert!(syntax("tool_runtime.max_output_bytes").is_none());
-        assert!(syntax("tool_runtime.max_parallel_calls").is_none());
+        assert_eq!(syntax("tool_runtime.edit_rules"), Some(EDIT_RULES_SYNTAX));
+        assert_eq!(syntax("tool_runtime.file_policy"), Some(FILE_POLICY_SYNTAX));
+        assert_eq!(syntax("tool_runtime.virtual_files"), Some(VIRTUAL_FILES_SYNTAX));
+        assert_eq!(syntax("tool_runtime.default_timeout_ms"), Some(TIMEOUT_SYNTAX));
+        assert_eq!(syntax("tool_runtime.bgtask_auto_after_ms"), Some(DURATION_SYNTAX));
+        assert_eq!(syntax("tool_runtime.bgtask_wake_delay_ms"), Some(DURATION_SYNTAX));
+        assert_eq!(syntax("tool_runtime.max_output_bytes"), Some(OUTPUT_SYNTAX));
+        assert!(matches!(syntax("tool_runtime.max_parallel_calls"), Some(InputSyntax::Integer(IntegerSyntax { min: Some(1), .. }))));
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ use rcode_config_contract::{ConfigEditor, SaveConfirmation, SaveOutcome};
 use rcode_core::{CheckpointParticipation, CoreResult, Extension, Scope};
 use rcode_protocol::{
     CallerCommand, CallerCommandResult, CommandCaller, CommandConfirmation, CommandContext,
-    CommandHistory, CommandInputSource, CommandInvocation, CommandOutput, CommandRawSyntaxSource,
+    CommandHistory, CommandInputContext, CommandInputSource, CommandInvocation, CommandOutput, CommandRawSyntaxSource,
     CommandRegistry, CommandSpec, CommandTerminal, OperationContext, OperationId,
     OperationReloader,
 };
@@ -80,6 +80,22 @@ impl CallerCommand for ConfigCommand {
 
     async fn raw_syntax_sources(&self, scope: &Scope) -> Vec<CommandRawSyntaxSource> {
         completion::raw_syntax_sources(scope).await
+    }
+
+    fn checkpoint_sources_for_input(&self, scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> {
+        completion::checkpoint_sources_for_input(scope, context)
+    }
+
+    async fn input_sources_for_input(&self, scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> {
+        completion::input_sources_for_input(scope, context).await
+    }
+
+    fn checkpoint_raw_syntax_sources_for_input(&self, scope: &Scope, context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
+        completion::checkpoint_raw_for_input(scope, context)
+    }
+
+    async fn raw_syntax_sources_for_input(&self, scope: &Scope, context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
+        completion::raw_for_input(scope, context).await
     }
 
     fn refine_history(

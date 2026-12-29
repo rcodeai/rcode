@@ -6,9 +6,9 @@ use crate::util::lock_or_recover;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::{
     keys, strip_bgtask_extra, tool_invocation_execution_id, topics, AgentId, BgTaskReport,
-    DialogMessage, Role, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolPresentation,
-    ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus, ToolReference,
-    ToolRegistry, ToolResultDisplay, TurnId, TOOL_PRESENTATION_KEY,
+    DialogMessage, Role, SessionId, SubagentMessage, Tool, ToolCallRequest, ToolCallResult,
+    ToolPresentation, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
+    ToolReference, ToolRegistry, ToolResultDisplay, TurnId, TOOL_PRESENTATION_KEY,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -218,15 +218,26 @@ pub(crate) fn project_replay_messages(
         if message.role != Role::System {
             continue;
         }
-        let presentation = match message.bg_task_report() {
-            Some(report) => {
-                ToolPresentation::from_bg_task_report(&report, session_id, agent_id, None)
-            }
-            None => None,
+        let Some(report) = message.bg_task_report() else {
+            continue;
         };
-        if let Some(presentation) = presentation {
-            presentation.write_report_replay_metadata(message);
-        }
+        let provider = registry.and_then(|registry| registry.get(&report.request.name));
+        let presentation = if provider.is_some() {
+            ToolPresentation::from_bg_task_report(
+                &report,
+                session_id,
+                agent_id,
+                provider.as_deref(),
+            )
+        } else if message.extra.contains_key(TOOL_PRESENTATION_KEY) {
+            SubagentMessage::from_dialog_for(session_id, agent_id, message).presentation
+        } else {
+            ToolPresentation::from_bg_task_report(&report, session_id, agent_id, None)
+        };
+        let Some(presentation) = presentation else {
+            continue;
+        };
+        presentation.write_report_replay_metadata(message);
     }
     redact_replay_messages(messages);
     results
@@ -262,6 +273,8 @@ pub(crate) fn report_presentation(
     );
     presentation.title = report.description.clone();
     presentation.status = report.presentation_status();
+    presentation.summary =
+        crate::child_display::tool_presentation_status_label(presentation.status).to_string();
     presentation.revision = 1;
     presentation.hook_rewritten = report.hook_rewritten;
     presentation
@@ -703,6 +716,9 @@ mod tests {
                 markdown: format!("rendered:{}:{marker}", result.output),
                 max_lines: std::num::NonZeroU16::new(8),
                 header_suffix: Some("2 lines".to_string()),
+                failure_reason: result
+                    .is_error
+                    .then(|| "provider failure reason".to_string()),
             })
         }
 
@@ -927,6 +943,144 @@ mod tests {
         assert!(!other_rows
             .values()
             .any(|row| row.execution_id == report.presentation_execution_id()));
+    }
+
+    #[test]
+    fn failed_report_replay_preserves_trusted_summary_and_falls_back_when_untrusted() {
+        let mut report = background_report(BgTaskStatus::Failed);
+        let result = report.result.as_mut().expect("failed result");
+        result.output = "{\"targets\":[{\"error\":\"structured detail\"}]}".to_string();
+        result.is_error = true;
+        report.validate().expect("valid failed report");
+        let tool = ReportRenderTool {
+            display_id: Some("stable-display"),
+        };
+        let tool_ref: &dyn Tool = &tool;
+        let presentation = report_presentation(&report, Some(tool_ref));
+        assert_eq!(presentation.status, ToolPresentationStatus::Failed);
+        assert_eq!(presentation.summary, "provider failure reason");
+        assert_eq!(
+            presentation.result_markdown.as_deref(),
+            Some("rendered:{\"targets\":[{\"error\":\"structured detail\"}]}:extra")
+        );
+
+        let mut stored_message = DialogMessage::system("report body", 3);
+        report
+            .write_to_message(&mut stored_message)
+            .expect("report extra");
+        assert!(presentation.write_report_replay_metadata(&mut stored_message));
+        let metadata = stored_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("report metadata");
+        assert_eq!(
+            metadata.get("summary").and_then(serde_json::Value::as_str),
+            Some("provider failure reason")
+        );
+        assert_eq!(
+            metadata.get("failure_reason_trusted"),
+            Some(&serde_json::json!(true))
+        );
+        let encoded = serde_json::to_string(metadata).expect("metadata json");
+        assert!(!encoded.contains("rendered:"));
+        assert!(!encoded.contains("structured detail"));
+
+        let original_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            report.origin.session_id.clone(),
+            report.origin.agent_id.clone(),
+            report.origin.turn_id.clone(),
+            report.origin.execution_id.clone(),
+            report.origin.parent_execution_id.clone(),
+            report.origin.is_root,
+            &report.request,
+        ));
+        assert!(original_owner.mark_backgrounded());
+        original_owner
+            .finish(ToolPresentationStatus::Succeeded, None)
+            .expect("backgrounded ack seals");
+        let mut ack_message = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: report.origin.call_id.clone(),
+                name: report.origin.tool_name.clone(),
+                output: "ack".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            2,
+        );
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: report.task_id.clone(),
+            description: report.description.clone(),
+            policy: report.policy,
+            origin: report.origin.clone(),
+        };
+        ack.write_to_message(&mut ack_message).expect("ack extra");
+        original_owner.write_metadata(&mut ack_message);
+        let stored = vec![
+            DialogMessage::assistant("calling", vec![report.request.clone()], 1),
+            ack_message,
+            stored_message,
+        ];
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(Arc::new(ReportRenderTool {
+                display_id: Some("stable-display"),
+            }))
+            .expect("register report render provider");
+        let mut replay = stored.clone();
+        let results = project_replay_messages(
+            &report.origin.session_id,
+            &report.origin.agent_id,
+            &mut replay,
+            Some(registry.as_ref()),
+        );
+        assert!(results.get(&2).is_some(), "report result display remains framed");
+        let replay_metadata = replay[2]
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("replay report metadata");
+        assert_eq!(
+            replay_metadata
+                .get("summary")
+                .and_then(serde_json::Value::as_str),
+            Some("provider failure reason")
+        );
+        assert_eq!(
+            replay_metadata.get("failure_reason_trusted"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(!replay[2].extra.contains_key(BGTASK_REPORT_KEY));
+        let rows = ToolPresentation::history_indexed(&report.origin.session_id, &replay);
+        assert_eq!(
+            rows.get(&2).map(|row| row.summary.as_str()),
+            Some("provider failure reason")
+        );
+
+        let mut legacy = stored;
+        let legacy_metadata = legacy[2]
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("legacy metadata object");
+        legacy_metadata.remove("failure_reason_trusted");
+        let _ = project_replay_messages(
+            &report.origin.session_id,
+            &report.origin.agent_id,
+            &mut legacy,
+            None,
+        );
+        let legacy_metadata = legacy[2]
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("legacy replay metadata");
+        assert_eq!(
+            legacy_metadata
+                .get("summary")
+                .and_then(serde_json::Value::as_str),
+            Some("failed"),
+            "structured untrusted legacy summaries fall back neutrally"
+        );
     }
 
     #[test]

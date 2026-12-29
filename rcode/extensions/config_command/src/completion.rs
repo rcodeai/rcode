@@ -1,11 +1,14 @@
 use rcode_config_contract::{
-    BindingRegistry, ConfigEditor, InputSyntax, PresentationMetadata, SafePathCandidate,
+    parse_editor_path, BindingRegistry, ConfigEditor, InputSyntax, MapKeyCompletion,
+    PresentationMetadata, SafePathCandidate, UnknownFields,
 };
 use rcode_core::Scope;
 use rcode_protocol::{
-    classify_command_name, parse_command, CommandHistory, CommandInputSource, CommandInvocation,
-    CommandRawSyntaxSource, CommandSpec, RawSyntax, RawSyntaxEntry, SegmentedCandidate,
-    SegmentBoundary,
+    classify_command_name, parse_command, CommandHistory, CommandInputContext, CommandInputSource,
+    CommandInvocation, CommandRawSyntaxSource, CommandSpec, RawArraySyntax, RawFloatSyntax,
+    RawIntegerSyntax, RawMapKeyCompletion, RawMapKeySyntax, RawMapSyntax, RawObjectFieldSyntax,
+    RawObjectSyntax, RawOneOfSyntax, RawSyntax, RawSyntaxEntry, RawUnknownFields,
+    SegmentedCandidate, SegmentBoundary,
 };
 use std::fmt::Write as _;
 
@@ -53,6 +56,318 @@ pub(super) async fn raw_syntax_sources(scope: &Scope) -> Vec<CommandRawSyntaxSou
     }
     checkpoint_raw_syntax_sources(scope)
 }
+// Spec: CCM-API-04. Only verified static metadata participates in navigation.
+#[derive(Clone)]
+struct CatalogEntry {
+    path: Vec<String>,
+    syntax: Option<InputSyntax>,
+    description: &'static str,
+}
+
+fn catalog(scope: &Scope) -> Vec<CatalogEntry> {
+    let Some(registry) = scope.service::<BindingRegistry>() else { return Vec::new() };
+    let Ok(graph) = registry.verify() else { return Vec::new() };
+    graph.presentation_metadata_iter().map(|metadata| CatalogEntry {
+        path: metadata.key().path().segments().iter().map(|s| (*s).to_owned()).collect(),
+        syntax: metadata.syntax(),
+        description: metadata.description(),
+    }).collect()
+}
+
+async fn input_catalog(scope: &Scope) -> Vec<CatalogEntry> {
+    if scope.service::<BindingRegistry>().is_some() {
+        return catalog(scope);
+    }
+    let Some(editor) = scope.service::<dyn ConfigEditor>() else { return Vec::new() };
+    let Ok(candidates) = editor.complete_path(&[]).await else { return Vec::new() };
+    candidates.into_iter().map(|candidate| CatalogEntry {
+        path: candidate.path.segments().to_vec(),
+        syntax: candidate.syntax,
+        description: candidate.description,
+    }).collect()
+}
+
+fn descend(syntax: InputSyntax, path: &[String]) -> Vec<InputSyntax> {
+    if path.is_empty() { return vec![syntax]; }
+    match syntax {
+        InputSyntax::Object(node) => node.fields.iter()
+            .filter(|field| field.name == path[0])
+            .flat_map(|field| descend(field.syntax, &path[1..])).collect(),
+        InputSyntax::Map(node) => descend(node.value, &path[1..]),
+        InputSyntax::OneOf(node) => node.alternatives.iter().copied()
+            .flat_map(|item| descend(item, path)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resolve(catalog: &[CatalogEntry], path: &[String]) -> Vec<InputSyntax> {
+    let mut resolved: Option<Vec<InputSyntax>> = None;
+    for entry in catalog.iter().filter(|entry| path.starts_with(&entry.path)) {
+        let Some(syntax) = entry.syntax else { continue };
+        let nodes = descend(syntax, &path[entry.path.len()..]);
+        if nodes.is_empty() { continue; }
+        if resolved.as_ref().is_some_and(|previous| previous != &nodes) {
+            return Vec::new();
+        }
+        resolved = Some(nodes);
+    }
+    resolved.unwrap_or_default()
+}
+
+fn children(syntax: InputSyntax, names: &mut Vec<&'static str>) {
+    match syntax {
+        InputSyntax::Object(node) => names.extend(node.fields.iter().map(|field| field.name)),
+        InputSyntax::OneOf(node) => {
+            for item in node.alternatives { children(*item, names); }
+        }
+        _ => {}
+    }
+}
+
+fn navigable(syntax: InputSyntax) -> bool {
+    match syntax {
+        InputSyntax::Object(_) | InputSyntax::Map(_) => true,
+        InputSyntax::OneOf(node) => node.alternatives.iter().copied().any(navigable),
+        _ => false,
+    }
+}
+
+fn opted_root<'a>(catalog: &'a [CatalogEntry], path: &[String]) -> Option<&'a CatalogEntry> {
+    catalog.iter().find(|entry| entry.path == path && matches!(
+        entry.syntax, Some(InputSyntax::Map(node))
+            if node.key_completion == MapKeyCompletion::ConfiguredIds
+    ))
+}
+
+// Return the last separator outside TOML quoted keys; quoted dots are never boundaries.
+fn last_separator(path: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut last = None;
+    for (offset, ch) in path.char_indices() {
+        if escaped { escaped = false; continue; }
+        match (quote, ch) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '.') => last = Some(offset),
+            _ => {}
+        }
+    }
+    last
+}
+
+fn spelling_boundaries(path: &str) -> Vec<SegmentBoundary> {
+    let mut boundaries = Vec::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, ch) in path.char_indices() {
+        if escaped { escaped = false; continue; }
+        match (quote, ch) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '.') => boundaries.push(SegmentBoundary {
+                end: offset + 1,
+                description: "browse nested settings",
+            }),
+            _ => {}
+        }
+    }
+    boundaries
+}
+
+fn path_position(context: &CommandInputContext) -> Option<(String, Vec<String>)> {
+    if !matches!(context.preceding.first().map(String::as_str), Some("show" | "set" | "unset")) {
+        return None;
+    }
+    if context.preceding.len() != 1 { return None; }
+    let active = context.active.as_deref().unwrap_or("");
+    let Some(separator) = last_separator(active) else { return Some((String::new(), Vec::new())) };
+    let prefix = &active[..separator];
+    let path = parse_editor_path(prefix).ok()?;
+    Some((active[..=separator].to_owned(), path.segments().to_vec()))
+}
+
+fn path_candidates(catalog: &[CatalogEntry], context: &CommandInputContext, keys: &[String]) -> Vec<CommandInputSource> {
+    let Some((spelling, parent)) = path_position(context) else { return Vec::new() };
+    let mut names: Vec<String> = catalog.iter()
+        .filter(|entry| entry.path.starts_with(&parent) && entry.path.len() > parent.len())
+        .map(|entry| entry.path[parent.len()].clone()).collect();
+    let mut static_names = Vec::new();
+    for syntax in resolve(catalog, &parent) { children(syntax, &mut static_names); }
+    names.extend(static_names.into_iter().map(str::to_owned));
+    names.extend(keys.iter().cloned());
+    names.sort();
+    names.dedup();
+    let candidates = names.into_iter().flat_map(|name| {
+        let mut path = parent.clone();
+        path.push(name.clone());
+        let mut candidate = display_segmented_path(&path);
+        let mut value = spelling.clone();
+        let partial = context.active.as_deref().unwrap_or("").get(spelling.len()..).unwrap_or("");
+        append_matching_key(&mut value, partial, &name);
+        let is_leaf = catalog.iter().find(|entry| entry.path == path);
+        let branch = catalog.iter().any(|entry| entry.path.starts_with(&path) && entry.path.len() > path.len())
+            || resolve(catalog, &path).into_iter().any(navigable);
+        if parse_editor_path(&value).ok().as_ref().map(|parsed| parsed.segments()) != Some(path.as_slice()) {
+            return Vec::new();
+        }
+        candidate.boundaries = spelling_boundaries(&spelling);
+        candidate.value = value.clone();
+        candidate.label = display_path(&path);
+        let mut candidates = Vec::new();
+        if let Some(leaf) = is_leaf {
+            candidates.push((candidate.clone(), leaf.description));
+        } else if !branch {
+            candidates.push((candidate.clone(), "browse nested settings"));
+        }
+        if branch {
+            value.push('.');
+            candidate.boundaries.push(SegmentBoundary {
+                end: value.len(),
+                description: "browse nested settings",
+            });
+            candidate.value = value.clone();
+            candidate.label = format!("{}.", display_path(&path));
+            candidates.push((candidate, "browse nested settings"));
+        }
+        candidates
+    });
+    source_from_paths(candidates)
+}
+
+fn append_matching_key(output: &mut String, partial: &str, name: &str) {
+    if let Some(quote) = partial.chars().next().filter(|ch| matches!(*ch, '"' | '\'')) {
+        let complete = parse_editor_path(partial).ok();
+        let closed = complete.is_some();
+        let decoded = complete.or_else(|| parse_editor_path(&format!("{partial}{quote}")).ok());
+        if let Some(path) = decoded {
+            if let Some(rest) = name.strip_prefix(path.segments()[0].as_str()) {
+                if !closed || rest.is_empty() {
+                    if quote == '"' {
+                        let mut encoded = String::new();
+                        append_quoted_key(&mut encoded, rest);
+                        output.push_str(partial);
+                        if !closed { output.push_str(&encoded[1..]); }
+                        return;
+                    }
+                    if !rest.contains('\'') && !rest.chars().any(is_display_control) {
+                        output.push_str(partial);
+                        if !closed { output.push_str(rest); output.push('\''); }
+                        return;
+                    }
+                }
+            }
+        }
+        if quote == '"' {
+            if !complete_partial_escape(output, partial, name) {
+                append_quoted_key(output, name);
+            }
+            return;
+        }
+    }
+    append_toml_key(output, name);
+}
+
+// Preserve a partially typed TOML basic-string escape when it matches the next character.
+fn complete_partial_escape(output: &mut String, partial: &str, name: &str) -> bool {
+    for split in partial.char_indices().map(|(index, _)| index).rev() {
+        if split == 0 { break; }
+        let prefix = &partial[..split];
+        let decoded = if prefix == "\"" {
+            String::new()
+        } else {
+            let Ok(path) = parse_editor_path(&format!("{prefix}\"")) else { continue };
+            path.segments()[0].clone()
+        };
+        let Some(rest) = name.strip_prefix(&decoded) else { continue };
+        let Some(ch) = rest.chars().next() else { continue };
+        let pending = &partial[split..];
+        let mut basic = String::new();
+        append_quoted_key(&mut basic, &ch.to_string());
+        let unicode_short = format!("\\u{:04X}", ch as u32);
+        let unicode_long = format!("\\U{:08X}", ch as u32);
+        for encoded in [&basic[1..basic.len() - 1], unicode_short.as_str(), unicode_long.as_str()] {
+            if !(encoded.starts_with("\\u") && ch as u32 > 0xffff)
+                && pending.len() <= encoded.len()
+                && encoded.is_char_boundary(pending.len())
+                && encoded[..pending.len()].eq_ignore_ascii_case(pending)
+            {
+                output.push_str(partial);
+                output.push_str(&encoded[pending.len()..]);
+                let mut tail = String::new();
+                append_quoted_key(&mut tail, &rest[ch.len_utf8()..]);
+                output.push_str(&tail[1..]);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn checkpoint_sources_for_input(scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> {
+    path_candidates(&catalog(scope), context, &[])
+}
+
+pub(super) async fn input_sources_for_input(scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> {
+    let catalog = input_catalog(scope).await;
+    let mut keys = Vec::new();
+    if let Some((_, parent)) = path_position(context) {
+        if opted_root(&catalog, &parent).is_some() {
+            if let Some(editor) = scope.service::<dyn ConfigEditor>() {
+                if let Ok(candidates) = editor.complete_path(&parent).await {
+                    keys = candidates.into_iter().find(|candidate| candidate.path.segments() == parent)
+                        .map_or_else(Vec::new, |candidate| candidate.configured_keys);
+                }
+            }
+        }
+    }
+    path_candidates(&catalog, context, &keys)
+}
+
+fn selected_path(context: &CommandInputContext) -> Option<&str> {
+    (context.preceding.first().map(String::as_str) == Some("set"))
+        .then(|| context.preceding.get(1).map(String::as_str)).flatten()
+}
+
+pub(super) fn checkpoint_raw_for_input(scope: &Scope, context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
+    raw_for_catalog(&catalog(scope), context)
+}
+
+fn raw_for_catalog(catalog: &[CatalogEntry], context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
+    let Some(key) = selected_path(context) else { return Vec::new() };
+    let Ok(path) = parse_editor_path(key) else { return Vec::new() };
+    let nodes = resolve(catalog, path.segments());
+    let syntax = match nodes.as_slice() {
+        [] => return Vec::new(),
+        [syntax] => raw_syntax(*syntax),
+        _ => RawSyntax::OneOf(RawOneOfSyntax {
+            alternatives: nodes.into_iter().map(raw_syntax).collect(), rule: None,
+        }),
+    };
+    raw_syntax_entries([(key.to_owned(), syntax)])
+}
+
+pub(super) async fn raw_for_input(scope: &Scope, context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
+    let catalog = input_catalog(scope).await;
+    let mut sources = raw_for_catalog(&catalog, context);
+    let Some(marker) = &context.raw_root_key else { return sources };
+    if marker.source_key != CONFIG_VALUES_SOURCE || marker.key_argument != "path"
+        || selected_path(context) != Some(marker.key_value.as_str()) { return sources; }
+    let Ok(path) = parse_editor_path(&marker.key_value) else { return sources };
+    if opted_root(&catalog, path.segments()).is_none() { return sources; }
+    if let Some(editor) = scope.service::<dyn ConfigEditor>() {
+        if let Ok(candidates) = editor.complete_path(path.segments()).await {
+            if let Some(entry) = sources.first_mut().and_then(|source| source.entries.first_mut()) {
+                entry.configured_keys = candidates.into_iter()
+                    .find(|candidate| candidate.path.segments() == path.segments())
+                    .map_or_else(Vec::new, |candidate| candidate.configured_keys);
+            }
+        }
+    }
+    sources
+}
 
 fn source_from_candidates(
     candidates: impl IntoIterator<Item = SafePathCandidate>,
@@ -96,7 +411,7 @@ fn raw_syntax_entries(
 ) -> Vec<CommandRawSyntaxSource> {
     let mut entries: Vec<_> = entries
         .into_iter()
-        .map(|(key, syntax)| RawSyntaxEntry { key, syntax })
+        .map(|(key, syntax)| RawSyntaxEntry { key, syntax, configured_keys: Vec::new() })
         .collect();
     entries.sort_by(|left, right| left.key.cmp(&right.key));
     entries.dedup_by(|left, right| left.key == right.key);
@@ -117,6 +432,41 @@ pub(super) fn raw_syntax(syntax: InputSyntax) -> RawSyntax {
         InputSyntax::BoolArray => RawSyntax::BoolArray,
         InputSyntax::StringArray => RawSyntax::StringArray,
         InputSyntax::EnumArray(choices) => RawSyntax::EnumArray(choices),
+        InputSyntax::ConstrainedString(rule) => RawSyntax::ConstrainedString(rule),
+        InputSyntax::Integer(node) => RawSyntax::Integer(RawIntegerSyntax {
+            min: node.min, max: node.max, rule: node.rule,
+        }),
+        InputSyntax::Float(node) => RawSyntax::Float(RawFloatSyntax {
+            min: node.min, max: node.max, finite: node.finite, rule: node.rule,
+        }),
+        InputSyntax::Array(node) => RawSyntax::Array(RawArraySyntax {
+            items: Box::new(raw_syntax(node.items)), min_items: node.min_items,
+            max_items: node.max_items, unique: node.unique, rule: node.rule,
+        }),
+        InputSyntax::Map(node) => RawSyntax::Map(RawMapSyntax {
+            key: RawMapKeySyntax { non_empty: node.key.non_empty, rule: node.key.rule },
+            value: Box::new(raw_syntax(node.value)),
+            key_completion: match node.key_completion {
+                MapKeyCompletion::None => RawMapKeyCompletion::None,
+                MapKeyCompletion::ConfiguredIds => RawMapKeyCompletion::ConfiguredIds,
+            },
+            rule: node.rule,
+        }),
+        InputSyntax::Object(node) => RawSyntax::Object(RawObjectSyntax {
+            fields: node.fields.iter().map(|field| RawObjectFieldSyntax {
+                name: field.name, required: field.required, syntax: raw_syntax(field.syntax),
+            }).collect(),
+            unknown_fields: match node.unknown_fields {
+                UnknownFields::Reject => RawUnknownFields::Reject,
+                UnknownFields::Ignore => RawUnknownFields::Ignore,
+                UnknownFields::OwnerSpecific(rule) => RawUnknownFields::OwnerSpecific(rule),
+            },
+            rule: node.rule,
+        }),
+        InputSyntax::OneOf(node) => RawSyntax::OneOf(RawOneOfSyntax {
+            alternatives: node.alternatives.iter().copied().map(raw_syntax).collect(),
+            rule: node.rule,
+        }),
     }
 }
 
@@ -176,11 +526,12 @@ pub(super) fn refine_history(
         let Some(path) = argument(&invocation, "path") else {
             return eligibility;
         };
-        let has_verified_path = sources
+        let decoded = parse_editor_path(&path.value).ok();
+        let has_verified_path = decoded.as_ref().is_some_and(|decoded| sources
             .iter()
             .filter(|source| source.key == CONFIG_PATH_CANDIDATES)
             .flat_map(|source| &source.candidates)
-            .any(|candidate| candidate.value == path.value);
+            .any(|candidate| parse_editor_path(&candidate.value).ok().as_ref() == Some(decoded)));
         if !has_verified_path {
             return process_only(eligibility);
         }
@@ -256,6 +607,10 @@ fn append_toml_key(output: &mut String, segment: &str) {
         output.push_str(segment);
         return;
     }
+    append_quoted_key(output, segment);
+}
+
+fn append_quoted_key(output: &mut String, segment: &str) {
 
     output.push('"');
     for character in segment.chars() {
@@ -284,5 +639,64 @@ fn append_unicode_escape(output: &mut String, character: char) {
         let _ = write!(output, "\\u{codepoint:04X}");
     } else {
         let _ = write!(output, "\\U{codepoint:08X}");
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use rcode_config_contract::{MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
+
+    // Spec: CCM-API-04.
+    static FIELDS: &[ObjectFieldSyntax] = &[ObjectFieldSyntax {
+        name: "field", required: false, syntax: InputSyntax::Bool,
+    }];
+    static OBJECT: ObjectSyntax = ObjectSyntax {
+        fields: FIELDS, unknown_fields: UnknownFields::Reject, rule: None,
+    };
+    static MAP: MapSyntax = MapSyntax {
+        key: MapKeySyntax { non_empty: true, rule: None },
+        value: InputSyntax::Object(&OBJECT), key_completion: MapKeyCompletion::None, rule: None,
+    };
+    static ONE_OF: OneOfSyntax = OneOfSyntax {
+        alternatives: &[InputSyntax::String, InputSyntax::Bool], rule: None,
+    };
+
+    fn context(active: &str) -> CommandInputContext {
+        CommandInputContext {
+            preceding: vec!["show".into()],
+            active: Some(active.into()),
+            raw_root_key: None,
+        }
+    }
+
+    #[test]
+    fn quoted_manual_key_navigation_preserves_spelling_and_canonical_label() {
+        let catalog = vec![CatalogEntry {
+            path: vec!["root".into(), "map".into()],
+            syntax: Some(InputSyntax::Map(&MAP)),
+            description: "map",
+        }];
+        let sources = path_candidates(&catalog, &context("root.map.'private.key'.f"), &[]);
+        let candidate = &sources[0].candidates[0];
+        assert_eq!(candidate.value, "root.map.'private.key'.field");
+        assert_eq!(candidate.label, "root.map.\"private.key\".field");
+        assert_eq!(candidate.boundaries.iter().map(|boundary| boundary.end).collect::<Vec<_>>(),
+            vec![5, 9, 23]);
+    }
+
+    #[test]
+    fn partial_unicode_escape_and_scalar_one_of_are_leaf_completions() {
+        let catalog = vec![CatalogEntry {
+            path: vec!["root".into(), "éclair".into()],
+            syntax: Some(InputSyntax::OneOf(&ONE_OF)),
+            description: "scalar",
+        }];
+        let sources = path_candidates(&catalog, &context("root.\"\\u00E"), &[]);
+        let candidate = &sources[0].candidates[0];
+        assert_eq!(candidate.value, "root.\"\\u00E9clair\"");
+        assert_eq!(candidate.label, "root.\"éclair\"");
+        assert_eq!(sources[0].candidates.len(), 1);
+        assert_eq!(candidate.boundaries.len(), 1);
     }
 }

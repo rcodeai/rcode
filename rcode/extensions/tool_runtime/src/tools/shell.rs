@@ -100,6 +100,7 @@ impl Tool for ShellTool {
             markdown,
             max_lines: NonZeroU16::new(8),
             header_suffix: None,
+            failure_reason: None,
         })
     }
 

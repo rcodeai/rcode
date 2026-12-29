@@ -1183,6 +1183,7 @@ impl LoaderCore {
                 reverted_paths: reverted_paths.clone(),
                 retained,
             });
+            state.virtual_files.advance_epoch();
         }
         result.map(|(outcome, _, reverted_paths)| (outcome, reverted_paths))
     }
@@ -4086,5 +4087,42 @@ mod tests {
             snapshot.document()["demo"]["value"]["selected"],
             "lower-selected"
         );
+    }
+
+    #[tokio::test]
+    async fn virtual_files_epoch_advances_on_accepted_unchanged_proposal() {
+        use crate::virtual_files::{VirtualFileRouteKind, VirtualFileTokenKind};
+        let initial = document(json!({"demo": {"value": "same"}}));
+        let (scope, authority) = Scope::new_root_with_config_source(initial.clone());
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&initial, SourceLayer::TemporaryOverlay);
+        active.matches_document(&initial);
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, active);
+        let token = core.virtual_file_token(
+            VirtualFileRouteKind::Values,
+            "demo.value",
+            VirtualFileTokenKind::Readable,
+        );
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&initial, SourceLayer::File);
+        provenance.matches_document(&initial);
+        let outcome = core
+            .propose_attested(&scope, initial, provenance)
+            .await
+            .expect("unchanged proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Unchanged);
+        let state = super::super::lock(&core.state);
+        assert!(!state.virtual_files.verify(
+            &token,
+            VirtualFileRouteKind::Values,
+            "demo.value",
+            VirtualFileTokenKind::Readable,
+        ));
     }
 }

@@ -13,7 +13,7 @@ use rcode_protocol::{
     CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
     CommandByteSpan, CommandCaller, CommandCandidateSource, CommandCandidateValue, CommandChoice,
     CommandCompletionContext, CommandConfirmation, CommandContext, CommandFeedback,
-    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInputSource,
+    CommandGrammar, CommandHistory, CommandInputContext, CommandInputPolicy, CommandInputSource,
     CommandInvocation, CommandKind, CommandOptionArity, CommandOptionOccurrence, CommandOptionSpec,
     CommandOutput, CommandRawSyntaxSource, CommandRawSyntaxSpec, CommandRegistry, CommandSpec,
     CommandSyntaxRole, CommandTerminal, CompletionCandidate, CompletionResult, CompletionSession,
@@ -4714,17 +4714,17 @@ impl CallerCommand for TargetAwareCaller {
     fn checkpoint_sources_for_input(
         &self,
         _scope: &Scope,
-        preceding: &[String],
+        context: &CommandInputContext,
     ) -> Vec<CommandInputSource> {
-        vec![input_source(&preceding.join("|"))]
+        vec![input_source(&context.preceding.join("|"))]
     }
 
     async fn input_sources_for_input(
         &self,
         scope: &Scope,
-        preceding: &[String],
+        context: &CommandInputContext,
     ) -> Vec<CommandInputSource> {
-        self.checkpoint_sources_for_input(scope, preceding)
+        self.checkpoint_sources_for_input(scope, context)
     }
 
     async fn execute(
@@ -4756,6 +4756,58 @@ fn caller_sources_use_decoded_preceding_words_at_cursor() {
     let synchronous = checkpoint.for_completion(input, cursor);
     assert_eq!(synchronous.completion_sources(input)[0].candidates[0].value, expected);
     assert!(checkpoint.for_completion("/other secret ", 14).completion_sources("/other secret ").is_empty());
+}
+
+// Spec: PROTO-API-08
+struct ContextCaptureCaller {
+    spec: CommandSpec,
+    contexts: Mutex<Vec<CommandInputContext>>,
+}
+
+#[async_trait]
+impl CallerCommand for ContextCaptureCaller {
+    fn spec(&self) -> &CommandSpec { &self.spec }
+
+    async fn input_sources_for_input(&self, _scope: &Scope, context: &CommandInputContext) -> Vec<CommandInputSource> {
+        self.contexts.lock().unwrap().push(context.clone());
+        vec![input_source("dynamic")]
+    }
+
+    async fn raw_syntax_sources_for_input(&self, _scope: &Scope, context: &CommandInputContext) -> Vec<CommandRawSyntaxSource> {
+        self.contexts.lock().unwrap().push(context.clone());
+        Vec::new()
+    }
+
+    fn refine_history(&self, _input: &str, sources: &[CommandInputSource], eligibility: CommandHistory) -> CommandHistory {
+        assert!(sources.is_empty(), "dynamic completion candidates must not affect history");
+        eligibility
+    }
+
+    async fn execute(&self, _scope: &Scope, _caller: &mut CommandCaller, _operation: Option<OperationContext>, _ctx: &CommandContext, _invocation: &CommandInvocation) -> CoreResult<CallerCommandResult> {
+        unreachable!("completion does not execute commands")
+    }
+}
+
+#[test]
+fn caller_context_is_cursor_local_and_history_is_independent() {
+    let registry = CommandRegistry::new();
+    let caller = Arc::new(ContextCaptureCaller {
+        spec: raw_syntax_spec(),
+        contexts: Mutex::new(Vec::new()),
+    });
+    registry.register_caller(caller.clone()).unwrap();
+    let scope = Scope::new_root(Map::new());
+    let input = "/raw 'path name' {\"pa ignored";
+    let cursor = input.find(" ignored").unwrap();
+    let inputs = poll_ready(registry.command_inputs_at(&scope, input, cursor));
+    let contexts = caller.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[0], contexts[1]);
+    assert_eq!(contexts[0].preceding, ["path name"]);
+    assert_eq!(contexts[0].active.as_deref(), Some("{pa"));
+    assert_eq!(contexts[0].raw_root_key.as_ref().map(|marker| marker.key_value.as_str()), Some("path name"));
+    drop(contexts);
+    inputs.history(input, CommandHistory::Persistent);
 }
 
 #[test]
@@ -5095,26 +5147,32 @@ fn raw_syntax_source() -> CommandRawSyntaxSource {
             RawSyntaxEntry {
                 key: "bool".to_string(),
                 syntax: RawSyntax::Bool,
+                configured_keys: Vec::new(),
             },
             RawSyntaxEntry {
                 key: "string".to_string(),
                 syntax: RawSyntax::String,
+                configured_keys: Vec::new(),
             },
             RawSyntaxEntry {
                 key: "enum".to_string(),
                 syntax: RawSyntax::Enum(RAW_ENUM_CHOICES),
+                configured_keys: Vec::new(),
             },
             RawSyntaxEntry {
                 key: "bools".to_string(),
                 syntax: RawSyntax::BoolArray,
+                configured_keys: Vec::new(),
             },
             RawSyntaxEntry {
                 key: "strings".to_string(),
                 syntax: RawSyntax::StringArray,
+                configured_keys: Vec::new(),
             },
             RawSyntaxEntry {
                 key: "enums".to_string(),
                 syntax: RawSyntax::EnumArray(RAW_ENUM_CHOICES),
+                configured_keys: Vec::new(),
             },
         ],
     }

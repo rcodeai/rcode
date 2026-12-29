@@ -66,6 +66,7 @@ fn apply_tui_test_view_with_roles(
         config: &resolved,
         command_specs: &command_specs,
         command_inputs: Arc::clone(&command_inputs),
+        command_inputs_key: None,
         registered_caller_spellings: &std::collections::HashSet::new(),
         model_catalog: Arc::new(Default::default()),
         main_roles,

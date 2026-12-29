@@ -195,6 +195,7 @@ impl Tool for BgtaskListTool {
             markdown,
             max_lines: None,
             header_suffix: None,
+            failure_reason: None,
         })
     }
 }
@@ -254,6 +255,7 @@ impl Tool for BgtaskGetTool {
             markdown,
             max_lines: None,
             header_suffix: None,
+            failure_reason: None,
         })
     }
 }

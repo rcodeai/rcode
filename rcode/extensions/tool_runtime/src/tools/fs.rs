@@ -39,7 +39,6 @@ const READ_FILE_DISPLAY_ID: &str = "rcode.read";
 const WRITE_FILE_DISPLAY_ID: &str = "rcode.write";
 const READ_FILE_LEN_EXTRA: &str = "file_len";
 const READ_FILE_FORMAT_EXTRA: &str = "format";
-const READ_FILE_VIRTUAL_EXTRA: &str = "virtual";
 const READ_FILE_FORMAT_HASHLINE: &str = "hashline";
 const READ_FILE_FORMAT_TEXT: &str = "text";
 const REQUESTED_ADDITIONS_LABEL: &str = "Requested additions";
@@ -760,7 +759,14 @@ impl Tool for ReadFileTool {
         _hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.is_error {
-            return None;
+            return virtual_output::virtual_failure_reason(&result.output, extra).map(
+                |failure_reason| ToolResultDisplay {
+                    markdown: String::new(),
+                    max_lines: None,
+                    header_suffix: None,
+                    failure_reason: Some(failure_reason),
+                },
+            );
         }
         // Replay uses the persisted original rendering format; absent/legacy extra is treated
         // conservatively as plain text rather than consulting the live tool mode.
@@ -768,11 +774,7 @@ impl Tool for ReadFileTool {
             .and_then(|extra| extra.get(READ_FILE_FORMAT_EXTRA))
             .and_then(Value::as_str)
             == Some(READ_FILE_FORMAT_HASHLINE);
-        if extra
-            .and_then(|extra| extra.get(READ_FILE_VIRTUAL_EXTRA))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
+        if virtual_output::trusted_virtual_extra(extra) {
             let (output, truncated) = virtual_output::read_output(&result.output)?;
             let count = output.lines().count().saturating_sub(usize::from(hashline && !output.is_empty()));
             let label = if count == 1 { "line" } else { "lines" };
@@ -785,6 +787,7 @@ impl Tool for ReadFileTool {
                 markdown: String::new(),
                 max_lines: None,
                 header_suffix: Some(suffix),
+                failure_reason: None,
             });
         }
         let suffix = read_file_header_suffix(result, extra, hashline);
@@ -792,6 +795,7 @@ impl Tool for ReadFileTool {
             markdown: String::new(),
             max_lines: None,
             header_suffix: Some(suffix),
+            failure_reason: None,
         })
     }
 
@@ -857,7 +861,7 @@ impl ReadFileTool {
                 let credit_id = direct_credit_id.as_deref().unwrap_or(&execution_id);
                 if let Some(presentation) = &presentation {
                     let mut extra = Map::new();
-                    extra.insert(READ_FILE_VIRTUAL_EXTRA.to_string(), Value::Bool(true));
+                    extra.insert(virtual_output::VIRTUAL_EXTRA.to_string(), Value::Bool(true));
                     extra.insert(
                         READ_FILE_FORMAT_EXTRA.to_string(),
                         Value::String(if matches!(mode, ConfigEditMode::Hashline) {
@@ -869,7 +873,7 @@ impl ReadFileTool {
                     let _ = presentation.submit_extra(extra);
                 }
                 let result = match target {
-                    Err(error) => Err(error),
+                    Err(_) => Err(crate::virtual_access::malformed_target_error(scope, path)),
                     Ok(Some(target)) => {
                         let authorized = crate::virtual_access::authorize(
                             scope, workspace_policy, FileOperation::Read, path, None,
@@ -894,7 +898,7 @@ impl ReadFileTool {
                                             credit_id,
                                             mode,
                                         );
-                                        Ok((rendered, feedback))
+                                        Ok((Some(rendered), feedback))
                                     }
                                 },
                             },
@@ -1088,19 +1092,36 @@ impl Tool for WriteFileTool {
     }
 
     /// Projects the original requested content as an additions-only fenced diff on confirmed
-    /// success without reading the old file. Ordinary success starts directly with the diff
+    /// disk success without reading the old file. Ordinary success starts directly with the diff
     /// fence; only a hook-rewritten invocation labels it as the original request rather than
-    /// evidence of actual file contents.
+    /// evidence of actual file contents. Virtual targets never present the original requested
+    /// content as a raw content diff; only the confirmed tool result remains authoritative, and
+    /// a withheld commit suppresses content presentation entirely.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     fn render_result(
         &self,
         call: &ToolCallRequest,
         result: &ToolCallResult,
-        _extra: Option<&Map<String, Value>>,
+        extra: Option<&Map<String, Value>>,
         hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.is_error {
+            return virtual_output::virtual_failure_reason(&result.output, extra).map(
+                |failure_reason| ToolResultDisplay {
+                    markdown: String::new(),
+                    max_lines: None,
+                    header_suffix: None,
+                    failure_reason: Some(failure_reason),
+                },
+            );
+        }
+        let virtual_target = call
+            .arguments
+            .get(PATH_ARGUMENT)
+            .and_then(Value::as_str)
+            .is_some_and(|path| !matches!(parse_virtual_target(path), Ok(None)));
+        if virtual_target || virtual_output::trusted_virtual_extra(extra) {
             return None;
         }
         let requested = call
@@ -1117,6 +1138,7 @@ impl Tool for WriteFileTool {
             markdown,
             max_lines: NonZeroU16::new(8),
             header_suffix: None,
+            failure_reason: None,
         })
     }
 
@@ -1126,7 +1148,35 @@ impl Tool for WriteFileTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
-        let mut arguments = arguments;
+        self.execute_with_presentation(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_with_presentation(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+        )
+        .await
+    }
+}
+
+impl WriteFileTool {
+    async fn execute_with_presentation(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        mut arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
+    ) -> CoreResult<String> {
         let call_id = arguments
             .remove(CALL_ID_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -1139,8 +1189,16 @@ impl Tool for WriteFileTool {
             Ok(None) => {}
             target => {
                 virtual_output::mark_virtual_dispatch();
+                if let Some(presentation) = &presentation {
+                    let mut extra = Map::new();
+                    extra.insert(
+                        virtual_output::VIRTUAL_EXTRA.to_string(),
+                        Value::Bool(true),
+                    );
+                    let _ = presentation.submit_extra(extra);
+                }
                 let result = match target {
-                    Err(error) => Err(error),
+                    Err(_) => Err(crate::virtual_access::malformed_target_error(scope, path)),
                     Ok(Some(_)) => write_virtual(
                         scope, workspace_policy, path, content, &call_id, description.as_deref(),
                     ).await,
@@ -1220,7 +1278,7 @@ async fn write_virtual(
     content: &str,
     call_id: &str,
     description: Option<&str>,
-) -> CoreResult<(String, Option<VirtualFileFeedback>)> {
+) -> CoreResult<(Option<String>, Option<VirtualFileFeedback>)> {
     let authorized = crate::virtual_access::authorize(
         scope, policy, FileOperation::Write, path, None, call_id, description,
     ).await?;
@@ -1238,18 +1296,23 @@ async fn write_virtual(
             change: VirtualFileChange::Put { text: content.to_string() },
         },
     ).await?;
-    let persisted_len = committed.actual_text.as_deref().unwrap_or(content).len();
-    Ok((format!("wrote {persisted_len} bytes to {path}"), committed.feedback))
+    let output = if committed.content_withheld {
+        None
+    } else {
+        let persisted_len = committed.actual_text.as_deref().unwrap_or(content).len();
+        Some(format!("wrote {persisted_len} bytes to {path}"))
+    };
+    Ok((output, committed.feedback))
 }
 
 fn virtual_result(
     path: &str,
-    result: CoreResult<(String, Option<VirtualFileFeedback>)>,
+    result: CoreResult<(Option<String>, Option<VirtualFileFeedback>)>,
     cap: usize,
 ) -> CoreResult<String> {
     let (status, output, error, feedback) = match result {
         Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-        Ok((output, feedback)) => ("success", Some(output), None, feedback),
+        Ok((output, feedback)) => ("success", output, None, feedback),
         Err(error) => ("failure", None, Some(error.to_string()), None),
     };
     Ok(virtual_output::envelope(vec![TargetResult {

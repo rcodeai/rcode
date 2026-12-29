@@ -5989,6 +5989,7 @@ struct TuiModel {
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
     command_inputs: Arc<CommandInputs>,
+    command_inputs_key: Option<(String, usize)>,
     model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     main_roles: Vec<rcode_protocol::AgentRoleInfo>,
     completion_context: CommandCompletionContext,
@@ -6078,6 +6079,7 @@ impl TuiModel {
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
             command_inputs: Arc::new(CommandInputs::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: Vec::new(),
             completion_context: CommandCompletionContext::default(),
@@ -6322,6 +6324,10 @@ impl TuiModel {
         }
         if !Arc::ptr_eq(&self.command_inputs, &view.command_inputs) {
             self.command_inputs = Arc::clone(&view.command_inputs);
+            changed = true;
+        }
+        if self.command_inputs_key != view.command_inputs_key {
+            self.command_inputs_key.clone_from(&view.command_inputs_key);
             changed = true;
         }
         if !self
@@ -7965,11 +7971,14 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let command_inputs = self.command_inputs.for_completion(&self.input, cursor);
-        let input_sources = command_inputs.completion_sources(&self.input);
-        let raw_syntax = command_inputs
-            .raw_syntax_sources(&self.input)
-            .collect::<Vec<_>>();
+        let matching_inputs = self.command_inputs_key.as_ref()
+            .filter(|(input, key_cursor)| input == &self.input && *key_cursor == cursor);
+        let input_sources = matching_inputs
+            .map(|_| self.command_inputs.completion_sources(&self.input))
+            .unwrap_or_default();
+        let raw_syntax = matching_inputs
+            .map(|_| self.command_inputs.raw_syntax_sources(&self.input).collect::<Vec<_>>())
+            .unwrap_or_default();
         let (result, syntax) =
             rcode_protocol::complete_input_with_syntax_spans(
                 &self.input,
@@ -10775,13 +10784,22 @@ where
         let had_private_feedback = self.model.private_feedback.is_some();
         let _ = self.model.take_input_refresh_pending();
         let input_revision = self.model.input_revision;
+        let old_cursor = self.model.cursor;
         match self.model.handle_key(&key) {
             ModelKeyOutcome::Consumed => {
+                if self.model.cursor != old_cursor && self.model.input_revision == input_revision {
+                    self.model.note_input_change();
+                    self.model.popup_dismissed = false;
+                    self.model.selected_index = 0;
+                }
                 self.draw()?;
                 if self.model.input_revision != input_revision
                     && self.model.take_input_refresh_pending()
                 {
-                    return Ok(Some(InputEvent::InputChanged(self.model.input.clone())));
+                    return Ok(Some(InputEvent::InputChanged {
+                        input: self.model.input.clone(),
+                        cursor: self.model.byte_index(self.model.cursor),
+                    }));
                 }
             }
             ModelKeyOutcome::NoRedraw => {}
@@ -10849,6 +10867,9 @@ where
 {
     fn accepts_input_while_busy(&self) -> bool {
         true
+    }
+    fn completion_draft(&self) -> Option<(String, usize)> {
+        Some((self.model.input.clone(), self.model.byte_index(self.model.cursor)))
     }
     fn interactive_approvals(&self) -> bool {
         true
@@ -11511,9 +11532,10 @@ where
                         if self.model.input_revision != input_revision
                             && self.model.take_input_refresh_pending()
                         {
-                            return Ok(Some(InputEvent::InputChanged(
-                                self.model.input.clone(),
-                            )));
+                            return Ok(Some(InputEvent::InputChanged {
+                                input: self.model.input.clone(),
+                                cursor: self.model.byte_index(self.model.cursor),
+                            }));
                         }
                     }
                 }
@@ -12227,6 +12249,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             registered_caller_spellings: &HashSet::new(),
             model_catalog,
             main_roles: &[],
@@ -12265,6 +12288,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
@@ -12324,6 +12348,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
@@ -12380,6 +12405,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
@@ -15795,6 +15821,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
@@ -16275,6 +16302,7 @@ mod tests {
                 markdown: long_code_result_markdown(16),
                 max_lines: std::num::NonZeroU16::new(2),
                 header_suffix: Some("16 lines".to_string()),
+                failure_reason: None,
             },
         );
         let root_input = root_anchor(
@@ -17402,7 +17430,7 @@ mod tests {
         presentation.title = "shell".to_string();
         presentation.summary = reason.to_string();
         presentation.duration_ms = Some(333);
-        presentation.result_markdown = Some(format!("```\n{reason}\n```"));
+        presentation.result_markdown = Some(format!("```\n{reason}\nretry with --force\n```"));
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
 
         let visible = transcript_text(&model, 80).join("\n");
@@ -17416,6 +17444,7 @@ mod tests {
         );
         assert!(!header.contains(reason), "{visible}");
         assert_eq!(visible.matches(reason).count(), 1, "{visible}");
+        assert_eq!(visible.matches("retry with --force").count(), 1, "{visible}");
         assert!(!visible.contains("raw failed body"), "{visible}");
 
         assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
@@ -17426,6 +17455,7 @@ mod tests {
             .expect("hidden failed shell header");
         assert_eq!(header, format!("✗ shell · failed · {reason} · 0.333 s"));
         assert_eq!(hidden.matches(reason).count(), 1, "{hidden}");
+        assert!(!hidden.contains("retry with --force"), "{hidden}");
 
         assert!(model.set_tool_result_mode(ToolResultMode::Full));
         config.show_tool_output = false;
@@ -17549,6 +17579,79 @@ mod tests {
             .expect("replayed hidden failed header");
         assert!(header.contains(reason), "{hidden}");
         assert_eq!(hidden.matches(reason).count(), 1, "{hidden}");
+    }
+
+    #[test]
+    fn replayed_structured_failure_keeps_useful_body_with_shared_neutral_summary() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-replay-structured-failure");
+        let error = "{\"targets\":[{\"error\":\"structured secret detail\"}]}";
+        let mut replayed = tool_presentation_snapshot(
+            &session,
+            "execution-replay-structured",
+            "call-replay-structured",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            Some(error),
+        );
+        replayed.summary = "failed".to_string();
+        let mut tool_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: error.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-replay-structured".to_string()),
+            timestamp_ms: 2,
+            extra: serde_json::Map::new(),
+        };
+        tool_message.extra.insert(
+            rcode_protocol::TOOL_RESULT_IS_ERROR_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+        replayed.write_metadata(&mut tool_message);
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(
+            2,
+            rcode_protocol::ToolResultDisplay::markdown(
+                "```\nretry with --force\n```".to_string(),
+            ),
+        );
+        let root_input = root_anchor(
+            &session,
+            &AgentId::new("tool-agent"),
+            &TurnId::new("tool-turn"),
+            "tool-replay-structured-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "prompt", Some(root_input)),
+                replay_message(rcode_protocol::Role::Assistant, "answer", None),
+                tool_message,
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results,
+        };
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.seed_session_replay(&session, replay);
+
+        let visible = transcript_text(&model, 80).join("\n");
+        let header = visible
+            .lines()
+            .find(|line| line.contains('┌'))
+            .expect("structured failure frame header");
+        assert!(header.contains("failed"), "{visible}");
+        assert!(!header.contains("structured secret detail"), "{visible}");
+        assert_eq!(visible.matches("failed").count(), 1, "{visible}");
+        assert_eq!(
+            visible.matches("retry with --force").count(),
+            1,
+            "{visible}"
+        );
+        assert!(!visible.contains("structured secret detail"), "{visible}");
     }
 
     #[test]
@@ -20433,6 +20536,7 @@ mod tests {
             config: &resolved,
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             registered_caller_spellings: &HashSet::new(),
@@ -20509,6 +20613,7 @@ mod tests {
             config: &resolved,
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             sessions: &sessions,
@@ -20609,6 +20714,90 @@ mod tests {
         }
     }
 
+    // CLI-API-06: completion sources belong to both the draft and its byte cursor.
+    struct CursorCompletionCaller {
+        spec: rcode_protocol::CommandSpec,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::CallerCommand for CursorCompletionCaller {
+        fn spec(&self) -> &rcode_protocol::CommandSpec {
+            &self.spec
+        }
+
+        async fn input_sources(&self, _scope: &rcode_core::Scope) -> Vec<rcode_protocol::CommandInputSource> {
+            vec![rcode_protocol::CommandInputSource {
+                key: "test.cursor",
+                candidates: vec![rcode_protocol::SegmentedCandidate {
+                    value: "alpha".to_string(),
+                    label: "alpha".to_string(),
+                    boundaries: Vec::new(),
+                    description: "cursor fixture".to_string(),
+                }],
+                list_separator: None,
+            }]
+        }
+
+        async fn execute(
+            &self,
+            _scope: &rcode_core::Scope,
+            _caller: &mut rcode_protocol::CommandCaller,
+            _operation: Option<rcode_protocol::OperationContext>,
+            _context: &rcode_protocol::CommandContext,
+            _invocation: &rcode_protocol::CommandInvocation,
+        ) -> rcode_core::CoreResult<rcode_protocol::CallerCommandResult> {
+            unreachable!("completion does not execute the caller")
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_rejects_sources_from_another_cursor_or_draft() {
+        use rcode_protocol::{
+            CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
+            CommandCandidateSource, CommandGrammar, CommandRegistry, CommandSpec,
+        };
+
+        let spec = CommandSpec {
+            name: "/probe".to_string(),
+            aliases: Vec::new(),
+            summary: "cursor fixture".to_string(),
+            grammar: CommandGrammar {
+                alternatives: vec![CommandAlternative {
+                    arguments: vec![CommandArgSpec {
+                        name: "path".to_string(),
+                        syntax_label: None,
+                        kind: CommandArgKind::Token,
+                        cardinality: CommandArgCardinality::Required,
+                        candidate_source: Some(CommandCandidateSource::Context {
+                            key: "test.cursor".to_string(),
+                        }),
+                        raw_syntax: None,
+                    }],
+                    options: Vec::new(),
+                    input_policy: None,
+                }],
+            },
+            input_policy: Default::default(),
+        };
+        let registry = CommandRegistry::new();
+        registry.register_caller(Arc::new(CursorCompletionCaller { spec: spec.clone() })).unwrap();
+        let scope = rcode_core::Scope::new_root(rcode_core::ConfigDocument::new());
+        let draft = "/probe al";
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.input = draft.to_string();
+        model.cursor = draft.chars().count();
+        model.completion_specs = vec![spec];
+        model.command_inputs = Arc::new(registry.command_inputs_at(&scope, draft, draft.len()).await);
+        model.command_inputs_key = Some((draft.to_string(), draft.len()));
+        assert!(model.completion_popup().unwrap().candidates.iter().any(|candidate| candidate.insert_text == "alpha"));
+
+        model.cursor -= 1;
+        assert!(!model.completion_popup().is_some_and(|popup| popup.candidates.iter().any(|candidate| candidate.insert_text == "alpha")));
+        model.cursor += 1;
+        model.input.push('x');
+        assert!(!model.completion_popup().is_some_and(|popup| popup.candidates.iter().any(|candidate| candidate.insert_text == "alpha")));
+    }
+
     #[tokio::test]
     async fn only_registered_caller_input_edits_notify_runtime_for_completion_refresh() {
         let config = CliConfig::default();
@@ -20663,7 +20852,7 @@ mod tests {
 
         assert_eq!(
             surface.next_input().await.expect("caller input change"),
-            Some(InputEvent::InputChanged("/caller".to_string()))
+            Some(InputEvent::InputChanged { input: "/caller".to_string(), cursor: 7 })
         );
         sender
             .send(TerminalInput::Key(KeyEvent::new(
@@ -20673,7 +20862,28 @@ mod tests {
             .expect("caller argument separator is queued");
         assert_eq!(
             surface.next_input().await.expect("caller source refresh"),
-            Some(InputEvent::InputChanged("/caller ".to_string()))
+            Some(InputEvent::InputChanged { input: "/caller ".to_string(), cursor: 8 })
+        );
+        // CLI-API-06: cursor-only moves reacquire with the UTF-8 byte position.
+        sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Char('é'),
+                KeyModifiers::NONE,
+            )))
+            .expect("unicode key is queued");
+        assert_eq!(
+            surface.next_input().await.expect("unicode source refresh"),
+            Some(InputEvent::InputChanged { input: "/caller é".to_string(), cursor: 10 })
+        );
+        sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            )))
+            .expect("cursor move is queued");
+        assert_eq!(
+            surface.next_input().await.expect("cursor source refresh"),
+            Some(InputEvent::InputChanged { input: "/caller é".to_string(), cursor: 8 })
         );
         sender
             .send(TerminalInput::Key(KeyEvent::new(
@@ -20683,7 +20893,7 @@ mod tests {
             .expect("caller clear key is queued");
         assert_eq!(
             surface.next_input().await.expect("caller input clearing"),
-            Some(InputEvent::InputChanged(String::new()))
+            Some(InputEvent::InputChanged { input: String::new(), cursor: 0 })
         );
         assert!(surface.model.input.is_empty());
 
@@ -20733,7 +20943,7 @@ mod tests {
 
         assert_eq!(
             surface.next_input().await.expect("input change"),
-            Some(InputEvent::InputChanged(pasted.to_string()))
+            Some(InputEvent::InputChanged { input: pasted.to_string(), cursor: pasted.len() })
         );
         assert_eq!(
             surface.next_input().await.expect("submitted input"),
@@ -21190,6 +21400,7 @@ mod tests {
             config: &resolved,
             command_specs: &[],
             command_inputs: Arc::new(Default::default()),
+            command_inputs_key: None,
             model_catalog: Arc::new(Default::default()),
             main_roles: &[],
             sessions: &sessions,
@@ -21326,6 +21537,7 @@ mod tests {
                 config: &resolved,
                 command_specs: &[],
                 command_inputs: Arc::new(Default::default()),
+                command_inputs_key: None,
                 model_catalog: Arc::new(Default::default()),
                 main_roles: &[],
                 sessions: &sessions,
@@ -21389,6 +21601,7 @@ mod tests {
                 config: &resolved,
                 command_specs: &[],
                 command_inputs: Arc::new(Default::default()),
+                command_inputs_key: None,
                 model_catalog: Arc::new(Default::default()),
                 main_roles: &[],
                 sessions: &sessions,

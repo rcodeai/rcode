@@ -222,6 +222,13 @@ mod tests {
             serde_json::from_str(&rendered).expect("parse generated JSON");
         assert_eq!(doc.extensions.len(), 13);
 
+        // Spec: DOC-ACC-01 — every official presentation, including TUI, has syntax.
+        for field in doc.sections.iter().flat_map(|section| &section.fields) {
+            if field.presentation_description.is_some() {
+                assert!(field.input_syntax.is_some(), "missing syntax for {}", field.path);
+            }
+        }
+
         let restart_paths: Vec<&str> = doc
             .restart_fields
             .iter()
@@ -242,6 +249,9 @@ mod tests {
             .find(|f| f.path == "llm_providers.providers")
             .expect("llm_providers.providers field");
         assert!(!providers_field.children.is_empty());
+        assert_eq!(providers_field.input_syntax.as_ref().unwrap()["kind"], "map");
+        assert_eq!(providers_field.input_syntax.as_ref().unwrap()["key_completion"], "configured_ids");
+        assert_eq!(providers_field.input_syntax.as_ref().unwrap()["value"]["kind"], "object");
 
         let llm_balancer = doc
             .sections
@@ -254,6 +264,9 @@ mod tests {
             .find(|f| f.path == "llm_balancer.providers")
             .expect("llm_balancer.providers field");
         assert!(!groups_field.children.is_empty());
+        assert_eq!(groups_field.input_syntax.as_ref().unwrap()["kind"], "map");
+        assert_eq!(groups_field.input_syntax.as_ref().unwrap()["key_completion"], "configured_ids");
+        assert_eq!(groups_field.input_syntax.as_ref().unwrap()["value"]["kind"], "object");
 
         assert!(!doc.commands.is_empty());
         assert!(!doc.status_placeholders.is_empty());

@@ -39,6 +39,7 @@ pub struct ConfigFieldDoc {
     pub rust_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub syntax: Option<String>,
+    pub input_syntax: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enum_values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

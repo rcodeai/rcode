@@ -7,8 +7,8 @@ use rcode_checkpoint_support::CheckpointNamespace;
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, InputSyntax,
     MemberSelection, PendingObservation, PresentationBatch, PresentationEvidence,
-    PresentationInput, PresentationMetadata, PresentationRequest, PresentationRow,
-    PresentationView, ProtectedPathSegment, SourceFlags,
+    MapKeyCompletion, PresentationInput, PresentationMetadata, PresentationRequest, PresentationRow,
+    PresentationView, ProtectedPathSegment, SourceFlags, UnknownFields,
 };
 use rcode_core::{
     CheckpointParticipation, ConfigDocument, ConfigPath, CoreResult, EngineBuilder,
@@ -38,6 +38,7 @@ pub struct RuntimePresentation {
     pub segments: Vec<String>,
     pub description: String,
     pub syntax: Option<String>,
+    pub input_syntax: Option<serde_json::Value>,
     pub enum_values: Vec<String>,
     pub default: Option<String>,
     pub effective: Option<String>,
@@ -163,6 +164,7 @@ async fn collect_from_scope(
             .map(|decl| decl.comparator_id.to_string());
 
         let (syntax, enum_values) = format_syntax(metadata.syntax());
+        let input_syntax = metadata.syntax().map(syntax_json);
 
         let default_row = default_rows.get(&path_str);
         let effective_row = effective_rows.get(&path_str);
@@ -181,6 +183,7 @@ async fn collect_from_scope(
             segments,
             description: metadata.description().to_string(),
             syntax,
+            input_syntax,
             enum_values,
             default,
             effective,
@@ -396,19 +399,119 @@ pub fn format_apply_timing(timing: ApplyTiming) -> String {
 }
 
 fn format_syntax(syntax: Option<InputSyntax>) -> (Option<String>, Vec<String>) {
+    let (label, values) = match syntax {
+        None => return (None, Vec::new()),
+        Some(InputSyntax::Bool) => ("bool", &[][..]),
+        Some(InputSyntax::String | InputSyntax::ConstrainedString(_)) => ("string", &[][..]),
+        Some(InputSyntax::Enum(values)) => ("enum", values),
+        Some(InputSyntax::BoolArray) => ("bool[]", &[][..]),
+        Some(InputSyntax::StringArray) => ("string[]", &[][..]),
+        Some(InputSyntax::EnumArray(values)) => ("enum[]", values),
+        Some(InputSyntax::Integer(_)) => ("integer", &[][..]),
+        Some(InputSyntax::Float(_)) => ("float", &[][..]),
+        Some(InputSyntax::Array(_)) => ("array", &[][..]),
+        Some(InputSyntax::Map(_)) => ("map", &[][..]),
+        Some(InputSyntax::Object(_)) => ("object", &[][..]),
+        Some(InputSyntax::OneOf(_)) => ("one_of", &[][..]),
+    };
+    (Some(label.to_string()), values.iter().map(|value| (*value).to_string()).collect())
+}
+
+// Spec: DOC-API-01, CQC-API-02
+fn syntax_json(syntax: InputSyntax) -> serde_json::Value {
     match syntax {
-        None => (None, Vec::new()),
-        Some(InputSyntax::Bool) => (Some("bool".to_string()), Vec::new()),
-        Some(InputSyntax::String) => (Some("string".to_string()), Vec::new()),
-        Some(InputSyntax::Enum(values)) => (
-            Some("enum".to_string()),
-            values.iter().map(|v| (*v).to_string()).collect(),
-        ),
-        Some(InputSyntax::BoolArray) => (Some("bool[]".to_string()), Vec::new()),
-        Some(InputSyntax::StringArray) => (Some("string[]".to_string()), Vec::new()),
-        Some(InputSyntax::EnumArray(values)) => (
-            Some("enum[]".to_string()),
-            values.iter().map(|v| (*v).to_string()).collect(),
-        ),
+        InputSyntax::Bool => json!({"kind": "bool"}),
+        InputSyntax::String => json!({"kind": "string"}),
+        InputSyntax::Enum(values) => json!({"kind": "enum", "values": values}),
+        InputSyntax::BoolArray => json!({"kind": "bool_array"}),
+        InputSyntax::StringArray => json!({"kind": "string_array"}),
+        InputSyntax::EnumArray(values) => json!({"kind": "enum_array", "values": values}),
+        InputSyntax::ConstrainedString(rule) => json!({"kind": "constrained_string", "rule": rule}),
+        InputSyntax::Integer(node) => json!({
+            "kind": "integer", "min": node.min, "max": node.max, "rule": node.rule
+        }),
+        InputSyntax::Float(node) => json!({
+            "kind": "float",
+            "min": node.min.map(|value| value.parse::<f64>().expect("verified float bound")),
+            "max": node.max.map(|value| value.parse::<f64>().expect("verified float bound")),
+            "finite": node.finite, "rule": node.rule
+        }),
+        InputSyntax::Array(node) => json!({
+            "kind": "array", "items": syntax_json(node.items), "min_items": node.min_items,
+            "max_items": node.max_items, "unique": node.unique, "rule": node.rule
+        }),
+        InputSyntax::Object(node) => {
+            let fields: Vec<_> = node.fields.iter().map(|field| json!({
+                "name": field.name, "required": field.required, "syntax": syntax_json(field.syntax)
+            })).collect();
+            let unknown_fields = match node.unknown_fields {
+                UnknownFields::Reject => json!("reject"),
+                UnknownFields::Ignore => json!("ignore"),
+                UnknownFields::OwnerSpecific(rule) => json!({"owner_specific": rule}),
+            };
+            json!({"kind": "object", "fields": fields, "unknown_fields": unknown_fields, "rule": node.rule})
+        }
+        InputSyntax::Map(node) => json!({
+            "kind": "map", "key": {"non_empty": node.key.non_empty, "rule": node.key.rule},
+            "value": syntax_json(node.value),
+            "key_completion": match node.key_completion {
+                MapKeyCompletion::None => "none",
+                MapKeyCompletion::ConfiguredIds => "configured_ids",
+            },
+            "rule": node.rule
+        }),
+        InputSyntax::OneOf(node) => json!({
+            "kind": "one_of",
+            "alternatives": node.alternatives.iter().copied().map(syntax_json).collect::<Vec<_>>(),
+            "rule": node.rule
+        }),
+    }
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+    use rcode_config_contract::{ArraySyntax, FloatSyntax, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
+
+    #[test]
+    fn recursive_syntax_preserves_constraints_and_nulls() {
+        // Spec: DOC-ACC-01, CQC-API-02
+        let syntax = InputSyntax::Map(&MapSyntax {
+            key: MapKeySyntax { non_empty: true, rule: Some("identifier") },
+            key_completion: MapKeyCompletion::ConfiguredIds,
+            value: InputSyntax::Object(&ObjectSyntax {
+                fields: &[ObjectFieldSyntax {
+                    name: "values", required: true,
+                    syntax: InputSyntax::Array(&ArraySyntax {
+                        items: InputSyntax::OneOf(&OneOfSyntax {
+                            alternatives: &[
+                                InputSyntax::ConstrainedString("nonblank"),
+                                InputSyntax::Float(&FloatSyntax { min: Some("0.5"), max: None, finite: true, rule: None }),
+                            ],
+                            rule: None,
+                        }),
+                        min_items: Some(1), max_items: None, unique: true, rule: Some("distinct"),
+                    }),
+                }],
+                unknown_fields: UnknownFields::OwnerSpecific("owner"), rule: None,
+            }),
+            rule: None,
+        });
+        assert_eq!(syntax_json(syntax), json!({
+            "kind": "map", "key": {"non_empty": true, "rule": "identifier"},
+            "key_completion": "configured_ids", "rule": null,
+            "value": {"kind": "object", "unknown_fields": {"owner_specific": "owner"}, "rule": null,
+                "fields": [{"name": "values", "required": true, "syntax": {
+                    "kind": "array", "min_items": 1, "max_items": null, "unique": true, "rule": "distinct",
+                    "items": {"kind": "one_of", "rule": null, "alternatives": [
+                        {"kind": "constrained_string", "rule": "nonblank"},
+                        {"kind": "float", "min": 0.5, "max": null, "finite": true, "rule": null}
+                    ]}
+                }}]
+            }
+        }));
+        assert_eq!(format_syntax(None).0, None);
+        assert_eq!(format_syntax(Some(InputSyntax::Enum(&["a", "b"]))), (Some("enum".to_string()), vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(format_syntax(Some(InputSyntax::StringArray)).0.as_deref(), Some("string[]"));
     }
 }

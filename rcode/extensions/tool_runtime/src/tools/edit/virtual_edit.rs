@@ -69,7 +69,7 @@ pub(super) async fn execute_unit(
         if !target.prefix.eq_ignore_ascii_case(other.prefix) {
             return Err(policy::tool_error("virtual edit moves require the same provider prefix"));
         }
-        if workspace.virtual_files.action(value, FileOperation::Edit) == rcode_protocol::FileAction::Deny {
+        if workspace.virtual_files.action(value, FileOperation::Edit) == Some(rcode_protocol::FileAction::Deny) {
             return Err(policy::tool_error("virtual file operation denied by virtual file policy"));
         }
     }
@@ -187,9 +187,12 @@ pub(super) async fn execute_unit(
         if matches!(file.op, FileOp::Create | FileOp::Update) {
             if let Some(move_to) = &file.move_to { effects.attempted.push(move_to.display.clone()); }
         }
-        let VirtualFileCommitResult { version, actual_text, feedback } =
+        let VirtualFileCommitResult { version, actual_text, content_withheld, feedback } =
             provider.commit(&authorized.request, VirtualFileCommit { expected: expected(&snapshot), change }).await?;
         commit_feedback = feedback;
+        if content_withheld {
+            effects.content_withheld = true;
+        }
         effects.committed.push(file.display.clone());
         if matches!(file.op, FileOp::Create | FileOp::Update) {
             if let Some(move_to) = &file.move_to { effects.committed.push(move_to.display.clone()); }
@@ -199,12 +202,21 @@ pub(super) async fn execute_unit(
             source_location.clone()
         } else {
             let version = version.ok_or_else(|| policy::tool_error("virtual provider returned no committed version"))?;
-            apply_committed_text(&mut file, actual_text);
+            if !content_withheld {
+                apply_committed_text(&mut file, actual_text);
+            }
             let result_target = if let Some(move_to) = &file.move_to {
                 parse_virtual_target(&move_to.display)?.ok_or_else(|| policy::tool_error("invalid staged virtual destination"))?
             } else { target.clone() };
             let location = state.virtual_location(scope, authorized.handle.instance_id(), result_target.prefix, result_target.path, Some(version));
-            if source_location != location { store.relocate(&source_location, &location); }
+            if content_withheld {
+                store.invalidate(&source_location);
+                if let Some(destination) = &destination_location {
+                    store.invalidate(destination);
+                }
+            } else if source_location != location {
+                store.relocate(&source_location, &location);
+            }
             location
         }
     };
@@ -214,6 +226,15 @@ pub(super) async fn execute_unit(
         FileOp::Delete | FileOp::Noop => file.display.as_str(),
     };
     effects.feedback = Some(apply::FeedbackEffect { path: feedback_path.to_owned(), feedback: commit_feedback });
+    if effects.content_withheld {
+        // The provider withheld the committed text: retain only the confirmed value-free status
+        // (target success in the envelope) and permitted feedback. Never substitute staged text
+        // for presentation, diffs, snapshots, tags, credit, or byte claims.
+        unit.settle(&[confirmed]);
+        if let Some(clipboard) = file.clipboard_after.take() { store.commit_clipboard(&clipboard); }
+        store.reset_noop(&source_location);
+        return Ok(String::new());
+    }
     if let Some(display) = display { display.record(&file); }
     unit.settle(&[confirmed]);
     let mut tag = None;

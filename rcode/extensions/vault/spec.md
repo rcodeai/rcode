@@ -16,7 +16,7 @@
 - `chatbot` and `daemon` compose the extension; `minimal` does not. Use `EngineBuilder::replace` after discovery to supply the preset's immutable home context before initialization. Resolve defaults and `~/` paths against the injected home (`rcode/contracts.spec.md`, `CTR-API-05`). Missing required home fails explicitly on use, never against the current directory. The zero-argument factory cannot invent a home.
 - `VaultExtension::new(home: Option<PathBuf>)` requests noninteractive access by default. On macOS the daemon and an interactive terminal CLI opt in with `with_interactive_keychain()`. See `VEX-API-03` for the OS authorization boundary.
 - Defer access until the first consumer operation after validation. The service is usable during `post_init` without depending on another extension's `post_init` order. No consumer means no database bootstrap. Provider reload does not reinitialize the database.
-- Soft-order after `config_loader`, register the `vault` owner and restart-only fields under `CQC-API-01` before freeze. Capture validated startup settings without storage I/O; a later reload cannot change the active vault.
+- Soft-order after `config_loader`, register the `vault` owner, restart-only fields, and public safe presentation declarations under `CQC-API-01..02` before freeze. Capture validated startup settings without storage I/O; a later reload cannot change the active vault.
 - `EXT-INV-07`: the extension owns admission, bounded blocking workers and their join handles, including after a caller cancels. Vault has no external ingress. Keep internal requests open during `StopIngress` and while admitted producer callers finish at `DrainProducers`. Caller owners must join their producers before Vault seals admission at `DrainObservers`; observers cannot initiate new vault calls. Join remaining owned work and finish pending publications before acknowledging quiescence or permitting checkpoint capture. During drain issue a first-use warning without waiting for a receiving frontend or its lifecycle stage; delivery remains best effort. A timeout is not cancellation of a running blocking call. Never detach it or acknowledge quiescence prematurely. Bound service calls where supported, propagate drain failures and finish joining owned work on shutdown. An OS-owned Keychain prompt may delay completion on macOS.
 
 ### `VEX-API-02` — Local file and transactions
@@ -71,7 +71,7 @@ Direct target-specific Rust dependencies for ACL inspection and the non-promptin
 | `store_path` | File path | `~/.rcode/local/vault.db` |
 | `key_path` | File path | `~/.rcode/local/vault.key` |
 
-Accept only absolute file paths or injected-home `~/` paths via `ExpandHome` (`CTR-API-05`); validate lexically before use without probing the filesystem. Reject identical targets.
+Accept only absolute file paths or injected-home `~/` paths via `ExpandHome` (`CTR-API-05`); validate lexically before use without probing the filesystem. Reject identical targets. Owner presentation declarations declare static `InputSyntax` with `with_syntax` (`CQC-API-02`): `system_storage` is `Bool` with absence tri-state carried by the owner declaration, and `store_path`/`key_path` are `String` with static rule text for absolute or injected-home `~/` file paths under `ExpandHome` and distinct targets; the optional `[vault]` object's unknown-fields policy is `Reject`, all fields require restart, no map key opts into configured-ID completion, and no hidden members exist.
 
 ## Acceptance / Verification
 
@@ -80,7 +80,7 @@ Accept only absolute file paths or injected-home `~/` paths via `ExpandHome` (`C
 - `VEX-ACC-03`: Inspect engine entries for opaque keys and ciphertext. Verify wrong master, changed header, altered version, swapped records, modified ciphertext, and malformed size rejection. Encryption of the same value twice must use distinct nonces.
 - `VEX-ACC-04`: Exercise system custody, no-store bootstrap and reopen, single safe warning delivery including startup, locked/denied/timeout cases, missing bound material, and no implicit backend substitution after a restart, explicit silent file selection and distinct migration warnings. Never use a real account's credential store in automated tests.
 - `VEX-ACC-05`: Cover unsafe paths, permissions and key-file races per supported OS, single-file database placement, and independent process reopen. Provider-specific identity reuse is verified in the provider integration, not in this extension.
-- `VEX-ACC-06`: Verify tri-state restart settings, independent paths, both migration directions across multiple records and reopen, continued lookup of legacy entries, competing openers, interrupted intent, target collision, corrupted sources, uncertain commits, cleanup failure and recovery without deleting replacement material.
+- `VEX-ACC-06`: Verify tri-state restart settings, independent paths, both migration directions across multiple records and reopen, continued lookup of legacy entries, competing openers, interrupted intent, target collision, corrupted sources, uncertain commits, cleanup failure and recovery without deleting replacement material. Also verify static `InputSyntax` definitions and constraints for each public key, `Reject` unknown fields, and no configured-ID map-key completion opt-in.
 
 ## Decisions
 

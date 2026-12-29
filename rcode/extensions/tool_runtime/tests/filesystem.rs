@@ -112,6 +112,7 @@ impl VirtualFileProvider for TitleFileProvider {
         Ok(VirtualFileCommitResult {
             version,
             actual_text: None,
+            content_withheld: false,
             feedback: None,
         })
     }

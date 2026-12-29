@@ -1723,6 +1723,7 @@ impl Tool for ReplayProbeTool {
             ),
             max_lines: NonZeroU16::new(8),
             header_suffix: Some(format!("{tag} suffix")),
+            failure_reason: None,
         })
     }
 }
@@ -3139,12 +3140,13 @@ async fn failed_reference_resume_diagnostic_survives_settlement_and_replay() {
                     && message.tool_call_id.as_deref() == Some("resume-wrong-1")
             })
             .expect("stored failed resume message");
-        legacy_message
+        let legacy_metadata = legacy_message
             .extra
             .get_mut(TOOL_PRESENTATION_KEY)
             .and_then(serde_json::Value::as_object_mut)
-            .expect("stored presentation metadata")
-            .insert("summary".to_string(), serde_json::json!("failed"));
+            .expect("stored presentation metadata");
+        legacy_metadata.insert("summary".to_string(), serde_json::json!("failed"));
+        legacy_metadata.remove("failure_reason_trusted");
         store.seed_messages(&session.session_id, &root_agent, legacy_stored);
         harness.stop().await;
 

@@ -151,8 +151,8 @@ pub(crate) enum InputEvent {
         allow: bool,
         advice: Option<String>,
     },
-    /// The TUI's current edit buffer changed; this is not a submitted line.
-    InputChanged(String),
+    /// The TUI's current edit buffer and UTF-8 byte cursor changed.
+    InputChanged { input: String, cursor: usize },
     /// Cooperative `Ctrl+C` equivalent, routed through `HOOK_SIGNAL_INTERRUPT`.
     Interrupt,
     /// Withdraw the latest pending focused root user injection into an empty draft (`CLI-API-03`).
@@ -197,6 +197,8 @@ pub(crate) struct UiView<'a> {
     pub(crate) provider_registry: Option<Arc<rcode_protocol::ProviderRegistry>>,
     #[cfg(feature = "tui")]
     pub(crate) command_inputs: Arc<CommandInputs>,
+    #[cfg(feature = "tui")]
+    pub(crate) command_inputs_key: Option<(String, usize)>,
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) preferred_session_directory: Option<&'a Path>,
     pub(crate) history: &'a [Arc<str>],
@@ -532,6 +534,11 @@ pub(crate) trait Surface: Send {
 
     /// Restores a withdrawn or rejected user input into the editor draft.
     fn restore_injection_draft(&mut self, _content: String) {}
+
+    /// Returns the current completion draft and UTF-8 byte cursor, if this surface has one.
+    fn completion_draft(&self) -> Option<(String, usize)> {
+        None
+    }
 
     /// Shows one committed root ordinary user or system injection exactly once in its session
     /// transcript, preserving its original role (`CLI-API-03`).

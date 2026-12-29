@@ -9,6 +9,9 @@ use super::{
 };
 use std::borrow::Cow;
 use std::ops::Range;
+#[path = "raw_completion.rs"]
+mod raw_completion;
+pub(super) use raw_completion::raw_root_key;
 
 /// Local-only semantic syntax metadata accompanying a plain completion result.
 ///
@@ -724,7 +727,8 @@ fn complete_input_inner(
                                 input,
                                 cursor,
                                 after_arguments,
-                                entry.syntax,
+                                &entry.syntax,
+                                &entry.configured_keys,
                             ) {
                                 if claim_slot_range(
                                     &range,
@@ -936,9 +940,6 @@ fn complete_input_inner(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawScanKind {
-    OpenBracket,
-    CloseBracket,
-    Comma,
     Bare,
     String { quote: char, closed: bool },
 }
@@ -948,7 +949,6 @@ struct RawScanToken {
     kind: RawScanKind,
     start: usize,
     end: usize,
-    depth: usize,
 }
 
 struct RawSuggestion {
@@ -958,122 +958,6 @@ struct RawSuggestion {
     cursor_offset: Option<usize>,
 }
 
-fn scan_raw_tokens(text: &str) -> Option<Vec<RawScanToken>> {
-    let mut tokens = Vec::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < text.len() {
-        let character = text[index..].chars().next()?;
-        if character.is_whitespace() {
-            index += character.len_utf8();
-            continue;
-        }
-        match character {
-            '[' => {
-                if depth >= 1 {
-                    return None;
-                }
-                tokens.push(RawScanToken {
-                    kind: RawScanKind::OpenBracket,
-                    start: index,
-                    end: index + 1,
-                    depth,
-                });
-                depth += 1;
-                index += 1;
-            }
-            ']' => {
-                if depth == 0 {
-                    return None;
-                }
-                tokens.push(RawScanToken {
-                    kind: RawScanKind::CloseBracket,
-                    start: index,
-                    end: index + 1,
-                    depth,
-                });
-                depth -= 1;
-                index += 1;
-            }
-            ',' => {
-                if depth == 0 {
-                    return None;
-                }
-                tokens.push(RawScanToken {
-                    kind: RawScanKind::Comma,
-                    start: index,
-                    end: index + 1,
-                    depth,
-                });
-                index += 1;
-            }
-            '{' | '}' => return None,
-            '"' | '\'' => {
-                let quote = character;
-                let start = index;
-                index += 1;
-                let mut closed = false;
-                while index < text.len() {
-                    let current = text[index..].chars().next()?;
-                    if quote == '"' && current == '\\' {
-                        index += 1;
-                        if index < text.len() {
-                            let escaped = text[index..].chars().next()?;
-                            index += escaped.len_utf8();
-                        }
-                        continue;
-                    }
-                    if current == quote {
-                        index += 1;
-                        closed = true;
-                        break;
-                    }
-                    index += current.len_utf8();
-                }
-                tokens.push(RawScanToken {
-                    kind: RawScanKind::String { quote, closed },
-                    start,
-                    end: index,
-                    depth,
-                });
-                if index < text.len() {
-                    let next = text[index..].chars().next()?;
-                    if !next.is_whitespace() && !matches!(next, ',' | ']') {
-                        return None;
-                    }
-                }
-            }
-            _ => {
-                let start = index;
-                while index < text.len() {
-                    let current = text[index..].chars().next()?;
-                    if current.is_whitespace()
-                        || matches!(current, ',' | '[' | ']' | '{' | '}' | '"' | '\'')
-                    {
-                        break;
-                    }
-                    index += current.len_utf8();
-                }
-                if start == index {
-                    return None;
-                }
-                tokens.push(RawScanToken {
-                    kind: RawScanKind::Bare,
-                    start,
-                    end: index,
-                    depth,
-                });
-                if index < text.len() {
-                    let next = text[index..].chars().next()?;
-                    if matches!(next, '"' | '\'') {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-    Some(tokens)
-}
 
 fn raw_syntax_key_value(
     input: &str,
@@ -1098,14 +982,6 @@ fn raw_syntax_key_value(
     Some(value)
 }
 
-fn array_element_syntax(syntax: RawSyntax) -> Option<RawSyntax> {
-    match syntax {
-        RawSyntax::BoolArray => Some(RawSyntax::Bool),
-        RawSyntax::StringArray => Some(RawSyntax::String),
-        RawSyntax::EnumArray(choices) => Some(RawSyntax::Enum(choices)),
-        _ => None,
-    }
-}
 
 fn raw_choice_display_safe(choice: &str) -> bool {
     !choice
@@ -1171,6 +1047,14 @@ fn decode_toml_basic_prefix(raw: &str) -> Option<String> {
             'n' => decoded.push('\n'),
             'f' => decoded.push('\u{c}'),
             'r' => decoded.push('\r'),
+            kind @ ('u' | 'U') => {
+                let digits = if kind == 'u' { 4 } else { 8 };
+                let mut value = 0u32;
+                for _ in 0..digits {
+                    value = value.checked_mul(16)?.checked_add(characters.next()?.to_digit(16)?)?;
+                }
+                decoded.push(char::from_u32(value)?);
+            }
             _ => return None,
         }
     }
@@ -1220,30 +1104,6 @@ fn push_quoted_enum_suggestions(
     }
 }
 
-fn push_raw_empty_value_suggestions(syntax: RawSyntax, out: &mut Vec<RawSuggestion>) {
-    match syntax {
-        RawSyntax::Bool => push_bool_suggestions("", out),
-        RawSyntax::String => push_string_pair_suggestions(out),
-        RawSyntax::Enum(choices) => push_quoted_enum_suggestions(choices, "", out),
-        RawSyntax::BoolArray | RawSyntax::StringArray | RawSyntax::EnumArray(_) => {
-            out.push(RawSuggestion {
-                insert_text: "[]".to_string(),
-                label: "[]".to_string(),
-                description: "Empty array".to_string(),
-                cursor_offset: Some(1),
-            });
-        }
-    }
-}
-
-fn push_raw_element_suggestions(syntax: RawSyntax, out: &mut Vec<RawSuggestion>) {
-    match syntax {
-        RawSyntax::Bool => push_bool_suggestions("", out),
-        RawSyntax::String => push_string_pair_suggestions(out),
-        RawSyntax::Enum(choices) => push_quoted_enum_suggestions(choices, "", out),
-        RawSyntax::BoolArray | RawSyntax::StringArray | RawSyntax::EnumArray(_) => {}
-    }
-}
 
 fn raw_atom_suggestions(
     text: &str,
@@ -1335,7 +1195,6 @@ fn raw_atom_suggestions(
                 _ => None,
             }
         }
-        _ => None,
     }
 }
 
@@ -1343,208 +1202,10 @@ fn raw_syntax_completion(
     input: &str,
     cursor: usize,
     region_start: usize,
-    syntax: RawSyntax,
+    syntax: &RawSyntax,
+    configured_keys: &[String],
 ) -> Option<(Range<usize>, Vec<CompletionCandidate>)> {
-    if cursor < region_start || cursor > input.len() {
-        return None;
-    }
-    let text = input.get(region_start..)?;
-    let cursor_rel = cursor - region_start;
-    if !text.is_char_boundary(cursor_rel) || text.chars().any(is_line_terminator) {
-        return None;
-    }
-    let tokens = scan_raw_tokens(text)?;
-
-    let mut depth = 0usize;
-    for token in &tokens {
-        if token.end <= cursor_rel {
-            match token.kind {
-                RawScanKind::OpenBracket => depth += 1,
-                RawScanKind::CloseBracket => depth = depth.checked_sub(1)?,
-                _ => {}
-            }
-        } else {
-            break;
-        }
-    }
-    if depth > 1 {
-        return None;
-    }
-
-    let current = tokens.iter().find(|token| match &token.kind {
-        RawScanKind::Bare => token.start <= cursor_rel && cursor_rel <= token.end,
-        RawScanKind::String { .. } => cursor_rel > token.start && cursor_rel <= token.end,
-        _ => false,
-    });
-
-    let mut suggestions = Vec::new();
-    let range_rel = if let Some(token) = current {
-        match token.depth {
-            0 => {
-                if tokens.len() != 1 {
-                    return None;
-                }
-                if !matches!(syntax, RawSyntax::Bool | RawSyntax::String | RawSyntax::Enum(_)) {
-                    return None;
-                }
-                raw_atom_suggestions(text, cursor_rel, token, syntax, &mut suggestions)?
-            }
-            1 => {
-                if tokens.iter().any(|token| {
-                    matches!(
-                        token.kind,
-                        RawScanKind::Bare | RawScanKind::String { .. }
-                    ) && token.depth == 0
-                }) {
-                    return None;
-                }
-                let top_brackets = tokens
-                    .iter()
-                    .filter(|token| {
-                        matches!(token.kind, RawScanKind::OpenBracket) && token.depth == 0
-                    })
-                    .count();
-                if top_brackets != 1 {
-                    return None;
-                }
-                let segment_start = tokens
-                    .iter()
-                    .filter_map(|other| {
-                        if other.end > token.start {
-                            return None;
-                        }
-                        match other.kind {
-                            RawScanKind::OpenBracket if other.depth == 0 => Some(other.end),
-                            RawScanKind::Comma if other.depth == 1 => Some(other.end),
-                            _ => None,
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0);
-                let segment_end = tokens
-                    .iter()
-                    .filter_map(|other| {
-                        if other.start < token.end {
-                            return None;
-                        }
-                        match other.kind {
-                            RawScanKind::Comma if other.depth == 1 => Some(other.start),
-                            RawScanKind::CloseBracket if other.depth == 1 => Some(other.start),
-                            _ => None,
-                        }
-                    })
-                    .min()
-                    .unwrap_or(text.len());
-                let adjacent_atom = tokens.iter().any(|other| {
-                    !std::ptr::eq(other, token)
-                        && matches!(
-                            other.kind,
-                            RawScanKind::Bare | RawScanKind::String { .. }
-                        )
-                        && other.depth == 1
-                        && other.end > segment_start
-                        && other.start < segment_end
-                });
-                if adjacent_atom {
-                    return None;
-                }
-                let element = array_element_syntax(syntax)?;
-                raw_atom_suggestions(text, cursor_rel, token, element, &mut suggestions)?
-            }
-            _ => return None,
-        }
-    } else {
-        match depth {
-            0 => {
-                if !tokens.is_empty() {
-                    return None;
-                }
-                push_raw_empty_value_suggestions(syntax, &mut suggestions);
-                cursor_rel..cursor_rel
-            }
-            1 => {
-                if tokens.iter().any(|token| {
-                    matches!(
-                        token.kind,
-                        RawScanKind::Bare | RawScanKind::String { .. }
-                    ) && token.depth == 0
-                }) {
-                    return None;
-                }
-                let top_brackets = tokens
-                    .iter()
-                    .filter(|token| {
-                        matches!(token.kind, RawScanKind::OpenBracket) && token.depth == 0
-                    })
-                    .count();
-                if top_brackets != 1 {
-                    return None;
-                }
-                let element = array_element_syntax(syntax)?;
-                let mut segment_start = None;
-                for token in &tokens {
-                    if token.end <= cursor_rel {
-                        match token.kind {
-                            RawScanKind::OpenBracket if token.depth == 0 => {
-                                segment_start = Some(token.end);
-                            }
-                            RawScanKind::Comma if token.depth == 1 => {
-                                segment_start = Some(token.end);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let segment_start = segment_start?;
-                let segment_end = tokens
-                    .iter()
-                    .filter_map(|token| {
-                        if token.start < cursor_rel {
-                            return None;
-                        }
-                        match token.kind {
-                            RawScanKind::Comma if token.depth == 1 => Some(token.start),
-                            RawScanKind::CloseBracket if token.depth == 1 => Some(token.start),
-                            _ => None,
-                        }
-                    })
-                    .min()
-                    .unwrap_or(text.len());
-                if segment_end < segment_start {
-                    return None;
-                }
-                let segment_has_atom = tokens.iter().any(|token| {
-                    matches!(
-                        token.kind,
-                        RawScanKind::Bare | RawScanKind::String { .. }
-                    ) && token.depth == 1
-                        && token.end > segment_start
-                        && token.start < segment_end
-                });
-                if segment_has_atom {
-                    return None;
-                }
-                push_raw_element_suggestions(element, &mut suggestions);
-                cursor_rel..cursor_rel
-            }
-            _ => return None,
-        }
-    };
-    if suggestions.is_empty() {
-        return None;
-    }
-    let range = (region_start + range_rel.start)..(region_start + range_rel.end);
-    let candidates = suggestions
-        .into_iter()
-        .map(|suggestion| CompletionCandidate {
-            insert_text: suggestion.insert_text,
-            label: suggestion.label,
-            description: suggestion.description,
-            trailing_space: false,
-            cursor_offset: suggestion.cursor_offset,
-        })
-        .collect();
-    Some((range, candidates))
+    raw_completion::complete(input, cursor, region_start, syntax, configured_keys)
 }
 
 fn is_active_option_prefix(input: &str, cursor: usize, token: &ActiveToken<'_>) -> bool {
@@ -2683,11 +2344,11 @@ fn append_segmented_candidates<'a>(
             candidates,
             LogicalCandidate {
                 value: Cow::Borrowed(value),
-                label: Cow::Borrowed(if intermediate || leaf.label.is_empty() {
-                    value
+                label: if intermediate || leaf.label.is_empty() {
+                    safe_segment_label(value)
                 } else {
-                    &leaf.label
-                }),
+                    safe_segment_label(&leaf.label)
+                },
                 description: Cow::Borrowed(description),
                 intermediate,
                 static_candidate: false,
@@ -2695,6 +2356,22 @@ fn append_segmented_candidates<'a>(
             kind,
         );
     }
+}
+
+fn safe_segment_label(value: &str) -> Cow<'_, str> {
+    let Some((first, _)) = value.char_indices().find(|(_, ch)| ch.is_control() || is_line_terminator(*ch)) else {
+        return Cow::Borrowed(value);
+    };
+    let mut label = String::with_capacity(value.len());
+    label.push_str(&value[..first]);
+    for ch in value[first..].chars() {
+        if ch.is_control() || is_line_terminator(ch) {
+            label.extend(ch.escape_default());
+        } else {
+            label.push(ch);
+        }
+    }
+    Cow::Owned(label)
 }
 
 fn valid_segment_boundaries(candidate: &SegmentedCandidate) -> bool {
@@ -2848,4 +2525,40 @@ fn starts_with_case_insensitive(value: &str, prefix: &str) -> bool {
         .chars()
         .flat_map(char::to_lowercase)
         .all(|character| value.next() == Some(character))
+}
+
+#[cfg(test)]
+mod segmented_label_tests {
+    use super::*;
+    use super::super::SegmentBoundary;
+
+    // Spec: PROTO-API-08
+    #[test]
+    fn intermediate_label_uses_only_the_safe_prefix() {
+        let leaves = [SegmentedCandidate {
+            value: "root.manual\u{1b}.field".to_string(),
+            boundaries: vec![SegmentBoundary { end: "root.manual\u{1b}.".len(), description: "browse nested settings" }],
+            label: "field".to_string(),
+            description: "setting".to_string(),
+        }];
+        let mut candidates = Vec::new();
+        append_segmented_candidates(&mut candidates, &leaves, &CommandArgKind::Token, "root.");
+        assert_eq!(candidates[0].label, r"root.manual\u{1b}.");
+        assert_eq!(candidates[0].value, "root.manual\u{1b}.");
+        assert_eq!(safe_segment_label("x\u{2028}\u{1b}").as_ref(), r"x\u{2028}\u{1b}");
+    }
+
+    // Spec: PROTO-API-08
+    #[test]
+    fn intermediate_label_never_includes_descendant_segments() {
+        let leaves = [SegmentedCandidate {
+            value: "root.child.leaf".to_string(),
+            boundaries: vec![SegmentBoundary { end: "root.child.".len(), description: "browse nested settings" }],
+            label: "root.child.leaf".to_string(),
+            description: "setting".to_string(),
+        }];
+        let mut candidates = Vec::new();
+        append_segmented_candidates(&mut candidates, &leaves, &CommandArgKind::Token, "root.");
+        assert_eq!(candidates[0].label, "root.child.");
+    }
 }

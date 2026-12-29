@@ -256,6 +256,7 @@ fn input_sources_use_verified_metadata_and_fail_closed_on_editor_error() {
             entries: vec![RawSyntaxEntry {
                 key: "completion.\"quoted.key\"".to_string(),
                 syntax: RawSyntax::Bool,
+                configured_keys: Vec::new(),
             }],
         }]
     );
@@ -287,6 +288,7 @@ fn editor_sources_project_path_candidates_and_config_values_syntax() {
             entries: vec![RawSyntaxEntry {
                 key: "completion.\"quoted.key\"".to_string(),
                 syntax: RawSyntax::Enum(&["dark", "light"]),
+                configured_keys: Vec::new(),
             }],
         }]
     );
@@ -307,6 +309,63 @@ fn raw_syntax_mapping_covers_every_static_input_shape() {
     assert_eq!(
         raw_syntax(InputSyntax::EnumArray(&["a", "b"])),
         RawSyntax::EnumArray(&["a", "b"])
+    );
+}
+
+#[test]
+fn recursive_input_syntax_preserves_owner_constraints() {
+    use rcode_config_contract::{ArraySyntax, IntegerSyntax, ObjectFieldSyntax, ObjectSyntax};
+    use rcode_protocol::{RawArraySyntax, RawIntegerSyntax, RawObjectFieldSyntax, RawObjectSyntax, RawUnknownFields};
+
+    // Spec: CCM-API-04, CQC-API-02.
+    static INTEGER: IntegerSyntax = IntegerSyntax { min: Some(1), max: Some(9), rule: Some("bounded") };
+    static ARRAY: ArraySyntax = ArraySyntax {
+        items: InputSyntax::Integer(&INTEGER), min_items: Some(1), max_items: None,
+        unique: true, rule: None,
+    };
+    static FIELDS: &[ObjectFieldSyntax] = &[ObjectFieldSyntax {
+        name: "items", required: true, syntax: InputSyntax::Array(&ARRAY),
+    }];
+    static OBJECT: ObjectSyntax = ObjectSyntax {
+        fields: FIELDS, unknown_fields: UnknownFields::Reject, rule: Some("public object"),
+    };
+    assert_eq!(crate::completion::raw_syntax(InputSyntax::Object(&OBJECT)), RawSyntax::Object(
+        RawObjectSyntax {
+            fields: vec![RawObjectFieldSyntax {
+                name: "items", required: true,
+                syntax: RawSyntax::Array(RawArraySyntax {
+                    items: Box::new(RawSyntax::Integer(RawIntegerSyntax {
+                        min: Some(1), max: Some(9), rule: Some("bounded"),
+                    })),
+                    min_items: Some(1), max_items: None, unique: true, rule: None,
+                }),
+            }],
+            unknown_fields: RawUnknownFields::Reject, rule: Some("public object"),
+        }
+    ));
+}
+
+#[test]
+fn input_context_resolves_quoted_static_path_without_widening_history() {
+    // Spec: CCM-API-04, PROTO-API-08.
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope.register_service(Arc::new(metadata_registry())).unwrap();
+    let command = ConfigCommand::new();
+    let context = rcode_protocol::CommandInputContext {
+        preceding: vec!["set".into(), r#"completion.'quoted.key'"#.into()],
+        active: None,
+        raw_root_key: None,
+    };
+    let raw = command.checkpoint_raw_syntax_sources_for_input(&scope, &context);
+    assert_eq!(raw[0].entries[0].syntax, RawSyntax::Bool);
+    assert!(raw[0].entries[0].configured_keys.is_empty());
+    assert_eq!(
+        command.refine_history(
+            r#"/config show "completion.'quoted.key'""#,
+            &command.checkpoint_sources(&scope),
+            CommandHistory::Persistent,
+        ),
+        CommandHistory::Persistent,
     );
 }
 
@@ -340,7 +399,7 @@ fn registry_uses_registered_config_sources_for_completion_history_and_checkpoint
         "completion.\"quoted.key\""
     );
 
-    let raw_input = r#"/config set "completion.\"quoted.key\"""#;
+    let raw_input = r#"/config set "completion.\"quoted.key\"" "#;
     let raw_inputs = block_on(registry.command_inputs(&scope, raw_input));
     let raw: Vec<_> = raw_inputs.raw_syntax_sources(raw_input).cloned().collect();
     assert_eq!(
@@ -350,6 +409,7 @@ fn registry_uses_registered_config_sources_for_completion_history_and_checkpoint
             entries: vec![RawSyntaxEntry {
                 key: "completion.\"quoted.key\"".to_string(),
                 syntax: RawSyntax::Bool,
+                configured_keys: Vec::new(),
             }],
         }]
     );
@@ -1366,6 +1426,7 @@ impl ConfigEditor for CompletionEditor {
             key: PresentationKey::new("completion.quoted", PATH),
             description: "show the quoted setting",
             syntax: Some(InputSyntax::Enum(&["dark", "light"])),
+            configured_keys: Vec::new(),
         };
         Box::pin(async move { Ok(vec![candidate]) })
     }

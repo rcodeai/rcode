@@ -48,6 +48,28 @@ pub fn parse_virtual_target(target: &str) -> CoreResult<Option<VirtualFileTarget
     Ok(None)
 }
 
+/// Matches one parsed rule opaque suffix against a parsed target opaque suffix without allocation.
+///
+/// A terminal backslash-star (`\*`) matches exactly one trailing literal `*` with the escape
+/// backslash removed from the match text. Otherwise a trailing `*` is a literal prefix match over
+/// the text before that final `*`. Every other character, including non-terminal `*` and
+/// backslashes, is literal and matched exactly.
+fn rule_suffix_matches(rule: &str, target: &str) -> bool {
+    if let Some(base) = rule.strip_suffix("\\*") {
+        return target.strip_suffix('*') == Some(base);
+    }
+    if let Some(base) = rule.strip_suffix('*') {
+        return target.starts_with(base);
+    }
+    rule == target
+}
+
+/// One ordered virtual file access rule (`PROTO-API-04`).
+///
+/// `path` is virtual URI match text whose scheme matches ASCII-case-insensitively. A trailing `*`
+/// is a literal prefix match over the opaque suffix; a terminal `\*` matches one literal trailing
+/// `*` exactly; all other characters, including internal `*`, match literally. Missing
+/// `operation` matches every operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VirtualFileRule {
@@ -57,6 +79,7 @@ pub struct VirtualFileRule {
     pub action: FileAction,
 }
 
+/// Ordered virtual file access rules (`PROTO-API-04`), empty by default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VirtualFilePolicy {
@@ -73,13 +96,20 @@ impl VirtualFilePolicy {
         Ok(())
     }
 
-    pub fn action(&self, path: &str, operation: FileOperation) -> FileAction {
-        let Ok(Some(target)) = parse_virtual_target(path) else { return FileAction::Deny; };
+    /// Returns the first matching rule's action, or `None` when no rule matches.
+    ///
+    /// Explicit matches (`Some`) are never conflated with `Ask` or `Deny`, and only an unmatched
+    /// endpoint (`None`) may consult a provider's `default_action`. Matching performs no allocation
+    /// and never calls a provider. Invalid or non-virtual targets and malformed rules never match.
+    pub fn action(&self, path: &str, operation: FileOperation) -> Option<FileAction> {
+        let Ok(Some(target)) = parse_virtual_target(path) else { return None; };
         self.rules.iter().find_map(|rule| {
             let Ok(Some(candidate)) = parse_virtual_target(&rule.path) else { return None; };
-            (candidate.prefix.eq_ignore_ascii_case(target.prefix) && candidate.path == target.path
-                && rule.operation.is_none_or(|value| value == operation)).then_some(rule.action)
-        }).unwrap_or(FileAction::Deny)
+            (candidate.prefix.eq_ignore_ascii_case(target.prefix)
+                && rule.operation.is_none_or(|value| value == operation)
+                && rule_suffix_matches(candidate.path, target.path))
+                .then_some(rule.action)
+        })
     }
 }
 
@@ -158,13 +188,18 @@ pub struct VirtualFileCommit { pub expected: VirtualFileExpected, pub change: Vi
 ///
 /// `version` is the new version for a put or move and `None` for a delete. `actual_text`, when
 /// present for a put or move, is the exact persisted text for that returned version; `None` means
-/// unchanged from the submitted text, and deletes have no `actual_text`.
+/// unchanged from the submitted text unless `content_withheld` is true, and deletes have no
+/// `actual_text`. `content_withheld` defaults `false` and may be true only for a confirmed
+/// successful `Put` or `Move` whose committed text cannot safely be provided: `actual_text` is
+/// then absent, the submitted text is not authoritative, and automatic raw write presentation,
+/// edit diffs, snapshots, credit and byte claims are inhibited.
 ///
 /// Spec: PROTO-API-04
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualFileCommitResult {
     pub version: Option<VirtualFileVersion>,
     pub actual_text: Option<String>,
+    pub content_withheld: bool,
     pub feedback: Option<VirtualFileFeedback>,
 }
 
@@ -193,7 +228,20 @@ pub trait VirtualFileProvider: Send + Sync {
     /// `request.intent` retains the original `Write` or `Edit` operation used by its preimage
     /// read. For `Put` and `Move` results, `actual_text` when present is the exact persisted text
     /// for the returned version; nonempty `feedback` may be exposed for a confirmed commit.
+    /// `content_withheld: true` on a confirmed `Put` or `Move` suppresses submitted and persisted
+    /// text from presentation, diffs, snapshots, credit and byte claims.
     async fn commit(&self, request: &VirtualFileRequest, commit: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult>;
+
+    /// Returns the action for an endpoint with no matching explicit policy rule (`None` from
+    /// [`VirtualFilePolicy::action`]).
+    ///
+    /// Defaults to `Ask`. Called on the pinned provider handle before any approval with the
+    /// trusted scope-derived request; performs no content read and no content side effect, and
+    /// never overrides explicit rules, tool allowlists, disk rules, or provider business
+    /// constraints.
+    async fn default_action(&self, _request: &VirtualFileRequest) -> FileAction {
+        FileAction::Ask
+    }
 }
 
 // Allocation identity remains unique while any registration or handle exists; retained IDs also

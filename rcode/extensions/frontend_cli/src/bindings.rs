@@ -5,7 +5,7 @@ use crate::config::{
 #[cfg(feature = "tui")]
 use crate::config::TuiKeybindings;
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
+    ApplyTiming, ArraySyntax, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent,
     FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, InputSyntax,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
@@ -24,6 +24,20 @@ use rcode_protocol::{
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const NOTIFICATION_PATTERNS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::ConstrainedString("Non-empty notification kind or a prefix with one trailing wildcard"),
+    min_items: None,
+    max_items: None,
+    unique: false,
+    rule: None,
+});
+#[cfg(feature = "tui")]
+const KEY_CHORD_SYNTAX: InputSyntax =
+    InputSyntax::ConstrainedString("Supported non-empty key chord; bindings in the same priority tier must differ");
+const PATH_SYNTAX: InputSyntax = InputSyntax::ConstrainedString("Non-empty path; a leading home marker is expanded");
+const COLOR_SYNTAX: InputSyntax =
+    InputSyntax::ConstrainedString("Supported named color or #RRGGBB");
 
 const FIELD_TOP_STATUS: FieldKey = FieldKey::new("frontend.shared.top_status_bar");
 const FIELD_STATUS: FieldKey = FieldKey::new("frontend.shared.status_bar");
@@ -1438,7 +1452,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         HIDDEN_NOTIFICATIONS_PRESENTATION,
         "hide matching global operation messages from the TUI by kind",
-        InputSyntax::StringArray,
+        NOTIFICATION_PATTERNS_SYNTAX,
         HIDDEN_NOTIFICATIONS_DEFAULT,
         HIDDEN_NOTIFICATIONS_FINAL,
         FIELD_HIDDEN_NOTIFICATIONS
@@ -1519,7 +1533,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         DIVIDER_COLOR_PRESENTATION,
         "set the TUI status-bar divider color",
-        InputSyntax::String,
+        COLOR_SYNTAX,
         DIVIDER_COLOR_DEFAULT,
         DIVIDER_COLOR_FINAL,
         FIELD_DIVIDER_COLOR
@@ -1528,7 +1542,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         HISTORY_FILE_PRESENTATION,
         "set the file used to persist CLI input history",
-        InputSyntax::String,
+        PATH_SYNTAX,
         HISTORY_FILE_DEFAULT,
         HISTORY_FILE_FINAL,
         FIELD_HISTORY_FILE
@@ -1537,7 +1551,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         LOCAL_STATE_DIR_PRESENTATION,
         "set the directory for frontend-local CLI state",
-        InputSyntax::String,
+        PATH_SYNTAX,
         LOCAL_STATE_DIR_DEFAULT,
         LOCAL_STATE_DIR_FINAL,
         FIELD_LOCAL_STATE_DIR
@@ -1548,7 +1562,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_SUBMIT_PRESENTATION,
             "submit the current input",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_SUBMIT_DEFAULT,
             KEYBINDING_SUBMIT_FINAL,
             FIELD_KEYBINDING_SUBMIT
@@ -1557,7 +1571,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_NEWLINE_PRESENTATION,
             "insert a newline in the prompt",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_NEWLINE_DEFAULT,
             KEYBINDING_NEWLINE_FINAL,
             FIELD_KEYBINDING_NEWLINE
@@ -1566,7 +1580,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_CLEAR_INPUT_PRESENTATION,
             "clear a non-empty draft input",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_CLEAR_INPUT_DEFAULT,
             KEYBINDING_CLEAR_INPUT_FINAL,
             FIELD_KEYBINDING_CLEAR_INPUT
@@ -1575,7 +1589,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_CANCEL_TURN_PRESENTATION,
             "cancel the focused session's active turn",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_CANCEL_TURN_DEFAULT,
             KEYBINDING_CANCEL_TURN_FINAL,
             FIELD_KEYBINDING_CANCEL_TURN
@@ -1584,7 +1598,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_POP_INJECTION_PRESENTATION,
             "restore the latest pending user message into an empty draft",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_POP_INJECTION_DEFAULT,
             KEYBINDING_POP_INJECTION_FINAL,
             FIELD_KEYBINDING_POP_INJECTION
@@ -1593,7 +1607,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_NEXT_SESSION_PRESENTATION,
             "focus the next session",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_NEXT_SESSION_DEFAULT,
             KEYBINDING_NEXT_SESSION_FINAL,
             FIELD_KEYBINDING_NEXT_SESSION
@@ -1602,7 +1616,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_SCROLL_UP_PRESENTATION,
             "page the visible scrolling surface up",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_SCROLL_UP_DEFAULT,
             KEYBINDING_SCROLL_UP_FINAL,
             FIELD_KEYBINDING_SCROLL_UP
@@ -1611,7 +1625,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_SCROLL_DOWN_PRESENTATION,
             "page the visible scrolling surface down",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_SCROLL_DOWN_DEFAULT,
             KEYBINDING_SCROLL_DOWN_FINAL,
             FIELD_KEYBINDING_SCROLL_DOWN
@@ -1620,7 +1634,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_QUIT_PRESENTATION,
             "request a graceful TUI exit",
-            InputSyntax::String,
+            KEY_CHORD_SYNTAX,
             KEYBINDING_QUIT_DEFAULT,
             KEYBINDING_QUIT_FINAL,
             FIELD_KEYBINDING_QUIT
@@ -2020,6 +2034,23 @@ mod tests {
         let mut document = ConfigDocument::new();
         document.insert("frontend".to_string(), frontend);
         Scope::new_root(document)
+    }
+
+    // CQC-API-02: all public presentations expose static input syntax.
+    #[test]
+    fn frontend_presentations_declare_input_syntax() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&scope, &test_context()).expect("register CLI bindings");
+        let graph = bindings.verify().expect("verify CLI bindings");
+        let metadata: Vec<_> = graph.presentation_metadata_iter().collect();
+        assert!(metadata.iter().all(|item| item.syntax().is_some()));
+        let find = |name: &str| metadata.iter().find(|item| item.key().name() == name).unwrap();
+        assert_eq!(find("frontend.cli.hidden_notifications").syntax(), Some(NOTIFICATION_PATTERNS_SYNTAX));
+        assert_eq!(find("frontend.cli.history_file").syntax(), Some(PATH_SYNTAX));
+        #[cfg(feature = "tui")]
+        assert_eq!(find("frontend.cli.keybindings.submit").syntax(), Some(KEY_CHORD_SYNTAX));
+        #[cfg(not(feature = "tui"))]
+        assert!(metadata.iter().all(|item| !item.key().name().starts_with("frontend.cli.keybindings.")));
     }
 
     #[cfg(feature = "tui")]

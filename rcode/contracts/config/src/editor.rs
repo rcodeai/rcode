@@ -1,5 +1,5 @@
 //! CQC-API-03: Optional local configuration editor contract.
-use crate::{InputSyntax, PresentationKey, PresentationRow, ProtectedEntry};
+use crate::{InputSyntax, PresentationKey, PresentationRow, ProtectedEntry, SafeDisplayValue};
 use rcode_core::{ConfigDiagnostic, ConfigPath, ConfigReloadOutcome};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -126,6 +126,14 @@ pub struct Inspection {
     pub rows: Vec<PresentationRow>,
     pub protected: Vec<ProtectedEntry>,
     pub unavailable: Option<InspectionUnavailable>,
+    pub nested: Option<NestedMemberInspection>,
+}
+
+/// CQC-API-03: A released effective member of a verified presentation.
+pub struct NestedMemberInspection {
+    pub path: ConfigPath,
+    pub ancestor: PresentationKey,
+    pub value: SafeDisplayValue,
 }
 
 /// CQC-API-03: One owner-declared safe static path, exact key, and verified description.
@@ -134,6 +142,7 @@ pub struct SafePathCandidate {
     pub key: PresentationKey,
     pub syntax: Option<InputSyntax>,
     pub description: &'static str,
+    pub configured_keys: Vec<String>,
 }
 
 /// CQC-API-03: Plaintext or save-safety warnings requiring explicit confirmation.

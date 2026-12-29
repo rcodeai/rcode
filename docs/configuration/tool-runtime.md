@@ -5,7 +5,7 @@ description: Configure workspace access, built-in tools, file policy, edit modes
 
 # Tool runtime
 
-`tool_runtime` controls built-in tools, background task transfer and wake timing, the filesystem workspace, and resource limits applied to calls. The separate `[shell]` section is documented in [Shell configuration](/configuration/shell). Both sections support partial tables: omitted fields use their built-in defaults, and unknown keys are rejected.
+`tool_runtime` controls built-in tools, background task transfer and wake timing, the filesystem workspace, virtual file access, and resource limits applied to calls. The separate `[shell]` section is documented in [Shell configuration](/configuration/shell). Both sections support partial tables: omitted fields use their built-in defaults, and unknown keys are rejected.
 
 ## Configuration fields
 
@@ -13,7 +13,7 @@ description: Configure workspace access, built-in tools, file policy, edit modes
 
 The runtime rejects values below the numeric minimums above and rejects removed command settings such as `allowed_commands` and `enable_builtin_command`. `edit_mode` and `edit_rules` apply at `NewSession` and hot-reload for future captures only; no restart is required (`TOOL-API-02`, `CQC-INV-90`).
 
-Workspace policy, file policy, shell policy, and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing policy does not cancel work already in progress.
+Workspace, file, virtual file, and shell policy, plus built-in visibility, are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing policy does not cancel work already in progress.
 
 ## Session-relative workspaces
 
@@ -184,6 +184,47 @@ Rules are evaluated in order and the first match wins. Unmatched targets are all
 
 File approval requests use the shared broker and carry `action`, `workspace_root`, requested `path`, and `resolved_path`. Move operations also carry `destination` and `resolved_destination`; absent destinations are omitted. No target content is read to construct a request. An `ask` operation fails closed when no responder is available, distinguishing automatic unavailability from an explicit denial; denial with advice reports `User denied. What to do instead:`.
 
+## Virtual files
+
+`tool_runtime.virtual_files` is an ordered, hot-reloadable rule array for virtual targets, defaulting to `[]`. Each `[[tool_runtime.virtual_files]]` rule requires `path` and `action` (`allow`, `deny`, or `ask`) and accepts optional `operation` (`read`, `write`, or `edit`; omitted matches all). Invalid, null, or unknown fields, reserved or invalid schemes, empty suffixes, and invalid operations or actions are rejected; a valid scheme need not be registered.
+
+Targets are syntactic `prefix://suffix` URIs classified before disk paths; Windows drive paths such as `C://x` remain OS paths. Scheme matching is ASCII case-insensitive; opaque suffixes match case-sensitively. A virtual target never falls back to disk. Disk `file_policy`, workspace containment, and provider registration grant no virtual permission, and narrowed child policies retain the parent rules unchanged. Changes apply only to calls that capture the policy after reload.
+
+Rules are evaluated in order, and the first match wins across exact and prefix rules. A matched `allow`, `deny`, or `ask` decision takes precedence over the provider default: `deny` rejects before provider callbacks or approval, `allow` authorizes, and `ask` takes the shared approval path.
+
+Only an unmatched endpoint calls the pinned provider's `default_action` (default `ask`), which returns `allow`, `deny`, or `ask` with the same authorization, rejection, or approval effects. An unmatched `ask` is denied without a responder. No rule, approval, disk policy, or workspace grant overrides provider-enforced restrictions such as write-only settings or withheld content.
+
+For the built-in `config://` provider, when no rule matches, a metadata `read` of valid `groups` or `definitions` routes returns `allow`; every other unmatched request returns `ask` (`CFG-API-11`). See [configuration loader](/configuration/config-loader#configuration-virtual-files).
+
+A trailing `*` on a rule path declares literal prefix matching, and a terminal `\*` matches one literal trailing `*`. Without either, the whole opaque suffix must match exactly. Only those terminal forms are special; all other `*` characters, backslashes, slashes, and characters are literal. No globbing, wildcards, decoding, normalization, or trailing-slash inference applies.
+
+Use TOML literal strings (single quotes) so `\*` stays one backslash and `*`:
+
+| Rule `path` | Matches |
+| --- | --- |
+| `config://values/tool_runtime.*` | Any suffix beginning `values/tool_runtime.` |
+| `config://*` | Any `config` suffix |
+| `config://values/tool_runtime.\*` | Only the exact suffix `values/tool_runtime.*` |
+| `config://values/*/key` | Only the exact suffix `values/*/key`; the internal `*` is literal |
+
+An existing exact rule whose suffix ended in `*` must now use terminal `\*`; otherwise it becomes a prefix rule.
+
+```toml
+[[tool_runtime.virtual_files]]
+path = 'config://values/tool_runtime.*'
+operation = 'read'
+action = 'allow'
+
+[[tool_runtime.virtual_files]]
+path = 'config://values/tool_runtime.\*'
+operation = 'write'
+action = 'ask'
+
+[[tool_runtime.virtual_files]]
+path = 'config://values/*/key'
+action = 'deny'
+```
+
 ## File editing and hashline
 
 `tool_runtime.edit_mode` (default `sloppy`) and `edit_rules` (default `[]`) apply at `NewSession`: the session captures them into its settings snapshot, not from startup-only configuration (`TOOL-API-02`, `CQC-INV-90`). Hot reload affects future captures only; no restart is required. An existing session keeps its captured default and rules.
@@ -254,6 +295,7 @@ workspace_root = "."
 edit_mode = "sloppy"
 edit_rules = []
 file_policy = []
+virtual_files = []
 default_timeout_ms = 1800000
 bgtask_auto_after_ms = 120000
 bgtask_wake_delay_ms = 5000
@@ -295,6 +337,6 @@ For `[shell]` configuration, ordered `execute_policy` rules, approvals, and TOML
 
 All `tool_runtime` fields are hot-reloadable; no tool runtime setting requires a restart. `edit_mode` and `edit_rules` affect future session captures only, while other changes apply to calls and batches that capture policy after the reload commits (`TOOL-API-02`).
 
-A call already running keeps its original workspace boundary, file policy, timeout, output limit, and captured background-transfer timing. A rejected candidate leaves the active policy, edit selection, and built-in visibility unchanged.
+A call already running keeps its original workspace boundary, file policy, virtual file policy, timeout, output limit, and captured background-transfer timing. A rejected candidate leaves the active policy, edit selection, and built-in visibility unchanged.
 
 The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent. See [Shell configuration](/configuration/shell#reload-behavior) for `[shell]` reload rules.

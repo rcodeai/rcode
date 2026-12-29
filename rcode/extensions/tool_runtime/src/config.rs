@@ -1,6 +1,6 @@
 //! Hot-reloadable `"tool_runtime"` configuration and its `config.validate` gate.
 //!
-//! Spec: TOOL-API-02, TOOL-API-01, CTR-INV-04
+//! Spec: TOOL-API-02, TOOL-API-01, TOOL-API-06, CTR-INV-04
 
 use crate::bindings::OwnerBindings;
 use crate::shell_config::ShellConfig;
@@ -574,6 +574,11 @@ pub(crate) fn parse_file_policy(
         .collect()
 }
 
+/// Parses ordered virtual file rules (`TOOL-API-06`).
+///
+/// Rule `path` entries keep their Protocol match text verbatim: a trailing `*` is a literal
+/// prefix matcher, a terminal `\*` matches one literal trailing `*`, and all other characters
+/// are literal. Schemes must be valid and unreserved; suffixes must be nonempty.
 pub(crate) fn parse_virtual_files(
     value: &Value,
     _context: &ConfigResolutionContext,
@@ -581,7 +586,7 @@ pub(crate) fn parse_virtual_files(
 ) -> Result<Vec<VirtualFileRule>, ConfigDiagnostic> {
     let invalid = || ConfigDiagnostic::new(
         NAMESPACE, field, "invalid_value",
-        "use virtual file rules with a valid virtual path, optional operation, and action",
+        "use virtual file rules with a valid virtual path (trailing '*' prefixes, '\\*' a literal trailing '*'), optional operation, and action",
     );
     let items = value.as_array().ok_or_else(invalid)?;
     let mut rules = Vec::with_capacity(items.len());
@@ -978,7 +983,7 @@ pub struct ToolRuntimeConfig {
     pub edit_rules: Vec<EditRule>,
     /// Ordered first-match-wins file authorization rules for `read`, `write`, and `edit`.
     pub file_policy: Vec<FileRule>,
-    /// Ordered virtual file authorization rules.
+    /// Ordered first-match-wins virtual file authorization rules (`TOOL-API-06`).
     pub virtual_files: Vec<VirtualFileRule>,
     /// Exposes `spawn_subagent` and enables resuming builtin-launched children.
     pub enable_builtin_subagent_tool: bool,
@@ -1061,7 +1066,12 @@ impl ToolRuntimeConfig {
             validate_file_rule_path(&rule.path, FILE_POLICY_FIELD)?;
         }
         VirtualFilePolicy { rules: self.virtual_files.clone() }.validate().map_err(|_| {
-            ConfigDiagnostic::new(NAMESPACE, VIRTUAL_FILES_FIELD, "invalid_value", "use valid virtual file rule paths")
+            ConfigDiagnostic::new(
+                NAMESPACE,
+                VIRTUAL_FILES_FIELD,
+                "invalid_value",
+                "use valid virtual file rule paths with nonempty suffixes and unreserved schemes",
+            )
         })?;
         Ok(())
     }
@@ -1166,6 +1176,7 @@ mod tests {
             "edit_mode": "sloppy",
             "edit_rules": [],
             "file_policy": [],
+            "virtual_files": [],
             "enable_builtin_subagent_tool": true,
             "enable_custom_subagent": false,
         });
@@ -1194,6 +1205,7 @@ mod tests {
         assert_eq!(configuration.edit_mode, EditMode::Sloppy);
         assert!(configuration.edit_rules.is_empty());
         assert!(configuration.file_policy.is_empty());
+        assert!(configuration.virtual_files.is_empty());
         assert!(!configuration.enable_custom_subagent);
         assert!(configuration.validate().is_ok());
     }
@@ -1535,6 +1547,7 @@ mod tests {
         assert_eq!(defaults.edit_mode, EditMode::Sloppy);
         assert!(defaults.edit_rules.is_empty());
         assert!(defaults.file_policy.is_empty());
+        assert!(defaults.virtual_files.is_empty());
         assert!(defaults.enable_builtin_subagent_tool);
         assert!(!defaults.enable_custom_subagent);
 
@@ -1554,6 +1567,7 @@ mod tests {
         assert_eq!(partial.edit_mode, EditMode::Sloppy);
         assert!(partial.edit_rules.is_empty());
         assert!(partial.file_policy.is_empty());
+        assert!(partial.virtual_files.is_empty());
         assert!(partial.enable_builtin_subagent_tool);
 
         for unknown in [
@@ -1685,6 +1699,125 @@ mod tests {
                     ConfigReadError::Config(diagnostic)
                         if diagnostic.owner() == NAMESPACE
                             && diagnostic.field() == "file_policy"
+                            && diagnostic.code() == code
+                ),
+                "{overrides} -> expected {code}, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_files_parse_match_text_and_reject_invalid_rules() {
+        use rcode_protocol::{FileAction, FileOperation};
+
+        let configuration = resolve(
+            json!({
+                "virtual_files": [
+                    {
+                        "path": "config://values/tool_runtime.*",
+                        "operation": "write",
+                        "action": "allow"
+                    },
+                    { "path": "config://*", "action": "deny" },
+                    {
+                        "path": "config://values/tool_runtime.\\*",
+                        "operation": "edit",
+                        "action": "ask"
+                    },
+                    { "path": "config://values/*/key", "action": "allow" }
+                ]
+            }),
+            None,
+        )
+        .expect("virtual file rules parse");
+        assert_eq!(configuration.virtual_files.len(), 4);
+        assert_eq!(
+            configuration.virtual_files[0].path,
+            "config://values/tool_runtime.*"
+        );
+        assert_eq!(
+            configuration.virtual_files[0].operation,
+            Some(FileOperation::Write)
+        );
+        assert_eq!(configuration.virtual_files[0].action, FileAction::Allow);
+        assert_eq!(configuration.virtual_files[1].path, "config://*");
+        assert_eq!(configuration.virtual_files[1].operation, None);
+        assert_eq!(configuration.virtual_files[1].action, FileAction::Deny);
+        assert_eq!(
+            configuration.virtual_files[2].path,
+            "config://values/tool_runtime.\\*"
+        );
+        assert_eq!(
+            configuration.virtual_files[2].operation,
+            Some(FileOperation::Edit)
+        );
+        assert_eq!(configuration.virtual_files[2].action, FileAction::Ask);
+        assert_eq!(
+            configuration.virtual_files[3].path,
+            "config://values/*/key"
+        );
+        assert_eq!(configuration.virtual_files[3].operation, None);
+        assert_eq!(configuration.virtual_files[3].action, FileAction::Allow);
+        assert!(configuration.validate().is_ok());
+
+        let cases = [
+            (json!({ "virtual_files": null }), "invalid_value"),
+            (json!({ "virtual_files": "config://x" }), "invalid_value"),
+            (json!({ "virtual_files": [null] }), "invalid_value"),
+            (
+                json!({ "virtual_files": [{ "path": "config://x" }] }),
+                "invalid_value",
+            ),
+            (
+                json!({
+                    "virtual_files": [{
+                        "path": "config://x",
+                        "action": "allow",
+                        "unknown": true
+                    }]
+                }),
+                "invalid_value",
+            ),
+            (
+                json!({ "virtual_files": [{ "path": "https://x", "action": "allow" }] }),
+                "invalid_value",
+            ),
+            (
+                json!({ "virtual_files": [{ "path": "config://", "action": "allow" }] }),
+                "invalid_value",
+            ),
+            (
+                json!({
+                    "virtual_files": [{
+                        "path": "config://x",
+                        "operation": "rename",
+                        "action": "allow"
+                    }]
+                }),
+                "invalid_value",
+            ),
+            (
+                json!({ "virtual_files": [{ "path": "config://x", "action": "permit" }] }),
+                "invalid_value",
+            ),
+            (
+                json!({ "virtual_files": [{ "path": 7, "action": "allow" }] }),
+                "invalid_value",
+            ),
+            (
+                json!({ "virtual_files": [{ "path": "config://x", "action": null }] }),
+                "invalid_value",
+            ),
+        ];
+        for (overrides, code) in cases {
+            let error =
+                resolve(overrides.clone(), None).expect_err("invalid virtual rules reject");
+            assert!(
+                matches!(
+                    &error,
+                    ConfigReadError::Config(diagnostic)
+                        if diagnostic.owner() == NAMESPACE
+                            && diagnostic.field() == VIRTUAL_FILES_FIELD
                             && diagnostic.code() == code
                 ),
                 "{overrides} -> expected {code}, got {error}"
