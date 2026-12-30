@@ -88,12 +88,13 @@ fn commit_failure(
     }
     policy::tool_error(sections.join(EDIT_RESULT_SEPARATOR))
 }
+#[derive(Clone)]
 pub(super) struct FeedbackEffect {
     pub path: String,
     pub feedback: Option<VirtualFileFeedback>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct EndpointEffects {
     pub attempted: Vec<String>,
     pub committed: Vec<String>,

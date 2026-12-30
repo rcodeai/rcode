@@ -45,8 +45,8 @@ use rcode_config_contract::{
 use overrides::Overrides;
 use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION};
 use rcode_protocol::{
-    operation_message_kinds, topics, ActivityStatus, OperationContext, OperationIdIssuer,
-    OperationMessage, OperationReloader, OperationResult, OperationSource,
+    operation_message_kinds, topics, ActivityStatus, DataRoot, OperationContext,
+    OperationIdIssuer, OperationMessage, OperationReloader, OperationResult, OperationSource,
     ReloadTerminalStatus, SafeReloadFailure, SessionId, StatusBarItemProvider,
     StatusBarRegistry,
 };
@@ -69,8 +69,7 @@ const NAMESPACE: &str = "config_loader";
 const CONFIG_PATH_ENV: &str = "RCODE_CONFIG";
 /// Fixed bootstrap configuration-file selector (`CFG-API-02`).
 const BOOTSTRAP_PATH_ENV: &str = "RCODE__CONFIG_LOADER__PATH";
-/// Default configuration directory and file (`CFG-API-02`, `CFG-ACC-10`).
-const DEFAULT_CONFIG_DIR: &str = ".rcode";
+/// Default configuration subtree and file beneath the active `DataRoot` (`CFG-API-02`, `CFG-ACC-10`).
 const DEFAULT_CONFIG_SUBDIR: &str = "shared";
 const DEFAULT_CONFIG_FILE: &str = "config.toml";
 #[cfg(windows)]
@@ -108,6 +107,21 @@ fn loader_diagnostic(
     guidance: &'static str,
 ) -> ConfigDiagnostic {
     ConfigDiagnostic::new(NAMESPACE, field, code, guidance)
+}
+
+/// Strips exactly one leading backslash from an escaped `!` literal (`CFG-API-02`).
+///
+/// Every decoded string starting with one or more backslashes immediately followed by `!`
+/// is an escaped literal; one leading backslash is removed and every other string is left
+/// byte-identical. Returns whether a literal escape was stripped.
+fn strip_escaped_command_literal(value: &mut String) -> bool {
+    let bytes = value.as_bytes();
+    let backslashes = bytes.iter().take_while(|byte| **byte == b'\\').count();
+    if backslashes == 0 || bytes.get(backslashes) != Some(&b'!') {
+        return false;
+    }
+    value.remove(0);
+    true
 }
 
 /// Raw selector spelling plus its statically resolved reader/watcher path.
@@ -161,6 +175,7 @@ struct StartupSourceCapture {
     path_selection: PathSelection,
     source_observation: Option<persistence::FileObservation>,
     lower_sources: Arc<LowerSources>,
+    data_root: Option<Arc<DataRoot>>,
 }
 
 struct StartupSourceInputs {
@@ -328,6 +343,9 @@ struct LoaderState {
     source_authority: Option<ConfigSourceAuthority>,
     /// Immutable home facts sampled once during `init` and shared with validation/reloads.
     resolution_context: Option<Arc<ConfigResolutionContext>>,
+    /// Immutable `DataRoot` captured once during `prepare_source_inputs` for every reload
+    /// (`PROTO-API-15`, `CFG-API-02`).
+    data_root: Option<Arc<DataRoot>>,
     /// Resolved active file; fixed for the process lifetime of the extension.
     path: Option<PathBuf>,
     /// Raw and resolved selector identity for the active file, independent of pending selectors.
@@ -824,6 +842,7 @@ impl LoaderCore {
                 scope: None,
                 source_authority: None,
                 resolution_context: None,
+                data_root: None,
                 path: None,
                 active_selected_path: None,
                 preset_overrides: Arc::new(ConfigDocument::new()),
@@ -1034,6 +1053,7 @@ impl LoaderCore {
         let context = Arc::new(ConfigResolutionContext::new(environment_home(
             self.environment.as_ref(),
         )));
+        let data_root = capture_data_root(scope, &context);
         let path_selection = resolve_path_selectors(
             self.environment.as_ref(),
             &context,
@@ -1041,6 +1061,7 @@ impl LoaderCore {
             preset_defaults
                 .as_deref()
                 .unwrap_or(&empty_defaults),
+            data_root.as_deref(),
             self.default_file(),
             true,
         )
@@ -1090,6 +1111,7 @@ impl LoaderCore {
             path_selection,
             source_observation,
             lower_sources,
+            data_root,
         })
     }
 
@@ -1125,6 +1147,7 @@ impl LoaderCore {
             path_selection,
             source_observation,
             lower_sources,
+            data_root,
         } = captured;
         let source_label = path_selection.source_label;
         let selected_path = path_selection.selected;
@@ -1134,6 +1157,7 @@ impl LoaderCore {
             let mut state = lock(&self.state);
             state.scope = Some(scope.clone());
             state.resolution_context = Some(Arc::clone(&context));
+            state.data_root = data_root;
             state.path = selected_path.as_ref().map(|selected| selected.resolved.clone());
             state.active_selected_path = selected_path.clone();
             state.preset_overrides = Arc::clone(&lower_sources.preset_initial);
@@ -1500,11 +1524,12 @@ impl LoaderCore {
         &self,
         context: &ConfigResolutionContext,
     ) -> Result<PathSelection, SelectorFailure> {
-        let (preset_overrides, preset_defaults) = {
+        let (preset_overrides, preset_defaults, data_root) = {
             let state = lock(&self.state);
             (
                 Arc::clone(&state.preset_overrides),
                 state.preset_defaults.clone(),
+                state.data_root.clone(),
             )
         };
         let empty_defaults = ConfigDocument::new();
@@ -1513,6 +1538,7 @@ impl LoaderCore {
             context,
             &preset_overrides,
             preset_defaults.as_deref().unwrap_or(&empty_defaults),
+            data_root.as_deref(),
             self.default_file(),
             false,
         )
@@ -2398,6 +2424,7 @@ async fn resolve_path_selectors(
     context: &ConfigResolutionContext,
     preset_overrides: &ConfigDocument,
     preset_defaults: &ConfigDocument,
+    data_root: Option<&DataRoot>,
     default_file: Option<&Path>,
     create_default_if_missing: bool,
 ) -> Result<PathSelection, SelectorFailure> {
@@ -2454,13 +2481,13 @@ async fn resolve_path_selectors(
         });
     }
 
-    let default_path = default_file
-        .map(Path::to_path_buf)
-        .or_else(|| context.home_dir().map(default_config_path));
+    let default_path = data_root
+        .map(|root| default_config_path(root.path()))
+        .or_else(|| default_file.map(Path::to_path_buf));
     let Some(default_path) = default_path else {
         if create_default_if_missing {
             tracing::warn!(
-                "default configuration file for field 'config_loader.path' unavailable: home directory is unset; continuing without one"
+                "default configuration file for field 'config_loader.path' unavailable: no data root or home directory; continuing without one"
             );
         }
         return Ok(PathSelection {
@@ -2489,13 +2516,27 @@ async fn resolve_path_selectors(
     })
 }
 
-fn default_config_path(home: &Path) -> PathBuf {
-    home.join(DEFAULT_CONFIG_DIR)
+/// Builds the default config path beneath the captured absolute `DataRoot`.
+fn default_config_path(data_root: &Path) -> PathBuf {
+    data_root
         .join(DEFAULT_CONFIG_SUBDIR)
         .join(DEFAULT_CONFIG_FILE)
 }
 
-/// The built-in default is already home-joined, so its raw and resolved spellings coincide.
+/// Captures the registered root `DataRoot` once, falling back to the Protocol default selector
+/// with the loader's immutable injected home (`PROTO-API-15`, `CFG-API-02`).
+fn capture_data_root(scope: &Scope, context: &ConfigResolutionContext) -> Option<Arc<DataRoot>> {
+    if let Some(root) = scope.service::<DataRoot>() {
+        return Some(root);
+    }
+    DataRoot::resolve(None, None, None, context.home_dir())
+        .ok()
+        .flatten()
+        .map(Arc::new)
+}
+
+/// The built-in default is already absolute under the captured root, so raw and resolved
+/// spellings coincide.
 fn selected_default_path(path: PathBuf) -> SelectedPath {
     SelectedPath { resolved: path.clone(), raw: path }
 }

@@ -2004,10 +2004,13 @@ fn config_document_with_shared(
     turn_footer: serde_json::Value,
 ) -> ConfigDocument {
     let mut frontend = serde_json::Map::new();
-    frontend.insert(
-        "cli".to_string(),
-        serde_json::to_value(config).expect("CLI config serializes"),
-    );
+    let mut cli = serde_json::to_value(config).expect("CLI config serializes");
+    if config.local_state_dir.as_os_str().is_empty() {
+        if let Some(object) = cli.as_object_mut() {
+            object.remove("local_state_dir");
+        }
+    }
+    frontend.insert("cli".to_string(), cli);
     frontend.insert("top_status_bar".to_string(), top_status_bar);
     frontend.insert("status_bar".to_string(), status_bar);
     frontend.insert("turn_footer".to_string(), turn_footer);
@@ -7515,10 +7518,13 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     assert_eq!(diagnostic.code(), "empty_path");
     assert_eq!(scope.config().version(), 1);
 
-    let mut invalid = CliConfig::default();
-    invalid.local_state_dir = PathBuf::new();
+    let mut invalid = ConfigDocument::new();
+    invalid.insert(
+        "frontend".to_string(),
+        serde_json::json!({ "cli": { "local_state_dir": "" } }),
+    );
     let error = authority
-        .propose_reload(&scope, config_document(&invalid))
+        .propose_reload(&scope, invalid)
         .await
         .expect_err("empty local state directory is rejected");
     let diagnostic = rejection(error);

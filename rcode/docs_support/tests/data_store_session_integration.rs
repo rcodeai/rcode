@@ -14,8 +14,8 @@ use rcode_data_store::DataStoreExtension;
 use rcode_protocol::keys::SESSION_DATA;
 use rcode_protocol::{
     AgentBlob, AgentId, ChildConversation, ContextMode, DataApplied, DataCommit, DataEntry,
-    DataExpectation, DataMutationOutcome, DataNamespace, DataScope, DataStore, DialogMessage,
-    SessionDataGrant, SessionDataMap, SessionDataOwner, SessionId, SessionMeta,
+    DataExpectation, DataMutationOutcome, DataNamespace, DataRoot, DataScope, DataStore,
+    DialogMessage, SessionDataGrant, SessionDataMap, SessionDataOwner, SessionId, SessionMeta,
     SessionStore, StoreDeleteOutcome, ToolCallRequest,
 };
 use rcode_session_store::{SessionStoreExtension, StoreBackend};
@@ -94,14 +94,8 @@ impl ActivatedStores {
 
 async fn activate_at(backend: StoreBackend, base: &Path) -> ActivatedStores {
     let data_dir = base.join("session-store");
+    let data_root_path = base.join("data-root");
     let mut document = ConfigDocument::new();
-    document.insert(
-        "data_store".to_string(),
-        json!({
-            "shared_dir": base.join("shared").to_string_lossy(),
-            "local_dir": base.join("local").to_string_lossy(),
-        }),
-    );
     document.insert(
         "session_store".to_string(),
         json!({
@@ -115,6 +109,10 @@ async fn activate_at(backend: StoreBackend, base: &Path) -> ActivatedStores {
     );
 
     let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let data_root = DataRoot::new(data_root_path.clone()).expect("absolute data root");
+    scope
+        .register_service::<DataRoot>(Arc::new(data_root))
+        .expect("register data root service");
     let session_ext = Arc::new(SessionStoreExtension::new());
     let data_ext = Arc::new(DataStoreExtension::with_home(Some(base.join("injected-home"))));
     session_ext.init(&scope).await.expect("init session_store");
@@ -131,7 +129,7 @@ async fn activate_at(backend: StoreBackend, base: &Path) -> ActivatedStores {
     data_ext
         .post_init(&scope)
         .await
-        .expect("activate data_store roots");
+        .expect("activate data_store root");
 
     let sessions = scope
         .require_service::<dyn SessionStore>()
@@ -139,6 +137,10 @@ async fn activate_at(backend: StoreBackend, base: &Path) -> ActivatedStores {
     let data = scope
         .require_service::<dyn DataStore>()
         .expect("DataStore service registered");
+    assert_eq!(
+        data.data_root().expect("activated data root").path(),
+        data_root_path.as_path()
+    );
     ActivatedStores {
         scope,
         session_ext,

@@ -64,7 +64,9 @@ pub fn active_tool_history_start(messages: &[DialogMessage]) -> usize {
     messages
         .iter()
         .rposition(|message| {
-            if projected_system_injection_content(message).is_some() {
+            if projected_system_injection_content(message).is_some()
+                || crate::domain::is_volatile_tail_message(message)
+            {
                 return false;
             }
             message.role == Role::User
@@ -78,6 +80,9 @@ pub fn validate_tool_history(messages: &[DialogMessage]) -> Result<(), String> {
     let mut index = 0usize;
     while index < messages.len() {
         let message = &messages[index];
+        if crate::domain::is_volatile_tail_message(message) {
+            return Err("volatile tail entries are not part of canonical history".to_string());
+        }
         if message.role != Role::Tool
             && (message.extra.contains_key(TOOL_RESULT_IS_ERROR_KEY)
                 || message.extra.contains_key(TOOL_RESULT_OUTCOME_KEY))

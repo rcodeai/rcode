@@ -7,8 +7,9 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    keys, ModelSpec, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, ToolReservation,
-    ToolVisibility, WorkspacePolicy,
+    keys, ModelSpec, OverlayAllowlistMode, ParamType, ParameterSpec, Tool, ToolCacheEpoch,
+    ToolDefinition, ToolOverlay, ToolRegistry, ToolReservation, ToolVisibility, WorkspacePolicy,
+    DYNAMIC_TOOL_BRIDGE_NAME,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1493,4 +1494,664 @@ fn registration_rejects_parameter_schema_metadata_mismatches() {
     assert!(registry.is_reserved("reserved_mismatch"));
     assert!(!registry.is_registered("reserved_mismatch"));
     assert!(registry.get("reserved_mismatch").is_none());
+}
+
+#[test]
+fn dynamic_registration_tokens_manage_replacement_and_unregistration() {
+    let registry = ToolRegistry::new();
+    let other = ToolRegistry::new();
+    assert_eq!(registry.generation(), 0);
+
+    let first = registry
+        .register_dynamic(tool("dynamic_tool_test", "v1"))
+        .expect("register dynamic tool");
+    assert!(registry.is_registered("dynamic_tool_test"));
+    assert_eq!(registry.generation(), 1);
+    let resolved_v1 = registry
+        .get("dynamic_tool_test")
+        .expect("visible dynamic tool");
+    assert_eq!(resolved_v1.definition().description, "v1");
+
+    let dropped_clone = first.clone();
+    drop(dropped_clone);
+    assert!(
+        registry.get("dynamic_tool_test").is_some(),
+        "dropping a token must not unregister"
+    );
+
+    let foreign = other
+        .register_dynamic(tool("dynamic_tool_test", "foreign"))
+        .expect("foreign dynamic registration");
+    assert_external_value_free(
+        registry.unregister(&foreign),
+        &["foreign", "dynamic_tool_test"],
+    );
+    assert!(registry.is_registered("dynamic_tool_test"));
+    assert_eq!(registry.generation(), 1);
+
+    let replacement = registry
+        .replace(&first, tool("dynamic_tool_test", "v2"))
+        .expect("replace dynamic tool");
+    assert_eq!(registry.generation(), 2);
+    assert_eq!(
+        registry
+            .get("dynamic_tool_test")
+            .expect("visible replacement")
+            .definition()
+            .description,
+        "v2"
+    );
+    assert_eq!(
+        resolved_v1.definition().description,
+        "v1",
+        "an already-resolved handle remains usable after replacement"
+    );
+
+    assert_external_value_free(registry.unregister(&first), &["dynamic_tool_test"]);
+    assert_external_value_free(
+        registry.replace(&first, tool("dynamic_tool_test", "v3")),
+        &["dynamic_tool_test", "v3"],
+    );
+    assert_eq!(registry.generation(), 2);
+    assert_eq!(
+        registry
+            .get("dynamic_tool_test")
+            .expect("old token must not mutate the entry")
+            .definition()
+            .description,
+        "v2"
+    );
+
+    assert_external_value_free(
+        registry.replace(&replacement, tool("wrong_name", "v3")),
+        &["wrong_name", "v3"],
+    );
+    assert_eq!(registry.generation(), 2);
+    assert_eq!(
+        registry
+            .get("dynamic_tool_test")
+            .expect("current token remains valid")
+            .definition()
+            .description,
+        "v2"
+    );
+
+    registry
+        .unregister(&replacement)
+        .expect("unregister current generation");
+    assert_eq!(registry.generation(), 3);
+    assert!(!registry.is_registered("dynamic_tool_test"));
+    assert!(registry.get("dynamic_tool_test").is_none());
+    assert_external_value_free(registry.unregister(&replacement), &["dynamic_tool_test"]);
+    assert_external_value_free(
+        registry.replace(&replacement, tool("dynamic_tool_test", "v4")),
+        &["dynamic_tool_test", "v4"],
+    );
+    assert_eq!(registry.generation(), 3);
+
+    let fresh = registry
+        .register_dynamic(tool("dynamic_tool_test", "fresh"))
+        .expect("re-register freed name");
+    assert_eq!(registry.generation(), 4);
+    assert_external_value_free(
+        registry.register_dynamic(tool("dynamic_tool_test", "duplicate-secret")),
+        &["duplicate-secret"],
+    );
+    assert_eq!(registry.generation(), 4);
+    assert_external_value_free(registry.unregister(&replacement), &["dynamic_tool_test"]);
+    assert_eq!(
+        registry
+            .get("dynamic_tool_test")
+            .expect("fresh registration remains")
+            .definition()
+            .description,
+        "fresh"
+    );
+
+    registry.unregister(&fresh).expect("unregister fresh");
+    assert_eq!(registry.generation(), 5);
+    registry
+        .reserve("dynamic_tool_test")
+        .expect("reserve freed name");
+    assert_eq!(registry.generation(), 5);
+    assert_external_value_free(registry.unregister(&fresh), &["dynamic_tool_test"]);
+    assert_external_value_free(
+        registry.register_dynamic(tool("dynamic_tool_test", "reserved-collision")),
+        &["reserved-collision"],
+    );
+    assert!(registry.is_reserved("dynamic_tool_test"));
+    assert!(!registry.is_registered("dynamic_tool_test"));
+    assert_eq!(registry.generation(), 5);
+}
+
+#[test]
+fn registry_generation_tracks_mutation_kinds() {
+    let registry = ToolRegistry::new();
+    assert_eq!(registry.generation(), 0);
+
+    registry.reserve("reserved_gen").expect("reserve");
+    assert_eq!(registry.generation(), 0, "reservation is not a mutation");
+
+    registry.register(tool("alpha_gen", "a")).expect("register");
+    assert_eq!(registry.generation(), 1);
+
+    let reserved = registry.reserve("beta_gen").expect("reserve beta");
+    registry
+        .register_reserved(
+            &reserved,
+            tool("beta_gen", "b"),
+            ToolVisibility::Visible,
+        )
+        .expect("bind reserved");
+    assert_eq!(registry.generation(), 2);
+
+    registry
+        .set_visibility(&reserved, ToolVisibility::Hidden)
+        .expect("set visibility");
+    assert_eq!(registry.generation(), 3);
+
+    let empty_batch: &[(&ToolReservation, ToolVisibility)] = &[];
+    registry
+        .set_visibility_batch(empty_batch)
+        .expect("empty visibility batch");
+    assert_eq!(registry.generation(), 3);
+
+    let unbound = registry.reserve("unbound_gen").expect("reserve unbound");
+    assert_external(registry.set_visibility(&unbound, ToolVisibility::Visible));
+    assert_external(registry.set_visibility_batch(&[(&unbound, ToolVisibility::Visible)]));
+    assert_eq!(registry.generation(), 3);
+
+    registry
+        .set_visibility_batch(&[(&reserved, ToolVisibility::Visible)])
+        .expect("non-empty visibility batch");
+    assert_eq!(registry.generation(), 4);
+
+    assert_external(registry.register(tool("alpha_gen", "duplicate-secret")));
+    assert_eq!(registry.generation(), 4);
+
+    let dynamic = registry
+        .register_dynamic(tool("gamma_gen", "g"))
+        .expect("dynamic register");
+    assert_eq!(registry.generation(), 5);
+    let dynamic_replacement = registry
+        .replace(&dynamic, tool("gamma_gen", "g2"))
+        .expect("dynamic replace");
+    assert_eq!(registry.generation(), 6);
+    registry
+        .unregister(&dynamic_replacement)
+        .expect("dynamic unregister");
+    assert_eq!(registry.generation(), 7);
+}
+
+fn update_overlay(scope: &Scope, update: impl FnOnce(&mut ToolOverlay)) {
+    scope
+        .update_local(&keys::TOOL_OVERLAY, |overlay| update(overlay))
+        .expect("update overlay")
+        .expect("overlay key must be present locally");
+}
+
+fn overlay_added_names(overlay: &ToolOverlay) -> Vec<&str> {
+    overlay.added().map(|(name, _)| name).collect()
+}
+
+fn overlay_added_description(overlay: &ToolOverlay, name: &str) -> Option<String> {
+    overlay
+        .added()
+        .find(|(entry_name, _)| *entry_name == name)
+        .map(|(_, entry)| entry.tool.definition().description)
+}
+
+#[test]
+fn tool_overlay_composes_root_to_self_and_preserves_hide_monotonicity() {
+    const SECRET_TOOL_DESCRIPTION: &str = "overlay-handle-secret";
+
+    let root = Scope::new_root(Map::new());
+    let child = root.fork();
+    let grandchild = child.fork();
+
+    let mut root_overlay = ToolOverlay::new();
+    root_overlay
+        .insert("ext-root", tool("shared_overlay", "root-shared"))
+        .expect("root insert shared");
+    root_overlay
+        .insert("ext-root", tool("root_only", "root-only"))
+        .expect("root insert root_only");
+    root_overlay.hide("blocked_by_root");
+    root.set_local(&keys::TOOL_OVERLAY, root_overlay);
+
+    child.set_local(&keys::TOOL_OVERLAY, ToolOverlay::new());
+    update_overlay(&child, |overlay| {
+        overlay
+            .insert("ext-a", tool("shared_overlay", "child-shared"))
+            .expect("child insert shared");
+    });
+    update_overlay(&child, |overlay| {
+        overlay
+            .insert("ext-b", tool("child_only", SECRET_TOOL_DESCRIPTION))
+            .expect("child insert child_only");
+    });
+    update_overlay(&child, |overlay| overlay.hide("child_hidden"));
+    update_overlay(&child, |overlay| {
+        overlay.unhide_local("blocked_by_root");
+        overlay
+            .insert("ext-b", tool("blocked_by_root", "child-blocked"))
+            .expect("child insert blocked");
+    });
+
+    grandchild.set_local(&keys::TOOL_OVERLAY, ToolOverlay::new());
+    update_overlay(&grandchild, |overlay| {
+        overlay.unhide_local("blocked_by_root");
+        overlay
+            .insert("ext-g", tool("shared_overlay", "grandchild-shared"))
+            .expect("grandchild insert shared");
+        overlay
+            .insert("ext-g", tool("blocked_by_root", "grandchild-blocked"))
+            .expect("grandchild insert blocked");
+        overlay.hide("child_only");
+    });
+
+    let child_merged = ToolOverlay::merge_inherited(&child).expect("merge child overlay");
+    assert_eq!(
+        overlay_added_description(&child_merged, "shared_overlay").as_deref(),
+        Some("child-shared"),
+        "a closer unreserved addition overrides an earlier addition"
+    );
+    assert_eq!(
+        overlay_added_description(&child_merged, "root_only").as_deref(),
+        Some("root-only")
+    );
+    assert_eq!(
+        overlay_added_description(&child_merged, "child_only").as_deref(),
+        Some(SECRET_TOOL_DESCRIPTION)
+    );
+    assert_eq!(
+        overlay_added_names(&child_merged),
+        vec!["child_only", "root_only", "shared_overlay"],
+        "added names are deterministic and exclude hidden entries"
+    );
+    assert!(child_merged.is_hidden("blocked_by_root"));
+    assert!(
+        !overlay_added_names(&child_merged).contains(&"blocked_by_root"),
+        "a descendant hide cannot be undone by a child insert or local unhide"
+    );
+    assert!(child_merged.is_hidden("child_hidden"));
+    let shared_entry = child_merged
+        .added()
+        .find(|(name, _)| *name == "shared_overlay")
+        .map(|(_, entry)| entry)
+        .expect("shared entry present");
+    assert_eq!(shared_entry.origin, "ext-a");
+    assert_eq!(shared_entry.allowlist_mode, OverlayAllowlistMode::RequireAllowlist);
+
+    let debug = format!("{child_merged:?}");
+    assert!(debug.contains("<redacted tool>"));
+    assert!(debug.contains("ext-a"));
+    assert!(
+        !debug.contains(SECRET_TOOL_DESCRIPTION),
+        "overlay Debug must redact tool handles: {debug}"
+    );
+
+    let grandchild_merged =
+        ToolOverlay::merge_inherited(&grandchild).expect("merge grandchild overlay");
+    assert_eq!(
+        overlay_added_description(&grandchild_merged, "shared_overlay").as_deref(),
+        Some("grandchild-shared")
+    );
+    assert_eq!(
+        overlay_added_description(&grandchild_merged, "root_only").as_deref(),
+        Some("root-only")
+    );
+    assert!(
+        grandchild_merged.is_hidden("blocked_by_root"),
+        "the ancestor hide remains merged despite grandchild unhide_local and insert"
+    );
+    assert!(grandchild_merged.is_hidden("child_only"));
+    assert_eq!(
+        overlay_added_names(&grandchild_merged),
+        vec!["root_only", "shared_overlay"]
+    );
+
+    let root_merged = ToolOverlay::merge_inherited(&root).expect("merge root overlay");
+    assert_eq!(
+        overlay_added_description(&root_merged, "shared_overlay").as_deref(),
+        Some("root-shared"),
+        "child and grandchild updates never mutate the root value"
+    );
+    assert!(root_merged.is_hidden("blocked_by_root"));
+    assert_eq!(
+        overlay_added_names(&root_merged),
+        vec!["root_only", "shared_overlay"]
+    );
+
+    let mut local = ToolOverlay::new();
+    local
+        .insert("ext-local", tool("local_tool", "local"))
+        .expect("local insert");
+    assert!(local.remove_local("local_tool").is_some());
+    assert!(local.remove_local("local_tool").is_none());
+    assert!(local.added().next().is_none());
+
+    let mut invalid = ToolOverlay::new();
+    assert_external_value_free(invalid.insert(" ", tool("bad_origin", "bad")), &["bad"]);
+    let invalid_definition = Arc::new(MutableTool::new(registry_definition(
+        "bad_overlay_definition",
+        "invalid",
+        Some(json!({"type": "array"})),
+    )));
+    assert_external_value_free(
+        invalid.insert("ext-invalid", invalid_definition),
+        &["bad_overlay_definition"],
+    );
+    assert!(invalid.added().next().is_none());
+}
+
+#[test]
+fn effective_resolution_applies_overlay_reserved_shadowing_and_allowlists() {
+    let registry = ToolRegistry::new();
+    let registry_override = tool("override_tool", "registry-override");
+    registry
+        .register(registry_override.clone())
+        .expect("register override");
+    registry.register(tool("base_tool", "base")).expect("register base");
+    registry
+        .register(tool("hidden_base", "hidden-base"))
+        .expect("register hidden base");
+    let builtin_reservation = registry.reserve("builtin_tool").expect("reserve builtin");
+    let builtin_handle = tool("builtin_tool", "builtin");
+    registry
+        .register_reserved(&builtin_reservation, builtin_handle.clone(), ToolVisibility::Visible)
+        .expect("bind builtin");
+    registry
+        .reserve("reserved_only")
+        .expect("reserve reservation-only");
+    let bridge_reservation = registry
+        .reserve(DYNAMIC_TOOL_BRIDGE_NAME)
+        .expect("reserve dynamic bridge name");
+    registry
+        .register_reserved(
+            &bridge_reservation,
+            tool(DYNAMIC_TOOL_BRIDGE_NAME, "bridge"),
+            ToolVisibility::Visible,
+        )
+        .expect("bind bridge");
+    assert_eq!(DYNAMIC_TOOL_BRIDGE_NAME, "dynamic_tool");
+
+    let mut overlay = ToolOverlay::new();
+    overlay
+        .insert("ext", tool("override_tool", "overlay-override"))
+        .expect("overlay override");
+    overlay
+        .insert("ext", tool("only_overlay", "overlay-only"))
+        .expect("overlay only");
+    overlay
+        .insert("ext", tool("builtin_tool", "overlay-shadow-attempt"))
+        .expect("overlay reserved shadow");
+    overlay
+        .insert("ext", tool("reserved_only", "overlay-reserved"))
+        .expect("overlay reservation-only shadow");
+    overlay
+        .insert(
+            "ext",
+            tool(DYNAMIC_TOOL_BRIDGE_NAME, "overlay-bridge-shadow"),
+        )
+        .expect("overlay bridge shadow");
+    overlay
+        .insert("ext", tool("hidden_by_overlay", "hidden"))
+        .expect("overlay hidden entry");
+    overlay.hide("hidden_base");
+    overlay.hide("hidden_by_overlay");
+
+    let scope = Scope::new_root(Map::new());
+
+    let (resolved_override, override_definition) = registry
+        .resolve_effective_tool(&scope, None, &overlay, "override_tool")
+        .expect("overlay overrides unreserved base");
+    assert_eq!(override_definition.description, "overlay-override");
+    assert!(!Arc::ptr_eq(&resolved_override, &registry_override));
+
+    let (resolved_builtin, builtin_definition) = registry
+        .resolve_effective_tool(&scope, None, &overlay, "builtin_tool")
+        .expect("reserved built-in remains resolvable");
+    assert!(Arc::ptr_eq(&resolved_builtin, &builtin_handle));
+    assert_eq!(builtin_definition.description, "builtin");
+    let (resolved_bridge, bridge_definition) = registry
+        .resolve_effective_tool(&scope, None, &overlay, DYNAMIC_TOOL_BRIDGE_NAME)
+        .expect("reserved bridge remains resolvable");
+    assert_eq!(bridge_definition.description, "bridge");
+    assert_eq!(resolved_bridge.definition().name, DYNAMIC_TOOL_BRIDGE_NAME);
+
+    assert!(
+        registry
+            .resolve_effective_tool(&scope, None, &overlay, "reserved_only")
+            .is_none(),
+        "overlay additions cannot claim a reservation-only reserved name"
+    );
+    assert!(registry
+        .resolve_effective_tool(&scope, None, &overlay, "hidden_base")
+        .is_none());
+    assert!(registry
+        .resolve_effective_tool(&scope, None, &overlay, "hidden_by_overlay")
+        .is_none());
+    assert!(registry
+        .resolve_effective_tool(&scope, None, &overlay, "only_overlay")
+        .is_some());
+
+    let all_effective = registry.definitions_effective_scoped(&scope, None, &overlay);
+    let all_names: Vec<&str> = all_effective
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    assert_eq!(
+        all_names,
+        vec![
+            "base_tool",
+            "builtin_tool",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            "only_overlay",
+            "override_tool"
+        ]
+    );
+    assert_eq!(
+        all_effective
+            .iter()
+            .find(|definition| definition.name == "override_tool")
+            .expect("override effective definition")
+            .description,
+        "overlay-override"
+    );
+    assert_eq!(
+        all_effective
+            .iter()
+            .find(|definition| definition.name == "builtin_tool")
+            .expect("builtin effective definition")
+            .description,
+        "builtin"
+    );
+    for name in &all_names {
+        assert!(
+            registry
+                .resolve_effective_tool(&scope, None, &overlay, name)
+                .is_some(),
+            "effective discovery and resolution must agree for {name}"
+        );
+    }
+    for absent in [
+        "hidden_base",
+        "hidden_by_overlay",
+        "reserved_only",
+    ] {
+        assert!(registry
+            .resolve_effective_tool(&scope, None, &overlay, absent)
+            .is_none());
+    }
+
+    let allowlist = vec![
+        "base_tool".to_string(),
+        "builtin_tool".to_string(),
+        "override_tool".to_string(),
+    ];
+    let allowed_names: Vec<String> = registry
+        .definitions_effective_scoped(&scope, Some(allowlist.as_slice()), &overlay)
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    assert_eq!(
+        allowed_names,
+        vec![
+            "base_tool".to_string(),
+            "builtin_tool".to_string(),
+            "override_tool".to_string()
+        ]
+    );
+    for name in ["only_overlay", DYNAMIC_TOOL_BRIDGE_NAME] {
+        assert!(registry
+            .resolve_effective_tool(&scope, Some(allowlist.as_slice()), &overlay, name)
+            .is_none());
+    }
+    for name in ["base_tool", "builtin_tool", "override_tool"] {
+        assert!(registry
+            .resolve_effective_tool(&scope, Some(allowlist.as_slice()), &overlay, name)
+            .is_some());
+    }
+
+    let empty_allowlist: Vec<String> = Vec::new();
+    assert!(registry
+        .definitions_effective_scoped(&scope, Some(empty_allowlist.as_slice()), &overlay)
+        .is_empty());
+    assert!(registry
+        .resolve_effective_tool(
+            &scope,
+            Some(empty_allowlist.as_slice()),
+            &overlay,
+            "base_tool"
+        )
+        .is_none());
+}
+
+#[test]
+fn effective_resolution_samples_one_scoped_definition_and_omits_invalid_overlays() {
+    let registry = ToolRegistry::new();
+    let scoped = ScopedTool::new("scoped_effective", "base");
+    registry
+        .register(scoped.clone())
+        .expect("register scoped tool");
+    let scope = model_scope("openai/o3:high");
+    let overlay = ToolOverlay::new();
+
+    scoped.reset_scoped_reads();
+    let (_, definition) = registry
+        .resolve_effective_tool(&scope, None, &overlay, "scoped_effective")
+        .expect("scoped tool resolves");
+    assert_eq!(definition.description, "base|openai/o3:high");
+    assert_eq!(
+        scoped.scoped_reads.load(Ordering::Relaxed),
+        1,
+        "resolution samples definition_scoped once"
+    );
+
+    scoped.reset_scoped_reads();
+    let definitions = registry.definitions_effective_scoped(&scope, None, &overlay);
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].description, "base|openai/o3:high");
+    assert_eq!(
+        scoped.scoped_reads.load(Ordering::Relaxed),
+        1,
+        "effective discovery samples definition_scoped once"
+    );
+
+    let changing = Arc::new(MutableTool::new(registry_definition(
+        "dynamic_overlay",
+        "valid",
+        None,
+    )));
+    let mut overlay = ToolOverlay::new();
+    overlay
+        .insert("ext", changing.clone())
+        .expect("insert valid overlay tool");
+    assert!(registry
+        .resolve_effective_tool(&scope, None, &overlay, "dynamic_overlay")
+        .is_some());
+    changing.set_definition(registry_definition(
+        "dynamic_overlay",
+        "invalid",
+        Some(json!({"type": "array"})),
+    ));
+    assert!(
+        registry
+            .resolve_effective_tool(&scope, None, &overlay, "dynamic_overlay")
+            .is_none(),
+        "invalid current overlay definitions are omitted"
+    );
+    assert!(registry
+        .definitions_effective_scoped(&scope, None, &overlay)
+        .iter()
+        .all(|definition| definition.name != "dynamic_overlay"));
+}
+
+#[test]
+fn cache_epoch_validates_sorts_and_pins_baseline_independently() {
+    let definition_alpha = registry_definition("alpha_epoch", "alpha", None);
+    let definition_beta =
+        registry_definition("beta_epoch", "beta", Some(registry_schema(1)));
+    let epoch = ToolCacheEpoch::new(
+        7,
+        42,
+        vec![definition_beta.clone(), definition_alpha.clone()],
+    )
+    .expect("valid epoch");
+    assert_eq!(epoch.epoch_id(), 7);
+    assert_eq!(epoch.registry_generation(), 42);
+    let names: Vec<&str> = epoch
+        .definitions()
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["alpha_epoch", "beta_epoch"]);
+    assert_eq!(epoch.definitions()[0], definition_alpha);
+    assert_eq!(epoch.definitions()[1], definition_beta);
+    assert!(epoch.contains_name("alpha_epoch"));
+    assert!(epoch.contains_name("beta_epoch"));
+    assert!(!epoch.contains_name("gamma_epoch"));
+
+    assert_external_value_free(
+        ToolCacheEpoch::new(
+            1,
+            1,
+            vec![definition_alpha.clone(), definition_alpha.clone()],
+        ),
+        &["alpha_epoch"],
+    );
+    let invalid = registry_definition(
+        "invalid_epoch",
+        "invalid",
+        Some(json!({"type": "array"})),
+    );
+    assert_external_value_free(
+        ToolCacheEpoch::new(1, 1, vec![invalid]),
+        &["invalid_epoch"],
+    );
+
+    let registry = ToolRegistry::new();
+    registry
+        .register(tool("alpha_epoch", "alpha"))
+        .expect("register alpha");
+    let scope = Scope::new_root(Map::new());
+    let overlay = ToolOverlay::new();
+    let baseline = registry.definitions_effective_scoped(&scope, None, &overlay);
+    let epoch = ToolCacheEpoch::new(1, registry.generation(), baseline)
+        .expect("effective definitions form a valid epoch");
+    let snapshot = epoch.definitions().to_vec();
+    assert_eq!(epoch.registry_generation(), registry.generation());
+
+    registry
+        .register(tool("beta_epoch", "beta"))
+        .expect("register beta after epoch");
+    assert!(registry.generation() > epoch.registry_generation());
+    assert_eq!(
+        epoch.definitions(),
+        snapshot.as_slice(),
+        "later registry mutations never rewrite an existing epoch baseline"
+    );
+    assert!(!epoch.contains_name("beta_epoch"));
+    assert_eq!(epoch.clone().definitions(), epoch.definitions());
 }

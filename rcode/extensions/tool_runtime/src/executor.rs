@@ -22,11 +22,13 @@ use rcode_protocol::{
     hooks, keys, run_bgtask_factory, topics, accept_bgtask_wait_receipt, install_bgtask_wait_receipts,
     release_bgtask_wait_receipt, AgentId, BgTaskDelays, BgTaskInvocation, ChildDisplayEvent,
     SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent, ToolCallCompletedEvent,
-    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolErrorHookPayload,
+    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolDefinition, ToolErrorHookPayload,
     ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
-    ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolPreview,
-    ToolRegistry, ToolResultHookPayload, TurnId, WorkspacePolicy, RESERVED_TOOL_ARGUMENTS,
-    TOOL_DESCRIPTION_ARGUMENT, validate_tool_description,
+    ToolPresentationHints, ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus,
+    ToolPreview, ToolResultDisplay, ToolOverlay, ToolRegistry, ToolResultHookPayload, TurnId,
+    WorkspacePolicy,
+    DYNAMIC_TOOL_BRIDGE_NAME, RESERVED_TOOL_ARGUMENTS, TOOL_DESCRIPTION_ARGUMENT,
+    validate_tool_description,
 };
 use serde_json::{Map, Value};
 use std::future::{poll_fn, Future};
@@ -417,13 +419,13 @@ impl Drop for PreviewSubscription {
     }
 }
 
-/// Immutable identity and effective tool allowlist captured once per batch.
+/// Immutable caller identity captured once per batch; tool authorization is sampled live at
+/// each resolution.
 #[derive(Clone)]
 struct CallerContext {
     session_id: SessionId,
     agent_id: AgentId,
     turn_id: TurnId,
-    allowed_tools: Option<Vec<String>>,
     is_root: bool,
 }
 
@@ -436,15 +438,20 @@ impl CallerContext {
         let turn = events::require_turn_state(scope)?;
         let identity = Identity::from_states(&agent, &turn);
         let is_root = agent.depth == 0;
-        let allowed_tools = agent.allowed_tools;
         Ok(Self {
             session_id: identity.session_id,
             agent_id: identity.agent_id,
             turn_id: identity.turn_id,
-            allowed_tools,
             is_root,
         })
     }
+}
+
+/// Samples the effective agent tool allowlist at the current resolution point.
+///
+/// Spec: TOOL-API-03
+fn sample_allowed_tools(scope: &Scope) -> CoreResult<Option<Vec<String>>> {
+    Ok(events::require_agent_context(scope)?.allowed_tools)
 }
 
 #[derive(Default)]
@@ -528,28 +535,37 @@ impl SubagentToolBindings {
             .resume_subagent = Some((tool, implementation));
     }
 
-    fn dispatch_for(&self, tool: &Arc<dyn Tool>) -> Option<SubagentToolDispatch> {
+    fn dispatch_for(&self, tool: &Arc<dyn Tool>, name: &str) -> Option<SubagentToolDispatch> {
         let bindings = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((bound_tool, implementation)) = &bindings.spawn_subagent {
-            if Arc::ptr_eq(tool, bound_tool) {
-                return Some(SubagentToolDispatch::SpawnSubagent(Arc::clone(
-                    implementation,
-                )));
+        match name {
+            "spawn_subagent" => {
+                if let Some((bound_tool, implementation)) = &bindings.spawn_subagent {
+                    if Arc::ptr_eq(tool, bound_tool) {
+                        return Some(SubagentToolDispatch::SpawnSubagent(Arc::clone(
+                            implementation,
+                        )));
+                    }
+                }
             }
-        }
-        if let Some((bound_tool, implementation)) = &bindings.spawn_custom_subagent {
-            if Arc::ptr_eq(tool, bound_tool) {
-                return Some(SubagentToolDispatch::SpawnCustomSubagent(Arc::clone(
-                    implementation,
-                )));
+            "spawn_custom_subagent" => {
+                if let Some((bound_tool, implementation)) = &bindings.spawn_custom_subagent {
+                    if Arc::ptr_eq(tool, bound_tool) {
+                        return Some(SubagentToolDispatch::SpawnCustomSubagent(Arc::clone(
+                            implementation,
+                        )));
+                    }
+                }
             }
-        }
-        if let Some((bound_tool, implementation)) = &bindings.resume_subagent {
-            if Arc::ptr_eq(tool, bound_tool) {
-                return Some(SubagentToolDispatch::ResumeSubagent(Arc::clone(
-                    implementation,
-                )));
+            "resume_subagent" => {
+                if let Some((bound_tool, implementation)) = &bindings.resume_subagent {
+                    if Arc::ptr_eq(tool, bound_tool) {
+                        return Some(SubagentToolDispatch::ResumeSubagent(Arc::clone(
+                            implementation,
+                        )));
+                    }
+                }
             }
+            _ => {}
         }
         None
     }
@@ -594,6 +610,7 @@ pub(crate) struct ToolRuntimeExecutor {
     subagent_limits: Arc<RwLock<SubagentLimits>>,
     edit_state: RwLock<Option<Arc<EditState>>>,
     bound_fs_tools: RwLock<Option<BoundFsTools>>,
+    bound_dynamic_tool: RwLock<Option<Arc<dyn Tool>>>,
 }
 
 impl ToolRuntimeExecutor {
@@ -616,7 +633,23 @@ impl ToolRuntimeExecutor {
             subagent_limits,
             edit_state: RwLock::new(None),
             bound_fs_tools: RwLock::new(None),
+            bound_dynamic_tool: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_bound_dynamic_tool(&self, tool: Arc<dyn Tool>) {
+        *self
+            .bound_dynamic_tool
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tool);
+    }
+
+    fn is_bound_dynamic_tool(&self, tool: &Arc<dyn Tool>) -> bool {
+        self.bound_dynamic_tool
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|bound| Arc::ptr_eq(tool, bound))
     }
 
     pub(crate) fn set_edit_state(&self, state: Arc<EditState>) {
@@ -682,6 +715,110 @@ impl ToolRuntimeExecutor {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// Presentation/provider adapter that presents a bridge target under its resolved name while
+/// keeping the bound invocation and settlement identity on the outer `dynamic_tool` call.
+struct TargetIdentityTool {
+    target: Arc<dyn Tool>,
+    target_name: String,
+    definition: ToolDefinition,
+    display_id: Option<String>,
+}
+
+impl TargetIdentityTool {
+    fn new(target: Arc<dyn Tool>, target_name: String, definition: ToolDefinition) -> Self {
+        let display_id = target.display_id().map(str::to_string);
+        Self {
+            target,
+            target_name,
+            definition,
+            display_id,
+        }
+    }
+
+    fn target_call(&self, call: &ToolCallRequest) -> ToolCallRequest {
+        let mut call = call.clone();
+        call.name = self.target_name.clone();
+        call
+    }
+
+    fn target_result(&self, result: &ToolCallResult) -> ToolCallResult {
+        let mut result = result.clone();
+        result.name = self.target_name.clone();
+        result
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for TargetIdentityTool {
+    fn definition(&self) -> ToolDefinition {
+        self.definition.clone()
+    }
+
+    fn definition_scoped(&self, _scope: &Scope) -> ToolDefinition {
+        self.definition.clone()
+    }
+
+    fn requires_description(&self) -> bool {
+        self.target.requires_description()
+    }
+
+    fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
+        self.target.presentation(&self.target_call(call))
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        args: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.target.execute(scope, workspace_policy, args).await
+    }
+
+    fn output_is_error(&self, output: &str) -> bool {
+        self.target.output_is_error(output)
+    }
+
+    fn output_truncated(&self, output: &str) -> bool {
+        self.target.output_truncated(output)
+    }
+
+    fn preserve_output(&self, output: &str) -> bool {
+        self.target.preserve_output(output)
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        args: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.target
+            .execute_presented(scope, workspace_policy, args, presentation)
+            .await
+    }
+
+    fn render_result(
+        &self,
+        call: &ToolCallRequest,
+        result: &ToolCallResult,
+        extra: Option<&Map<String, Value>>,
+        hook_rewritten: bool,
+    ) -> Option<ToolResultDisplay> {
+        self.target.render_result(
+            &self.target_call(call),
+            &self.target_result(result),
+            extra,
+            hook_rewritten,
+        )
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        self.display_id.as_deref()
     }
 }
 
@@ -934,15 +1071,99 @@ impl ToolRuntimeExecutor {
         let registry = scope
             .service::<ToolRegistry>()
             .unwrap_or_else(|| Arc::clone(&self.registry));
-        // Resolve the tool and its sampled definition on the original caller scope. Built-in
-        // read/edit tools derive their admitted mode from that exact definition below so
+
+        // TOOL-API-03 step 1: live allowlist sampled at each resolution point, inherited overlay,
+        // inherited successful-candidate epoch, and one single-sample effective resolution.
+        // Built-in read/edit tools derive their admitted mode from that exact definition below so
         // validation, presentation, execution, background work and read settlement all observe
         // the same mode. Foreign tools shadowing reserved names keep the original caller scope
         // and never receive internal context.
-        let Some((tool, definition)) = registry.get_with_definition_scoped(scope, &call.name) else {
-            publish_presentation_start(scope, &presentation).await;
+        let allowed_tools = match sample_allowed_tools(scope) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("failed to read agent context: {error}"),
+                        started,
+                    )
+                    .await;
+            }
+        };
+        if let Some(allowed) = allowed_tools.as_ref() {
+            if !allowed.iter().any(|allowed_name| allowed_name == &call.name) {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("tool '{}' is not allowed for this agent", call.name),
+                        started,
+                    )
+                    .await;
+            }
+        }
+        let overlay = match ToolOverlay::merge_inherited(scope) {
+            Ok(overlay) => overlay,
+            Err(error) => {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("failed to read tool overlay: {error}"),
+                        started,
+                    )
+                    .await;
+            }
+        };
+        let epoch = match scope.get_inherited(&keys::TOOL_CACHE_EPOCH) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("failed to read tool cache epoch: {error}"),
+                        started,
+                    )
+                    .await;
+            }
+        };
+        if let Some(epoch) = epoch.as_ref() {
+            if !epoch.contains_name(&call.name) {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        format!("unknown tool '{}'", call.name),
+                        started,
+                    )
+                    .await;
+            }
+        }
+        let Some((mut tool, mut definition)) = registry.resolve_effective_tool(
+            scope,
+            allowed_tools.as_deref(),
+            &overlay,
+            &call.name,
+        ) else {
             return self
-                .reject_pre_capture(
+                .reject_pre_capture_with_start(
                     scope,
                     caller,
                     &presentation,
@@ -950,15 +1171,257 @@ impl ToolRuntimeExecutor {
                     &call.name,
                     format!("unknown tool '{}'", call.name),
                     started,
-                    ToolPresentationStatus::Failed,
                 )
                 .await;
         };
+        let mut resolved_from_overlay = !registry.is_reserved(&call.name)
+            && overlay
+                .added()
+                .any(|(name, _)| name == call.name.as_str());
         let ToolCallRequest { id, name, mut arguments } = call;
+        let outer_call_id = id.clone();
+        let outer_call_name = name.clone();
+        let mut bridge_target_name: Option<String> = None;
+        let mut outer_background: Option<rcode_protocol::BgTaskOptions> = None;
+        if !resolved_from_overlay
+            && name == DYNAMIC_TOOL_BRIDGE_NAME
+            && self.is_bound_dynamic_tool(&tool)
+        {
+            // Reserved bridge arguments plus framework description/bgtask; validate the bridge
+            // schema with its own sampled definition before resolving the strict target.
+            outer_background = match executor_bgtask::extract_background_options(&mut arguments) {
+                Ok(options) => options,
+                Err(reason) => {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {reason}"),
+                            started,
+                        )
+                        .await;
+                }
+            };
+            let outer_description = match extract_validated_description(&mut arguments, false) {
+                Ok(description) => description,
+                Err(error) => {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {error}"),
+                            started,
+                        )
+                        .await;
+                }
+            };
+            let mut normalized = match definition.normalize_arguments(arguments) {
+                Ok(normalized) => normalized,
+                Err(reason) => {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {reason}"),
+                            started,
+                        )
+                        .await;
+                }
+            };
+            let target_name = match normalized.get("name").and_then(Value::as_str) {
+                Some(target) if !target.trim().is_empty() => target.to_string(),
+                _ => {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            "invalid arguments for tool 'dynamic_tool': target name must be nonempty"
+                                .to_string(),
+                            started,
+                        )
+                        .await;
+                }
+            };
+            let mut target_arguments = match normalized.remove("arguments") {
+                Some(Value::Object(map)) => map,
+                _ => {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            "invalid arguments for tool 'dynamic_tool': target arguments must be an object"
+                                .to_string(),
+                            started,
+                        )
+                        .await;
+                }
+            };
+            let target_allowed_tools = match sample_allowed_tools(scope) {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("failed to read agent context: {error}"),
+                            started,
+                        )
+                        .await;
+                }
+            };
+            if target_name == DYNAMIC_TOOL_BRIDGE_NAME {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        "dynamic_tool cannot dispatch itself recursively".to_string(),
+                        started,
+                    )
+                    .await;
+            }
+            if registry.is_reserved(&target_name) {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        "dynamic_tool target is a reserved built-in name".to_string(),
+                        started,
+                    )
+                    .await;
+            }
+            if overlay.is_hidden(&target_name) {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        "dynamic_tool target is hidden by the inherited tool overlay".to_string(),
+                        started,
+                    )
+                    .await;
+            }
+            if let Some(epoch) = epoch.as_ref() {
+                if epoch.contains_name(&target_name) {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            "dynamic_tool target is already pinned in the current tool epoch"
+                                .to_string(),
+                            started,
+                        )
+                        .await;
+                }
+            }
+            if let Some(allowed) = target_allowed_tools.as_ref() {
+                if !allowed.iter().any(|allowed_name| allowed_name == &target_name) {
+                    return self
+                        .reject_pre_capture_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            "dynamic_tool target is not allowed for this agent".to_string(),
+                            started,
+                        )
+                        .await;
+                }
+            }
+            if !overlay.added().any(|(added, _)| added == target_name.as_str()) {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        "dynamic_tool target is not a dispatchable explicit overlay addition"
+                            .to_string(),
+                        started,
+                    )
+                    .await;
+            }
+            let Some((target_tool, target_definition)) = registry.resolve_effective_tool(
+                scope,
+                target_allowed_tools.as_deref(),
+                &overlay,
+                &target_name,
+            ) else {
+                return self
+                    .reject_pre_capture_with_start(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        "dynamic_tool target is unavailable or has an invalid definition"
+                            .to_string(),
+                        started,
+                    )
+                    .await;
+            };
+            if let Some(description) = outer_description.as_deref() {
+                if !target_arguments.contains_key(TOOL_DESCRIPTION_ARGUMENT) {
+                    insert_description(&mut target_arguments, description);
+                }
+            }
+            tool = target_tool;
+            definition = target_definition;
+            arguments = target_arguments;
+            resolved_from_overlay = true;
+            bridge_target_name = Some(target_name.clone());
+        }
         // A child scope may shadow the registry service with a foreign tool under the reserved
-        // name; name equality alone must never grant it the built-in's internal context.
-        let is_bound_shell = Arc::ptr_eq(&tool, &self.shell_tool);
-        let (is_bound_fs, is_bound_read_file, is_bound_edit) = self.fs_tool_flags(&tool);
+        // name, and an explicit overlay addition must never acquire built-in privileges through
+        // `Arc::ptr_eq`; both identity and canonical built-in name are required.
+        let resolved_tool_name = bridge_target_name
+            .clone()
+            .unwrap_or_else(|| name.clone());
+        let is_bound_shell = !resolved_from_overlay
+            && name == "shell"
+            && Arc::ptr_eq(&tool, &self.shell_tool);
+        let (is_bound_fs, is_bound_read_file, is_bound_edit) = if resolved_from_overlay {
+            (false, false, false)
+        } else {
+            let (fs, read, edit) = self.fs_tool_flags(&tool);
+            let canonical = match name.as_str() {
+                "read" => read,
+                "edit" => edit,
+                "write" => fs && !read && !edit,
+                _ => false,
+            };
+            if canonical { (fs, read, edit) } else { (false, false, false) }
+        };
         let bound_read_tool = if is_bound_read_file {
             self.bound_read_tool(&tool)
         } else {
@@ -992,7 +1455,7 @@ impl ToolRuntimeExecutor {
         };
         let resolved_owner = executor_bgtask::ResolvedOwner::from_scope(scope);
 
-        if let Some(allowed) = caller.allowed_tools.as_ref() {
+        if let Some(allowed) = allowed_tools.as_ref() {
             if !allowed.iter().any(|allowed_name| allowed_name == &name) {
                 publish_presentation_start(scope, &presentation).await;
                 return self
@@ -1010,7 +1473,7 @@ impl ToolRuntimeExecutor {
             }
         }
 
-        let mut explicit_background = match executor_bgtask::extract_background_options(&mut arguments)
+        let extracted_background = match executor_bgtask::extract_background_options(&mut arguments)
         {
             Ok(options) => options,
             Err(reason) => {
@@ -1029,6 +1492,7 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         };
+        let mut explicit_background = extracted_background.or(outer_background);
 
         // Capture the resolved provider with the original assistant call after framework
         // extraction (and before normalization or hooks) so display rendering and reports use
@@ -1044,7 +1508,15 @@ impl ToolRuntimeExecutor {
         } else {
             original_request.take().expect("original request present")
         };
-        presentation.bind_provider(Arc::clone(&tool), bind_request);
+        let presentation_provider: Arc<dyn Tool> = match bridge_target_name.as_ref() {
+            Some(target_name) => Arc::new(TargetIdentityTool::new(
+                Arc::clone(&tool),
+                target_name.clone(),
+                definition.clone(),
+            )),
+            None => Arc::clone(&tool),
+        };
+        presentation.bind_provider(Arc::clone(&presentation_provider), bind_request);
 
         let original_description =
             match extract_validated_description(&mut arguments, tool.requires_description()) {
@@ -1100,7 +1572,7 @@ impl ToolRuntimeExecutor {
         }
         let presentation_call = ToolCallRequest {
             id: id.clone(),
-            name: name.clone(),
+            name: resolved_tool_name.clone(),
             arguments: presentation_arguments,
         };
         let mut hints = match active_edit_mode {
@@ -1139,7 +1611,7 @@ impl ToolRuntimeExecutor {
         }
         let call = ToolCallRequest {
             id,
-            name,
+            name: resolved_tool_name.clone(),
             arguments: hook_arguments,
         };
 
@@ -1185,6 +1657,10 @@ impl ToolRuntimeExecutor {
                     }
                 });
                 result.images.clear();
+                if bridge_target_name.is_some() {
+                    result.call_id = outer_call_id.clone();
+                    result.name = outer_call_name.clone();
+                }
                 let status = if result.is_error {
                     ToolPresentationStatus::Failed
                 } else {
@@ -1222,6 +1698,16 @@ impl ToolRuntimeExecutor {
             }
         }
         let ToolCallRequest { id, name, mut arguments } = before.call;
+        let settlement_call_id = if bridge_target_name.is_some() {
+            outer_call_id.clone()
+        } else {
+            id.clone()
+        };
+        let settlement_call_name = if bridge_target_name.is_some() {
+            outer_call_name.clone()
+        } else {
+            name.clone()
+        };
         let arguments = if has_before_hooks {
             match executor_bgtask::extract_background_options(&mut arguments) {
                 Ok(Some(options)) => explicit_background = Some(options),
@@ -1334,11 +1820,20 @@ impl ToolRuntimeExecutor {
             }
         }
 
+        let started_call = if bridge_target_name.is_some() {
+            ToolCallRequest {
+                id: settlement_call_id.clone(),
+                name: settlement_call_name.clone(),
+                arguments: call.arguments.clone(),
+            }
+        } else {
+            call.clone()
+        };
         let started_event = ToolCallStartedEvent {
             session_id: caller.session_id.clone(),
             agent_id: caller.agent_id.clone(),
             turn_id: caller.turn_id.clone(),
-            call: call.clone(),
+            call: started_call,
         };
         let started_presentation = events::capture_presentation_snapshot(&presentation);
         events::record_child_display(
@@ -1426,7 +1921,12 @@ impl ToolRuntimeExecutor {
             }
         }
 
-        let subagent_dispatch = self.subagent_tools.dispatch_for(&tool);
+        let subagent_dispatch = if resolved_from_overlay {
+            None
+        } else {
+            self.subagent_tools
+                .dispatch_for(&tool, &resolved_tool_name)
+        };
         // Pin the resume launch-kind switches at invocation admission, before any transfer can
         // move the work future away from this scope; later reloads cannot widen or revoke it.
         let resume_limits = match &subagent_dispatch {
@@ -1502,7 +2002,7 @@ impl ToolRuntimeExecutor {
                 options,
                 bgtask_delays,
                 presentation.clone(),
-                Arc::clone(&tool),
+                Arc::clone(&presentation_provider),
             );
             let tracker = resolved_owner.tracker();
             let handoff_flag = resolved_owner.handoff_flag();
@@ -1510,8 +2010,9 @@ impl ToolRuntimeExecutor {
             let work_meta_inner = Arc::clone(&work_meta);
             let work_presentation = presentation.clone();
             let work_caller = caller.clone();
-            let work_call_id = call.id.clone();
+            let work_call_id = settlement_call_id.clone();
             let work_tool_name = call.name.clone();
+            let work_settlement_name = settlement_call_name.clone();
             let work_tool = Arc::clone(&tool);
             let work_read_credit_state = read_credit_state.clone();
             let work_read_credit_mode = read_credit_mode;
@@ -1522,6 +2023,7 @@ impl ToolRuntimeExecutor {
                     work_caller,
                     work_call_id,
                     work_tool_name,
+                    work_settlement_name,
                     work_tool,
                     subagent_dispatch,
                     arguments,
@@ -1539,7 +2041,11 @@ impl ToolRuntimeExecutor {
                 .await
             };
             return match run_bgtask_factory(&tracker, scope, invocation, factory).await {
-                Ok(result) => {
+                Ok(mut result) => {
+                    if bridge_target_name.is_some() {
+                        result.call_id = settlement_call_id.clone();
+                        result.name = settlement_call_name.clone();
+                    }
                     if resolved_owner.transferred() {
                         self.publish_completed(
                             scope,
@@ -1864,11 +2370,15 @@ impl ToolRuntimeExecutor {
             wait_receipt_guard.disarm();
         }
         // Re-apply the cap so a post-processing hook can never expand output past policy.
-        let (result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
+        let (mut result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
             virtual_output::settle_result(&authoritative_result, &after.result, workspace_policy.max_output_bytes)
         } else {
             (output::cap_result(after.result, workspace_policy.max_output_bytes), false)
         };
+        if bridge_target_name.is_some() {
+            result.call_id = settlement_call_id.clone();
+            result.name = settlement_call_name.clone();
+        }
         let status = if result.is_error {
             ToolPresentationStatus::Failed
         } else {
@@ -1911,6 +2421,7 @@ impl ToolRuntimeExecutor {
         caller: CallerContext,
         call_id: String,
         tool_name: String,
+        settlement_name: String,
         tool: Arc<dyn Tool>,
         subagent_dispatch: Option<SubagentToolDispatch>,
         arguments: Map<String, Value>,
@@ -2097,7 +2608,7 @@ impl ToolRuntimeExecutor {
                     trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                     let result = ToolCallResult {
                         call_id,
-                        name: tool_name,
+                        name: settlement_name.clone(),
                         output: message,
                         is_error: true,
                         truncated,
@@ -2117,11 +2628,13 @@ impl ToolRuntimeExecutor {
                         wait_receipt_guard.disarm();
                     }
                     // Re-apply the cap so a post-processing hook can never expand output.
-                    let (result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
+                    let (mut result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
                         virtual_output::settle_result(&authoritative_result, &after.result, max_output_bytes)
                     } else {
                         (output::cap_result(after.result, max_output_bytes), false)
                     };
+                    result.call_id = call_id.clone();
+                    result.name = settlement_name.clone();
                     let status = if result.is_error {
                         ToolPresentationStatus::Failed
                     } else {
@@ -2154,7 +2667,7 @@ impl ToolRuntimeExecutor {
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                 let result = ToolCallResult {
                     call_id,
-                    name: tool_name,
+                    name: settlement_name.clone(),
                     output: message,
                     is_error: true,
                     truncated,
@@ -2177,7 +2690,7 @@ impl ToolRuntimeExecutor {
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                 let result = ToolCallResult {
                     call_id,
-                    name: tool_name,
+                    name: settlement_name.clone(),
                     output: message,
                     is_error: true,
                     truncated,
@@ -2189,6 +2702,32 @@ impl ToolRuntimeExecutor {
         };
         *meta.lock().unwrap_or_else(PoisonError::into_inner) = Some(ManagedMeta { status, feedback });
         result
+    }
+
+    /// Publishes the generic running start snapshot and then applies the pre-capture rejection
+    /// path used by early resolution, allowlist, epoch, bridge, and argument failures.
+    async fn reject_pre_capture_with_start(
+        &self,
+        scope: &Scope,
+        caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
+        call_id: &str,
+        tool_name: &str,
+        message: String,
+        started: Instant,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
+        publish_presentation_start(scope, presentation).await;
+        self.reject_pre_capture(
+            scope,
+            caller,
+            presentation,
+            call_id,
+            tool_name,
+            message,
+            started,
+            ToolPresentationStatus::Failed,
+        )
+        .await
     }
 
     /// Rejects a failure before the call's `WorkspacePolicy` has been captured.
@@ -2313,9 +2852,10 @@ impl ToolRuntimeExecutor {
         };
         trigger_tool_error(scope, caller, call_id, tool_name, &message)
             .await;
+        let snapshot = presentation.snapshot();
         let result = ToolCallResult {
-            call_id: call_id.to_string(),
-            name: tool_name.to_string(),
+            call_id: snapshot.call_id,
+            name: snapshot.name,
             output: message,
             is_error: true,
             truncated,

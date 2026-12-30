@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigPath, CoreError};
 use serde_json::Value;
 
-use super::{loader_diagnostic, CommandRunner};
+use super::{loader_diagnostic, strip_escaped_command_literal, CommandRunner};
 
 /// Value-free classification of an executable `!command` resolution failure.
 pub(super) enum CommandResolutionFailure {
@@ -300,9 +300,7 @@ fn collect_command_values<'a>(
             }
         }
         Value::String(value) => {
-            if value.starts_with("\\!") {
-                value.remove(0);
-            } else if value.starts_with('!') {
+            if !strip_escaped_command_literal(value) && value.starts_with('!') {
                 commands.push((
                     value,
                     display_path.clone(),
@@ -768,6 +766,10 @@ mod tests {
             "config_loader.path": "!execute-dotted-path",
             "config_loader.env_prefix": "!execute-dotted-prefix",
             "literal": "\\!literal",
+            "double": "\\\\!double",
+            "triple": "\\\\\\!triple",
+            "share": "\\\\server\\share",
+            "not_escape": "\\n",
             "executable": "!execute"
         }));
         let cache = resolve_command_values(&mut candidate, &runner, None)
@@ -794,6 +796,10 @@ mod tests {
             "!command-output"
         );
         assert_eq!(candidate.get("literal").unwrap(), "!literal");
+        assert_eq!(candidate.get("double").unwrap(), "\\!double");
+        assert_eq!(candidate.get("triple").unwrap(), "\\\\!triple");
+        assert_eq!(candidate.get("share").unwrap(), "\\\\server\\share");
+        assert_eq!(candidate.get("not_escape").unwrap(), "\\n");
         assert_eq!(candidate.get("executable").unwrap(), "!command-output");
         assert_eq!(cache.entries.len(), 3);
     }

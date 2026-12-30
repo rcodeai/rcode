@@ -1,0 +1,10 @@
+[package]
+name = "rcode-skills-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Zero-I/O shared skills catalog, trust, activation, scope, and budget contract for rcode"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../protocol" }

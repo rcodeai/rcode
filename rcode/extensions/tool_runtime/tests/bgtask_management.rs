@@ -366,8 +366,14 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
     post_init(&extension, &root).await;
     assert_eq!(
         registry.list(),
-        MANAGEMENT_TOOLS.iter().map(|name| (*name).to_string()).collect::<Vec<_>>(),
-        "management tools are bound unconditionally even when configurable groups are disabled"
+        vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string(),
+            "dynamic_tool".to_string()
+        ],
+        "management tools and the visible dynamic_tool bridge are bound unconditionally even when configurable groups are disabled"
     );
     for name in MANAGEMENT_TOOLS {
         assert!(registry.is_reserved(name));

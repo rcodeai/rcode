@@ -6,7 +6,7 @@ use rcode_core::{
     CoreResult, EngineBuilder, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
     HOOK_CONFIG_VALIDATE,
 };
-use rcode_protocol::{operation_message_kinds, topics, ActivityStatus};
+use rcode_protocol::{operation_message_kinds, topics, ActivityStatus, DataRoot};
 use rcode_vault_contract::{Vault, VaultError};
 use serde_json::json;
 use std::collections::HashMap;
@@ -378,6 +378,104 @@ async fn restart_only_vault_settings_keep_validated_startup_values_after_reload(
     assert!(!other_key.exists());
 
     extension.shutdown(&root).await.expect("shutdown");
+}
+
+/// VEX-API-01, VEX-API-02, VEX-ACC-01: a registered canonical `DataRoot` supplies
+/// omitted defaults even without an injected home, while explicit `~/` paths keep
+/// expanding from the injected home.
+#[tokio::test]
+async fn registered_data_root_supplies_defaults_and_explicit_home_paths_are_preserved() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let home = temp.path().join("home");
+    let root = temp.path().join("data-root");
+    let key = rcode_vault_contract::VaultKey::new("test", "root_default").expect("valid key");
+
+    let scope = Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<DataRoot>(
+            Arc::new(DataRoot::new(root.clone()).expect("absolute data root")),
+        )
+        .expect("register data root");
+    let extension = VaultExtension::with_system(None, Arc::new(AbsentSystem));
+    extension.init(&scope).await.expect("initialize root-backed vault");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup");
+    let vault = scope.service::<dyn Vault>().expect("registered vault");
+    assert!(vault
+        .get(&key)
+        .await
+        .expect("root-derived first use")
+        .is_none());
+    assert!(root.join("local/vault.db").exists());
+    assert!(root.join("local/vault.key").exists());
+    extension.shutdown(&scope).await.expect("shutdown root-backed vault");
+
+    let explicit_scope = Scope::new_root(ConfigDocument::new());
+    explicit_scope
+        .register_service::<DataRoot>(
+            Arc::new(DataRoot::new(root.clone()).expect("absolute data root")),
+        )
+        .expect("register data root");
+    let extension = VaultExtension::with_system(Some(home.clone()), Arc::new(AbsentSystem));
+    extension
+        .init(&explicit_scope)
+        .await
+        .expect("initialize explicit vault");
+    explicit_scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup");
+    let explicit_vault = explicit_scope.service::<dyn Vault>().expect("registered vault");
+    assert!(explicit_vault
+        .get(&key)
+        .await
+        .expect("root default still used when explicit paths are absent")
+        .is_none());
+    assert!(root.join("local/vault.db").exists());
+    extension
+        .shutdown(&explicit_scope)
+        .await
+        .expect("shutdown explicit vault");
+
+    let mut config = ConfigDocument::new();
+    config.insert(
+        "vault".to_string(),
+        json!({
+            "system_storage": false,
+            "store_path": "~/custom-vault.db",
+            "key_path": "~/custom-vault.key"
+        }),
+    );
+    let override_scope = Scope::new_root(config);
+    override_scope
+        .register_service::<DataRoot>(
+            Arc::new(DataRoot::new(root.clone()).expect("absolute data root")),
+        )
+        .expect("register data root");
+    let extension = VaultExtension::with_system(Some(home.clone()), Arc::new(NoProbeSystem));
+    extension
+        .init(&override_scope)
+        .await
+        .expect("initialize override vault");
+    override_scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup");
+    let override_vault = override_scope.service::<dyn Vault>().expect("registered vault");
+    assert!(override_vault
+        .get(&key)
+        .await
+        .expect("explicit home paths")
+        .is_none());
+    assert!(home.join("custom-vault.db").exists());
+    assert!(home.join("custom-vault.key").exists());
+    assert!(!root.join("custom-vault.db").exists());
+    extension
+        .shutdown(&override_scope)
+        .await
+        .expect("shutdown override vault");
 }
 
 /// VEX-API-01, VEX-ACC-01: missing injected home fails lazily on first use; explicit

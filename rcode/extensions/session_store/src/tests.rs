@@ -2,8 +2,9 @@
 //!
 //! Every test builds its own `Scope::new_root(...)` (never a `std::env` / CWD mutation) and the
 //! JSONL tests own a unique `tempfile::TempDir`. The default-layout tests inject a temporary
-//! home reader and never consult the real home directory. Concurrency is synchronized with a
-//! `Barrier` or a per-instance transaction/listing gate, and hot-reload tests observe the
+//! home reader or a `DataRoot` service and never consult the real home directory. Concurrency
+//! is synchronized with a `Barrier` or a per-instance transaction/listing gate, and hot-reload
+//! tests observe the
 //! store's settings watch channel, never sleeps. Lease tests use poll-once futures plus
 //! (where a multi-step operation must complete) a bounded safety timeout, never a
 //! synchronization sleep.
@@ -35,7 +36,8 @@ use rcode_protocol::{
     AgentArtifactSnapshot, AgentId, AgentHistoryBinding, AgentLaunchKind, AgentMailboxSnapshot,
     AgentModelSettings, AgentRecovery, AgentRecoveryCeiling, AgentRecoveryPhase,
     AgentRecoverySettings, AgentRetryBlockReason, AgentRetryState, ArtifactEntry,
-    ChildConversation, ContextMode, DialogMessage, FiniteTemperature, ModelFieldPatch, ModelSpec,
+    ChildConversation, ContextMode, DataRoot, DialogMessage, FiniteTemperature, ModelFieldPatch,
+    ModelSpec,
     NativeContinuationDialect, ProviderContinuation, Role,
     SessionId, SessionMeta, SessionModelConfig, SessionModelPatch, SessionSettingsInitializer,
     SessionStore, StoreDeleteOutcome, ThinkingDisplay, TokenMeasurements, ToolCallRequest,
@@ -83,7 +85,7 @@ fn jsonl_config(data_dir: &Path) -> SessionStoreConfig {
     }
 }
 
-/// JSONL configuration with the omitted `data_dir` (default home layout).
+/// JSONL configuration with the omitted `data_dir` (default `DataRoot`/home layout).
 fn home_jsonl_config() -> SessionStoreConfig {
     SessionStoreConfig {
         backend: StoreBackend::Jsonl,
@@ -179,6 +181,25 @@ async fn setup_document(initial: ConfigDocument) -> Harness {
 
 async fn setup_with_home(config: SessionStoreConfig, home: HomeReader) -> Harness {
     let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let extension = Arc::new(SessionStoreExtension::with_home_reader(home));
+    start_extension(&extension, &scope).await.expect("extension startup");
+    let store = scope
+        .require_service::<dyn SessionStore>()
+        .expect("SessionStore service registered");
+    Harness { scope, authority, extension, store }
+}
+
+async fn setup_with_data_root_inputs(
+    config: SessionStoreConfig,
+    home: HomeReader,
+    registered_data_root: Option<DataRoot>,
+) -> Harness {
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    if let Some(root) = registered_data_root {
+        scope
+            .register_service(Arc::new(root))
+            .expect("DataRoot service registered");
+    }
     let extension = Arc::new(SessionStoreExtension::with_home_reader(home));
     start_extension(&extension, &scope).await.expect("extension startup");
     let store = scope
@@ -4329,6 +4350,121 @@ async fn jsonl_home_default_layout_round_trips() {
 }
 
 #[tokio::test]
+async fn jsonl_default_layout_uses_registered_data_root_service() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root_path = temp.path().join("service-root");
+    let root = DataRoot::new(root_path.clone()).expect("absolute data root");
+    let unused_home = temp.path().join("unused-home");
+    let config = home_jsonl_config();
+
+    let harness = setup_with_data_root_inputs(
+        config.clone(),
+        home_reader(unused_home.as_path()),
+        Some(root),
+    )
+    .await;
+    let session = SessionId::new("service-rooted");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("create under registered DataRoot");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("hi", 2))
+        .await
+        .expect("append under registered DataRoot");
+
+    let sessions_root = root_path.join("local").join("sessions");
+    let session_dir = sessions_root.join(session.0.as_str()).join("data");
+    assert!(tokio::fs::metadata(session_dir.join("meta.json")).await.is_ok());
+    assert!(tokio::fs::metadata(session_dir.join("agents").join("main.jsonl")).await.is_ok());
+    assert!(
+        tokio::fs::metadata(sessions_root.join(format!("{}.lock", session.0)))
+            .await
+            .is_ok(),
+        "lease lock must remain a sibling of the session directory"
+    );
+    assert!(
+        !unused_home.join(".rcode").exists(),
+        "home fallback must not be used when a DataRoot service is registered"
+    );
+
+    harness.extension.shutdown(&harness.scope).await.expect("shutdown");
+    drop(harness);
+
+    // Reopen with the same registered service and no home fallback available.
+    let reopened = setup_with_data_root_inputs(
+        config,
+        missing_home_reader(),
+        Some(DataRoot::new(root_path).expect("absolute data root")),
+    )
+    .await;
+    let history = reopened.store.load_messages(&session, &agent).await.expect("reload history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "hi");
+}
+
+#[tokio::test]
+async fn explicit_data_dir_takes_precedence_over_registered_data_root() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let explicit = temp.path().join("explicit-store");
+    let root_path = temp.path().join("service-root");
+    let root = DataRoot::new(root_path.clone()).expect("absolute data root");
+    let config = jsonl_config(&explicit);
+
+    let harness =
+        setup_with_data_root_inputs(config, missing_home_reader(), Some(root)).await;
+    let session = SessionId::new("explicit-wins");
+    let agent = AgentId::new("main");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("hi", 2))
+        .await
+        .expect("append");
+
+    let sessions_root = explicit.join("sessions");
+    assert!(
+        tokio::fs::metadata(sessions_root.join(session.0.as_str()).join("meta.json"))
+            .await
+            .is_ok(),
+        "explicit data_dir layout must be preserved"
+    );
+    assert!(
+        tokio::fs::metadata(sessions_root.join(format!("{}.lock", session.0))).await.is_ok(),
+        "explicit layout keeps its sibling lock file"
+    );
+    assert!(
+        !root_path.join("local").exists(),
+        "registered DataRoot must not override explicit data_dir"
+    );
+}
+
+#[tokio::test]
+async fn memory_backend_ignores_registered_data_root_and_fallback_inputs() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root_path = temp.path().join("unused-root");
+    let root = DataRoot::new(root_path.clone()).expect("absolute data root");
+    let harness =
+        setup_with_data_root_inputs(memory_config(), missing_home_reader(), Some(root)).await;
+    let session = SessionId::new("memory-root");
+    let agent = AgentId::new("main");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("hi", 2))
+        .await
+        .expect("append");
+    assert_eq!(harness.store.load_messages(&session, &agent).await.expect("load").len(), 1);
+    assert!(
+        !root_path.exists(),
+        "Memory must not resolve or create a DataRoot layout"
+    );
+}
+
+#[tokio::test]
 async fn memory_turn_journal_survives_message_appends_and_is_deleted_with_session() {
     let harness = setup(memory_config()).await;
     let session = SessionId::new("memory-turn-journal");
@@ -7021,7 +7157,7 @@ async fn direct_jsonl_store(data_dir: &Path) -> JsonlSessionStore {
     let home = missing_home_reader();
     let context = Arc::new(ConfigResolutionContext::new(home()));
     let runtime = Arc::new(
-        StoreRuntime::new(&config, context).expect("jsonl store runtime"),
+        StoreRuntime::new(&config, context, None).expect("jsonl store runtime"),
     );
     JsonlSessionStore::open(runtime).await.expect("open direct jsonl store")
 }
@@ -7033,7 +7169,7 @@ async fn direct_jsonl_store_with_fsync(data_dir: &Path) -> JsonlSessionStore {
     let home = missing_home_reader();
     let context = Arc::new(ConfigResolutionContext::new(home()));
     let runtime = Arc::new(
-        StoreRuntime::new(&config, context).expect("jsonl store runtime"),
+        StoreRuntime::new(&config, context, None).expect("jsonl store runtime"),
     );
     JsonlSessionStore::open(runtime).await.expect("open direct fsync jsonl store")
 }

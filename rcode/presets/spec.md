@@ -6,7 +6,7 @@
 
 ## Purpose
 
-Pre-composed, ready-to-run standalone binary templates under `presets/`. Users build them directly or copy a preset to compose custom extension subsets (including `user_extensions/*` or external crates.io extensions) into a single cross-platform static binary (`DIR-INV-03`, `DIR-INV-04`). Standard presets run the core graceful drain lifecycle; `chatbot` and `daemon` additionally compose the shared `rcode-data-store` extension so shared/local global data and extension data roots are available, while `minimal` stays a core-only template.
+Pre-composed, ready-to-run standalone binary templates under `presets/`. Users build them directly or copy a preset to compose custom extension subsets (including `user_extensions/*` or external crates.io extensions) into a single cross-platform static binary (`DIR-INV-03`, `DIR-INV-04`). Standard presets run the core graceful drain lifecycle.
 
 ## Structure & Naming Conventions
 
@@ -16,14 +16,14 @@ Each preset is a standalone, compilable Cargo project outside the root `[workspa
 presets/
 ├── spec.md                   # This container specification
 ├── chatbot/                  # Interactive multi-session CLI/TUI agent
-│   ├── Cargo.toml            # [build-dependencies] rcode-build; selected extensions + rcode-data-store
+│   ├── Cargo.toml            # [build-dependencies] rcode-build; selected extensions per PBOT-API-01
 │   ├── build.rs              # Calls rcode_build::generate_registry()
 │   ├── spec.md
 │   ├── README.md
 │   ├── src/main.rs
 │   └── tests/                # Optional composition-level integration tests (CTR-INV-07)
 ├── daemon/                   # Headless multi-session background agent service
-│   ├── Cargo.toml            # [build-dependencies] rcode-build; selected extensions + rcode-data-store
+│   ├── Cargo.toml            # [build-dependencies] rcode-build; selected extensions per PDMN-API-01
 │   ├── build.rs
 │   ├── spec.md
 │   ├── README.md
@@ -38,11 +38,9 @@ presets/
 
 ### Standard Presets
 
-- **`chatbot`**: Composes `rcode-core` + `rcode-data-store` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-llm-balancer` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-config-command` + `rcode-context-management` + `rcode-provider-command` + `rcode-frontend-cli` + `rcode-observability` for interactive multi-session terminal/TUI work with subagents and hot config reload.
-- **`daemon`**: Composes `rcode-core` + `rcode-data-store` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-llm-balancer` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-config-command` + `rcode-context-management` + `rcode-provider-command` + `rcode-frontend-daemon` + `rcode-observability` for headless multi-session RPC/IPC/scheduled automation.
-- **`minimal`**: Composes `rcode-core` only (zero auto-discovered extensions) as a lean starting template for custom static binaries.
-
-`chatbot` and `daemon` discover exactly one `rcode-data-store` extension, which owns the root `Arc<dyn DataStore>` service (`PROTO-API-15`), shared/local directory configuration (`shared_dir` default `~/.rcode/shared`, `local_dir` default `~/.rcode/local`), and shared/local global namespace storage. `minimal` composes no `DataStore`, no storage extension, and no global lifecycle capture/restore infrastructure.
+- **`chatbot`**: Composes `rcode-core` plus the active direct extension dependencies specified by `PBOT-API-01` (`presets/chatbot/spec.md`) for interactive multi-session terminal/TUI work with subagents and hot config reload.
+- **`daemon`**: Composes `rcode-core` plus the active direct extension dependencies specified by `PDMN-API-01` (`presets/daemon/spec.md`) for headless multi-session RPC/IPC/scheduled automation.
+- **`minimal`**: Composes `rcode-core` only (zero auto-discovered extensions; `PMIN-API-01`, `presets/minimal/spec.md`) as a lean starting template for custom static binaries.
 
 ### User Presets
 
@@ -52,11 +50,11 @@ When a preset composes `frontend_daemon`, its event-delivery and notification-su
 ## Child Entry Requirements
 
 - **`PRE-INV-01` (Standalone Project Layout)**: Each authored preset MUST be a standalone Cargo project at `presets/<name>/` containing `Cargo.toml`, `build.rs`, `src/main.rs`, `spec.md`, and `README.md`. A preset MAY additionally contain a `tests/` directory for composition-level integration tests. Test-only crates MUST be declared directly under `[dev-dependencies]`, MUST NOT be linked into the release binary, and MUST NOT change the production dependency, feature, or graceful-drain composition. Such tests MUST follow `CTR-INV-07`: unique per-test temporary directories, no process-global environment or working-directory mutation, and event/channel/`CancellationToken` synchronization instead of arbitrary sleeps.
-- **`PRE-INV-02` (Dependency Declaration)**: `Cargo.toml` MUST declare `rcode-core` under `[dependencies]`, `rcode-build` under `[build-dependencies]`, and zero or more auto-discovered extension crates (by path or registry). The standard presets declare exactly the extensions specified above: `chatbot` and `daemon` include `rcode-data-store`, while `minimal` declares no extension dependency. No global lifecycle storage provider, namespace, or mandatory recovery service is selected. Presets MUST NOT implement shared data storage, directory resolution, session storage, or lifecycle drain logic inside the preset crate.
+- **`PRE-INV-02` (Dependency Declaration)**: `Cargo.toml` MUST declare `rcode-core` under `[dependencies]`, `rcode-build` under `[build-dependencies]`, and zero or more auto-discovered extension crates (by path or registry). Each standard preset's active direct extension dependencies MUST match the composition list owned by its child spec exactly (`PBOT-API-01` for `chatbot`, `PDMN-API-01` for `daemon`, and `PMIN-API-01` for `minimal`); `minimal` declares no extension dependency. No global lifecycle storage provider, namespace, or mandatory recovery service is selected. Presets MUST NOT implement shared data storage, directory resolution, session storage, or lifecycle drain logic inside the preset crate.
 - **`PRE-INV-03` (Runtime Entry & Cooperative Signal Handling)**: `src/main.rs` MUST:
   1. Initialize the `tokio` runtime.
   2. Build `ExtensionRegistry` via `include!(concat!(env!("OUT_DIR"), "/generated_registry.rs"))` (optionally adding or overriding extensions programmatically via `EngineBuilder::register` / `EngineBuilder::replace`). Presets using the Loader select that trusted registered instance with `with_config_source_coordinator` before build.
-  3. Configure the engine with `.with_drain_timeout(Duration::from_secs(30))` and `.with_shutdown_timeout(Duration::from_secs(5))` (`CORE-API-02`, `CORE-API-09`). No preset registers or seeds global lifecycle storage state. `chatbot` and `daemon` rely on ordinary discovery of `rcode-data-store` to expose the root `Arc<dyn DataStore>` service (`PROTO-API-15`), whose `init` registers its config owner and root service and whose `post_init` activates its configured directories after startup validation and the restart-required registry freeze.
+  3. Configure the engine with `.with_drain_timeout(Duration::from_secs(30))` and `.with_shutdown_timeout(Duration::from_secs(5))` (`CORE-API-02`, `CORE-API-09`). No preset registers or seeds global lifecycle storage state. Standard presets rely on ordinary discovery to expose the root services of their selected extensions.
   4. Wire OS termination signals centrally without racing with extensions:
      - `SIGTERM` (Unix) requests graceful shutdown intent via `root_scope.request_shutdown()`; it MUST NOT be treated as immediate work cancellation. Forced work cancellation is a distinct path and never replaces graceful drain (`CORE-API-03`, `CTR-INV-01`).
      - `SIGINT` (`Ctrl+C`) triggers `rcode_core::HOOK_SIGNAL_INTERRUPT` on `root_scope` (`CORE-API-08`); if hooks return `HookOutcome::Continue` (no extension consumed the interrupt), `main.rs` calls `root_scope.request_shutdown()`.
@@ -78,7 +76,7 @@ When a preset composes `frontend_daemon`, its event-delivery and notification-su
 
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
-| `PRE-DEC-01` | Allow zero or more auto-discovered frontends/extensions per preset, orchestrated by `Engine`; standard presets compose `rcode-data-store` only where shared global data is needed, and `minimal` composes zero extensions | Require exactly one entry extension; give every preset a storage extension; require mandatory global recovery | Supports lean `minimal`, headless `daemon`, interactive `chatbot`, and hybrid binaries combining CLI + daemon + custom hooks simultaneously. |
+| `PRE-DEC-01` | Allow zero or more auto-discovered frontends/extensions per preset, orchestrated by `Engine` (`PRE-INV-02`) | Require exactly one entry extension; give every preset a storage extension; require mandatory global recovery | Supports lean `minimal`, headless `daemon`, interactive `chatbot`, and hybrid binaries combining CLI + daemon + custom hooks simultaneously. |
 | `PRE-DEC-02` | Each preset runs a minimal `build.rs` delegating to `rcode-build` | Copy-pasting build codegen scripts per preset; putting `build.rs` in `rcode-core` | Keeps preset boilerplate to ~3 lines while preserving clean downward Cargo dependencies (`ARCH-INV-02`). |
 | `PRE-DEC-03` | Route `SIGINT` through `rcode_core::HOOK_SIGNAL_INTERRUPT` from `main.rs` while mapping `SIGTERM` directly to `root_scope.request_shutdown()` (graceful shutdown intent, not work cancellation) | Let `main.rs` and `frontend_cli` independently install `tokio::signal::ctrl_c()` listeners; treat `request_shutdown()` as immediate work cancellation | Prevents process-wide `Ctrl+C` races between presets and interactive frontends while preserving two-tier turn-cancel vs. exit UX and keeping shutdown intent separate from work cancellation (`CTR-DEC-09`, `CORE-API-03`). |
-| `PRE-DEC-04` | `chatbot` and `daemon` compose `rcode-data-store` and rely on its defaults/config; all standard presets use a 30,000ms `with_drain_timeout` and a separate 5,000ms `with_shutdown_timeout`; `minimal` remains core-only | Implicit storage or directory selection in a preset; sharing one data configuration across presets; reusing the shutdown timeout for graceful drain; giving `minimal` a mandatory storage extension | Shared/local data ownership and restart-required directory settings stay in `rcode-data-store`, graceful drain remains independent of destructive cancellation, and `minimal` stays a minimal core template (`CORE-API-02`, `CORE-API-09`, `PROTO-API-15`, `CTR-INV-02`). |
+| `PRE-DEC-04` | Standard presets follow `PRE-INV-02` and rely on the selected storage provider’s own configuration, if present; all standard presets use a 30,000ms `with_drain_timeout` and a separate 5,000ms `with_shutdown_timeout`; `minimal` remains core-only | Implicit storage or directory selection in a preset; sharing one data configuration across presets; reusing the shutdown timeout for graceful drain; giving `minimal` a mandatory storage extension | Shared/local data ownership and restart-required directory settings stay in `rcode-data-store`, graceful drain remains independent of destructive cancellation, and `minimal` stays a minimal core template (`CORE-API-02`, `CORE-API-09`, `PROTO-API-15`, `CTR-INV-02`). |

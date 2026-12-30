@@ -18,7 +18,7 @@ use rcode_core::{
 
 use rcode_protocol::{
     AgentId, AgentMetrics, ContextMode, DataApplied, DataCommit, DataEntry, DataExpectation,
-    DataMutationOutcome, DataNamespace, DataRoots, DataScope, DataStore, DialogMessage,
+    DataMutationOutcome, DataNamespace, DataRoot, DataScope, DataStore, DialogMessage,
     FinishReason, LlmErrorEvent, LlmRequestSentEvent, LlmResponseCompletedEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionDataAccess, SessionDataCapability, SessionId, SessionMeta,
     SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
@@ -1951,12 +1951,9 @@ impl FakeDataStore {
 
 #[async_trait::async_trait]
 impl DataStore for FakeDataStore {
-    fn roots(&self) -> CoreResult<DataRoots> {
+    fn data_root(&self) -> CoreResult<DataRoot> {
         if lock(&self.state).activated {
-            Ok(DataRoots {
-                shared: std::path::PathBuf::from("/fake/shared"),
-                local: std::path::PathBuf::from("/fake/local"),
-            })
+            DataRoot::new(std::env::temp_dir().join("rcode-observability-fake-root"))
         } else {
             Err(CoreError::External {
                 extension: "data_store".to_string(),

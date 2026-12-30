@@ -5,7 +5,9 @@
 //! CTR-INV-07: pure constant inspection, no shared mutable state.
 
 use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, StateKey};
-use rcode_protocol::{hooks, keys, session_metadata_keys, topics, ModelSpec};
+use rcode_protocol::{
+    hooks, keys, session_metadata_keys, topics, ModelSpec, ToolCacheEpoch, ToolOverlay,
+};
 use std::collections::BTreeSet;
 
 fn assert_topic<T: Send + Sync + 'static>(
@@ -36,12 +38,14 @@ fn assert_hook<P: Send + 'static>(
 
 #[test]
 fn state_keys_match_ctr_api_03() {
-    let names: [(&str, &str); 9] = [
+    let names: [(&str, &str); 11] = [
         ("session.meta", keys::SESSION_META.name()),
         ("agent.context", keys::AGENT_CONTEXT.name()),
         ("session.data", keys::SESSION_DATA.name()),
         ("turn.state", keys::TURN_STATE.name()),
         ("tool.primary_model", keys::TOOL_PRIMARY_MODEL.name()),
+        ("tool.overlay", keys::TOOL_OVERLAY.name()),
+        ("tool.cache_epoch", keys::TOOL_CACHE_EPOCH.name()),
         ("child.display_sink", keys::CHILD_DISPLAY_SINK.name()),
         ("workspace.policy", keys::WORKSPACE_POLICY.name()),
         ("shared.artifacts", keys::SHARED_ARTIFACTS.name()),
@@ -57,6 +61,10 @@ fn state_keys_match_ctr_api_03() {
 
     let model_key: &StateKey<ModelSpec> = &keys::TOOL_PRIMARY_MODEL;
     assert_eq!(model_key.name(), "tool.primary_model");
+    let overlay_key: &StateKey<ToolOverlay> = &keys::TOOL_OVERLAY;
+    assert_eq!(overlay_key.name(), "tool.overlay");
+    let epoch_key: &StateKey<ToolCacheEpoch> = &keys::TOOL_CACHE_EPOCH;
+    assert_eq!(epoch_key.name(), "tool.cache_epoch");
 }
 
 #[test]

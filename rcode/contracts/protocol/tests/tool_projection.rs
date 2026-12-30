@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    tool_json_schema, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, WorkspacePolicy,
+    tool_json_schema, ParamType, ParameterSpec, Tool, ToolCacheEpoch, ToolDefinition, ToolOverlay,
+    ToolRegistry, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, RwLock};
@@ -429,4 +430,142 @@ fn dynamic_definitions_with_unsafe_projection_are_omitted() {
     tool.set_definition(definition(base_raw_schema()));
     assert!(registry.get("probe").is_some());
     assert_eq!(registry.definitions(None).len(), 1);
+}
+
+#[test]
+fn effective_definitions_project_framework_fields_and_epoch_accepts_wire_baseline() {
+    let generated = ToolDefinition {
+        name: "probe".to_string(),
+        description: "projection probe".to_string(),
+        parameters: vec![ParameterSpec {
+            name: "path".to_string(),
+            description: "File path".to_string(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+        }],
+        raw_json_schema: None,
+    };
+    let registry = ToolRegistry::new();
+    registry
+        .register(SchemaTool::with_description_requirement(
+            generated.clone(),
+            true,
+        ))
+        .expect("tool requiring description registers");
+    let scope = Scope::new_root(Map::new());
+    let overlay = ToolOverlay::new();
+
+    let emitted = registry.definitions_effective_scoped(&scope, None, &overlay);
+    assert_eq!(emitted.len(), 1);
+    let emitted_schema = emitted[0]
+        .raw_json_schema
+        .as_ref()
+        .expect("effective definitions project required description");
+    assert!(emitted_schema["properties"]["description"].is_object());
+    assert!(emitted_schema["properties"]["bgtask"].is_object());
+    assert_eq!(
+        emitted_schema["required"],
+        json!(["path", "description"])
+    );
+    assert_eq!(
+        registry
+            .resolve_effective_tool(&scope, None, &overlay, "probe")
+            .expect("effective resolution")
+            .1,
+        generated,
+        "effective execution resolution keeps the raw executable definition"
+    );
+    let epoch = ToolCacheEpoch::new(1, registry.generation(), emitted)
+        .expect("provider-projected effective baseline validates as a cache epoch");
+    assert!(epoch.contains_name("probe"));
+
+    let mut overlay = ToolOverlay::new();
+    let mut unsafe_schema = base_raw_schema();
+    unsafe_schema["maxProperties"] = json!(1);
+    let message = error_message(overlay.insert("ext", SchemaTool::new(definition(unsafe_schema))));
+    assert!(
+        message.contains("maxProperties"),
+        "overlay insert must reject unprovable projection with keyword diagnostic: {message}"
+    );
+    assert!(overlay.added().next().is_none());
+}
+
+#[test]
+fn cache_epoch_verifies_canonical_framework_projection_fields() {
+    let executable = definition(base_raw_schema());
+    let projected = tool_json_schema(&executable);
+    let projected_definition = |raw_json_schema: Value| ToolDefinition {
+        raw_json_schema: Some(raw_json_schema),
+        ..definition(base_raw_schema())
+    };
+
+    ToolCacheEpoch::new(1, 1, vec![executable])
+        .expect("executable definitions remain valid epoch entries");
+    ToolCacheEpoch::new(1, 1, vec![projected_definition(projected.clone())])
+        .expect("canonical optional-description projection is a valid wire baseline");
+
+    let registry = ToolRegistry::new();
+    registry
+        .register(SchemaTool::with_description_requirement(
+            definition(base_raw_schema()),
+            true,
+        ))
+        .expect("register raw tool requiring description");
+    let scope = Scope::new_root(Map::new());
+    let overlay = ToolOverlay::new();
+    let registry_projection = registry.definitions_effective_scoped(&scope, None, &overlay);
+    assert_eq!(registry_projection.len(), 1);
+    assert_eq!(
+        registry_projection[0]
+            .raw_json_schema
+            .as_ref()
+            .expect("projected raw schema")["required"],
+        json!(["path", "description"])
+    );
+    ToolCacheEpoch::new(1, registry.generation(), registry_projection)
+        .expect("valid raw registry projection remains accepted");
+
+    let mut required_projection = projected.clone();
+    required_projection["required"] = json!(["path", "description"]);
+    ToolCacheEpoch::new(1, 1, vec![projected_definition(required_projection)])
+        .expect("canonical required-description projection is accepted");
+
+    let rejected = |schema: Value| {
+        matches!(
+            ToolCacheEpoch::new(1, 1, vec![projected_definition(schema)]),
+            Err(CoreError::External { .. })
+        )
+    };
+
+    let mut bad_description = projected.clone();
+    bad_description["properties"]["description"] = json!(false);
+    assert!(rejected(bad_description));
+
+    let mut weak_description = projected.clone();
+    weak_description["properties"]["description"] = json!({"type": "string"});
+    assert!(rejected(weak_description));
+
+    let mut bad_bgtask = projected.clone();
+    bad_bgtask["properties"]["bgtask"] = json!(false);
+    assert!(rejected(bad_bgtask));
+
+    let mut missing_bgtask = projected.clone();
+    missing_bgtask["properties"]
+        .as_object_mut()
+        .expect("projected properties object")
+        .remove("bgtask");
+    assert!(rejected(missing_bgtask));
+
+    let mut bgtask_required = projected.clone();
+    bgtask_required["required"] = json!(["path", "bgtask"]);
+    assert!(rejected(bgtask_required));
+
+    let mut noncanonical_required_order = projected.clone();
+    noncanonical_required_order["required"] = json!(["description", "path"]);
+    assert!(rejected(noncanonical_required_order));
+
+    let mut duplicate_description_required = projected;
+    duplicate_description_required["required"] = json!(["path", "description", "description"]);
+    assert!(rejected(duplicate_description_required));
 }

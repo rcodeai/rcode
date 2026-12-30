@@ -1,45 +1,109 @@
 ---
-title: Data Store Configuration
-description: Configure shared and local data roots for rcode.
+title: Data Store & Data Root
+description: Select the rcode data root and use shared/local storage, extension directories, and global small data.
 ---
 
-# Data store
+# Data store and data root
 
-`rcode-chatbot` and `rcode-daemon` include `rcode-data-store`, which owns the shared and local data roots, extension data directories, and global small-data namespaces. `rcode-minimal` includes no data store or storage extension.
+`rcode-chatbot` and `rcode-daemon` include `rcode-data-store`, which provides the root `DataStore` service over one bootstrap-selected `DataRoot`. Fixed `shared` and `local` subtrees beneath that root hold extension directories and global namespaced small data. `rcode-minimal` includes no data store or storage extension.
 
-The `data_store` section is optional and supports partial fields. Omitted fields use built-in defaults. Unknown fields and invalid path types are rejected.
+There is no `[data_store]` TOML section and no data root configuration field. The `[data_store]` table and removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown settings. The root is selected before configuration sources are prepared and is fixed for the process lifetime; a configuration reload never changes it.
 
-<ConfigSectionTable section="data_store" />
+## Data root selection
 
-## Roots
+Composition bootstrap resolves one immutable `DataRoot` using this precedence:
 
-`shared_dir` defaults to `~/.rcode/shared` and `local_dir` defaults to `~/.rcode/local`. Both accept absolute paths or `~/` paths and require a process restart. Validation performs no filesystem I/O.
+1. `--data-dir <path>` or `--data-dir=<path>` passed to `rcode-chatbot` or `rcode-daemon`.
+2. `RCODE_DATA_DIR`, when set to a non-empty path; an empty value is treated as absent.
+3. A `DataRoot` already injected on root services by a custom host or composition, which is never overwritten.
+4. `<home>/.rcode`, using `HOME` on Unix and `USERPROFILE` on Windows.
 
-Startup creates missing roots and validates both as distinct canonical directories. Activation fails if a root is invalid or both resolve to the same directory, with no fallback. A changed setting selects a new location; it never moves, searches, or deletes existing data.
+Selected paths must be absolute. A leading `~` or `~/...` in `--data-dir` or `RCODE_DATA_DIR` expands only from the actual home; `~user`, relative paths, and an unresolved `~` fail startup value-free without falling through or using the working directory. An empty `--data-dir` value fails validation rather than falling through, while an empty `RCODE_DATA_DIR` is treated as absent. An explicit root that resolves differently from an already injected `DataRoot` fails startup.
 
-Existing top-level files such as `config.toml`, `sessions/`, and `vault.db` belong to other components. Data-store activation never modifies them.
+When neither a root nor a home is available, `DataRoot::resolve` yields no root. Consumers then keep their missing-home behavior: the config loader warns and selects no file, while data-store activation fails startup value-free. There is no fallback root.
 
-The layout below each root is fixed:
+The data root is restart-only, with no live relocation or working-directory fallback. Changing the root selects a new location; nothing is moved, copied, migrated, or deleted from an older location. No migration, replay, or compatibility layer exists for older directories.
 
-```text
-<root>/
-├── data_store/namespaces/<encoded_namespace>.json
-├── data_store/namespaces/<encoded_namespace>.lock
-└── extensions/<encoded_extension_id>/
+```sh
+# Bootstrap option (after -- for cargo rcode-preset)
+cargo rcode-preset run chatbot -- --data-dir /path/to/rcode-data
+
+# Environment selector
+RCODE_DATA_DIR=/path/to/rcode-data cargo rcode-preset run daemon
 ```
 
-Store-owned leaf names use an injective portable encoding of validated identifiers. The lowercase ASCII identifier stays unchanged unless its first dot-separated component is a Windows reserved device name, in which case a leading `_` is added. Valid identifiers cannot start with `_`, so encoded names are collision-free and contain no separators.
+## Layout
 
-`extensions/<encoded_extension_id>/` is an owner-managed directory created idempotently from a validated extension ID. Shared and local roots map to distinct canonical directories; activation rejects symlink, junction, or file aliases beneath them.
+`DataScope::Shared` selects `<DataRoot>/shared` and `DataScope::Local` selects `<DataRoot>/local`. Both remain distinct and never alias. Store-owned layout beneath each selected scope is fixed:
+
+```text
+<DataRoot>/
+├── shared/
+│   ├── data_store/namespaces/<encoded_namespace>.json
+│   ├── data_store/namespaces/<encoded_namespace>.lock
+│   └── extensions/<encoded_extension_id>/
+└── local/
+    ├── data_store/namespaces/<encoded_namespace>.json
+    ├── data_store/namespaces/<encoded_namespace>.lock
+    └── extensions/<encoded_extension_id>/
+```
+
+Existing owner entries are not DataStore-owned and are never modified by activation or data operations. They include `shared/config.toml`, `local/sessions/<id>/data/`, `local/vault.db`, `local/vault.key`, and `local/frontend-cli-state.json`.
+
+Activation requires an absolute root. It creates missing root, `shared`, and `local` directories plus both scopes' `data_store`, `data_store/namespaces`, and `extensions` directories, then validates existing paths. The root, both scopes, and their namespace and extension roots must be real pairwise-distinct directories strictly contained beneath the canonical activated root. Symlinks, junctions, reparse points, file aliases, traversal, and outside-root escapes fail activation with no fallback.
+
+Store-owned leaf names use an injective portable encoding of validated identifiers. The lowercase ASCII identifier stays unchanged unless its first dot-separated component is a Windows reserved device name (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`), in which case a leading `_` is added. Valid identifiers cannot start with `_`, so encoded names are collision-free and contain no separators.
+
+`extensions/<encoded_extension_id>/` is an owner-managed directory created idempotently from a validated extension ID. The DataStore never interprets, locks, or writes contents inside helper extension directories.
 
 ## Global data
 
-Extensions use the data store for bounded JSON values in shared or local namespaces. Reads see one committed snapshot; writes use revision checks and cross-process locking for atomic, durable replacement.
+Extensions use the DataStore for bounded JSON values in shared or local namespaces. Reads see one complete committed snapshot; writes use revision checks and cross-process locking for atomic, durable replacement.
 
-Corrupt, unknown-version, or out-of-limit namespace data fails closed and is never repaired or treated as empty. There is no global checkpoint, snapshot, restore, migration, or automatic replay.
+A `DataNamespace` has 1–8 dot-separated lowercase segments matching `[a-z0-9][a-z0-9_-]*`, each at most 64 bytes and at most 128 bytes total. Limits are 512 UTF-8 bytes per key, 1 MiB per compact JSON value, 8,192 keys per namespace, and 16 MiB per encoded snapshot.
 
-Session-scoped data belongs exclusively to the [session store](/configuration/session-store). It is stored inside the session, never under these data-store roots, and is not copied by history forks.
+A key's first revision is `1`; each committed set increments it by exactly one with overflow rejected before mutation. Removal deletes the key and revision. Expectations are `Any`, `Absent`, or `Revision(r)`. Outcomes are `Applied`, `Unchanged`, `Conflict { current }`, and `CommittedDurabilityFailure { commit, source }`. A failed expectation writes nothing; `clear` atomically removes every entry.
+
+Corrupt, unknown-version, malformed, or out-of-limit namespace data fails closed and is never repaired or treated as empty. There is no cross-namespace transaction, global flush, checkpoint, snapshot, restore, migration, or automatic replay. Pre-commit cancellation or failure leaves prior bytes intact; publication is non-cancellable, and a post-publication durability failure is reported explicitly without rollback or retry.
+
+## Session data
+
+Session-scoped data belongs exclusively to the [session store](/configuration/session-store). It is stored inside the session, never under `<DataRoot>/shared` or `<DataRoot>/local`, and is not copied by history forks.
+
+DataStore exposes session small data only by delegating through the session boundary. It never opens session data files, never writes session namespaces into its scope roots, and never substitutes a global store when `SessionStore` is absent. Opaque per-agent blobs share session storage machinery, and raw session namespace operations never enumerate, alias, modify, or delete AgentBlob entries.
+
+## Service API
+
+`rcode-data-store` registers the canonical root `Arc<dyn DataStore>` during `init` and activates it during `post_init` after startup validation and restart-registry freeze. Registration in `init` exposes identity only; storage is inactive until activation completes. Activation failures propagate as startup errors with no partial active state.
+
+`rcode-data-store` re-exports `rcode_protocol::DataRoot`. The `DataRoot` service is a root-only `Arc<DataRoot>` registered by composition bootstrap before configuration source preparation.
+
+- `data_root()` returns the activated immutable `DataRoot`. Before activation it returns `CoreError::External { extension: "data_store", message: "data_store is not activated" }`.
+- `extension_dir(scope, extension)` validates an extension ID matching `[a-z0-9][a-z0-9_-]*` with length 1–64 bytes, idempotently creates and verifies `<DataRoot>/<shared|local>/extensions/<encoded_extension_id>/` as a real contained directory, and returns its canonical absolute path. It does not validate or manage directory contents.
+- `get`, `contains`, `keys`, `set`, `remove`, and `clear` operate on one `DataScope`, `DataNamespace`, and key set with the revision and durability rules above. `keys` returns sorted unique keys.
+- Typed wrappers `DataMap<T>` (over `Arc<dyn DataStore>`) and `SessionDataMap<'a, T>` (over `&'a dyn SessionDataAccess`) provide `T: Serialize + DeserializeOwned + Send + Sync` conveniences for get, set, remove, contains, keys, update, and clear.
+- `current_session_data(scope)` reads and clones only the trusted `keys::SESSION_DATA` binding. It returns a revocable, data-only `Arc<dyn SessionDataCapability>` without acquiring, waiting for, or releasing a lease. A missing binding returns `CoreError::StateKeyMissing("session.data")`; operations after revocation return `CoreError::Cancelled`.
+- `open_session_data(scope, session_id)` returns a standalone `Box<dyn SessionDataAccess>` for fail-fast access. If the scope already carries a `keys::SESSION_DATA` binding, it immediately returns the active-binding error without waiting. Otherwise it uses one nonblocking `SessionStore::try_lease_session`; a busy session fails fast, and `close` releases the owned lease.
+
+```rust
+use rcode_core::CoreResult;
+use rcode_protocol::{DataNamespace, DataScope, DataStore};
+
+async fn extension_paths(store: &dyn DataStore) -> CoreResult<(std::path::PathBuf, DataNamespace)> {
+    let root = store.data_root()?;
+    let dir = store.extension_dir(DataScope::Local, "my_extension").await?;
+    let namespace = DataNamespace::new("my_extension", "state")?;
+    assert!(dir.starts_with(root.path().join("local")));
+    Ok((dir, namespace))
+}
+```
+
+`SessionDataAccess` and `SessionDataCapability` expose the data operations `data_get`, `data_contains`, `data_keys`, `data_set`, `data_remove`, and `data_clear` with the same outcome semantics. `SessionDataMutation` and `SessionDataBinding` bind an owner and namespace to the same capability surface. Neither capability exposes full `SessionLease` methods, history, or release.
+
+During shutdown, `quiesce` is a no-op, `run` awaits root cancellation, and `shutdown` idempotently releases cached storage state. DataStore owns no background producers, watchers, checkpoint participation, backup, snapshot, restore, import, or migration.
 
 ## Inspection
 
-`/config show data_store` displays `shared_dir` and `local_dir` with typed values. Restart-required changes appear as pending until restart. Without a configuration loader, `/config show` can expose only built-in defaults.
+The data root is bootstrap-only, so `/config show` does not display or edit it, and `/config show data_store` is not a registered section. Legacy `shared_dir` and `local_dir` rows no longer appear. Use the activation result and `data_root()` through the service API to inspect the active root.
+
+Session-store settings such as `session_store.data_dir` remain configuration fields and are inspectable on the [session store](/configuration/session-store#private-configuration-inspection) page. Explicit `data_dir` values select a separate session location and do not change the data root.

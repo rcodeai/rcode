@@ -358,6 +358,8 @@ fn prepare_request_body(
     if req.extra.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY) {
         return Err(external("Chat Completions cannot replay native compaction"));
     }
+    let canonical_prefix_len =
+        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     let has_native_state = req
         .messages
         .iter()
@@ -389,7 +391,7 @@ fn prepare_request_body(
                 model: req.model.clone(),
                 dialect: capability.dialect,
                 scope: capability.scope.clone(),
-                prefix: native_prefix_fingerprint(req, req.messages.len(), provider_id)?,
+                prefix: native_prefix_fingerprint(req, canonical_prefix_len, provider_id)?,
             })
         })
         .transpose()?;
@@ -405,48 +407,52 @@ fn prepare_request_body(
             messages.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
         }
         let images = crate::images::attachments(message)?;
-        let native_payload = match message.extra.get(PROVIDER_CONTINUATION_KEY) {
-            None => None,
-            Some(value) => {
-                let capability = capability.ok_or_else(|| {
-                    external(format!(
-                        "{provider_id} cannot replay provider-native continuation without a matching capability"
-                    ))
-                })?;
-                if message.role != Role::Assistant {
-                    return Err(external(format!(
-                        "{provider_id} found provider-native continuation on a non-assistant message"
-                    )));
-                }
-                let continuation: ProviderContinuation =
-                    serde_json::from_value(value.clone()).map_err(|_| {
+        let native_payload = if index >= canonical_prefix_len {
+            None
+        } else {
+            match message.extra.get(PROVIDER_CONTINUATION_KEY) {
+                None => None,
+                Some(value) => {
+                    let capability = capability.ok_or_else(|| {
                         external(format!(
-                            "{provider_id} found a malformed provider-native continuation"
+                            "{provider_id} cannot replay provider-native continuation without a matching capability"
                         ))
                     })?;
-                if continuation.version != 1
-                    || continuation.provider != provider_id
-                    || continuation.model != req.model
-                    || continuation.dialect != capability.dialect
-                    || continuation.scope != capability.scope
-                {
-                    return Err(external(format!(
-                        "{provider_id} found an incompatible provider-native continuation"
-                    )));
+                    if message.role != Role::Assistant {
+                        return Err(external(format!(
+                            "{provider_id} found provider-native continuation on a non-assistant message"
+                        )));
+                    }
+                    let continuation: ProviderContinuation =
+                        serde_json::from_value(value.clone()).map_err(|_| {
+                            external(format!(
+                                "{provider_id} found a malformed provider-native continuation"
+                            ))
+                        })?;
+                    if continuation.version != 1
+                        || continuation.provider != provider_id
+                        || continuation.model != req.model
+                        || continuation.dialect != capability.dialect
+                        || continuation.scope != capability.scope
+                    {
+                        return Err(external(format!(
+                            "{provider_id} found an incompatible provider-native continuation"
+                        )));
+                    }
+                    let expected_prefix = native_prefix_fingerprint(req, index, provider_id)?;
+                    if continuation.prefix != expected_prefix {
+                        return Err(external(format!(
+                            "{provider_id} found a provider-native continuation with a mismatched request prefix"
+                        )));
+                    }
+                    validate_native_chat_message(
+                        provider_id,
+                        chat_protocol,
+                        &continuation.payload,
+                        message,
+                    )?;
+                    Some(continuation.payload)
                 }
-                let expected_prefix = native_prefix_fingerprint(req, index, provider_id)?;
-                if continuation.prefix != expected_prefix {
-                    return Err(external(format!(
-                        "{provider_id} found a provider-native continuation with a mismatched request prefix"
-                    )));
-                }
-                validate_native_chat_message(
-                    provider_id,
-                    chat_protocol,
-                    &continuation.payload,
-                    message,
-                )?;
-                Some(continuation.payload)
             }
         };
         messages.push(message_body(

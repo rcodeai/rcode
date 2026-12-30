@@ -222,6 +222,7 @@ mod tests {
             serde_json::from_str(&rendered).expect("parse generated JSON");
         assert!(doc.extensions.iter().any(|extension| extension.name == "context_management"));
         assert!(doc.extensions.iter().any(|extension| extension.name == "data_store"));
+        assert!(doc.sections.iter().all(|section| section.name != "data_store"));
 
         // Spec: DOC-ACC-01 — every official presentation, including TUI, has syntax.
         for field in doc.sections.iter().flat_map(|section| &section.fields) {
@@ -236,9 +237,8 @@ mod tests {
             .map(|r| r.path.as_str())
             .collect();
         assert!(restart_paths.contains(&"config_loader.path"));
-        assert!(restart_paths.contains(&"data_store.shared_dir"));
-        assert!(restart_paths.contains(&"data_store.local_dir"));
         assert!(restart_paths.contains(&"frontend.daemon.transport"));
+        assert!(!restart_paths.iter().any(|path| path.starts_with("data_store.")));
 
         let llm_providers = doc
             .sections

@@ -22,10 +22,10 @@ pub(crate) const SYSTEM_STORAGE_FIELD: &str = "system_storage";
 pub(crate) const STORE_PATH_FIELD: &str = "store_path";
 pub(crate) const KEY_PATH_FIELD: &str = "key_path";
 
-/// Default database file template; resolved through the injected home.
-pub(crate) const DEFAULT_STORE_PATH: &str = "~/.rcode/local/vault.db";
-/// Default fallback key-file template; resolved through the injected home.
-pub(crate) const DEFAULT_KEY_PATH: &str = "~/.rcode/local/vault.key";
+/// Default database file template; resolved against the canonical data root.
+pub(crate) const DEFAULT_STORE_PATH: &str = "~/local/vault.db";
+/// Default fallback key-file template; resolved against the canonical data root.
+pub(crate) const DEFAULT_KEY_PATH: &str = "~/local/vault.key";
 
 /// Stable comparator IDs for the three restart-only fields (`CORE-API-07`).
 pub(crate) const SYSTEM_STORAGE_COMPARATOR_ID: &str = "vault.system_storage";
@@ -199,18 +199,20 @@ pub(crate) fn validate_section_diagnostic(
 pub(crate) fn validate_path_fields(
     document: &ConfigDocument,
     context: &ConfigResolutionContext,
+    default_context: &ConfigResolutionContext,
 ) -> Result<(), ConfigDiagnostic> {
     let object = document.get(CONFIG_NAMESPACE).and_then(Value::as_object);
     for (field, default_raw) in [
         (STORE_PATH_FIELD, DEFAULT_STORE_PATH),
         (KEY_PATH_FIELD, DEFAULT_KEY_PATH),
     ] {
-        VaultPath::parse_diagnostic(default_raw, context, field)?;
-        let raw = object
+        VaultPath::parse_diagnostic(default_raw, default_context, field)?;
+        if let Some(raw) = object
             .and_then(|object| object.get(field))
             .and_then(Value::as_str)
-            .unwrap_or(default_raw);
-        VaultPath::parse_diagnostic(raw, context, field)?;
+        {
+            VaultPath::parse_diagnostic(raw, context, field)?;
+        }
     }
     Ok(())
 }
@@ -418,14 +420,15 @@ fn raw_system_storage(document: &ConfigDocument, path: &ConfigPath) -> CoreResul
 
 /// Pure restart comparator for `["vault", "store_path"]`.
 ///
-/// Omitted and explicit default-template spellings are equivalent; comparisons use
-/// lexical normalization only (no home expansion or filesystem access).
+/// Omitted and explicit spellings compare as raw lexical values: the immutable data root
+/// is not a configuration input, so an omission cannot be proven equivalent to an explicit
+/// path (`VEX-API-01`, `CQC-API-01`).
 pub(crate) fn compare_store_path(
     active: &ConfigDocument,
     desired: &ConfigDocument,
     path: &ConfigPath,
 ) -> CoreResult<bool> {
-    compare_path_setting(active, desired, path, DEFAULT_STORE_PATH)
+    compare_path_setting(active, desired, path)
 }
 
 /// Pure restart comparator for `["vault", "key_path"]`.
@@ -434,24 +437,21 @@ pub(crate) fn compare_key_path(
     desired: &ConfigDocument,
     path: &ConfigPath,
 ) -> CoreResult<bool> {
-    compare_path_setting(active, desired, path, DEFAULT_KEY_PATH)
+    compare_path_setting(active, desired, path)
 }
 
 fn compare_path_setting(
     active: &ConfigDocument,
     desired: &ConfigDocument,
     path: &ConfigPath,
-    default: &str,
 ) -> CoreResult<bool> {
-    let active = raw_path(active, path, default)?;
-    let desired = raw_path(desired, path, default)?;
-    Ok(active == desired)
+    Ok(raw_path(active, path)? == raw_path(desired, path)?)
 }
 
-fn raw_path(document: &ConfigDocument, path: &ConfigPath, default: &str) -> CoreResult<PathBuf> {
+fn raw_path(document: &ConfigDocument, path: &ConfigPath) -> CoreResult<Option<PathBuf>> {
     match value_at(document, path.segments()) {
-        None => Ok(normalize_lexically(Path::new(default))),
-        Some(Value::String(raw)) => Ok(normalize_lexically(Path::new(raw))),
+        None => Ok(None),
+        Some(Value::String(raw)) => Ok(Some(normalize_lexically(Path::new(raw)))),
         Some(_) => Err(invalid()),
     }
 }
@@ -529,20 +529,24 @@ mod tests {
         let store_path = path(&[CONFIG_NAMESPACE, STORE_PATH_FIELD]);
         let key_path = path(&[CONFIG_NAMESPACE, KEY_PATH_FIELD]);
         let absent = ConfigDocument::new();
-        let default_store = document(json!({ "store_path": DEFAULT_STORE_PATH }));
-        let explicit_store = document(json!({ "store_path": "~/.rcode/local/vault.db" }));
+        let omitted = document(json!({}));
+        let explicit_store = document(json!({ "store_path": "~/local/vault.db" }));
         let other_store = document(json!({ "store_path": "/nonexistent/never/created/vault.db" }));
-        let redundant_store = document(json!({ "store_path": "~//.rcode/./local///vault.db" }));
+        let redundant_store = document(json!({ "store_path": "~//./local///vault.db" }));
 
-        assert!(compare_store_path(&absent, &default_store, &store_path).unwrap());
-        assert!(compare_store_path(&default_store, &explicit_store, &store_path).unwrap());
-        assert!(compare_store_path(&absent, &redundant_store, &store_path).unwrap());
-        assert!(!compare_store_path(&absent, &other_store, &store_path).unwrap());
+        assert!(compare_store_path(&absent, &omitted, &store_path).unwrap());
+        assert!(!compare_store_path(&absent, &explicit_store, &store_path).unwrap());
+        assert!(compare_store_path(&explicit_store, &explicit_store, &store_path).unwrap());
+        assert!(compare_store_path(&explicit_store, &redundant_store, &store_path).unwrap());
+        assert!(!compare_store_path(&explicit_store, &other_store, &store_path).unwrap());
 
-        let default_key = document(json!({ "key_path": DEFAULT_KEY_PATH }));
+        let explicit_key = document(json!({ "key_path": "~/local/vault.key" }));
+        let redundant_key = document(json!({ "key_path": "~//./local///vault.key" }));
         let other_key = document(json!({ "key_path": "/nonexistent/never/created/vault.key" }));
-        assert!(compare_key_path(&absent, &default_key, &key_path).unwrap());
-        assert!(!compare_key_path(&absent, &other_key, &key_path).unwrap());
+        assert!(compare_key_path(&absent, &omitted, &key_path).unwrap());
+        assert!(!compare_key_path(&absent, &explicit_key, &key_path).unwrap());
+        assert!(compare_key_path(&explicit_key, &redundant_key, &key_path).unwrap());
+        assert!(!compare_key_path(&explicit_key, &other_key, &key_path).unwrap());
 
         let malformed = document(json!({ "store_path": 7 }));
         assert!(matches!(
@@ -674,7 +678,7 @@ mod tests {
             "~/",
             "/srv/../escape.db",
             "~/../escape.db",
-            "~/.rcode/local/",
+            "~/local/",
             "/srv//vault.db",
             "/srv/./vault.db",
             "~//vault.db",
@@ -727,17 +731,18 @@ mod tests {
     }
 
     #[test]
-    fn current_effective_snapshot_resolves_defaults_without_filesystem_access() {
-        let home = tempfile::tempdir().unwrap();
-        let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
+    fn current_effective_snapshot_resolves_root_derived_defaults_without_filesystem_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data-root");
+        let context = ConfigResolutionContext::new(Some(root.clone()));
         let snapshot = ConfigStore::new(ConfigDocument::new()).current();
         assert_eq!(snapshot.version(), 1);
         let default_store =
             VaultPath::parse(DEFAULT_STORE_PATH, &context, STORE_PATH_FIELD).unwrap();
         assert_eq!(
             default_store.resolved(),
-            Some(home.path().join(".rcode/local/vault.db").as_path())
+            Some(root.join("local/vault.db").as_path())
         );
-        assert!(!home.path().join(".rcode").exists());
+        assert!(!root.exists());
     }
 }

@@ -3,7 +3,8 @@
 //! Spec: AGT-API-02, CQC-API-01..02
 
 use crate::config::{
-    role_validation_problem, AgentRoleConfig, AgentRuntimeConfig, SelectedRole, SECTION,
+    role_validation_problem, AgentKind, AgentRoleConfig, AgentRuntimeConfig, PromptCondition,
+    SelectedRole, SystemPromptRuleConfig, TimeContextMode, SECTION,
 };
 use rcode_config_contract::{
     session_setting, ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry,
@@ -327,6 +328,28 @@ define_field!(
     PersistenceSensitivity::Ordinary,
     decode_json, "limit unread messages buffered for each agent"
 );
+define_field!(
+    system_prompts,
+    system_prompts,
+    Vec<SystemPromptRuleConfig>,
+    Vec::new(),
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "define conditional system prompt rules"
+);
+define_field!(
+    time_context,
+    time_context,
+    TimeContextMode,
+    TimeContextMode::Date,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "select whether the current date or turn time is added to prompts"
+);
 
 // Static input hints describe AGT-API-02 validation without changing it.
 const MODEL_TARGET: InputSyntax = InputSyntax::ConstrainedString(
@@ -410,6 +433,356 @@ const ROLES_MEMBER_SCHEMA: MemberSelection =
         ("temperature", MemberSelection::Scalar),
         ("max_tokens", MemberSelection::Scalar),
     ]));
+
+const PROMPT_ID_SYNTAX: InputSyntax = InputSyntax::ConstrainedString(
+    "Use 1..=64 ASCII lowercase letters, digits, '.', '_' or '-' starting with a lowercase letter or digit.",
+);
+const PROMPT_KIND_SYNTAX: InputSyntax = InputSyntax::ConstrainedString(
+    "Use generic_rules, project_rules, role, skill_usage, context, or a custom kind matching [a-z0-9][a-z0-9_-]* (1..=64 bytes).",
+);
+const PROMPT_TEXT_SYNTAX: InputSyntax = InputSyntax::ConstrainedString(
+    "Use nonblank UTF-8 prompt text without hidden anti-user secrecy instructions.",
+);
+const PROMPT_TOOL_SYNTAX: InputSyntax =
+    InputSyntax::ConstrainedString("Use a nonblank tool name.");
+const PROMPT_ORDER_SYNTAX: InputSyntax = InputSyntax::Integer(&IntegerSyntax {
+    min: Some(i32::MIN as i64),
+    max: Some(i32::MAX as i64),
+    rule: Some("Default 0; deterministic tie-breaker within a placement and kind."),
+});
+const PROMPT_ENABLED_IF_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        InputSyntax::Bool,
+        InputSyntax::Integer(&IntegerSyntax {
+            min: Some(i64::MIN),
+            max: Some(i64::MAX),
+            rule: None,
+        }),
+        InputSyntax::ConstrainedString(
+            "Use 'true', 'false', or a signed decimal integer; !command runs at load/reload time via config_loader rather than per turn.",
+        ),
+    ],
+    rule: Some("Absent or null is unconstrained; validated values are evaluated locally."),
+});
+
+static PROMPT_CONDITION_LEAF_SYNTAX_FIELDS: [ObjectFieldSyntax; 7] = [
+    ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "agent_kind",
+        required: false,
+        syntax: InputSyntax::Enum(&["main", "subagent"]),
+    },
+    ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "tool_enabled", required: false, syntax: PROMPT_TOOL_SYNTAX },
+    ObjectFieldSyntax { name: "has_directory", required: false, syntax: InputSyntax::Bool },
+];
+const WHEN_SYNTAX_0: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &PROMPT_CONDITION_LEAF_SYNTAX_FIELDS,
+    unknown_fields: UnknownFields::Reject,
+    rule: Some("Omit fields to impose no constraint."),
+});
+static PROMPT_CONDITION_SYNTAX_FIELDS_1: [ObjectFieldSyntax; 10] = [
+    ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "agent_kind",
+        required: false,
+        syntax: InputSyntax::Enum(&["main", "subagent"]),
+    },
+    ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "tool_enabled", required: false, syntax: PROMPT_TOOL_SYNTAX },
+    ObjectFieldSyntax { name: "has_directory", required: false, syntax: InputSyntax::Bool },
+    ObjectFieldSyntax {
+        name: "all",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_0,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax {
+        name: "any",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_0,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax { name: "not", required: false, syntax: WHEN_SYNTAX_0 },
+];
+const WHEN_SYNTAX_1: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &PROMPT_CONDITION_SYNTAX_FIELDS_1,
+    unknown_fields: UnknownFields::Reject,
+    rule: Some("Omit fields to impose no constraint."),
+});
+static PROMPT_CONDITION_SYNTAX_FIELDS_2: [ObjectFieldSyntax; 10] = [
+    ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "agent_kind",
+        required: false,
+        syntax: InputSyntax::Enum(&["main", "subagent"]),
+    },
+    ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "tool_enabled", required: false, syntax: PROMPT_TOOL_SYNTAX },
+    ObjectFieldSyntax { name: "has_directory", required: false, syntax: InputSyntax::Bool },
+    ObjectFieldSyntax {
+        name: "all",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_1,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax {
+        name: "any",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_1,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax { name: "not", required: false, syntax: WHEN_SYNTAX_1 },
+];
+const WHEN_SYNTAX_2: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &PROMPT_CONDITION_SYNTAX_FIELDS_2,
+    unknown_fields: UnknownFields::Reject,
+    rule: Some("Omit fields to impose no constraint."),
+});
+static PROMPT_CONDITION_SYNTAX_FIELDS_3: [ObjectFieldSyntax; 10] = [
+    ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "agent_kind",
+        required: false,
+        syntax: InputSyntax::Enum(&["main", "subagent"]),
+    },
+    ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "tool_enabled", required: false, syntax: PROMPT_TOOL_SYNTAX },
+    ObjectFieldSyntax { name: "has_directory", required: false, syntax: InputSyntax::Bool },
+    ObjectFieldSyntax {
+        name: "all",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_2,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax {
+        name: "any",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_2,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax { name: "not", required: false, syntax: WHEN_SYNTAX_2 },
+];
+const WHEN_SYNTAX_3: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &PROMPT_CONDITION_SYNTAX_FIELDS_3,
+    unknown_fields: UnknownFields::Reject,
+    rule: Some("Omit fields to impose no constraint."),
+});
+static PROMPT_CONDITION_SYNTAX_FIELDS_4: [ObjectFieldSyntax; 10] = [
+    ObjectFieldSyntax { name: "role", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax {
+        name: "agent_kind",
+        required: false,
+        syntax: InputSyntax::Enum(&["main", "subagent"]),
+    },
+    ObjectFieldSyntax { name: "provider", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "model", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "thinking_level", required: false, syntax: InputSyntax::String },
+    ObjectFieldSyntax { name: "tool_enabled", required: false, syntax: PROMPT_TOOL_SYNTAX },
+    ObjectFieldSyntax { name: "has_directory", required: false, syntax: InputSyntax::Bool },
+    ObjectFieldSyntax {
+        name: "all",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_3,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax {
+        name: "any",
+        required: false,
+        syntax: InputSyntax::Array(&ArraySyntax {
+            items: WHEN_SYNTAX_3,
+            min_items: Some(1),
+            max_items: None,
+            unique: false,
+            rule: None,
+        }),
+    },
+    ObjectFieldSyntax { name: "not", required: false, syntax: WHEN_SYNTAX_3 },
+];
+const WHEN_SYNTAX_4: InputSyntax = InputSyntax::Object(&ObjectSyntax {
+    fields: &PROMPT_CONDITION_SYNTAX_FIELDS_4,
+    unknown_fields: UnknownFields::Reject,
+    rule: Some("Omit fields to impose no constraint; combinators nest at most 4 levels."),
+});
+
+static SYSTEM_PROMPT_RULE_FIELDS_SYNTAX: [ObjectFieldSyntax; 8] = [
+    ObjectFieldSyntax { name: "id", required: true, syntax: PROMPT_ID_SYNTAX },
+    ObjectFieldSyntax { name: "kind", required: true, syntax: PROMPT_KIND_SYNTAX },
+    ObjectFieldSyntax { name: "order", required: false, syntax: PROMPT_ORDER_SYNTAX },
+    ObjectFieldSyntax {
+        name: "placement",
+        required: false,
+        syntax: InputSyntax::Enum(&["static_prefix", "turn_volatile"]),
+    },
+    ObjectFieldSyntax { name: "enabled", required: false, syntax: InputSyntax::Bool },
+    ObjectFieldSyntax { name: "text", required: true, syntax: PROMPT_TEXT_SYNTAX },
+    ObjectFieldSyntax { name: "when", required: false, syntax: WHEN_SYNTAX_4 },
+    ObjectFieldSyntax { name: "enabled_if", required: false, syntax: PROMPT_ENABLED_IF_SYNTAX },
+];
+const SYSTEM_PROMPTS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::Object(&ObjectSyntax {
+        fields: &SYSTEM_PROMPT_RULE_FIELDS_SYNTAX,
+        unknown_fields: UnknownFields::Reject,
+        rule: Some(
+            "Give every rule a unique id; order defaults to 0, placement to static_prefix, enabled to true.",
+        ),
+    }),
+    min_items: None,
+    max_items: None,
+    unique: false,
+    rule: Some("Use unique rule identifiers; disabled rules are skipped."),
+});
+const TIME_CONTEXT_SYNTAX: InputSyntax = InputSyntax::Enum(&["date", "turn", "off"]);
+
+static PROMPT_CONDITION_MEMBER_0: [(&str, MemberSelection); 7] = [
+    ("role", MemberSelection::Scalar),
+    ("agent_kind", MemberSelection::Scalar),
+    ("provider", MemberSelection::Scalar),
+    ("model", MemberSelection::Scalar),
+    ("thinking_level", MemberSelection::Scalar),
+    ("tool_enabled", MemberSelection::Scalar),
+    ("has_directory", MemberSelection::Scalar),
+];
+static PROMPT_CONDITION_MEMBER_1: [(&str, MemberSelection); 10] = [
+    ("role", MemberSelection::Scalar),
+    ("agent_kind", MemberSelection::Scalar),
+    ("provider", MemberSelection::Scalar),
+    ("model", MemberSelection::Scalar),
+    ("thinking_level", MemberSelection::Scalar),
+    ("tool_enabled", MemberSelection::Scalar),
+    ("has_directory", MemberSelection::Scalar),
+    (
+        "all",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_0)),
+    ),
+    (
+        "any",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_0)),
+    ),
+    (
+        "not",
+        MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_0),
+    ),
+];
+static PROMPT_CONDITION_MEMBER_2: [(&str, MemberSelection); 10] = [
+    ("role", MemberSelection::Scalar),
+    ("agent_kind", MemberSelection::Scalar),
+    ("provider", MemberSelection::Scalar),
+    ("model", MemberSelection::Scalar),
+    ("thinking_level", MemberSelection::Scalar),
+    ("tool_enabled", MemberSelection::Scalar),
+    ("has_directory", MemberSelection::Scalar),
+    (
+        "all",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_1)),
+    ),
+    (
+        "any",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_1)),
+    ),
+    (
+        "not",
+        MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_1),
+    ),
+];
+static PROMPT_CONDITION_MEMBER_3: [(&str, MemberSelection); 10] = [
+    ("role", MemberSelection::Scalar),
+    ("agent_kind", MemberSelection::Scalar),
+    ("provider", MemberSelection::Scalar),
+    ("model", MemberSelection::Scalar),
+    ("thinking_level", MemberSelection::Scalar),
+    ("tool_enabled", MemberSelection::Scalar),
+    ("has_directory", MemberSelection::Scalar),
+    (
+        "all",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_2)),
+    ),
+    (
+        "any",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_2)),
+    ),
+    (
+        "not",
+        MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_2),
+    ),
+];
+static PROMPT_CONDITION_MEMBER_4: [(&str, MemberSelection); 10] = [
+    ("role", MemberSelection::Scalar),
+    ("agent_kind", MemberSelection::Scalar),
+    ("provider", MemberSelection::Scalar),
+    ("model", MemberSelection::Scalar),
+    ("thinking_level", MemberSelection::Scalar),
+    ("tool_enabled", MemberSelection::Scalar),
+    ("has_directory", MemberSelection::Scalar),
+    (
+        "all",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_3)),
+    ),
+    (
+        "any",
+        MemberSelection::Array(&MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_3)),
+    ),
+    (
+        "not",
+        MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_3),
+    ),
+];
+static SYSTEM_PROMPT_RULE_MEMBER_FIELDS: [(&str, MemberSelection); 8] = [
+    ("id", MemberSelection::Scalar),
+    ("kind", MemberSelection::Scalar),
+    ("order", MemberSelection::Scalar),
+    ("placement", MemberSelection::Scalar),
+    ("enabled", MemberSelection::Scalar),
+    ("text", MemberSelection::Scalar),
+    ("when", MemberSelection::Fields(&PROMPT_CONDITION_MEMBER_4)),
+    ("enabled_if", MemberSelection::Scalar),
+];
+const SYSTEM_PROMPTS_MEMBER_SCHEMA: MemberSelection = MemberSelection::Array(
+    &MemberSelection::Fields(&SYSTEM_PROMPT_RULE_MEMBER_FIELDS),
+);
 
 fn raw_value<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<Option<&'a Value>> {
     let [section, field] = path.segments() else {
@@ -925,6 +1298,8 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(tool_batch_timeout_ms),
             declare_field!(auto_create_session),
             declare_field!(mailbox_capacity),
+            declare_field!(system_prompts),
+            declare_field!(time_context),
         ],
     )
 }
@@ -1009,6 +1384,14 @@ impl AgentRuntimeBindings {
         self.evaluate_with_graph(snapshot, &graph)
     }
 
+    /// Evaluates one borrowed pinned snapshot without requiring an owned `Arc` from the caller.
+    pub(crate) fn evaluate_snapshot(
+        &self,
+        snapshot: &ConfigSnapshot,
+    ) -> CoreResult<AgentRuntimeConfig> {
+        self.evaluate(Arc::new(snapshot.clone()))
+    }
+
     pub(crate) fn evaluate_with_graph(
         &self,
         snapshot: Arc<ConfigSnapshot>,
@@ -1039,6 +1422,8 @@ impl AgentRuntimeBindings {
             tool_batch_timeout_ms: *evaluation.get(&tool_batch_timeout_ms::FINAL)?,
             auto_create_session: *evaluation.get(&auto_create_session::FINAL)?,
             mailbox_capacity: *evaluation.get(&mailbox_capacity::FINAL)?,
+            system_prompts: evaluation.get(&system_prompts::FINAL)?.as_ref().clone(),
+            time_context: *evaluation.get(&time_context::FINAL)?,
         })
     }
 }
@@ -1068,6 +1453,8 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_field!(owner, tool_batch_timeout_ms)?;
     register_field!(owner, auto_create_session)?;
     register_field!(owner, mailbox_capacity)?;
+    register_field!(owner, system_prompts)?;
+    register_field!(owner, time_context)?;
 
     owner.register_session_field(
         default_provider::KEY,
@@ -1120,6 +1507,8 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, tool_batch_timeout_ms, DURATION);
     register_presentation!(owner, auto_create_session, InputSyntax::Bool);
     register_presentation!(owner, mailbox_capacity, POSITIVE);
+    register_presentation!(owner, system_prompts, member_schema: SYSTEM_PROMPTS_MEMBER_SCHEMA, SYSTEM_PROMPTS_SYNTAX);
+    register_presentation!(owner, time_context, TIME_CONTEXT_SYNTAX);
 
     let presentation_owner = owner.clone();
     scope
@@ -1197,6 +1586,8 @@ fn project_owner_payload(
         project_default_if_requested!(payload, owner, key, tool_batch_timeout_ms);
         project_default_if_requested!(payload, owner, key, auto_create_session);
         project_default_if_requested!(payload, owner, key, mailbox_capacity);
+        project_default_if_requested!(payload, owner, key, system_prompts);
+        project_default_if_requested!(payload, owner, key, time_context);
         return Ok(());
     }
     project_if_requested!(payload, owner, key, default_provider);
@@ -1219,6 +1610,8 @@ fn project_owner_payload(
     project_if_requested!(payload, owner, key, tool_batch_timeout_ms);
     project_if_requested!(payload, owner, key, auto_create_session);
     project_if_requested!(payload, owner, key, mailbox_capacity);
+    project_if_requested!(payload, owner, key, system_prompts);
+    project_if_requested!(payload, owner, key, time_context);
     Ok(())
 }
 
@@ -1345,6 +1738,123 @@ fn project_role(role: &AgentRoleConfig) -> SafeDisplayValue {
             <Option<u32> as PresentationProjection>::effective(&role.max_tokens),
         ),
     ])
+}
+
+fn project_prompt_condition(condition: &PromptCondition) -> SafeDisplayValue {
+    let mut entries = Vec::new();
+    if let Some(role) = &condition.role {
+        entries.push(("role".to_string(), SafeDisplayValue::string(role.clone())));
+    }
+    if let Some(kind) = condition.agent_kind {
+        entries.push((
+            "agent_kind".to_string(),
+            SafeDisplayValue::string(match kind {
+                AgentKind::Main => "main",
+                AgentKind::Subagent => "subagent",
+            }),
+        ));
+    }
+    if let Some(provider) = &condition.provider {
+        entries.push(("provider".to_string(), SafeDisplayValue::string(provider.clone())));
+    }
+    if let Some(model) = &condition.model {
+        entries.push(("model".to_string(), SafeDisplayValue::string(model.clone())));
+    }
+    if let Some(thinking_level) = &condition.thinking_level {
+        entries.push((
+            "thinking_level".to_string(),
+            SafeDisplayValue::string(thinking_level.clone()),
+        ));
+    }
+    if let Some(tool_enabled) = &condition.tool_enabled {
+        entries.push((
+            "tool_enabled".to_string(),
+            SafeDisplayValue::string(tool_enabled.clone()),
+        ));
+    }
+    if let Some(has_directory) = condition.has_directory {
+        entries.push((
+            "has_directory".to_string(),
+            SafeDisplayValue::boolean(has_directory),
+        ));
+    }
+    if let Some(all) = &condition.all {
+        entries.push((
+            "all".to_string(),
+            SafeDisplayValue::array(all.iter().map(project_prompt_condition).collect()),
+        ));
+    }
+    if let Some(any) = &condition.any {
+        entries.push((
+            "any".to_string(),
+            SafeDisplayValue::array(any.iter().map(project_prompt_condition).collect()),
+        ));
+    }
+    if let Some(not) = &condition.not {
+        entries.push(("not".to_string(), project_prompt_condition(not)));
+    }
+    SafeDisplayValue::inline_table(entries)
+}
+
+fn project_enabled_if(value: &Value) -> SafeDisplayValue {
+    match value {
+        Value::Bool(flag) => SafeDisplayValue::boolean(*flag),
+        Value::Number(number) => number
+            .as_i64()
+            .map_or_else(SafeDisplayValue::absent, |raw| SafeDisplayValue::integer(raw)),
+        Value::String(raw) => SafeDisplayValue::string(raw.clone()),
+        _ => SafeDisplayValue::absent(),
+    }
+}
+
+fn project_system_prompt_rule(rule: &SystemPromptRuleConfig) -> SafeDisplayValue {
+    let when = rule
+        .when
+        .as_ref()
+        .map_or_else(SafeDisplayValue::absent, project_prompt_condition);
+    let enabled_if = rule
+        .enabled_if
+        .as_ref()
+        .map_or_else(SafeDisplayValue::absent, project_enabled_if);
+    SafeDisplayValue::inline_table(vec![
+        ("id".to_string(), SafeDisplayValue::string(rule.id.clone())),
+        ("kind".to_string(), SafeDisplayValue::string(rule.kind.clone())),
+        (
+            "order".to_string(),
+            SafeDisplayValue::integer(i64::from(rule.order)),
+        ),
+        (
+            "placement".to_string(),
+            SafeDisplayValue::string(rule.placement.clone()),
+        ),
+        (
+            "enabled".to_string(),
+            SafeDisplayValue::boolean(rule.enabled),
+        ),
+        ("text".to_string(), SafeDisplayValue::string(rule.text.clone())),
+        ("when".to_string(), when),
+        ("enabled_if".to_string(), enabled_if),
+    ])
+}
+
+impl PresentationProjection for TimeContextMode {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::string(value.as_str())
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for Vec<SystemPromptRuleConfig> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::array(value.iter().map(project_system_prompt_rule).collect())
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
 }
 
 impl PresentationProjection for bool {
@@ -1736,7 +2246,7 @@ mod tests {
         // AGT-ACC-35, CQC-API-02: every public field has static syntax.
         let (bindings, _) = register_bindings(ConfigDocument::new());
         let metadata = bindings.registry.presentation_metadata().expect("verified metadata");
-        assert_eq!(metadata.len(), 20);
+        assert_eq!(metadata.len(), 22);
         assert!(metadata.iter().all(|item| item.syntax().is_some()));
         let roles = metadata.iter().find(|item| item.key().name() == "agent_runtime.roles")
             .expect("roles metadata");
@@ -2640,6 +3150,295 @@ mod tests {
             assert!(
                 init.validate_stored_settings(&meta).is_err(),
                 "{label} must fail stored settings validation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn system_prompt_rules_and_time_context_declare_typed_syntax_and_defaults() {
+        use rcode_config_contract::{InputSyntax, MapKeyCompletion, PersistenceSensitivity};
+
+        let scope = Scope::new_root(ConfigDocument::new());
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        let snapshot = scope.config();
+        let metadata = bindings.registry.presentation_metadata().expect("verified metadata");
+        let time_context = metadata
+            .iter()
+            .find(|item| item.key().name() == "agent_runtime.time_context")
+            .expect("time_context metadata");
+        assert_eq!(time_context.syntax(), Some(InputSyntax::Enum(&["date", "turn", "off"])));
+        let system_prompts = metadata
+            .iter()
+            .find(|item| item.key().name() == "agent_runtime.system_prompts")
+            .expect("system_prompts metadata");
+        let Some(InputSyntax::Array(array)) = system_prompts.syntax() else {
+            panic!("system_prompts must be an array");
+        };
+        assert_eq!(array.min_items, None);
+        assert_eq!(array.max_items, None);
+        let InputSyntax::Object(rule) = array.items else {
+            panic!("system_prompts items must be objects");
+        };
+        assert_eq!(rule.unknown_fields, rcode_config_contract::UnknownFields::Reject);
+        let rule_field = |name: &str| {
+            rule.fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing rule field {name}"))
+        };
+        for name in ["id", "kind", "text"] {
+            assert!(rule_field(name).required, "{name} must be required");
+        }
+        for name in ["order", "placement", "enabled", "when", "enabled_if"] {
+            assert!(!rule_field(name).required, "{name} must be optional");
+        }
+        assert_eq!(
+            rule_field("placement").syntax,
+            InputSyntax::Enum(&["static_prefix", "turn_volatile"])
+        );
+        let InputSyntax::OneOf(enabled_if) = rule_field("enabled_if").syntax else {
+            panic!("enabled_if must be OneOf");
+        };
+        assert_eq!(enabled_if.alternatives.len(), 3);
+        assert_eq!(enabled_if.alternatives[0], InputSyntax::Bool);
+        assert!(matches!(enabled_if.alternatives[1], InputSyntax::Integer(_)));
+        assert!(matches!(
+            enabled_if.alternatives[2],
+            InputSyntax::ConstrainedString(_)
+        ));
+        let InputSyntax::Object(when) = rule_field("when").syntax else {
+            panic!("when must be an object");
+        };
+        assert_eq!(when.unknown_fields, rcode_config_contract::UnknownFields::Reject);
+        let condition_field = |object: &rcode_config_contract::ObjectSyntax, name: &str| {
+            object
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing condition field {name}"))
+                .syntax
+        };
+        assert_eq!(
+            condition_field(when, "agent_kind"),
+            InputSyntax::Enum(&["main", "subagent"])
+        );
+        assert_eq!(condition_field(when, "has_directory"), InputSyntax::Bool);
+        let mut condition = when;
+        for _ in 0..4 {
+            for combinator in ["all", "any"] {
+                let syntax = condition_field(condition, combinator);
+                let InputSyntax::Array(array) = syntax else {
+                    panic!("{combinator} must be an array");
+                };
+                assert_eq!(array.min_items, Some(1));
+                assert!(matches!(array.items, InputSyntax::Object(_)));
+            }
+            assert!(matches!(
+                condition_field(condition, "not"),
+                InputSyntax::Object(_)
+            ));
+            let InputSyntax::Array(all) = condition_field(condition, "all") else {
+                panic!("all must be an array");
+            };
+            condition = match all.items {
+                InputSyntax::Object(inner) => inner,
+                _ => panic!("combinator items must be condition objects"),
+            };
+        }
+        // At the deepest allowed condition, combinators are omitted.
+        assert!(condition
+            .fields
+            .iter()
+            .all(|field| !matches!(field.name, "all" | "any" | "not")));
+        assert!(metadata.iter().all(|item| !matches!(
+            item.syntax(),
+            Some(InputSyntax::Map(map)) if map.key_completion != MapKeyCompletion::None
+        )));
+        for (name, field) in [
+            ("agent_runtime.system_prompts", "system_prompts"),
+            ("agent_runtime.time_context", "time_context"),
+        ] {
+            let path = ConfigPath::new([SECTION, field]).expect("field path");
+            assert_eq!(
+                bindings
+                    .registry
+                    .persistence_sensitivity(&path)
+                    .expect("sensitivity metadata"),
+                Some(PersistenceSensitivity::Ordinary),
+                "{name} must be Ordinary"
+            );
+        }
+
+        let names = ["agent_runtime.system_prompts", "agent_runtime.time_context"];
+        let entries = names
+            .iter()
+            .copied()
+            .map(|name| {
+                let metadata = metadata
+                    .iter()
+                    .find(|metadata| metadata.key().name() == name)
+                    .expect("selected metadata")
+                    .clone();
+                (
+                    PresentationRequest {
+                        view: PresentationView::Effective,
+                        metadata,
+                    },
+                    PresentationInput::from_selected_view(
+                        PresentationView::Effective,
+                        snapshot.clone(),
+                        PresentationEvidence::unknown(),
+                    ),
+                )
+            })
+            .collect();
+        let rows = PresentationBatch::new(entries, bindings.registry.verify().unwrap())
+            .expect("default-only batch")
+            .dispatch(&scope)
+            .await
+            .expect("default-only dispatch");
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.key.name() == name)
+                .expect("default-only row")
+        };
+        assert_eq!(
+            row("agent_runtime.system_prompts").default,
+            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
+        );
+        assert_eq!(
+            row("agent_runtime.time_context").default,
+            Disclosure::Known(Some(SafeDisplayValue::string("date")))
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_presentation_projects_prompt_rules_and_time_context() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            SECTION.to_string(),
+            json!({
+                "time_context": "turn",
+                "system_prompts": [{
+                    "id": "rule.one",
+                    "kind": "project_rules",
+                    "order": 3,
+                    "placement": "turn_volatile",
+                    "enabled": true,
+                    "text": "Use the project rules.",
+                    "when": {
+                        "role": "worker",
+                        "agent_kind": "subagent",
+                        "all": [{"tool_enabled": "read"}]
+                    },
+                    "enabled_if": true
+                }]
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        let snapshot = scope.config();
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let names = ["agent_runtime.system_prompts", "agent_runtime.time_context"];
+        let entries = names
+            .iter()
+            .copied()
+            .map(|name| {
+                let metadata = metadata
+                    .iter()
+                    .find(|metadata| metadata.key().name() == name)
+                    .expect("selected metadata")
+                    .clone();
+                let fields: Vec<FieldSourceEvidence> = metadata
+                    .field_closure()
+                    .iter()
+                    .map(|field| FieldSourceEvidence {
+                        path: *field.path(),
+                        source: SourceFlags {
+                            file: true,
+                            ..SourceFlags::default()
+                        },
+                    })
+                    .collect();
+                let evidence = PresentationEvidence::from_exact_view(
+                    snapshot.clone(),
+                    EvidenceSet::new(
+                        fields,
+                        Some(PendingObservation::from_exact_pin(
+                            snapshot.clone(),
+                            Vec::new(),
+                        )),
+                    ),
+                );
+                (
+                    PresentationRequest {
+                        view: PresentationView::Pinned,
+                        metadata,
+                    },
+                    PresentationInput::from_selected_view(
+                        PresentationView::Pinned,
+                        snapshot.clone(),
+                        evidence,
+                    ),
+                )
+            })
+            .collect();
+        let rows = PresentationBatch::new(entries, bindings.registry.verify().unwrap())
+            .expect("pinned batch")
+            .dispatch(&scope)
+            .await
+            .expect("pinned dispatch");
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.key.name() == name)
+                .expect("pinned row")
+        };
+        let when = SafeDisplayValue::inline_table(vec![
+            ("role".to_string(), SafeDisplayValue::string("worker")),
+            ("agent_kind".to_string(), SafeDisplayValue::string("subagent")),
+            (
+                "all".to_string(),
+                SafeDisplayValue::array(vec![SafeDisplayValue::inline_table(vec![(
+                    "tool_enabled".to_string(),
+                    SafeDisplayValue::string("read"),
+                )])]),
+            ),
+        ]);
+        let rule = SafeDisplayValue::inline_table(vec![
+            ("id".to_string(), SafeDisplayValue::string("rule.one")),
+            ("kind".to_string(), SafeDisplayValue::string("project_rules")),
+            ("order".to_string(), SafeDisplayValue::integer(3i64)),
+            (
+                "placement".to_string(),
+                SafeDisplayValue::string("turn_volatile"),
+            ),
+            ("enabled".to_string(), SafeDisplayValue::boolean(true)),
+            (
+                "text".to_string(),
+                SafeDisplayValue::string("Use the project rules."),
+            ),
+            ("when".to_string(), when),
+            ("enabled_if".to_string(), SafeDisplayValue::boolean(true)),
+        ]);
+        assert_eq!(
+            row("agent_runtime.system_prompts").effective,
+            Disclosure::Known(SafeDisplayValue::array(vec![rule]))
+        );
+        assert_eq!(
+            row("agent_runtime.time_context").effective,
+            Disclosure::Known(SafeDisplayValue::string("turn"))
+        );
+        for row in &rows {
+            assert_eq!(row.apply, Disclosure::Known(ApplyTiming::NextTurn));
+            assert_eq!(
+                row.source,
+                Disclosure::Known(SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                })
             );
         }
     }

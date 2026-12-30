@@ -70,6 +70,7 @@ fn context_copy(context: &ConfigResolutionContext) -> ConfigResolutionContext {
 pub(crate) fn register(
     registry: &BindingRegistry,
     context: &ConfigResolutionContext,
+    default_context: &ConfigResolutionContext,
 ) -> CoreResult<OwnerRegistration> {
     let owner = registry.register_owner(OwnerDeclaration::new(
         OWNER,
@@ -147,7 +148,7 @@ pub(crate) fn register(
     ))?;
     owner.register_fact(FactDeclaration::new(
         STORE_PATH_DEFAULT,
-        context_copy(context),
+        context_copy(default_context),
         [],
         [],
         default_store_path,
@@ -161,7 +162,7 @@ pub(crate) fn register(
     ))?;
     owner.register_fact(FactDeclaration::new(
         KEY_PATH_DEFAULT,
-        context_copy(context),
+        context_copy(default_context),
         [],
         [],
         default_key_path,
@@ -209,6 +210,7 @@ pub(crate) fn validate_candidate(
     registry: &BindingRegistry,
     owner: &OwnerRegistration,
     context: &ConfigResolutionContext,
+    default_context: &ConfigResolutionContext,
     payload: &mut ConfigValidationPayload,
 ) -> HookOutcome {
     let graph = match registry.verify() {
@@ -220,7 +222,7 @@ pub(crate) fn validate_candidate(
     };
     let result = (|| -> Result<(), ConfigDiagnostic> {
         validate_section_diagnostic(payload.candidate.document())?;
-        validate_path_fields(payload.candidate.document(), context)?;
+        validate_path_fields(payload.candidate.document(), context, default_context)?;
         let evaluation = owner
             .evaluation(&graph, Arc::clone(&payload.candidate))
             .map_err(|_| evaluation_diagnostic())?;
@@ -549,6 +551,7 @@ mod tests {
         registry: &BindingRegistry,
         owner: &OwnerRegistration,
         context: &ConfigResolutionContext,
+        default_context: &ConfigResolutionContext,
         section: Option<JsonValue>,
     ) -> (HookOutcome, Option<ConfigDiagnostic>) {
         let candidate = snapshot(section);
@@ -559,21 +562,26 @@ mod tests {
             changed_sections: Vec::new(),
             rejection_reason: None,
         };
-        let outcome = validate_candidate(registry, owner, context, &mut payload);
+        let outcome =
+            validate_candidate(registry, owner, context, default_context, &mut payload);
         (outcome, payload.rejection_reason)
     }
 
-    fn registered(context: &ConfigResolutionContext) -> (BindingRegistry, OwnerRegistration) {
+    fn registered(
+        context: &ConfigResolutionContext,
+    ) -> (BindingRegistry, OwnerRegistration, ConfigResolutionContext) {
         let registry = BindingRegistry::new();
-        let owner = register(&registry, context).expect("register vault owner");
-        (registry, owner)
+        let default_context =
+            ConfigResolutionContext::new(context.home_dir().map(|home| home.join(".rcode")));
+        let owner = register(&registry, context, &default_context).expect("register vault owner");
+        (registry, owner, default_context)
     }
 
     #[test]
     fn owner_evaluates_tri_state_and_resolved_paths_per_candidate() {
         let home = tempfile::tempdir().expect("temporary home");
         let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
-        let (registry, owner) = registered(&context);
+        let (registry, owner, _default_context) = registered(&context);
         let graph = registry.verify().expect("verified graph");
 
         let defaults = owner
@@ -625,11 +633,73 @@ mod tests {
     }
 
     #[test]
+    fn root_default_context_supplies_defaults_while_explicit_home_paths_expand_home() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let home = temp.path().join("home");
+        let root = temp.path().join("data-root");
+        let context = ConfigResolutionContext::new(Some(home.clone()));
+        let default_context = ConfigResolutionContext::new(Some(root.clone()));
+        let registry = BindingRegistry::new();
+        let owner = register(&registry, &context, &default_context).expect("register vault owner");
+        let graph = registry.verify().expect("verified graph");
+
+        let defaults = owner
+            .evaluation(&graph, snapshot(None))
+            .expect("default evaluation");
+        assert_eq!(
+            defaults.get(&STORE_PATH_VALUE).unwrap().resolved(),
+            Some(root.join("local/vault.db").as_path())
+        );
+        assert_eq!(
+            defaults.get(&KEY_PATH_VALUE).unwrap().resolved(),
+            Some(root.join("local/vault.key").as_path())
+        );
+
+        let explicit = owner
+            .evaluation(
+                &graph,
+                snapshot(Some(json!({
+                    "store_path": "~/custom-vault.db",
+                    "key_path": "~/custom-vault.key"
+                }))),
+            )
+            .expect("explicit evaluation");
+        assert_eq!(
+            explicit.get(&STORE_PATH_VALUE).unwrap().resolved(),
+            Some(home.join("custom-vault.db").as_path())
+        );
+        assert_eq!(
+            explicit.get(&KEY_PATH_VALUE).unwrap().resolved(),
+            Some(home.join("custom-vault.key").as_path())
+        );
+
+        let colliding_key = root.join("local/vault.db").to_string_lossy().into_owned();
+        let (outcome, reason) = validation(
+            &registry,
+            &owner,
+            &context,
+            &default_context,
+            Some(json!({ "key_path": colliding_key })),
+        );
+        assert_eq!(outcome, HookOutcome::ShortCircuit, "reason: {reason:?}");
+        assert_eq!(
+            reason,
+            Some(ConfigDiagnostic::new(
+                "vault",
+                "store_path",
+                "path",
+                "set store_path and key_path to different files",
+            ))
+        );
+    }
+
+    #[test]
     fn validation_accepts_tilde_without_home_and_defers_runtime_failure() {
         let missing_home = ConfigResolutionContext::new(None);
-        let (registry, owner) = registered(&missing_home);
+        let (registry, owner, default_context) = registered(&missing_home);
 
-        let (outcome, reason) = validation(&registry, &owner, &missing_home, None);
+        let (outcome, reason) =
+            validation(&registry, &owner, &missing_home, &default_context, None);
         assert_eq!(outcome, HookOutcome::Continue, "reason: {reason:?}");
 
         let tilde_snapshot = snapshot(Some(json!({
@@ -653,6 +723,7 @@ mod tests {
             &registry,
             &owner,
             &missing_home,
+            &default_context,
             Some(json!({ "store_path": absolute_store, "key_path": absolute_key })),
         );
         assert_eq!(outcome, HookOutcome::Continue, "reason: {reason:?}");
@@ -668,7 +739,7 @@ mod tests {
     fn validation_rejects_unknown_fields_bad_types_identical_targets_and_escape_paths() {
         let home = tempfile::tempdir().expect("temporary home");
         let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
-        let (registry, owner) = registered(&context);
+        let (registry, owner, default_context) = registered(&context);
 
         let same_via_home = home.path().join("vault.db").to_string_lossy().into_owned();
         let escape_path: &str = if cfg!(windows) {
@@ -801,7 +872,7 @@ mod tests {
         ];
         for (section, expected) in invalid_sections {
             let (outcome, reason) =
-                validation(&registry, &owner, &context, Some(section.clone()));
+                validation(&registry, &owner, &context, &default_context, Some(section.clone()));
             assert_eq!(
                 outcome,
                 HookOutcome::ShortCircuit,
@@ -815,7 +886,7 @@ mod tests {
     fn presentation_metadata_exposes_static_descriptions_and_restart_closure() {
         let home = tempfile::tempdir().expect("temporary home");
         let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
-        let (registry, _owner) = registered(&context);
+        let (registry, _owner, _default_context) = registered(&context);
 
         for (field, description, syntax) in [
             (

@@ -41,15 +41,17 @@ Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rco
 
 | Preset | Binary | Purpose | Cargo features | Configuration loader | Shared `/config` |
 | --- | --- | --- | --- | --- | --- |
-| [Chatbot](/presets/chatbot) | `rcode-chatbot` | Interactive multi-session assistant with a line-oriented CLI and optional full-screen TUI | Default build has no optional features; `tui` enables the TUI | Yes: default `~/.rcode/shared/config.toml` and environment overrides | Yes: `rcode-config-command` |
-| [Daemon](/presets/daemon) | `rcode-daemon` | Headless multi-session service with JSON-RPC 2.0 transports and scheduled triggers | No optional features (`default = []`) | Yes: default `~/.rcode/shared/config.toml` and environment overrides | Yes: `rcode-config-command` |
+| [Chatbot](/presets/chatbot) | `rcode-chatbot` | Interactive multi-session assistant with a line-oriented CLI and optional full-screen TUI | Default build has no optional features; `tui` enables the TUI | Yes: default `<DataRoot>/shared/config.toml` (`~/.rcode` default root) and environment overrides | Yes: `rcode-config-command` |
+| [Daemon](/presets/daemon) | `rcode-daemon` | Headless multi-session service with JSON-RPC 2.0 transports and scheduled triggers | No optional features (`default = []`) | Yes: default `<DataRoot>/shared/config.toml` (`~/.rcode` default root) and environment overrides | Yes: `rcode-config-command` |
 | [Minimal](/presets/minimal) | `rcode-minimal` | Small core-only starting point for a custom binary | No optional features (`default = []`) | No | No |
 
 ## Shared behavior
 
-None of the preset binaries accepts command-line flags or subcommands. `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` by default (Unix: `$HOME/.rcode/shared/config.toml`; Windows: `%USERPROFILE%\.rcode\shared\config.toml`) and structured environment overrides.
+None of the preset binaries accepts subcommands. `rcode-chatbot` and `rcode-daemon` accept only the bootstrap `--data-dir <path>` option (also `--data-dir=<path>`). They read `<DataRoot>/shared/config.toml` by default (`~/.rcode/shared/config.toml` under the default data root `~/.rcode`; Unix home uses `$HOME`, Windows uses `%USERPROFILE%`) and structured environment overrides.
 
-If the default file is missing at startup and no explicit selector is set, they create a comment-only starter and its parent directories; if home lookup or creation fails, they warn and continue without a file using preset/built-in defaults.
+Bootstrap selects the immutable data root with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`. There is no data root TOML field or `[data_store]` configuration section, and removed `shared_dir` and `local_dir` keys are rejected as unknown.
+
+If the default file is missing at startup and no explicit selector is set, they create a comment-only starter and its parent directories; if no data root or home is available, or creation fails, they warn and continue without a file using preset/built-in defaults.
 
 `RCODE_CONFIG` is the highest-priority selector and overrides the default; explicitly selected missing files fail startup rather than being created. `rcode-minimal` has no configuration loader and reads neither source.
 
@@ -61,7 +63,7 @@ The extension does not require `rcode-config-loader`; without the Loader, `/conf
 
 `/config reload` is the shared explicit reload action and `/reload` is not an alias or command; a daemon's direct `config.reload` RPC remains unchanged.
 
-Chatbot and daemon include `rcode-session-store`, `rcode-data-store`, and `rcode-context-management`; minimal includes none of them. The session store defaults to JSONL under `~/.rcode/local/sessions/<id>/data/`; data-store roots default to `~/.rcode/shared` and `~/.rcode/local`. Context management adds `/context`, `/compact`, `{context}`, `context://`, image normalization, and default usage-threshold/provider-overflow triggers. See [session store](/configuration/session-store), [data store](/configuration/data-store), and [context management](/configuration/context-management).
+Chatbot and daemon include `rcode-session-store`, `rcode-data-store`, and `rcode-context-management`; minimal includes none of them. The session store defaults to JSONL under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default root); DataStore uses fixed `shared` and `local` subtrees under that root. Context management adds `/context`, `/compact`, `{context}`, `context://`, image normalization, and default usage-threshold/provider-overflow triggers. See [session store](/configuration/session-store), [data store](/configuration/data-store), and [context management](/configuration/context-management).
 
 Chatbot and daemon also include `rcode-provider-command` for registered account handlers; minimal does not (`PCM-EXC-01`). The command does not itself supply a handler. See [provider accounts](/presets/chatbot#provider-accounts).
 
@@ -71,7 +73,7 @@ Compositions using the Loader explicitly select that registered instance as the 
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions likewise cannot change restart-required configuration.
 
-None of the presets uses a global checkpoint, startup snapshot restore, or global lifecycle state store. Startup initializes validated extensions and data roots; sessions load only when attached through the active store.
+None of the presets uses a global checkpoint, startup snapshot restore, or global lifecycle state store. Startup initializes validated extensions and the data root; sessions load only when attached through the active store.
 
 Restart is passive: startup never automatically retries interrupted turns, resumes child conversations, or replays dispatched work. Explicit retry and resume use `/retry`, daemon `turn.retry`, and the `resume_subagent` tool where supported; see the [lifecycle guide](/guide/lifecycle) and [agent runtime configuration](/configuration/agent-runtime#recovery-and-explicit-retry).
 

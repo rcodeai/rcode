@@ -11,6 +11,7 @@ mod injection;
 mod injection_projection;
 mod injection_wake;
 mod memory;
+mod prompt;
 mod prompt_cache;
 mod recovery;
 mod route_state;
@@ -21,8 +22,12 @@ mod subagent;
 mod tool_presentation;
 mod turn;
 mod util;
+mod volatile;
 
-pub use config::{AgentRoleConfig, AgentRuntimeConfig, RoleScope, SelectedRole};
+pub use config::{
+    AgentKind, AgentRoleConfig, AgentRuntimeConfig, PromptCondition, RoleScope, SelectedRole,
+    SystemPromptRuleConfig, TimeContextMode,
+};
 pub use runtime_state::{AGENT_RUNTIME_ARTIFACT_NAMESPACE, AGENT_RUNTIME_MAILBOX_NAMESPACE};
 
 use crate::runtime::{
@@ -108,6 +113,15 @@ impl Extension for AgentRuntimeExtension {
 
         let bindings = config_bindings::register(scope)?;
         config::register_validator(scope, Arc::clone(&bindings))?;
+        let prompt_registry = scope.get_or_init_service::<
+            rcode_system_prompt_contract::SystemPromptRegistry,
+            _,
+        >(|| Arc::new(rcode_system_prompt_contract::SystemPromptRegistry::new()));
+        crate::prompt::register_builtins(
+            &prompt_registry,
+            Arc::clone(&bindings),
+            crate::prompt::startup_time_offset_minutes(),
+        )?;
         let runtime = RuntimeCore::new_with_bindings(scope.clone(), bindings);
         runtime.register(scope)?;
         scope.set_local(&context::ACTIVE_EXECUTIONS, Arc::new(context::ActiveScopes::new()));

@@ -1,13 +1,16 @@
 //! Ordered independent edit units for virtual and mixed requests.
 
+use super::route::{self, FinalEndpointIdentity};
 use super::{apply, disk_unit, display::EditDisplay, policy, virtual_edit, EditState};
 use crate::tools::fs::{self, AuthorizedFile};
-use crate::virtual_access::{self, AuthorizedVirtual};
+use crate::virtual_access::{self, RouteChain};
 use crate::virtual_output::{envelope, mark_virtual_dispatch, TargetResult};
+use omp_edit::modes::apply_patch::{parse_apply_patch, parse_apply_patch_streaming};
+use omp_edit::modes::hashline::input::{Patch, SplitOptions};
 use omp_edit::path_policy::PathPolicy;
-use omp_edit::{ArgSnapshot, EditMode, EditUnit, Inspection, Location};
+use omp_edit::{ArgSnapshot, EditMode, EditUnit, FileOpIntent, Inspection, Location};
 use rcode_core::{CoreResult, Scope};
-use rcode_protocol::{parse_virtual_target, FileOperation, ToolPresentationHandle, VirtualFileFeedback, VirtualFileInstanceId, WorkspacePolicy};
+use rcode_protocol::{parse_virtual_target, FileOperation, ToolPresentationHandle, VirtualFileFeedback, WorkspacePolicy};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,22 +66,12 @@ fn endpoint_destinations(
     } else if !effects.attempted.is_empty() {
         effects.attempted.iter().filter(|path| *path != &unit.path).map(|path| key(path, path_policy)).collect()
     } else {
-        unit.move_to.iter().map(|path| key(path, path_policy)).collect()
+        unit.move_to
+            .iter()
+            .chain(unit.destinations.iter())
+            .map(|path| key(path, path_policy))
+            .collect()
     }
-}
-
-fn canonicalize_endpoints(
-    keys: &mut Vec<String>,
-    source: String,
-    destinations: HashSet<String>,
-    committed: HashSet<String>,
-    aliases: &HashMap<String, String>,
-) -> (String, HashSet<String>, HashSet<String>) {
-    let canonicalize = |identity: String| aliases.get(&identity).cloned().unwrap_or(identity);
-    for identity in keys.iter_mut() { *identity = canonicalize(std::mem::take(identity)); }
-    let mut seen = HashSet::new();
-    keys.retain(|identity| seen.insert(identity.clone()));
-    (canonicalize(source), destinations.into_iter().map(&canonicalize).collect(), committed.into_iter().map(canonicalize).collect())
 }
 
 fn aggregate_endpoints(
@@ -132,13 +125,271 @@ fn aggregate_endpoints(
 
 enum PreAuthorization {
     Disk(Arc<AuthorizedFile>),
-    Virtual(AuthorizedVirtual),
+    Route {
+        source: RouteChain,
+        destinations: Vec<(String, RouteChain)>,
+    },
+}
+
+#[derive(Clone)]
+struct UnitSuccess {
+    committed: Option<virtual_edit::CommittedDestination>,
+    withheld: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum UniqueIdentity {
     Disk(PathBuf),
-    Virtual(VirtualFileInstanceId, String, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MutationKind {
+    Delete,
+    Move,
+    Write,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MutationFingerprint {
+    kind: MutationKind,
+    source: Option<FinalEndpointIdentity>,
+    entries: Vec<String>,
+    move_to: Option<String>,
+    condition: String,
+    structured: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedUnitCondition {
+    path: String,
+    move_to: Option<String>,
+    condition: String,
+    tag: Option<String>,
+}
+
+/// Parses every request section/group in planner order so each unit receives its own operation
+/// content and preconditions (never the first section matching its path).
+fn parsed_unit_conditions(input: &str, mode: EditMode) -> Vec<ParsedUnitCondition> {
+    let mut parsed = Vec::new();
+    match mode {
+        EditMode::Hashline => {
+            if let Ok(patch) = Patch::parse(input, &SplitOptions { cwd: None, path: None }) {
+                for section in patch.sections {
+                    let move_to = match section.file_op() {
+                        Ok(Some(file_op)) => match file_op {
+                            omp_edit::modes::hashline::types::FileOp::Move { dest } => {
+                                Some(dest.to_string())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let diff = section.diff.replace("\r\n", "\n");
+                    let condition = format!(
+                        "tag={:?};diff={}",
+                        section.file_hash,
+                        diff.trim_end_matches(['\n', '\r'])
+                    );
+                    parsed.push(ParsedUnitCondition {
+                        path: section.path,
+                        move_to,
+                        condition,
+                        tag: section.file_hash,
+                    });
+                }
+            }
+        }
+        EditMode::ApplyPatch => {
+            if let Ok(entries) =
+                parse_apply_patch(input).or_else(|_| parse_apply_patch_streaming(input))
+            {
+                let mut index = 0usize;
+                while index < entries.len() {
+                    let path = entries[index].path.clone();
+                    let move_to = entries[index].rename.clone();
+                    let mut condition = String::new();
+                    let first = index;
+                    index += 1;
+                    if move_to.is_none() {
+                        while index < entries.len()
+                            && entries[index].path == path
+                            && entries[index].rename.is_none()
+                        {
+                            index += 1;
+                        }
+                    }
+                    for entry in &entries[first..index] {
+                        condition.push_str(&format!(
+                            "op={:?};rename={:?};diff={:?}\n",
+                            entry.op, entry.rename, entry.diff
+                        ));
+                    }
+                    parsed.push(ParsedUnitCondition {
+                        path,
+                        move_to,
+                        condition,
+                        tag: None,
+                    });
+                }
+            }
+        }
+        EditMode::Sloppy => {
+            let first = input.lines().map(str::trim).find(|line| !line.is_empty());
+            if first.is_some_and(|line| line.starts_with("*** Update File: ")) {
+                let mut current: Option<(String, String)> = None;
+                for line in input.lines() {
+                    if let Some(path) = line.strip_prefix("*** Update File: ") {
+                        if let Some((path, condition)) = current.take() {
+                            parsed.push(ParsedUnitCondition {
+                                path,
+                                move_to: None,
+                                condition,
+                                tag: None,
+                            });
+                        }
+                        current = Some((path.to_owned(), String::new()));
+                    } else if line == "*** End Patch" {
+                        // Closing envelope is not a condition row.
+                    } else if let Some((_, condition)) = current.as_mut() {
+                        condition.push_str(line);
+                        condition.push('\n');
+                    }
+                }
+                if let Some((path, condition)) = current.take() {
+                    parsed.push(ParsedUnitCondition {
+                        path,
+                        move_to: None,
+                        condition,
+                        tag: None,
+                    });
+                }
+            } else if let Ok(sections) =
+                omp_edit::modes::sloppy::parse::split_sloppy_sections(input)
+            {
+                parsed.extend(sections.into_iter().map(|section| ParsedUnitCondition {
+                    path: section.path,
+                    move_to: None,
+                    condition: section.body,
+                    tag: None,
+                }));
+            }
+        }
+        EditMode::Replace | EditMode::Patch => {}
+    }
+    parsed
+}
+
+fn take_unit_condition(
+    unit: &EditUnit<'_>,
+    remaining: &mut Vec<ParsedUnitCondition>,
+) -> (String, Option<String>) {
+    if let Some(index) = remaining
+        .iter()
+        .position(|entry| entry.path == unit.path && entry.move_to == unit.move_to)
+    {
+        let entry = remaining.remove(index);
+        return (entry.condition, entry.tag);
+    }
+    if let Some(index) = remaining.iter().position(|entry| entry.path == unit.path) {
+        let entry = remaining.remove(index);
+        return (entry.condition, entry.tag);
+    }
+    (String::new(), None)
+}
+
+fn unit_destination_list(unit: &EditUnit<'_>) -> Vec<String> {
+    let mut destinations = Vec::new();
+    for destination in &unit.destinations {
+        if !destinations.contains(destination) {
+            destinations.push(destination.clone());
+        }
+    }
+    if let Some(move_to) = &unit.move_to {
+        if !destinations.contains(move_to) {
+            destinations.push(move_to.clone());
+        }
+    }
+    destinations
+}
+
+fn mutation_fingerprint(
+    unit: &EditUnit<'_>,
+    inspection: &Inspection,
+    snapshot: &ArgSnapshot,
+    mode: EditMode,
+    source: Option<FinalEndpointIdentity>,
+    condition: String,
+) -> MutationFingerprint {
+    let has_delete = inspection
+        .file_ops
+        .iter()
+        .any(|operation| matches!(operation, FileOpIntent::Delete { path } if path == &unit.path));
+    let has_move = unit.move_to.is_some()
+        || !unit.destinations.is_empty()
+        || inspection
+            .file_ops
+            .iter()
+            .any(|operation| matches!(operation, FileOpIntent::Move { from, .. } if from == &unit.path));
+    let kind = if has_move {
+        MutationKind::Move
+    } else if has_delete {
+        MutationKind::Delete
+    } else {
+        MutationKind::Write
+    };
+    let destinations = unit_destination_list(unit);
+    let entries = inspection
+        .entries
+        .iter()
+        .filter(|(path, _)| path == &unit.path || destinations.contains(path))
+        .map(|(_, digest)| digest.clone())
+        .collect();
+    let structured = match mode {
+        EditMode::Replace | EditMode::Patch => Some(format!(
+            "{:?}|{:?}|{:?}|{:?}",
+            snapshot.old_string, snapshot.new_string, snapshot.replace_all, snapshot.edits
+        )),
+        _ => None,
+    };
+    MutationFingerprint {
+        kind,
+        source,
+        entries,
+        move_to: unit.move_to.clone(),
+        condition,
+        structured,
+    }
+}
+
+fn preflight_endpoint_identities(
+    authorization: &PreAuthorization,
+) -> Vec<FinalEndpointIdentity> {
+    match authorization {
+        PreAuthorization::Disk(authorized) => {
+            let mut identities = vec![FinalEndpointIdentity::Disk(
+                authorized.resolved_path.clone(),
+            )];
+            if let Some(destination) = &authorized.resolved_destination {
+                identities.push(FinalEndpointIdentity::Disk(destination.clone()));
+            }
+            identities
+        }
+        PreAuthorization::Route {
+            source,
+            destinations,
+        } => {
+            let mut identities = Vec::new();
+            if let Some(identity) = route::final_endpoint_identity(source) {
+                identities.push(identity);
+            }
+            for (_, destination) in destinations {
+                if let Some(identity) = route::final_endpoint_identity(destination) {
+                    identities.push(identity);
+                }
+            }
+            identities
+        }
+    }
 }
 
 pub(super) fn contains_virtual(inspection: &Inspection) -> bool {
@@ -205,66 +456,220 @@ pub(super) async fn execute(
             return Ok(envelope(results, workspace.max_output_bytes));
         }
     };
-    let mut preflight: Vec<Option<Result<PreAuthorization, String>>> = (0..units.len()).map(|_| None).collect();
-    let mut preflight_resolved: Vec<Vec<(String, PathBuf)>> = (0..units.len()).map(|_| Vec::new()).collect();
+    let planned_destinations: Vec<Vec<String>> =
+        units.iter().map(|unit| unit_destination_list(unit)).collect();
+    let mut remaining_conditions = snapshot
+        .input
+        .as_deref()
+        .map(|input| parsed_unit_conditions(input, mode))
+        .unwrap_or_default();
+    let unit_conditions: Vec<(String, Option<String>)> = units
+        .iter()
+        .map(|unit| take_unit_condition(unit, &mut remaining_conditions))
+        .collect();
+    let mut preflight: Vec<Option<Result<PreAuthorization, String>>> =
+        (0..units.len()).map(|_| None).collect();
+    let mut preflight_resolved: Vec<Vec<(String, PathBuf)>> =
+        (0..units.len()).map(|_| Vec::new()).collect();
     let mut unique_keys: Vec<Option<UniqueIdentity>> = vec![None; units.len()];
-    if units.iter().filter(|unit| unit.requires_unique_target()).count() > 1 {
-        for (index, unit) in units.iter().enumerate().filter(|(_, unit)| unit.requires_unique_target()) {
-            if let Err((error, _)) = validate_destinations(&unit.path, &unit.destinations) {
-                preflight[index] = Some(Err(error.to_string()));
-                continue;
+    // Independently authorize every original target's complete chain — including every hop and
+    // approval — in original request order, before any deduplication and before any preimage I/O.
+    for (index, unit) in units.iter().enumerate() {
+        let planned = &planned_destinations[index];
+        if let Err((error, _)) = validate_destinations(&unit.path, planned) {
+            preflight[index] = Some(Err(error.to_string()));
+            continue;
+        }
+        let authorized = match parse_virtual_target(&unit.path) {
+            Ok(Some(_)) => {
+                let result = if planned.is_empty() {
+                    virtual_access::authorize_route(
+                        scope,
+                        workspace,
+                        FileOperation::Edit,
+                        &unit.path,
+                        call_id,
+                        description,
+                    )
+                    .await
+                    .map(|source| PreAuthorization::Route {
+                        source,
+                        destinations: Vec::new(),
+                    })
+                } else {
+                    let references: Vec<&str> = planned.iter().map(String::as_str).collect();
+                    virtual_access::authorize_virtual_move(
+                        scope,
+                        workspace,
+                        FileOperation::Edit,
+                        &unit.path,
+                        &references,
+                        call_id,
+                        description,
+                    )
+                    .await
+                    .map(|(source, chains)| PreAuthorization::Route {
+                        source,
+                        destinations: planned.iter().cloned().zip(chains).collect(),
+                    })
+                };
+                result.map_err(|error| error.to_string())
             }
-            let authorized = match parse_virtual_target(&unit.path) {
-                Ok(Some(target)) => {
-                    match virtual_access::authorize(scope, workspace, FileOperation::Edit, &unit.path, unit.move_to.as_deref(), call_id, description).await {
-                        Ok(auth) => {
-                            unique_keys[index] = Some(UniqueIdentity::Virtual(
-                                auth.handle.instance_id(), target.prefix.to_ascii_lowercase(), target.path.to_owned(),
-                            ));
-                            Ok(PreAuthorization::Virtual(auth))
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
-                }
-                Ok(None) => {
-                    match path_policy.resolve(&unit.path, &HashMap::new()) {
-                        Ok(resolved) => match resolved.location {
-                            Location::Disk(path) => {
-                                let destination = unit.move_to.as_ref().map(PathBuf::from);
-                                let mut observed = Vec::new();
-                                let authorization = fs::authorize_with_resolved(scope, workspace, FileOperation::Edit, &path, destination.as_deref(), call_id, description, Some(&mut observed)).await;
-                                for (position, (_, canonical)) in observed.into_iter().enumerate() {
-                                    if let Some(authored) = std::iter::once(&unit.path).chain(unit.move_to.iter()).nth(position) {
-                                        preflight_resolved[index].push((authored.clone(), canonical));
-                                    }
-                                }
-                                match authorization {
-                                    Ok(auth) => {
-                                        unique_keys[index] = Some(UniqueIdentity::Disk(auth.resolved_path.clone()));
-                                        Ok(PreAuthorization::Disk(Arc::new(auth)))
-                                    }
-                                    Err(error) => Err(error.to_string()),
-                                }
+            Ok(None) => match path_policy.resolve(&unit.path, &HashMap::new()) {
+                Ok(resolved) => match resolved.location {
+                    Location::Disk(path) => {
+                        let destination = unit.move_to.as_ref().map(PathBuf::from);
+                        let mut observed = Vec::new();
+                        let authorization = fs::authorize_with_resolved(
+                            scope,
+                            workspace,
+                            FileOperation::Edit,
+                            &path,
+                            destination.as_deref(),
+                            call_id,
+                            description,
+                            Some(&mut observed),
+                        )
+                        .await;
+                        for (position, (_, canonical)) in observed.into_iter().enumerate() {
+                            if let Some(authored) =
+                                std::iter::once(&unit.path).chain(unit.move_to.iter()).nth(position)
+                            {
+                                preflight_resolved[index].push((authored.clone(), canonical));
                             }
-                            Location::Virtual(_) => Err("invalid disk edit target".into()),
-                        },
-                        Err(error) => Err(error.to_string()),
+                        }
+                        match authorization {
+                            Ok(auth) => {
+                                unique_keys[index] = Some(UniqueIdentity::Disk(
+                                    auth.resolved_path.clone(),
+                                ));
+                                Ok(PreAuthorization::Disk(Arc::new(auth)))
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
                     }
-                }
+                    Location::Virtual(_) => Err("invalid disk edit target".into()),
+                },
                 Err(error) => Err(error.to_string()),
-            };
-            preflight[index] = Some(authorized);
+            },
+            Err(error) => Err(error.to_string()),
+        };
+        preflight[index] = Some(authorized);
+    }
+
+    // Deduplicate endpoints by resolved final destination identity in original request order.
+    // Conflicting mutations to the same final endpoint are rejected before any preimage read or
+    // effect; identical duplicate endpoints execute once and retain ordered results.
+    let mut endpoint_owner: HashMap<FinalEndpointIdentity, (usize, MutationFingerprint)> =
+        HashMap::new();
+    let mut conflicting_units: HashSet<usize> = HashSet::new();
+    let mut duplicate_of: HashMap<usize, usize> = HashMap::new();
+    for (index, unit) in units.iter().enumerate() {
+        let Some(Ok(authorization)) = preflight[index].as_ref() else {
+            continue;
+        };
+        let endpoints = preflight_endpoint_identities(authorization);
+        if endpoints.is_empty() {
+            continue;
+        }
+        let source = endpoints.first().cloned();
+        let fingerprint = mutation_fingerprint(
+            unit,
+            inspection,
+            snapshot,
+            mode,
+            source,
+            unit_conditions[index].0.clone(),
+        );
+        let mut owners = HashSet::new();
+        let mut saw_new = false;
+        let mut saw_duplicate = false;
+        for identity in endpoints {
+            if let Some((owner, existing)) = endpoint_owner.get(&identity) {
+                if *owner == index || existing != &fingerprint {
+                    conflicting_units.insert(*owner);
+                    conflicting_units.insert(index);
+                } else {
+                    owners.insert(*owner);
+                    saw_duplicate = true;
+                }
+            } else {
+                saw_new = true;
+                endpoint_owner.insert(identity, (index, fingerprint.clone()));
+            }
+        }
+        if saw_duplicate {
+            if !saw_new && owners.len() == 1 && !conflicting_units.contains(&index) {
+                if let Some(owner) = owners.into_iter().next() {
+                    duplicate_of.insert(index, owner);
+                }
+            } else if saw_new || owners.len() > 1 {
+                for owner in owners {
+                    conflicting_units.insert(owner);
+                }
+                conflicting_units.insert(index);
+            }
         }
     }
-    let mut unique_counts = HashMap::new();
-    for identity in unique_keys.iter().flatten() { *unique_counts.entry(identity.clone()).or_insert(0usize) += 1; }
+    // Equivalent duplicate units validate their own chain credit against the primary route's
+    // single shared preimage; direct-disk primaries retain independent preimage validation.
+    let input = snapshot.input.as_deref().unwrap_or_default();
+    let mut duplicate_previews: Vec<Option<Result<virtual_edit::DuplicatePreview, String>>> =
+        (0..units.len()).map(|_| None).collect();
+    let mut duplicate_pairs: Vec<(usize, usize)> = duplicate_of
+        .iter()
+        .map(|(index, primary)| (*index, *primary))
+        .collect();
+    duplicate_pairs.sort_unstable_by_key(|(index, _)| *index);
+    let mut duplicates_by_primary: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, primary) in duplicate_pairs {
+        if conflicting_units.contains(&index) || conflicting_units.contains(&primary) {
+            continue;
+        }
+        let primary_is_direct_disk =
+            matches!(preflight[primary].as_ref(), Some(Ok(PreAuthorization::Disk(_))));
+        if !primary_is_direct_disk {
+            duplicates_by_primary.entry(primary).or_default().push(index);
+            continue;
+        }
+        let Some(auth) = preflight[index].take() else {
+            continue;
+        };
+        let auth = match auth {
+            Ok(PreAuthorization::Route {
+                source,
+                destinations,
+            }) => virtual_edit::DuplicateAuthorization::Route {
+                source,
+                destinations,
+            },
+            Ok(PreAuthorization::Disk(auth)) => virtual_edit::DuplicateAuthorization::Disk(auth),
+            Err(error) => {
+                duplicate_previews[index] = Some(Err(error));
+                continue;
+            }
+        };
+        let unit = &units[index];
+        let validation = virtual_edit::validate_duplicate(
+            state,
+            scope,
+            &unit.path,
+            unit.move_to.as_deref(),
+            unit,
+            unit_conditions[index].1.as_deref(),
+            auth,
+        )
+        .await;
+        duplicate_previews[index] = Some(validation.map_err(|error| error.to_string()));
+    }
+
     let mut identities = Vec::with_capacity(units.len());
     let mut result_indices = HashMap::new();
     let mut results: Vec<TargetResult> = Vec::new();
     let mut feedbacks: Vec<Option<VirtualFileFeedback>> = Vec::new();
-    for unit in &units {
+    for (unit, planned) in units.iter().zip(&planned_destinations) {
         let mut unit_keys = Vec::new();
-        for path in std::iter::once(&unit.path).chain(unit.destinations.iter()) {
+        for path in std::iter::once(&unit.path).chain(planned.iter()) {
             let identity = key(path, &path_policy);
             if !result_indices.contains_key(&identity) {
                 result_indices.insert(identity.clone(), results.len());
@@ -275,87 +680,279 @@ pub(super) async fn execute(
         }
         identities.push(unit_keys);
     }
+    let unit_keys_all = identities.clone();
     let mut failed = HashSet::new();
     let mut failed_disk = HashSet::new();
-    let mut canonical_disk: HashMap<PathBuf, String> = HashMap::new();
-    let mut hidden_results = HashSet::new();
     let mut active_results = HashSet::new();
-    for (index, (unit, mut keys)) in units.iter().zip(identities).enumerate() {
+    let mut unit_outcomes: Vec<Option<Result<UnitSuccess, String>>> = vec![None; units.len()];
+    for (index, (unit, keys)) in units.iter().zip(identities).enumerate() {
         let source_kind = parse_virtual_target(&unit.path);
         let destination_kind = unit.move_to.as_deref().map(parse_virtual_target).transpose();
-        let duplicate = unique_keys[index].as_ref().is_some_and(|identity| unique_counts.get(identity).copied().unwrap_or(0) > 1);
+        let planned = &planned_destinations[index];
         let pinned = preflight[index].take();
         let mut resolved = std::mem::take(&mut preflight_resolved[index]);
         let mut effects = apply::EndpointEffects::default();
         let mut rejected_destinations = Vec::new();
         let credit_path = results[result_indices[&keys[0]]].path.clone();
-        let result = if let Err((error, rejected)) = validate_destinations(&unit.path, &unit.destinations) {
+        let mut result_withheld = false;
+        let mut result_committed = None;
+        let result = if let Err((error, rejected)) = validate_destinations(&unit.path, planned) {
             rejected_destinations = rejected;
             Err(error)
-        } else if duplicate {
-            Err(policy::tool_error("duplicate edit target"))
+        } else if conflicting_units.contains(&index) {
+            rejected_destinations = planned.to_vec();
+            Err(policy::tool_error(
+                "conflicting edit targets resolve to the same destination",
+            ))
         } else if keys.iter().any(|identity| failed.contains(identity)) {
             Err(policy::tool_error("dependent edit target failed"))
+        } else if duplicate_of.contains_key(&index) {
+            let primary = duplicate_of[&index];
+            match unit_outcomes.get(primary).and_then(Option::as_ref).cloned() {
+                Some(Ok(primary_success)) => {
+                    let shared_original = keys
+                        .iter()
+                        .all(|identity| unit_keys_all[primary].contains(identity));
+                    if shared_original {
+                        Ok(String::new())
+                    } else {
+                        let preview = duplicate_previews.get_mut(index).and_then(Option::take);
+                        match preview {
+                            Some(Ok(preview)) => {
+                                let committed = primary_success
+                                    .committed
+                                    .clone()
+                                    .unwrap_or(virtual_edit::CommittedDestination::Noop);
+                                match virtual_edit::finalize_duplicate(
+                                    state,
+                                    scope,
+                                    &execution_id,
+                                    &credit_path,
+                                    preview,
+                                    &committed,
+                                    primary_success.withheld,
+                                    display.as_mut(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(output)) => {
+                                        result_withheld = false;
+                                        Ok(output)
+                                    }
+                                    Ok(None) => {
+                                        result_withheld = true;
+                                        Ok(String::new())
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            Some(Err(error)) => Err(policy::tool_error(error)),
+                            None => Err(policy::tool_error(
+                                "duplicate edit target has no validated chain",
+                            )),
+                        }
+                    }
+                }
+                Some(Err(message)) => Err(policy::tool_error(message)),
+                None => Err(policy::tool_error("duplicate edit target has no prior outcome")),
+            }
         } else if let Some(Err(error)) = pinned.as_ref() {
             Err(policy::tool_error(error.clone()))
         } else {
             match (source_kind, destination_kind, pinned) {
                 (Err(error), _, _) | (_, Err(error), _) => Err(error),
-                (Ok(Some(source)), Ok(Some(Some(destination))), _) if !source.prefix.eq_ignore_ascii_case(destination.prefix) => Err(policy::tool_error("edit moves cannot cross virtual providers")),
-                (Ok(Some(_)), Ok(Some(None)), _) | (Ok(None), Ok(Some(Some(_))), _) => Err(policy::tool_error("edit moves cannot cross disk and virtual domains")),
-                (Ok(Some(_)), _, pinned) => {
-                    let pinned = match pinned { Some(Ok(PreAuthorization::Virtual(auth))) => Some(auth), _ => None };
-                    virtual_edit::execute_unit(state, scope, workspace, &unit.path, unit.move_to.as_deref(), call_id, description, mode, snapshot.input.as_deref().unwrap_or_default(), unit, &execution_id, &credit_path, display.as_mut(), pinned, &mut effects).await
+                (Ok(Some(source)), Ok(Some(Some(destination))), _)
+                    if !source.prefix.eq_ignore_ascii_case(destination.prefix) =>
+                {
+                    Err(policy::tool_error("edit moves cannot cross virtual providers"))
                 }
-                (Ok(None), _, pinned) => {
-                    let pinned = match pinned { Some(Ok(PreAuthorization::Disk(auth))) => Some(auth), _ => None };
-                    disk_unit::execute_unit(state, scope, workspace, unit, call_id, description, mode, snapshot.input.as_deref().unwrap_or_default(), display.as_mut(), pinned, &failed_disk, &mut resolved, &execution_id, &credit_path, &mut effects).await
+                (Ok(Some(_)), Ok(Some(None)), _) | (Ok(None), Ok(Some(Some(_))), _) => {
+                    Err(policy::tool_error("edit moves cannot cross disk and virtual domains"))
                 }
+                (
+                    Ok(Some(_)),
+                    _,
+                    Some(Ok(PreAuthorization::Route {
+                        source,
+                        destinations,
+                    })),
+                ) => {
+                    let mut duplicate_requests = Vec::new();
+                    if let Some(duplicate_indices) = duplicates_by_primary.remove(&index) {
+                        for duplicate_index in duplicate_indices {
+                            let duplicate_auth = match preflight[duplicate_index].take() {
+                                Some(Ok(PreAuthorization::Route {
+                                    source,
+                                    destinations,
+                                })) => virtual_edit::DuplicateAuthorization::Route {
+                                    source,
+                                    destinations,
+                                },
+                                Some(Ok(PreAuthorization::Disk(auth))) => {
+                                    virtual_edit::DuplicateAuthorization::Disk(auth)
+                                }
+                                Some(Err(error)) => {
+                                    duplicate_previews[duplicate_index] = Some(Err(error));
+                                    continue;
+                                }
+                                None => {
+                                    duplicate_previews[duplicate_index] = Some(Err(
+                                        "duplicate edit target was not authorized".into(),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let duplicate_unit = &units[duplicate_index];
+                            duplicate_requests.push(virtual_edit::DuplicateRequest {
+                                index: duplicate_index,
+                                unit: duplicate_unit,
+                                path: &duplicate_unit.path,
+                                destination: duplicate_unit.move_to.as_deref(),
+                                tag: unit_conditions[duplicate_index].1.as_deref(),
+                                authorization: duplicate_auth,
+                            });
+                        }
+                    }
+                    match virtual_edit::execute_unit(
+                        state,
+                        scope,
+                        workspace,
+                        &unit.path,
+                        unit.move_to.as_deref(),
+                        mode,
+                        input,
+                        unit,
+                        &execution_id,
+                        &credit_path,
+                        display.as_mut(),
+                        source,
+                        destinations,
+                        duplicate_requests,
+                        &mut effects,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            for (duplicate_index, result) in outcome.duplicates {
+                                duplicate_previews[duplicate_index] =
+                                    Some(result.map_err(|error| error.to_string()));
+                            }
+                            result_withheld = effects.content_withheld;
+                            result_committed = Some(outcome.committed);
+                            Ok(outcome.output)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                (Ok(Some(_)), _, _) => Err(policy::tool_error("edit target was not authorized")),
+                (Ok(None), _, Some(Ok(PreAuthorization::Disk(auth)))) => {
+                    disk_unit::execute_unit(
+                        state,
+                        scope,
+                        workspace,
+                        unit,
+                        call_id,
+                        description,
+                        mode,
+                        input,
+                        display.as_mut(),
+                        Some(auth),
+                        &failed_disk,
+                        &mut resolved,
+                        &execution_id,
+                        &credit_path,
+                        &mut effects,
+                    )
+                    .await
+                }
+                (Ok(None), _, _) => Err(policy::tool_error("edit target was not authorized")),
             }
         };
+        if duplicate_of.contains_key(&index) {
+            let primary = duplicate_of[&index];
+            let shared_original = keys
+                .iter()
+                .all(|identity| unit_keys_all[primary].contains(identity));
+            for identity in &keys {
+                if let Some(slot) = result_indices.get(identity) {
+                    active_results.insert(*slot);
+                }
+            }
+            match (&result, shared_original) {
+                (Ok(output), false) => {
+                    for identity in &keys {
+                        let Some(slot) = result_indices.get(identity) else {
+                            continue;
+                        };
+                        if result_withheld {
+                            results[*slot].output = None;
+                        } else if results[*slot].output.is_none() && !output.is_empty() {
+                            results[*slot].output = Some(output.clone());
+                        }
+                    }
+                }
+                (Err(error), _) => {
+                    for identity in &keys {
+                        let Some(slot) = result_indices.get(identity) else {
+                            continue;
+                        };
+                        results[*slot].status = "failure".into();
+                        results[*slot].error = Some(error.to_string());
+                        failed.insert(identity.clone());
+                    }
+                }
+                (Ok(_), true) => {}
+            }
+            continue;
+        }
+        unit_outcomes[index] = Some(match &result {
+            Ok(_) => Ok(UnitSuccess {
+                committed: result_committed.clone(),
+                withheld: result_withheld,
+            }),
+            Err(error) => Err(error.to_string()),
+        });
         if resolved.is_empty() {
             if let Some(UniqueIdentity::Disk(canonical)) = &unique_keys[index] {
                 resolved.push((unit.path.clone(), canonical.clone()));
             }
         }
-        let mut aliases = HashMap::new();
-        for (requested, canonical) in &resolved {
-            let identity = key(requested, path_policy);
-            let canonical_identity = format!("disk:{}", canonical.display());
-            let first = if let Some(first) = canonical_disk.get(canonical) {
-                first.clone()
-            } else if result_indices.contains_key(&identity) {
-                canonical_disk.insert(canonical.clone(), identity.clone());
-                identity.clone()
-            } else {
-                continue;
-            };
-            if first != canonical_identity { aliases.insert(canonical_identity, first.clone()); }
-            if first != identity {
-                if let Some(index) = result_indices.get(&identity) {
-                    hidden_results.insert(*index);
-                    state.remap_virtual_edit_path(scope, &execution_id, &results[*index].path, &results[result_indices[&first]].path);
-                }
-                aliases.insert(identity, first);
-            }
-        }
         let source = key(&unit.path, &path_policy);
         let destinations = endpoint_destinations(unit, &rejected_destinations, &effects, path_policy);
-        let committed: HashSet<String> = effects.committed.iter().map(|path| key(path, &path_policy)).collect();
-        let (source, destinations, committed) = canonicalize_endpoints(&mut keys, source, destinations, committed, &aliases);
+        let committed: HashSet<String> = effects
+            .committed
+            .iter()
+            .map(|path| key(path, &path_policy))
+            .collect();
         for (requested, canonical) in resolved {
             let identity = key(&requested, path_policy);
-            let identity = aliases.get(&identity).unwrap_or(&identity);
-            let relevant = identity == &source || destinations.contains(identity) || committed.contains(identity);
-            if relevant && result.is_err() && !committed.contains(identity) { failed_disk.insert(canonical); }
+            let relevant = identity == source
+                || destinations.contains(&identity)
+                || committed.contains(&identity);
+            if relevant && result.is_err() && !committed.contains(&identity) {
+                failed_disk.insert(canonical);
+            }
         }
         let feedback = effects.feedback.take();
-        let feedback_target = feedback.as_ref().map(|effect| {
-            let identity = key(&effect.path, path_policy);
-            aliases.get(&identity).cloned().unwrap_or(identity)
-        });
+        let feedback_target = feedback
+            .as_ref()
+            .map(|effect| key(&effect.path, path_policy));
         let feedback_value = feedback.as_ref().and_then(|effect| effect.feedback.as_ref());
-        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &result_indices, &mut results, &mut feedbacks, feedback_target.as_deref(), feedback_value, effects.content_withheld, &mut active_results, &mut failed);
+        aggregate_endpoints(
+            keys,
+            &source,
+            &destinations,
+            &committed,
+            &result,
+            &result_indices,
+            &mut results,
+            &mut feedbacks,
+            feedback_target.as_deref(),
+            feedback_value,
+            effects.content_withheld,
+            &mut active_results,
+            &mut failed,
+        );
     }
     if let (Some(presentation), Some(display)) = (presentation, display) {
         if let Some(extra) = display.into_extra() {
@@ -364,8 +961,7 @@ pub(super) async fn execute(
     }
     let results = results.into_iter().zip(feedbacks).enumerate()
         .filter_map(|(index, (result, feedback))| {
-            (active_results.contains(&index) && !hidden_results.contains(&index))
-                .then(|| result.with_feedback(feedback))
+            active_results.contains(&index).then(|| result.with_feedback(feedback))
         }).collect();
     let results = enrich_malformed_results(scope, results);
     let output = envelope(results, workspace.max_output_bytes);
@@ -499,48 +1095,6 @@ mod alias_regression_tests {
 
     fn target(path: &str) -> TargetResult {
         TargetResult { path: path.into(), status: "success".into(), output: None, error: None, truncated: false, feedback: None }
-    }
-
-    #[test]
-    fn alias_source_failure_updates_prior_success() {
-        let mut results = vec![target("/real"), target("/link")];
-        results[0].output = Some("earlier edit".into());
-        let indices = HashMap::from([("real".into(), 0), ("link".into(), 1)]);
-        let aliases = HashMap::from([("link".into(), "real".into())]);
-        let mut keys = vec!["link".into()];
-        let (source, destinations, committed) = canonicalize_endpoints(
-            &mut keys, "link".into(), HashSet::new(), HashSet::new(), &aliases,
-        );
-        let mut active = HashSet::from([0]);
-        let mut failed = HashSet::new();
-        let mut feedbacks = vec![None; results.len()];
-        let result = Err(policy::tool_error("hunk did not match"));
-        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
-        assert_eq!(results[0].status, "failure");
-        assert!(results[0].error.as_deref().unwrap().contains("hunk did not match"));
-        assert_eq!(active, HashSet::from([0]));
-        assert_eq!(failed, HashSet::from(["real".into()]));
-    }
-
-    #[test]
-    fn destination_alias_commit_is_not_marked_failed() {
-        let mut results = vec![target("/source"), target("/destination"), target("/link")];
-        let indices = HashMap::from([("source".into(), 0), ("destination".into(), 1), ("link".into(), 2)]);
-        let aliases = HashMap::from([("link".into(), "destination".into())]);
-        let mut keys = vec!["source".into(), "link".into()];
-        let (source, destinations, committed) = canonicalize_endpoints(
-            &mut keys, "source".into(), HashSet::from(["link".into()]),
-            HashSet::from(["link".into()]), &aliases,
-        );
-        let mut active = HashSet::new();
-        let mut failed = HashSet::new();
-        let mut feedbacks = vec![None; results.len()];
-        let result = Err(policy::tool_error("source removal failed"));
-        aggregate_endpoints(keys, &source, &destinations, &committed, &result, &indices, &mut results, &mut feedbacks, None, None, false, &mut active, &mut failed);
-        assert_eq!(results[0].status, "failure");
-        assert_eq!(results[1].status, "success");
-        assert_eq!(active, HashSet::from([0, 1]));
-        assert_eq!(failed, HashSet::from(["source".into()]));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::display::{llm_error_notice, turn_error_notice};
 use crate::config::CliConfig;
 #[cfg(feature = "tui")]
 use crate::config::ToolResultMode;
-use crate::config::{read_section, CONFIG_NAMESPACE};
+use crate::config::{canonical_data_root, read_section_with_root, CONFIG_NAMESPACE};
 use crate::history::History;
 #[cfg(feature = "tui")]
 use crate::local_state::LocalState;
@@ -2942,9 +2942,10 @@ impl Ui {
         let snapshot = self.scope.config();
         #[cfg(feature = "tui")]
         let previous_version = self.config_version;
-        let parsed = match read_section(
+        let parsed = match read_section_with_root(
             snapshot.raw_section(CONFIG_NAMESPACE),
             &self.resolution,
+            canonical_data_root(&self.scope, &self.resolution).as_deref(),
         ) {
             Ok(config) => config,
             Err(error) => {
@@ -13668,11 +13669,17 @@ mod thinking_tests {
     }
 
     fn frontend_config_value(config: &CliConfig) -> serde_json::Value {
+        let mut cli = serde_json::to_value(config).expect("CLI config serializes");
+        if config.local_state_dir.as_os_str().is_empty() {
+            if let Some(object) = cli.as_object_mut() {
+                object.remove("local_state_dir");
+            }
+        }
         serde_json::json!({
             "top_status_bar": rcode_protocol::DEFAULT_TOP_STATUS_TEMPLATE,
             "status_bar": rcode_protocol::DEFAULT_BOTTOM_STATUS_TEMPLATE,
             "turn_footer": rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE,
-            "cli": config
+            "cli": cli
         })
     }
 

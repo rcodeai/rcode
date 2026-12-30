@@ -5,7 +5,7 @@ description: How rcode finds, merges, and reloads configuration.
 
 # Configuration overview
 
-`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides and owner-scoped extension overrides through `rcode-config-loader`.
+`rcode-chatbot` and `rcode-daemon` load the default `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default data root `~/.rcode`) or a higher-priority selected file, together with structured `RCODE__*` environment overrides and owner-scoped extension overrides through `rcode-config-loader`.
 
 `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
 
@@ -25,12 +25,14 @@ At startup, rcode selects a single TOML path using these sources in priority ord
 2. `RCODE__CONFIG_LOADER__PATH`, when set to a non-empty path.
 3. The preset's explicit `config_loader.path` override.
 4. The preset's default `config_loader.path`.
-5. The default home path: `~/.rcode/shared/config.toml` (Unix: `$HOME/.rcode/shared/config.toml`; Windows: `%USERPROFILE%\.rcode\shared\config.toml`). If missing at startup and no explicit selector was chosen, the loader creates a comment-only starter.
-6. No TOML file, if the default home path is unavailable or fallback-file creation fails.
+5. The default data-root path: `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default data root `~/.rcode`; Unix home uses `$HOME`, Windows uses `%USERPROFILE%`). If missing at startup and no explicit selector was chosen, the loader creates a comment-only starter.
+6. No TOML file, if no data root or home is available or fallback-file creation fails.
+
+The data root is selected before configuration sources are prepared by bootstrap: `--data-dir` > `RCODE_DATA_DIR` > an injected `DataRoot` > `<home>/.rcode`. It is not a TOML field or configuration selector; explicit selectors (items 1–4) remain authoritative regardless of the selected root. Changing the root requires a restart.
 
 The default path is a startup fallback: when its file is missing, startup creates parent directories and a comment-only template without overwriting an existing file.
 
-If home resolution or file creation fails, rcode logs a warning and continues without a config file using preset/built-in defaults. By contrast, an explicit selector (items 1–4) is tried as-is; a missing explicitly selected file fails startup and is never auto-created.
+If no data root or home is available, or file creation fails, rcode logs a warning and continues without a config file using preset/built-in defaults. By contrast, an explicit selector (items 1–4) is tried as-is; a missing explicitly selected file fails startup and is never auto-created.
 
 The chosen path is fixed for the lifetime of the process. A reload rereads that same file and does not create a missing one or search for a different path.
 
@@ -76,7 +78,7 @@ export RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT=false
 export RCODE__SHELL__DEFAULT_ACTION=deny
 ```
 
-The `RCODE__FRONTEND__TOP_STATUS_BAR` variable targets `frontend.top_status_bar`; its JSON array sets the template to `["{session}"]`. `false` becomes a boolean, `0` an integer, and `RCODE__SHELL__DEFAULT_ACTION=deny` sets a string. Structured rcode overrides are read only by presets that include `rcode-config-loader`.
+The `RCODE__FRONTEND__TOP_STATUS_BAR` variable targets `frontend.top_status_bar`; its JSON array sets the template to `["{session}"]`. `false` becomes a boolean, `0` an integer, and `RCODE__SHELL__DEFAULT_ACTION=deny` sets a string. Structured rcode overrides are read only by presets that include `rcode-config-loader`. The data root is not a configuration key: `--data-dir` and `RCODE_DATA_DIR` are bootstrap-only and are not parsed as `RCODE__*` overrides.
 
 ## Command-based string values
 
@@ -101,7 +103,6 @@ These sections support partial TOML tables: include only the values you want to 
 - `[agent_runtime]`
 - `[tool_runtime]`
 - `[shell]`
-- `[data_store]`
 - `[context_management]`
 - `[config_loader]`
 - `[frontend]` for shared status-bar and turn-footer templates
@@ -115,7 +116,7 @@ These sections support partial TOML tables: include only the values you want to 
 
 A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 
-`[data_store]` and `[context_management]` are optional partial sections with built-in defaults. `data_store.shared_dir` and `data_store.local_dir` require a restart. See [data store](/configuration/data-store) and [context management](/configuration/context-management).
+`[context_management]` is an optional partial section with built-in defaults. Data storage has no `[data_store]` configuration section: the data root is bootstrap-only, and removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown. See [data store](/configuration/data-store) and [context management](/configuration/context-management).
 
 ## NewSession settings
 

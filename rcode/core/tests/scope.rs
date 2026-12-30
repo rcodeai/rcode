@@ -155,6 +155,47 @@ fn state_type_mismatch_is_reported() {
 }
 
 #[test]
+fn get_ordered_local_values_returns_lineage_locals_root_to_self() {
+    let root = Scope::new_root(empty_config());
+    assert_eq!(
+        root.get_ordered_local_values(&NAME_KEY).unwrap(),
+        Vec::<String>::new()
+    );
+
+    root.set_local(&NAME_KEY, "root".to_string());
+    let child = root.fork();
+    let grandchild = child.fork();
+    grandchild.set_local(&NAME_KEY, "grandchild".to_string());
+    let leaf = grandchild.fork();
+    leaf.set_local(&NAME_KEY, "leaf".to_string());
+
+    // Missing scopes are omitted and shadowed values remain ordered root-to-self.
+    assert_eq!(
+        child.get_ordered_local_values(&NAME_KEY).unwrap(),
+        vec!["root".to_string()]
+    );
+    assert_eq!(
+        grandchild.get_ordered_local_values(&NAME_KEY).unwrap(),
+        vec!["root".to_string(), "grandchild".to_string()]
+    );
+    assert_eq!(
+        leaf.get_ordered_local_values(&NAME_KEY).unwrap(),
+        vec![
+            "root".to_string(),
+            "grandchild".to_string(),
+            "leaf".to_string()
+        ]
+    );
+
+    // Type mismatch anywhere along the chain surfaces as StateTypeMismatch.
+    let wrong = StateKey::<u64>::new("test.name");
+    assert!(matches!(
+        leaf.get_ordered_local_values(&wrong),
+        Err(CoreError::StateTypeMismatch { .. })
+    ));
+}
+
+#[test]
 fn remove_local_returns_removed_value() {
     let root = Scope::new_root(empty_config());
     root.set_local(&NAME_KEY, "value".to_string());

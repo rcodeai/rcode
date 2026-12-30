@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
 use std::marker::PhantomData;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -31,11 +31,94 @@ pub enum DataScope {
     Local,
 }
 
-/// Absolute canonical existing root directories returned after activation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataRoots {
-    pub shared: PathBuf,
-    pub local: PathBuf,
+/// Immutable absolute data root selected before configuration source preparation.
+///
+/// Spec: PROTO-API-15
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DataRoot {
+    path: PathBuf,
+}
+
+impl DataRoot {
+    /// Wraps one non-empty absolute lexical path without expansion, canonicalization, or I/O.
+    ///
+    /// Spec: PROTO-API-15
+    pub fn new(path: PathBuf) -> CoreResult<Self> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.is_empty() || bytes.first() == Some(&b'~') || !path.is_absolute() {
+            return Err(invalid_data_root());
+        }
+        Ok(Self { path })
+    }
+
+    /// Returns the stored absolute path verbatim.
+    ///
+    /// Spec: PROTO-API-15
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Pure selector for the single immutable data root.
+    ///
+    /// Precedence: `argument` > non-empty `environment` > `injected` > `home/.rcode`.
+    /// A leading `~` or `~/...` (native Windows `~\...`) expands only from the supplied `home`.
+    ///
+    /// Spec: PROTO-API-15
+    pub fn resolve(
+        argument: Option<&Path>,
+        environment: Option<&Path>,
+        injected: Option<&DataRoot>,
+        home: Option<&Path>,
+    ) -> CoreResult<Option<DataRoot>> {
+        let explicit = match (argument, environment) {
+            (Some(raw), _) => Some(expand_explicit_root(raw, home)?),
+            (None, Some(raw)) if !raw.as_os_str().is_empty() => {
+                Some(expand_explicit_root(raw, home)?)
+            }
+            (None, _) => None,
+        };
+        if let Some(root) = explicit {
+            if let Some(existing) = injected {
+                if existing != &root {
+                    return Err(invalid_data_root());
+                }
+            }
+            return Ok(Some(root));
+        }
+        if let Some(existing) = injected {
+            return Ok(Some(existing.clone()));
+        }
+        match home {
+            Some(home) => DataRoot::new(home.join(".rcode")).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+fn invalid_data_root() -> CoreError {
+    CoreError::Config("invalid data root".to_string())
+}
+
+fn expand_explicit_root(raw: &Path, home: Option<&Path>) -> CoreResult<DataRoot> {
+    if raw.as_os_str().as_encoded_bytes().first() == Some(&b'~') {
+        let mut components = raw.components();
+        let bare = matches!(
+            components.next(),
+            Some(std::path::Component::Normal(part)) if part.to_str() == Some("~")
+        );
+        if !bare {
+            return Err(invalid_data_root());
+        }
+        let home = home.ok_or_else(invalid_data_root)?;
+        let rest = raw.strip_prefix("~").map_err(|_| invalid_data_root())?;
+        let expanded = if rest.as_os_str().is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
+        return DataRoot::new(expanded);
+    }
+    DataRoot::new(raw.to_path_buf())
 }
 
 /// Opaque validated data namespace spelling.
@@ -182,7 +265,10 @@ pub enum DataMutationOutcome {
 /// Spec: PROTO-API-15
 #[async_trait::async_trait]
 pub trait DataStore: Send + Sync {
-    fn roots(&self) -> CoreResult<DataRoots>;
+    /// Returns the activated immutable data root used to derive the fixed shared/local subtrees.
+    ///
+    /// Spec: PROTO-API-15
+    fn data_root(&self) -> CoreResult<DataRoot>;
 
     async fn extension_dir(&self, scope: DataScope, extension: &str) -> CoreResult<PathBuf>;
 
@@ -860,6 +946,21 @@ mod tests {
         DataNamespace::parse(raw).unwrap()
     }
 
+    fn test_root(name: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:\\rcode-test\\{name}"))
+        } else {
+            PathBuf::from(format!("/rcode-test/{name}"))
+        }
+    }
+
+    fn assert_value_free_config<T>(result: CoreResult<T>, forbidden: &str) {
+        let error = result.err().expect("expected value-free config error");
+        assert!(matches!(error, CoreError::Config(_)));
+        assert!(!error.to_string().contains(forbidden));
+        assert!(!format!("{error:?}").contains(forbidden));
+    }
+
     #[derive(Default)]
     struct MemoryData {
         entries: Mutex<HashMap<(String, String, String), DataEntry>>,
@@ -1021,11 +1122,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DataStore for MockStore {
-        fn roots(&self) -> CoreResult<DataRoots> {
-            Ok(DataRoots {
-                shared: PathBuf::from("/shared"),
-                local: PathBuf::from("/local"),
-            })
+        fn data_root(&self) -> CoreResult<DataRoot> {
+            DataRoot::new(test_root("data"))
         }
 
         async fn extension_dir(
@@ -1282,6 +1380,152 @@ mod tests {
         fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
             Err(<S::Error as serde::ser::Error>::custom("secret-value"))
         }
+    }
+
+    #[test]
+    fn data_root_new_validates_and_preserves_absolute_lexical_paths() {
+        let raw = test_root("lexical").join("nested").join("..").join("leaf");
+        let root = DataRoot::new(raw.clone()).unwrap();
+        assert_eq!(root.path(), raw.as_path());
+
+        for invalid in [
+            PathBuf::new(),
+            PathBuf::from("relative/data"),
+            PathBuf::from("./relative"),
+            PathBuf::from("~"),
+            PathBuf::from("~/data"),
+            PathBuf::from("~user/data"),
+        ] {
+            let forbidden = invalid.to_string_lossy().to_string();
+            let result = DataRoot::new(invalid);
+            if forbidden.is_empty() {
+                assert!(matches!(result, Err(CoreError::Config(_))));
+            } else {
+                assert_value_free_config(result, &forbidden);
+            }
+        }
+    }
+
+    #[test]
+    fn data_root_resolve_uses_pure_precedence_and_home_expansion() {
+        let home = if cfg!(windows) {
+            Path::new("C:\\home\\u")
+        } else {
+            Path::new("/home/u")
+        };
+        let argument = test_root("argument");
+        let environment = test_root("environment");
+        let injected = DataRoot::new(test_root("injected")).unwrap();
+
+        assert_eq!(
+            DataRoot::resolve(Some(&argument), Some(&environment), None, Some(home))
+                .unwrap()
+                .unwrap()
+                .path(),
+            argument.as_path()
+        );
+        assert_eq!(
+            DataRoot::resolve(None, Some(&environment), None, Some(home))
+                .unwrap()
+                .unwrap()
+                .path(),
+            environment.as_path()
+        );
+        assert_eq!(
+            DataRoot::resolve(None, None, Some(&injected), Some(home))
+                .unwrap()
+                .unwrap(),
+            injected
+        );
+        assert_eq!(
+            DataRoot::resolve(None, Some(Path::new("")), Some(&injected), Some(home))
+                .unwrap()
+                .unwrap(),
+            injected
+        );
+        assert_eq!(
+            DataRoot::resolve(None, None, Some(&injected), None)
+                .unwrap()
+                .unwrap(),
+            injected
+        );
+        let default_root = DataRoot::resolve(None, None, None, Some(home))
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_root.path(), home.join(".rcode").as_path());
+        assert!(DataRoot::resolve(None, Some(Path::new("")), None, Some(home))
+            .unwrap()
+            .is_some());
+        assert!(DataRoot::resolve(None, None, None, None).unwrap().is_none());
+
+        assert_eq!(
+            DataRoot::resolve(Some(injected.path()), None, Some(&injected), Some(home))
+                .unwrap()
+                .unwrap(),
+            injected
+        );
+        let conflict = DataRoot::resolve(Some(&argument), None, Some(&injected), Some(home));
+        assert_value_free_config(conflict, argument.to_string_lossy().as_ref());
+
+        assert_eq!(
+            DataRoot::resolve(Some(Path::new("~/custom")), None, None, Some(home))
+                .unwrap()
+                .unwrap()
+                .path(),
+            home.join("custom").as_path()
+        );
+        assert_eq!(
+            DataRoot::resolve(Some(Path::new("~")), None, None, Some(home))
+                .unwrap()
+                .unwrap()
+                .path(),
+            home
+        );
+        assert_eq!(
+            DataRoot::resolve(None, Some(Path::new("~/env")), None, Some(home))
+                .unwrap()
+                .unwrap()
+                .path(),
+            home.join("env").as_path()
+        );
+
+        assert_value_free_config(
+            DataRoot::resolve(Some(Path::new("~")), None, None, None),
+            "~",
+        );
+        assert_value_free_config(
+            DataRoot::resolve(Some(Path::new("~/x")), None, None, None),
+            "~/x",
+        );
+        assert_value_free_config(
+            DataRoot::resolve(Some(Path::new("~user/x")), None, None, Some(home)),
+            "~user",
+        );
+        assert_value_free_config(
+            DataRoot::resolve(Some(Path::new("")), None, None, Some(home)),
+            "/",
+        );
+        assert_value_free_config(
+            DataRoot::resolve(Some(Path::new("relative/x")), Some(&environment), None, Some(home)),
+            "relative/x",
+        );
+        assert_value_free_config(
+            DataRoot::resolve(None, Some(Path::new("relative/env")), Some(&injected), Some(home)),
+            "relative/env",
+        );
+        assert_value_free_config(
+            DataRoot::resolve(None, None, None, Some(Path::new("relative-home"))),
+            "relative-home",
+        );
+    }
+
+    #[test]
+    fn data_store_exposes_activated_data_root() {
+        let store = MockStore::new();
+        assert_eq!(
+            store.data_root().unwrap().path(),
+            test_root("data").as_path()
+        );
     }
 
     #[test]

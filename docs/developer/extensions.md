@@ -23,7 +23,11 @@ The inventory below is generated from `rcode/extensions/*/Cargo.toml` by `cargo 
 
 A composition includes only its declared extensions; there is no global lifecycle backend requirement. Optional extensions may be present or absent with their documented degradation.
 
-`rcode-data-store` owns shared and local roots for extension data and global small JSON data with revisions and atomic replacement. Session small data is owned exclusively by `rcode-session-store` under the session lease. Extensions must use these provided services rather than assuming a fixed directory layout or writing session data globally.
+`rcode-data-store` provides the root `DataStore` service over the bootstrap-selected `DataRoot` (`--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`). It owns fixed `<DataRoot>/shared` and `<DataRoot>/local` subtrees for extension directories and global small JSON data with revisions and atomic replacement. There is no `[data_store]` configuration section, and removed `shared_dir`/`local_dir` keys are rejected.
+
+Extensions read the root `Arc<DataRoot>` service and use `DataStore::data_root()` or `DataStore::extension_dir(DataScope, extension)` rather than assuming a layout. Global namespaces use typed `DataMap<T>` or raw `get`/`contains`/`keys`/`set`/`remove`/`clear`.
+
+Session small data is owned exclusively by `rcode-session-store` under the session lease. DataStore delegates it through `current_session_data` and `open_session_data` and never stores session data beneath the data root. Extensions must use these provided services rather than writing session data globally.
 
 `rcode-context-management` owns request compaction, usage status, the `context://` virtual-file provider, and image normalization. Chatbot and daemon include both `rcode-data-store` and `rcode-context-management`; minimal includes neither. Optional context features and image-bearing requests fail explicitly when the extension is absent.
 

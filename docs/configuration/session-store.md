@@ -15,7 +15,9 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 
 <ConfigSectionTable section="session_store" />
 
-For JSONL, the default session directory is `~/.rcode/local/sessions/<id>/data/`, with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory. The lease lock lives at `~/.rcode/local/sessions/<id>.lock` by default, or `<data_dir>/sessions/<id>.lock` with an explicit `data_dir`.
+For JSONL, the default session directory is `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root `~/.rcode`), with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, and an `agents/` directory with one history file per agent. The lease lock lives at `<DataRoot>/local/sessions/<id>.lock` by default.
+
+Bootstrap resolves the root before configuration sources; omitted `data_dir` follows that immutable root. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory, and the lease lock lives at `<data_dir>/sessions/<id>.lock`.
 
 Both official backends preserve complete per-agent histories and report no removals through the append receipt; no count-based pruning or compaction rewrites stored messages. A custom `SessionStore` implementation that removes history messages must report its exact removals through that receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
 
@@ -35,7 +37,7 @@ Owner ordinary classification, including transitive sensitivity, decides capture
 
 ## Session data
 
-Session-scoped small data is stored by `SessionStore`, separate from global namespaces owned by `data_store`. JSONL keeps it in `session_data.jsonl` beside `meta.json` as an append-only v1 journal of `set`, `remove`, and `clear` operations scoped by owner and namespace.
+Session-scoped small data is stored by `SessionStore`, separate from global namespaces owned by `rcode-data-store`. DataStore delegates session data only through the session capability and store boundary. JSONL keeps it in `session_data.jsonl` beside `meta.json` as an append-only v1 journal of `set`, `remove`, and `clear` operations scoped by owner and namespace.
 
 Each record is applied in order under the session lease, with the completed newline as the visibility boundary. Reads ignore an incomplete final tail, which is truncated only before an exclusive write. Malformed complete records, identity mismatches, unknown versions, and over-limit data fail closed; a revision conflict or no-op writes nothing.
 
@@ -123,7 +125,7 @@ Child registrations preserve their optional immutable display titles and creatio
 
 ### Explicit JSONL configuration
 
-Use this complete form when configuring a custom preset or when you want the required values visible in the file. Omitting `data_dir` selects the default home-directory layout.
+Use this complete form when configuring a custom preset or when you want the required values visible in the file. Omitting `data_dir` selects the default root layout.
 
 ```toml
 [session_store]

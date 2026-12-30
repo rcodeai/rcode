@@ -639,3 +639,54 @@ fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
     ));
 
 }
+
+#[test]
+fn volatile_tail_marker_and_suffix_are_excluded_from_continuation_prefixes() {
+    assert_eq!(VOLATILE_TAIL_KEY, "volatile_tail_v1");
+
+    let canonical = prefix_request(false);
+    let mut with_tail = canonical.clone();
+    let mut tail = DialogMessage::system("volatile notice", 900);
+    assert!(tail.id.is_none());
+    tail.extra.insert(VOLATILE_TAIL_KEY.to_string(), json!(true));
+    tail.extra.insert("fact".to_string(), json!("visible"));
+    with_tail.messages.push(tail.clone());
+
+    let canonical_prefix = native_continuation_prefix_bytes(&canonical, 2).unwrap();
+    let tail_prefix = native_continuation_prefix_bytes(&with_tail, 2).unwrap();
+    assert_eq!(
+        canonical_prefix, tail_prefix,
+        "volatile tail entries after the canonical prefix never enter continuation bytes"
+    );
+    let rendered = String::from_utf8_lossy(&tail_prefix);
+    assert!(!rendered.contains(VOLATILE_TAIL_KEY));
+    assert!(!rendered.contains("volatile notice"));
+
+    let layer = json!({
+        "version": 1,
+        "provider": "provider.example",
+        "model": "model-x",
+        "dialect": "openai_responses",
+        "scope": "scope-1",
+        "source_prefix": "a".repeat(64),
+        "payload": [],
+    });
+    let mut canonical_compact = canonical.clone();
+    canonical_compact
+        .extra
+        .insert(NATIVE_COMPACTION_KEY.to_string(), layer.clone());
+    let mut tail_compact = with_tail.clone();
+    tail_compact
+        .extra
+        .insert(NATIVE_COMPACTION_KEY.to_string(), layer);
+    assert_eq!(
+        native_continuation_replay_prefix_bytes(&canonical_compact, 2).unwrap(),
+        native_continuation_replay_prefix_bytes(&tail_compact, 2).unwrap()
+    );
+
+    let encoded = serde_json::to_value(&tail).expect("serialize volatile tail entry");
+    assert_eq!(encoded["extra"][VOLATILE_TAIL_KEY], json!(true));
+    let roundtrip: DialogMessage =
+        serde_json::from_value(encoded).expect("deserialize volatile tail entry");
+    assert_eq!(roundtrip, tail);
+}

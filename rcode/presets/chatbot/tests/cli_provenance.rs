@@ -3,9 +3,11 @@ mod common;
 use common::{MockProvider, ProviderPlugin};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{ConfigDocument, EngineBuilder, ExtensionRegistry, HookOutcome, ScopeFilter};
+use rcode_data_store::DataRoot;
 use rcode_frontend_cli::{CliIo, FrontendCliExtension};
 use rcode_protocol::{
-    hooks, topics, FrontendOutputDisplayEvent, ToolRegistry, TurnCompletionStatus,
+    hooks, topics, DataStore, FrontendOutputDisplayEvent, ToolRegistry,
+    TurnCompletionStatus,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,12 +27,7 @@ const USER_INPUT_SENTINEL: &str = "USER_INPUT_SENTINEL sk-provenance-test";
 const PROMPT: &str = "rcode> ";
 const WAIT: Duration = Duration::from_secs(5);
 
-fn initial_config(
-    data_dir: &Path,
-    history_file: &Path,
-    data_store_shared: &Path,
-    data_store_local: &Path,
-) -> ConfigDocument {
+fn initial_config(data_dir: &Path, history_file: &Path) -> ConfigDocument {
     let agent_runtime = AgentRuntimeConfig {
         default_provider: PROVIDER_ID.to_string(),
         default_model: "chatbot-provenance-model".to_string(),
@@ -48,13 +45,6 @@ fn initial_config(
             "backend": "jsonl",
             "fsync_on_append": true,
             "data_dir": data_dir.to_string_lossy()
-        }),
-    );
-    config.insert(
-        "data_store".to_string(),
-        serde_json::json!({
-            "shared_dir": data_store_shared.to_string_lossy(),
-            "local_dir": data_store_local.to_string_lossy()
         }),
     );
     config.insert(
@@ -161,8 +151,9 @@ async fn cli_graceful_close_keeps_user_history_and_excludes_rendered_and_managed
     let temporary = tempfile::tempdir().expect("create unique provenance test directory");
     let data_dir = temporary.path().join("sessions-data");
     let history_file = temporary.path().join("cli-history.jsonl");
-    let data_store_shared = temporary.path().join("data-store-shared");
-    let data_store_local = temporary.path().join("data-store-local");
+    let data_root = temporary.path().join("data-root");
+    let data_root_service =
+        DataRoot::new(data_root.clone()).expect("validate provenance data root");
 
     let (input_reader, mut input_writer) = tokio::io::duplex(4096);
     let (output_reader, output_writer) = tokio::io::duplex(4096);
@@ -197,17 +188,14 @@ async fn cli_graceful_close_keeps_user_history_and_excludes_rendered_and_managed
     let engine = EngineBuilder::new()
         .with_registry(registry)
         .expect("install integration extensions")
-        .with_initial_config(initial_config(
-            &data_dir,
-            &history_file,
-            &data_store_shared,
-            &data_store_local,
-        ))
+        .with_initial_config(initial_config(&data_dir, &history_file))
         .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build provenance integration engine");
     let root = engine.root_scope();
+    root.register_service::<DataRoot>(Arc::new(data_root_service))
+        .expect("register provenance data root");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
 
@@ -231,6 +219,13 @@ async fn cli_graceful_close_keeps_user_history_and_excludes_rendered_and_managed
         .expect("subscribe to turn completions");
     let engine = Arc::new(engine);
     engine.init().await.expect("initialize engine and data store");
+    let data_store = root
+        .service::<dyn DataStore>()
+        .expect("data store service is registered");
+    let activated_root = data_store
+        .data_root()
+        .expect("data store is activated");
+    assert_eq!(activated_root.path(), data_root.as_path());
     let run_engine = Arc::clone(&engine);
     let engine_task = tokio::spawn(async move {
         let run_result = run_engine.run().await;
@@ -324,8 +319,8 @@ async fn cli_graceful_close_keeps_user_history_and_excludes_rendered_and_managed
         .join(&submitted_event.session_id.0);
     let mut persisted_files = Vec::new();
     collect_files(&session_root, &mut persisted_files);
-    collect_files(&data_store_shared, &mut persisted_files);
-    collect_files(&data_store_local, &mut persisted_files);
+    collect_files(&data_root.join("shared"), &mut persisted_files);
+    collect_files(&data_root.join("local"), &mut persisted_files);
     assert!(
         !persisted_files.is_empty(),
         "graceful close persists session history and any permitted local state"

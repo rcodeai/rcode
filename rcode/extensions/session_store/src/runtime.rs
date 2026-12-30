@@ -1,13 +1,12 @@
 //! Store runtime: frozen backend/layout identity plus hot-reloadable fsync settings
 //! (`STR-API-02`, `STR-API-04`).
 
-use crate::home;
 use crate::{SessionStoreConfig, StoreBackend};
 use rcode_core::{
     ConfigDiagnostic, ConfigResolutionContext, ConfigValueErrorKind, CoreError, CoreResult,
     PathExpansion, PathResolver,
 };
-use rcode_protocol::{AgentId, SessionId};
+use rcode_protocol::{AgentId, DataRoot, SessionId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -34,15 +33,15 @@ impl HotSettings {
 pub(crate) enum JsonlLayout {
     /// `<data_dir>/sessions/<session_id>/` for an explicitly configured `data_dir`.
     Explicit { data_dir: PathBuf },
-    /// `~/.rcode/local/sessions/<session_id>/data/` when `data_dir` is omitted.
-    Home { home: PathBuf },
+    /// `<data_root>/local/sessions/<session_id>/data/` when `data_dir` is omitted.
+    DataRoot { root: PathBuf },
 }
 
 impl JsonlLayout {
     pub(crate) fn sessions_root(&self) -> PathBuf {
         match self {
             Self::Explicit { data_dir } => data_dir.join("sessions"),
-            Self::Home { home } => home.join(".rcode").join("local").join("sessions"),
+            Self::DataRoot { root } => root.join("local").join("sessions"),
         }
     }
 
@@ -55,7 +54,7 @@ impl JsonlLayout {
     pub(crate) fn session_dir(&self, session_id: &SessionId) -> PathBuf {
         match self {
             Self::Explicit { .. } => self.session_root(session_id),
-            Self::Home { .. } => self.session_root(session_id).join("data"),
+            Self::DataRoot { .. } => self.session_root(session_id).join("data"),
         }
     }
 
@@ -75,7 +74,7 @@ impl JsonlLayout {
     pub(crate) fn entry_meta_path(&self, entry: &Path) -> PathBuf {
         match self {
             Self::Explicit { .. } => entry.join("meta.json"),
-            Self::Home { .. } => entry.join("data").join("meta.json"),
+            Self::DataRoot { .. } => entry.join("data").join("meta.json"),
         }
     }
 }
@@ -95,6 +94,7 @@ impl StoreRuntime {
     pub(crate) fn new(
         config: &SessionStoreConfig,
         context: Arc<ConfigResolutionContext>,
+        registered_data_root: Option<Arc<DataRoot>>,
     ) -> CoreResult<Self> {
         validate_config(config, &context)?;
         let jsonl_layout = if config.backend == StoreBackend::Jsonl {
@@ -102,7 +102,13 @@ impl StoreRuntime {
                 Some(data_dir) => JsonlLayout::Explicit {
                     data_dir: resolve_data_dir(data_dir, &context)?,
                 },
-                None => JsonlLayout::Home { home: home::resolve(&context)? },
+                None => {
+                    let root = match registered_data_root {
+                        Some(root) => root.path().to_path_buf(),
+                        None => crate::home::resolve_default_data_root(context.home_dir())?,
+                    };
+                    JsonlLayout::DataRoot { root }
+                }
             })
         } else {
             None

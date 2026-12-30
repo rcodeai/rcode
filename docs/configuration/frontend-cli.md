@@ -10,6 +10,8 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 
 <ConfigSectionTable section="frontend.cli" />
 
+When omitted, `local_state_dir` defaults to `<DataRoot>/local` (`~/.rcode/local` under the default data root), while `history_file` is unset unless configured. Both fields use `ExpandHome` path resolution, expanding a leading `~/` from the process home, and are hot-reloadable.
+
 ## TUI keybindings
 
 `[frontend.cli.keybindings]` is available only in builds compiled with `--features tui`. The table supports partial overrides; omitted actions retain these defaults:

@@ -5,16 +5,17 @@
 
 use rcode_core::{
     ConfigDiagnostic, ConfigResolutionContext, ConfigValueError, ConfigValueErrorKind,
-    PathExpansion, PathResolver,
+    PathExpansion, PathResolver, Scope,
 };
 use rcode_protocol::{
-    status_template_from_raw, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
-    DEFAULT_TURN_FOOTER_TEMPLATE,
+    status_template_from_raw, DataRoot, DEFAULT_BOTTOM_STATUS_TEMPLATE,
+    DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Parent configuration namespace containing CLI-owned settings under `frontend.cli`.
 pub(crate) const CONFIG_NAMESPACE: &str = "frontend";
@@ -24,7 +25,9 @@ pub(crate) const CLI_OWNER: &str = "frontend_cli";
 pub(crate) const SHARED_OWNER: &str = "frontend_shared";
 
 pub(crate) const DEFAULT_PROMPT: &str = "rcode> ";
-const DEFAULT_LOCAL_STATE_DIR: &str = "~/.rcode/local";
+/// Placeholder for `CliConfig::default()`; `read_section_with_root` always derives the
+/// omitted `local_state_dir` from the canonical `DataRoot`.
+const DEFAULT_LOCAL_STATE_DIR: &str = "";
 
 const HISTORY_FILE_KEY: &str = "history_file";
 /// Static raw-field label used by value-free resolution failures.
@@ -75,19 +78,47 @@ pub(crate) fn resolve_history_file_value(
     }
 }
 
+/// Returns the canonical root registered on root `Services`, or the Protocol default
+/// selector over the extension's injected home (`PROTO-API-15`).
+pub(crate) fn canonical_data_root(
+    scope: &Scope,
+    context: &ConfigResolutionContext,
+) -> Option<Arc<DataRoot>> {
+    if let Some(root) = scope.service::<DataRoot>() {
+        return Some(root);
+    }
+    DataRoot::resolve(None, None, None, context.home_dir())
+        .ok()
+        .flatten()
+        .map(Arc::new)
+}
+
+/// Resolves a present raw `frontend.cli.local_state_dir` through `ExpandHome`, or derives the
+/// omitted default from the canonical `DataRoot` as `<data_root>/local` (`CLI-API-08`,
+/// `PROTO-API-15`).
 pub(crate) fn resolve_local_state_dir_value(
     field: Option<&Value>,
     context: &ConfigResolutionContext,
+    data_root: Option<&DataRoot>,
 ) -> Result<PathBuf, ConfigReadError> {
     match field {
         Some(value) => LOCAL_STATE_DIR_RESOLVER
             .resolve(value, LOCAL_STATE_DIR_FIELD, context)
             .map_err(ConfigReadError::Value),
         None => {
-            let default = Value::String(DEFAULT_LOCAL_STATE_DIR.to_string());
-            LOCAL_STATE_DIR_RESOLVER
-                .resolve(&default, LOCAL_STATE_DIR_FIELD, context)
-                .map_err(ConfigReadError::Value)
+            let root = match data_root {
+                Some(root) => Some(root.path().to_path_buf()),
+                None => DataRoot::resolve(None, None, None, context.home_dir())
+                    .ok()
+                    .flatten()
+                    .map(|root| root.path().to_path_buf()),
+            };
+            root.map(|root| root.join("local")).ok_or_else(|| {
+                ConfigReadError::Value(ConfigValueError::new(
+                    LOCAL_STATE_DIR_FIELD,
+                    ConfigValueErrorKind::MissingHome,
+                ))
+            })
         }
     }
 }
@@ -220,6 +251,16 @@ pub(crate) fn read_section(
     section: Option<&Value>,
     context: &ConfigResolutionContext,
 ) -> Result<ResolvedFrontendConfig, ConfigReadError> {
+    read_section_with_root(section, context, None)
+}
+
+/// Reads `[frontend]` with an explicitly selected canonical data root for the omitted
+/// `local_state_dir` default (`PROTO-API-15`).
+pub(crate) fn read_section_with_root(
+    section: Option<&Value>,
+    context: &ConfigResolutionContext,
+    data_root: Option<&DataRoot>,
+) -> Result<ResolvedFrontendConfig, ConfigReadError> {
     let object = match section {
         Some(section) => Some(
             section
@@ -272,7 +313,7 @@ pub(crate) fn read_section(
     let local_state_dir = cli_section
         .and_then(Value::as_object)
         .and_then(|section| section.get(LOCAL_STATE_DIR_KEY));
-    config.cli.local_state_dir = resolve_local_state_dir_value(local_state_dir, context)?;
+    config.cli.local_state_dir = resolve_local_state_dir_value(local_state_dir, context, data_root)?;
     config.cli.validate().map_err(ConfigReadError::Validation)?;
     Ok(config)
 }
@@ -1088,6 +1129,20 @@ mod tests {
             if error.field() == "frontend.cli.local_state_dir" && error.kind() == rcode_core::ConfigValueErrorKind::MissingHome));
         assert!(!error.to_string().contains("private-location"));
         assert_eq!(frontend["cli"]["local_state_dir"], "~/private-location");
+
+        let root = tempfile::tempdir().expect("temporary data root");
+        let data_root = DataRoot::new(root.path().to_path_buf()).expect("absolute data root");
+        let from_root = read_section_with_root(None, &context(None), Some(&data_root))
+            .expect("root default resolves without home");
+        assert_eq!(from_root.cli.local_state_dir, root.path().join("local"));
+        let explicit = json!({ "cli": { "local_state_dir": "~/custom" } });
+        let explicit = read_section_with_root(
+            Some(&explicit),
+            &context(Some("/home/user")),
+            Some(&data_root),
+        )
+        .expect("explicit home path expands from injected home");
+        assert_eq!(explicit.cli.local_state_dir, PathBuf::from("/home/user/custom"));
     }
 
     #[test]

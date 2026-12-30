@@ -13,6 +13,8 @@ rcode-command-contract = { path = "../../contracts/command" }
 rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }
+rcode-skills-contract = { path = "../../contracts/skills" }
+rcode-system-prompt-contract = { path = "../../contracts/system_prompt" }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

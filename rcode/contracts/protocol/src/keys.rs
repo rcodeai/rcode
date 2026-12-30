@@ -4,7 +4,7 @@
 
 use crate::{
     AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, ModelSpec,
-    SessionDataCapability, SessionMeta, TurnState, WorkspacePolicy,
+    SessionDataCapability, SessionMeta, ToolCacheEpoch, ToolOverlay, TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -30,6 +30,18 @@ pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");
 ///
 /// Spec: PROTO-API-02, PROTO-API-04
 pub const TOOL_PRIMARY_MODEL: StateKey<ModelSpec> = StateKey::new("tool.primary_model");
+
+/// Composable per-scope tool delta carrying additions and hides (inherited; concurrent
+/// `Scope::update_local` mutations).
+///
+/// Spec: PROTO-API-02, PROTO-API-04, PROTO-INV-07
+pub const TOOL_OVERLAY: StateKey<ToolOverlay> = StateKey::new("tool.overlay");
+
+/// Immutable cache-epoch pre-hook wire tool baseline retained per agent and resolved target
+/// (inherited; sole writer `rcode-agent-runtime`).
+///
+/// Spec: PROTO-API-02, PROTO-API-04, PROTO-INV-07
+pub const TOOL_CACHE_EPOCH: StateKey<ToolCacheEpoch> = StateKey::new("tool.cache_epoch");
 /// Synchronous display-only capture for a child execution (child turn scope).
 pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> =
     StateKey::new("child.display_sink");

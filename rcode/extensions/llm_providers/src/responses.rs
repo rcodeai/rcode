@@ -327,7 +327,9 @@ impl LlmProvider for ResponsesProvider {
         if let Some(instructions) = &req.system_prompt {
             body.insert("instructions".into(), Value::String(instructions.clone()));
         }
-        let prefix = native_prefix_hash(self.wire.provider_id(), req, req.messages.len())?;
+        let canonical_prefix_len =
+            crate::volatile_tail::canonical_prefix_len(self.wire.provider_id(), &req.messages)?;
+        let prefix = native_prefix_hash(self.wire.provider_id(), req, canonical_prefix_len)?;
         let (payload, _) = self.wire.send_json_with_redirect_mode(
             &credential, true, scope, req, &Value::Object(body),
             "Responses compact", RedirectMode::Disabled,
@@ -518,6 +520,8 @@ fn request_body(
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<(Value, Option<ContinuationContext>)> {
     let input = build_input(provider_id, dialect, req, capability)?;
+    let canonical_prefix_len =
+        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     let mut body = Map::new();
     body.insert("model".to_string(), Value::String(req.model.clone()));
     body.insert("input".to_string(), Value::Array(input));
@@ -594,7 +598,7 @@ fn request_body(
                 model: req.model.clone(),
                 dialect: capability.dialect,
                 scope: capability.scope.clone(),
-                prefix: native_replay_prefix_hash(provider_id, req, req.messages.len())?,
+                prefix: native_replay_prefix_hash(provider_id, req, canonical_prefix_len)?,
             })
         }
         None => None,
@@ -648,8 +652,10 @@ fn apply_native_compaction(
 }
 
 fn compaction_boundary(provider_id: &str, req: &LlmRequest, native: &NativeCompaction) -> CoreResult<usize> {
+    let canonical_prefix_len =
+        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     let mut boundary = None;
-    for index in 1..=req.messages.len() {
+    for index in 1..=canonical_prefix_len {
         if native_prefix_hash(provider_id, req, index)? == native.source_prefix {
             if boundary.replace(index).is_some() {
                 return Err(external("native compaction has an ambiguous source boundary"));
@@ -665,6 +671,8 @@ fn build_input(
     req: &LlmRequest,
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<Vec<Value>> {
+    let canonical_prefix_len =
+        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     let covered = req.extra.get(NATIVE_COMPACTION_KEY).map(|raw| {
         let native: NativeCompaction = serde_json::from_value(raw.clone())
             .map_err(|_| external("malformed native compaction"))?;
@@ -721,7 +729,10 @@ fn build_input(
                         "{provider_id} received tool_call_id on an assistant message"
                     )));
                 }
-                let native_items = if message_index >= covered && message.extra.contains_key(PROVIDER_CONTINUATION_KEY) {
+                let native_items = if message_index >= covered
+                    && message_index < canonical_prefix_len
+                    && message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+                {
                     Some(validate_continuation(
                         provider_id,
                         dialect,

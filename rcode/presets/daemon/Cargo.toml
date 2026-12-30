@@ -19,6 +19,7 @@ rcode-session-store = { path = "../../extensions/session_store" }
 rcode-llm-providers = { path = "../../extensions/llm_providers" }
 rcode-llm-balancer = { path = "../../extensions/llm_balancer" }
 rcode-tool-runtime = { path = "../../extensions/tool_runtime" }
+rcode-skills = { path = "../../extensions/skills" }
 rcode-config-loader = { path = "../../extensions/config_loader" }
 rcode-config-command = { path = "../../extensions/config_command" }
 rcode-provider-command = { path = "../../extensions/provider_command" }

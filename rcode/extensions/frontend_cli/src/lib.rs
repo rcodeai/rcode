@@ -39,7 +39,7 @@ pub use io::CliIo;
 use crate::bus::EventStreams;
 use crate::bindings::CliBindings;
 use crate::config::{
-    read_section, system_home, ResolvedFrontendConfig, CLI_OWNER, CONFIG_NAMESPACE,
+    read_section_with_root, system_home, ResolvedFrontendConfig, CLI_OWNER, CONFIG_NAMESPACE,
 };
 use crate::drain::DrainControl;
 use crate::plain::PlainSurface;
@@ -53,7 +53,8 @@ use rcode_core::{
     HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::{
-    ApprovalBroker, ApprovalOwner, OperationContext, OperationIdIssuer, SessionController,
+    ApprovalBroker, ApprovalOwner, DataRoot, OperationContext, OperationIdIssuer,
+    SessionController,
 };
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,7 +169,7 @@ impl Extension for FrontendCliExtension {
         scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
 
         let bindings = CliBindings::register(scope, &self.resolution)?;
-        let config = load_config(scope, &self.resolution)?;
+        let config = load_config(scope, &self.resolution, bindings.data_root())?;
         lock(&self.state).config = config;
 
         let resolution = Arc::clone(&self.resolution);
@@ -245,9 +246,14 @@ impl Extension for FrontendCliExtension {
 fn load_config(
     scope: &Scope,
     resolution: &ConfigResolutionContext,
+    data_root: Option<&DataRoot>,
 ) -> CoreResult<ResolvedFrontendConfig> {
-    read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution)
-        .map_err(|error| CoreError::Config(error.to_string()))
+    read_section_with_root(
+        scope.config().raw_section(CONFIG_NAMESPACE),
+        resolution,
+        data_root,
+    )
+    .map_err(|error| CoreError::Config(error.to_string()))
 }
 
 /// Surface selected for this run (`CLI-ACC-07`).
@@ -319,7 +325,11 @@ fn validate_config(
             return Ok(HookOutcome::ShortCircuit);
         }
     };
-    match read_section(payload.candidate.raw_section(CONFIG_NAMESPACE), resolution) {
+    match read_section_with_root(
+        payload.candidate.raw_section(CONFIG_NAMESPACE),
+        resolution,
+        bindings.data_root(),
+    ) {
         Ok(parsed) => match bindings.resolve_with_graph(&graph, Arc::clone(&payload.candidate)) {
             Ok(evaluated) if evaluated == parsed => Ok(HookOutcome::Continue),
             Ok(_) => {
@@ -608,6 +618,78 @@ mod tests {
             std::path::PathBuf::from("/home/user/.rcode/local")
         );
         assert!(scope.config().raw_section(CONFIG_NAMESPACE).is_none());
+    }
+
+    #[tokio::test]
+    async fn init_and_hot_reload_use_registered_data_root_default_and_explicit_home_paths() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().join("data-root");
+        let home = temp.path().join("home");
+        let (scope, authority) =
+            rcode_core::Scope::new_root_with_config_source(rcode_core::ConfigDocument::new());
+        scope
+            .register_service::<DataRoot>(
+                Arc::new(DataRoot::new(root.clone()).expect("absolute data root")),
+            )
+            .expect("register data root");
+        let extension = FrontendCliExtension::with_home(Some(home.clone()));
+        extension
+            .init(&scope)
+            .await
+            .expect("root-backed default resolves");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup");
+        assert_eq!(
+            lock(&extension.state).config.cli.local_state_dir,
+            root.join("local")
+        );
+        let bindings = scope
+            .service::<CliBindings>()
+            .expect("registered CLI bindings");
+        assert_eq!(
+            bindings
+                .resolve(scope.config())
+                .expect("default candidate resolves")
+                .cli
+                .local_state_dir,
+            root.join("local")
+        );
+
+        let mut explicit = rcode_core::ConfigDocument::new();
+        explicit.insert(
+            CONFIG_NAMESPACE.to_string(),
+            serde_json::json!({ "cli": { "local_state_dir": "~/override" } }),
+        );
+        let outcome = authority
+            .propose_reload(&scope, explicit)
+            .await
+            .expect("explicit home path reload is accepted");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        assert_eq!(
+            bindings
+                .resolve(scope.config())
+                .expect("explicit candidate resolves")
+                .cli
+                .local_state_dir,
+            home.join("override")
+        );
+
+        let outcome = authority
+            .propose_reload(&scope, rcode_core::ConfigDocument::new())
+            .await
+            .expect("omitted local_state_dir reload is accepted");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        assert_eq!(
+            bindings
+                .resolve(scope.config())
+                .expect("reloaded default resolves")
+                .cli
+                .local_state_dir,
+            root.join("local")
+        );
+        extension.shutdown(&scope).await.expect("shutdown");
     }
 
 }

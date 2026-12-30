@@ -5,26 +5,28 @@ description: How rcode initializes, reloads configuration, recovers retries, and
 
 # Lifecycle & Signals
 
-rcode has no global checkpoint or startup snapshot restore. Startup initializes validated extensions and data roots, then accepts work; sessions load only when attached through the active store. A graceful exit quiesces owners so each flushes its own state locally.
+rcode has no global checkpoint or startup snapshot restore. Startup initializes validated extensions and the data root, then accepts work; sessions load only when attached through the active store. A graceful exit quiesces owners so each flushes its own state locally.
 
 ## Default storage locations
 
-- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `~/.rcode/local/sessions/<session_id>/data/`. The `rcode-minimal` preset includes no session store or data store.
-- **Shared and local roots:** `data_store.shared_dir` defaults to `~/.rcode/shared` and `data_store.local_dir` defaults to `~/.rcode/local`.
-- **Configuration:** chatbot and daemon use `~/.rcode/shared/config.toml` by default; minimal has no configuration loader.
-- **Home directory:** rcode resolves `~` from `HOME` on Unix and `USERPROFILE` on Windows.
+- **Data root:** Bootstrap selects one immutable `<DataRoot>` with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`. Its fixed `shared` and `local` subtrees are `<DataRoot>/shared` and `<DataRoot>/local`, defaulting to `~/.rcode/shared` and `~/.rcode/local` under the default root. There is no `[data_store]` TOML section or `shared_dir`/`local_dir` key.
+- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `<DataRoot>/local/sessions/<session_id>/data/` (`~/.rcode/local/sessions/<session_id>/data/` under the default root). The `rcode-minimal` preset includes no session store or data store.
+- **Configuration:** chatbot and daemon use `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root) by default; minimal has no configuration loader.
+- **Home directory:** rcode resolves default `~` paths and `~` bootstrap selections from `HOME` on Unix and `USERPROFILE` on Windows.
 
-The session-data root can be changed with `session_store.data_dir`; both data-store roots require changing `data_store.shared_dir` or `data_store.local_dir`. These settings require a restart. Changing a directory selects a new location; nothing is moved, migrated, or copied from an older location.
+The data root is not a TOML field and requires a restart to change. Changing `--data-dir` or `RCODE_DATA_DIR` selects a new root; removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown.
+
+The session-data root can be changed with `session_store.data_dir`, which also requires a restart. Changing a location selects a new directory; nothing is moved, migrated, or copied from an older location.
 
 ## Startup and initialization
 
-The chatbot and daemon presets load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+Bootstrap resolves and registers the immutable `DataRoot` before configuration sources are prepared. The chatbot and daemon presets then load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root; Unix home uses `$HOME`, Windows uses `%USERPROFILE%`).
 
-If it is missing, startup creates its parent directories and writes a comment-only starter without overwriting an existing file. If home lookup or creation fails, they log a warning and continue without a configuration file, using preset/built-in defaults.
+If it is missing, startup creates its parent directories and writes a comment-only starter without overwriting an existing file. If no data root or home is available, or creation fails, they log a warning and continue without a configuration file, using preset/built-in defaults.
 
 Selector precedence is `RCODE_CONFIG` (highest), `RCODE__CONFIG_LOADER__PATH`, then preset-supplied `config_loader.path`; missing files selected explicitly fail startup rather than being created. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
 
-After configuration, startup validates and initializes discovered extensions in order. When present, `rcode-data-store` creates and validates its shared and local roots before normal work begins. Invalid configuration, extension initialization failure, or data-root failure aborts startup with no fallback.
+After configuration, startup validates and initializes discovered extensions in order. When present, `rcode-data-store` registers the `DataStore` service in `init` and activates the bootstrap-selected data root in `post_init`, creating and validating `<DataRoot>/shared` and `<DataRoot>/local` before normal work begins. Invalid configuration, extension initialization failure, or data-root failure aborts startup with no fallback.
 
 Sessions are not loaded or restored globally at startup. Each session initializes missing `NewSession` settings only when attached, without re-resolving a selected role. Malformed stored roles reject attach, and missing role selections remain unroled. Stored metadata is never replaced by a global snapshot.
 

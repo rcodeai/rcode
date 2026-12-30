@@ -18,6 +18,7 @@ test = false
 rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }
+rcode-system-prompt-contract = { path = "../../contracts/system_prompt" }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -30,10 +31,10 @@ omp-edit = { workspace = true }
 omp-diff = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 # CTR-INV-07: test-only runtime support and unique per-test temporary directories.
 [dev-dependencies]

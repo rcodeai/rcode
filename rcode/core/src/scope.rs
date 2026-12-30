@@ -184,6 +184,20 @@ impl Scope {
         }
         Ok(None)
     }
+    /// Ordered root-to-self local values for `key` along this scope's lineage, omitting
+    /// scopes without a local value; any type mismatch in the chain is an error (`CORE-API-03`).
+    pub fn get_ordered_local_values<T: Clone + Send + Sync + 'static>(
+        &self, key: &StateKey<T>,
+    ) -> CoreResult<Vec<T>> {
+        let mut values = Vec::new();
+        for node in self.ancestors() {
+            if let Some(value) = read_state::<T>(node, key.name())? {
+                values.push(value);
+            }
+        }
+        values.reverse();
+        Ok(values)
+    }
     /// Atomically updates a local state slot in place, avoiding read-clone-write races.
     pub fn update_local<T, F, R>(&self, key: &StateKey<T>, update: F) -> CoreResult<Option<R>>
     where

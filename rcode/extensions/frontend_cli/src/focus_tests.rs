@@ -2188,10 +2188,13 @@ fn frontend_config_document(
     shared: &SharedFrontendTemplates,
 ) -> ConfigDocument {
     let mut frontend = Map::new();
-    frontend.insert(
-        "cli".to_string(),
-        serde_json::to_value(config).expect("CLI config serializes"),
-    );
+    let mut cli = serde_json::to_value(config).expect("CLI config serializes");
+    if config.local_state_dir.as_os_str().is_empty() {
+        if let Some(object) = cli.as_object_mut() {
+            object.remove("local_state_dir");
+        }
+    }
+    frontend.insert("cli".to_string(), cli);
     frontend.insert(
         "top_status_bar".to_string(),
         serde_json::to_value(&shared.top_status_bar).expect("top template serializes"),

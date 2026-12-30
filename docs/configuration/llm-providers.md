@@ -11,9 +11,9 @@ Having `OPENAI_API_KEY` in the process environment does **not** automatically re
 
 Add an entry under `llm_providers.providers`, then set `default_provider` in `[agent_runtime]` to that entry's ID (for example, `default_provider = "openai"`). The default primary target combines `default_provider`, `default_model`, and `default_thinking_level`; see [Agent runtime](/configuration/agent-runtime) for the available fields and built-in defaults.
 
-For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter.
+For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default data root `~/.rcode`; Unix home uses `$HOME`, Windows uses `%USERPROFILE%`). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter. Bootstrap selects another data root with `--data-dir` or `RCODE_DATA_DIR`.
 
-If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults.
+If no data root or home is available, or creation fails, startup warns and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG` is the highest-priority selector and overrides the default; an explicitly selected missing file fails startup rather than being created. See the [configuration overview](/configuration/) for the complete path-selector order.
 
@@ -248,7 +248,7 @@ The automatic scope is an opaque keyed identity based on provider, route, and cr
 
 When the optional Vault service is composed, the random installation key used for automatic identity is kept in Vault and remains stable across restarts.
 
-Vault registers at startup without storage I/O and opens only on first use. Its single `redb` database defaults to `~/.rcode/local/vault.db` (configured by `vault.store_path`), and its master key is kept in the OS credential service or, in file custody, the private key file at `~/.rcode/local/vault.key` (`vault.key_path`).
+Vault registers at startup without storage I/O and opens only on first use. Its single `redb` database defaults to `<DataRoot>/local/vault.db` (`~/.rcode/local/vault.db` under the default data root; configured by `vault.store_path`), and its master key is kept in the OS credential service or, in file custody, the private key file at `<DataRoot>/local/vault.key` (`~/.rcode/local/vault.key` under the default root; `vault.key_path`).
 
 All `[vault]` settings require restart.
 

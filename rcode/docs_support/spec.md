@@ -10,7 +10,7 @@ The `rcode-docs-support` package (`docs_support/`) is a non-runtime workspace bi
 
 ## Responsibilities
 
-- Initialize an ephemeral `Engine` containing the composed official extension set — including `data_store` and `context_management` — using isolated temporary `shared_dir`/`local_dir` data roots, in-memory session storage, and ephemeral configuration so no user files, ports, network endpoints, or keychains are touched. No global lifecycle restore is involved.
+- Initialize an ephemeral `Engine` containing the composed official extension set — including `data_store` and `context_management` — using a temporary `DataRoot` registered before configuration source preparation (`PROTO-API-15`), in-memory session storage, and ephemeral configuration so no user files, ports, network endpoints, or keychains are touched. No global lifecycle restore is involved.
 - Collect verified `BindingGraph` metadata, presentation defaults, effective projections, static recursive `InputSyntax` definitions and constraints (including `MapKeyCompletion::ConfiguredIds` flags), `ApplyTiming`, `RestartDeclaration`, `PersistenceSensitivity`, protected-name entries, registered shared commands, status placeholders, and `operation_message_kinds`. Emit each verified public presentation's complete recursive kind-discriminated syntax tree (fields, map keys/rules, items, alternatives, bounds, unknown-fields policy, rule text, and completion flags) without flattening it to a label and enum-value list; retain `null` when an owner omits a syntax hint.
 - Parse official extension Rust sources (`syn`) for config struct/enum fields, `#[serde(...)]` renames, `///` doc comments, `OwnerDeclaration` section policies, fallback `FieldDeclaration` timings, extension manifests, and preset `PresetDefaults` overrides.
 - Emit deterministic sorted pretty-printed JSON with a trailing newline, and support drift verification via `--check`.
@@ -29,7 +29,7 @@ Invoked from the repository root as `cargo rcode-docs [--check] [--out <path>]` 
 ### Invariants
 
 - **`DOC-INV-01` (Deterministic, Host-Independent Output)**: Output collections use stable canonical or lexicographic ordering, contain zero timestamps or random identifiers, strip `RCODE_CONFIG` and `RCODE__*` environment variables before runtime construction, and normalize temporary/home directory paths to `~` or `~/...` with `/` separators.
-- **`DOC-INV-02` (Zero Persistent Side Effects)**: Runtime introspection uses exclusively per-invocation `tempfile::TempDir` storage (including `data_store.shared_dir` and `data_store.local_dir`), `memory` session backend, `stdio_ndjson` daemon config, and `VaultExtension::new(Some(temp_home))` with no network calls, port binds, keychain operations, or writes outside `--out`.
+- **`DOC-INV-02` (Zero Persistent Side Effects)**: Runtime introspection uses exclusively per-invocation `tempfile::TempDir` storage (including the isolated `DataRoot` and both derived subtrees, independent of host `RCODE_DATA_DIR`), `memory` session backend, `stdio_ndjson` daemon config, and `VaultExtension::new(Some(temp_home))` with no network calls, port binds, keychain operations, or writes outside `--out`.
 
 ## What It MUST NOT Do
 

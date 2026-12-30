@@ -3881,6 +3881,9 @@ impl RuntimeCore {
             },
         );
         agent_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&mailbox));
+        let _ = agent_scope.register_service(Arc::new(
+            crate::volatile::AgentPromptBindings::new(),
+        ));
 
         let (queue, queue_rx) = mpsc::unbounded_channel();
         let handle = Arc::new(SessionHandle {
@@ -6730,7 +6733,9 @@ impl SessionController for RuntimeCore {
         let release = lease.release().await;
         match (replay, release) {
             (Ok(Some(mut replay)), Ok(())) => {
-                let registry = self.root.service::<ToolRegistry>();
+                let registry = live_session(self, session_id)
+                    .and_then(|handle| handle.scope.service::<ToolRegistry>())
+                    .or_else(|| self.root.service::<ToolRegistry>());
                 let root_agent = root_agent_id(session_id);
                 replay.tool_results = crate::tool_presentation::project_replay_messages(
                     session_id,
@@ -10534,6 +10539,153 @@ mod replay_tests {
             vec![("deep final answer", leaf_agent)]
         );
         assert_eq!(replay.child_replies[0].anchor.record_id, leaf_record);
+    }
+
+    struct ReplayRegistryProbe {
+        label: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::Tool for ReplayRegistryProbe {
+        fn definition(&self) -> rcode_protocol::ToolDefinition {
+            rcode_protocol::ToolDefinition {
+                name: "replay_probe".to_string(),
+                description: "Replay registry projection probe".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &rcode_protocol::WorkspacePolicy,
+            _args: serde_json::Map<String, serde_json::Value>,
+        ) -> CoreResult<String> {
+            Err(CoreError::Config(
+                "replay probe must not execute during projection".to_string(),
+            ))
+        }
+
+        fn render_result(
+            &self,
+            call: &rcode_protocol::ToolCallRequest,
+            result: &rcode_protocol::ToolCallResult,
+            _extra: Option<&serde_json::Map<String, serde_json::Value>>,
+            _hook_rewritten: bool,
+        ) -> Option<rcode_protocol::ToolResultDisplay> {
+            Some(rcode_protocol::ToolResultDisplay::markdown(format!(
+                "{}:{}:{}",
+                self.label, call.id, result.output
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_prefers_live_session_tool_registry_and_falls_back_to_root() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let root_registry = Arc::new(ToolRegistry::new());
+        root_registry
+            .register(Arc::new(ReplayRegistryProbe { label: "root" }))
+            .expect("register root replay probe");
+        root.register_service::<ToolRegistry>(Arc::clone(&root_registry))
+            .expect("root tool registry service");
+        let runtime = activated_test_runtime(root);
+        let session_id = SessionId::new("replay-session-tool-registry");
+        let root_agent_id = root_agent_id(&session_id);
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 1,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        lease
+            .append_message(
+                &root_agent_id,
+                DialogMessage::assistant(
+                    "",
+                    vec![rcode_protocol::ToolCallRequest {
+                        id: "call-1".to_string(),
+                        name: "replay_probe".to_string(),
+                        arguments: serde_json::Map::new(),
+                    }],
+                    1,
+                ),
+            )
+            .await
+            .expect("append assistant tool call");
+        lease
+            .append_message(
+                &root_agent_id,
+                DialogMessage::tool_result(
+                    &rcode_protocol::ToolCallResult {
+                        call_id: "call-1".to_string(),
+                        name: "replay_probe".to_string(),
+                        output: "out".to_string(),
+                        is_error: false,
+                        truncated: false,
+                        images: Vec::new(),
+                    },
+                    2,
+                ),
+            )
+            .await
+            .expect("append tool result");
+        lease.release().await.expect("release fixture lease");
+
+        let (handle, _queue) = runtime.build_live_handle(
+            meta,
+            store,
+            &AgentRuntimeConfig::default(),
+            None,
+        );
+        let session_registry = Arc::new(ToolRegistry::new());
+        session_registry
+            .register(Arc::new(ReplayRegistryProbe { label: "session" }))
+            .expect("register session replay probe");
+        handle
+            .scope
+            .register_service::<ToolRegistry>(session_registry)
+            .expect("session tool registry shadow");
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), handle);
+
+        let live = runtime
+            .load_session_replay(&session_id, 0)
+            .await
+            .expect("load live replay")
+            .expect("runtime supports replay");
+        assert_eq!(
+            live.tool_results
+                .get(&1)
+                .map(|display| display.markdown.as_str()),
+            Some("session:call-1:out")
+        );
+
+        lock_or_recover(&runtime.sessions).remove(&session_id);
+        let fallback = runtime
+            .load_session_replay(&session_id, 0)
+            .await
+            .expect("load fallback replay")
+            .expect("runtime supports replay");
+        assert_eq!(
+            fallback
+                .tool_results
+                .get(&1)
+                .map(|display| display.markdown.as_str()),
+            Some("root:call-1:out")
+        );
     }
 }
 

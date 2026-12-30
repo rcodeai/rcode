@@ -4,6 +4,7 @@ use crate::{AgentContextState, FileAction, FileOperation, TurnState};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 fn invalid(message: &'static str) -> CoreError {
@@ -203,6 +204,33 @@ pub struct VirtualFileCommitResult {
     pub feedback: Option<VirtualFileFeedback>,
 }
 
+/// One pinned virtual file provider's routing decision (`PROTO-API-04`).
+///
+/// `Local` (the default) means the pinned provider performs content read and commit itself.
+/// `Forward` hands the operation to the target without fallback to the local provider, original
+/// target, alias, or disk on any failure. A chain allows at most 8 forwards; cycles are rejected.
+///
+/// Spec: PROTO-API-04
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualFileRoute {
+    Local,
+    Forward(VirtualFileForwardTarget),
+}
+
+/// Destination of one virtual file forwarding hop (`PROTO-API-04`).
+///
+/// `Disk.path` MUST be absolute; `within`, when present, is a nonempty list of absolute required
+/// containment roots enforced at the actual opened regular-file handle. `Virtual.uri` is a
+/// complete virtual URI with a valid non-reserved scheme and nonempty suffix resolved through
+/// [`VirtualFileRegistry`] and authorized as its own hop.
+///
+/// Spec: PROTO-API-04
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualFileForwardTarget {
+    Disk { path: PathBuf, within: Option<Vec<PathBuf>> },
+    Virtual { uri: String },
+}
+
 /// Dynamically registered virtual file provider for one URI prefix.
 ///
 /// Spec: PROTO-API-04
@@ -241,6 +269,21 @@ pub trait VirtualFileProvider: Send + Sync {
     /// constraints.
     async fn default_action(&self, _request: &VirtualFileRequest) -> FileAction {
         FileAction::Ask
+    }
+
+    /// Returns the routing decision for this hop, defaulting to [`VirtualFileRoute::Local`].
+    ///
+    /// Called once on the pinned provider for each hop after that hop's authorization and before
+    /// any content read, preimage read, or commit, using the same invocation scope and trusted
+    /// request (identical agent, turn, session, `intent`, and exact opaque suffix). Performs no
+    /// content I/O and no mutation; cancellation, trusted context and pinned instance are
+    /// rechecked across awaits. A returned target is validated and authorized as a separate hop;
+    /// routes are pinned for the whole operation. Provider failures and invalid routes fail closed
+    /// without fallback.
+    ///
+    /// Spec: PROTO-API-04
+    async fn route(&self, _scope: &Scope, _request: &VirtualFileRequest) -> CoreResult<VirtualFileRoute> {
+        Ok(VirtualFileRoute::Local)
     }
 }
 

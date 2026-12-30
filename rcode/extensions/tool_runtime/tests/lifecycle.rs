@@ -50,6 +50,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
         "bgtask_list",
         "bgtask_stop",
         "bgtask_wait",
+        "dynamic_tool",
         "edit",
         "read",
         "resume_subagent",
@@ -78,6 +79,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
+            "dynamic_tool".to_string(),
             "edit".to_string(),
             "read".to_string(),
             "shell".to_string(),
@@ -121,6 +123,7 @@ async fn absent_section_uses_fallback_defaults() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
+            "dynamic_tool".to_string(),
             "edit".to_string(),
             "read".to_string(),
             "shell".to_string(),
@@ -154,6 +157,7 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
+            "dynamic_tool".to_string(),
             "edit".to_string(),
             "read".to_string(),
             "write".to_string()
@@ -275,7 +279,8 @@ async fn builtin_tool_groups_can_be_disabled() {
             "bgtask_get".to_string(),
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
-            "bgtask_wait".to_string()
+            "bgtask_wait".to_string(),
+            "dynamic_tool".to_string()
         ],
         "management built-ins remain available while configurable groups are disabled"
     );

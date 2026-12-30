@@ -359,6 +359,24 @@ pub const TURN_DISPLAY_ANCHOR_KEY: &str = "turn_display_anchor";
 /// Spec: PROTO-API-01
 pub const ACCEPTED_REPLY_KEY: &str = "accepted_reply";
 
+/// Reserved runtime-internal `DialogMessage.extra` marker for non-canonical volatile tail
+/// entries projected solely for one outgoing invocation.
+///
+/// Runtime authors and attaches these entries after projection and request hooks; the marker is
+/// never trusted to admit a message into canonical history and hook-supplied values are stripped.
+///
+/// Spec: PROTO-API-01, PROTO-API-05
+pub const VOLATILE_TAIL_KEY: &str = "volatile_tail_v1";
+
+/// Whether `message` is marked as a runtime-authored non-canonical volatile tail entry.
+pub(crate) fn is_volatile_tail_message(message: &DialogMessage) -> bool {
+    message
+        .extra
+        .get(VOLATILE_TAIL_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// The kind of message identified by a display anchor.
 ///
 /// Spec: PROTO-API-01
@@ -401,6 +419,9 @@ pub struct TurnDisplayAnchor {
 impl TurnDisplayAnchor {
     /// Checks the reserved message placement and the root/child provenance shape.
     pub fn is_valid_for_message(&self, message: &DialogMessage) -> bool {
+        if is_volatile_tail_message(message) {
+            return false;
+        }
         let is_child = match (
             self.parent_record_id.as_ref(),
             self.parent_agent_id.as_ref(),
@@ -581,6 +602,9 @@ impl AcceptedReplyProof {
 
     /// Checks version, scope presence, assistant placement, reply identity, and reply shape.
     pub fn is_valid_for_message(&self, message: &DialogMessage) -> bool {
+        if is_volatile_tail_message(message) {
+            return false;
+        }
         if self.version != 1
             || self.session_id.0.is_empty()
             || self.agent_id.0.is_empty()
@@ -647,6 +671,9 @@ pub fn confirmed_prefix_end(messages: &[DialogMessage], session_id: &SessionId) 
     let mut seen = HashSet::new();
     let mut confirmed = 0usize;
     for (index, message) in messages.iter().enumerate() {
+        if is_volatile_tail_message(message) {
+            break;
+        }
         let Some(id) = message.id.as_ref().filter(|id| !id.as_str().is_empty()) else {
             break;
         };

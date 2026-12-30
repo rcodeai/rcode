@@ -1,0 +1,26 @@
+[package]
+name = "rcode-skills"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Config-driven inline skill catalog, read-only skill:// VFS, and bounded skill prompt usage"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-config-contract = { path = "../../contracts/config" }
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../contracts/protocol" }
+rcode-skills-contract = { path = "../../contracts/skills" }
+rcode-system-prompt-contract = { path = "../../contracts/system_prompt" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "rt"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+tempfile = { workspace = true }

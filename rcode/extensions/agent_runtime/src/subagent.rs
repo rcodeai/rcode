@@ -1180,6 +1180,28 @@ impl RuntimeCore {
 
         let child_scope = parent_scope.fork();
         child_scope.set_local(&keys::AGENT_CONTEXT, child_context.clone());
+        child_scope.register_service(Arc::new(crate::volatile::AgentPromptBindings::new()))?;
+        // Never expose the parent's accepted tool epoch to a new child. This empty marker is
+        // not an accepted binding; the child must accept its own candidate before a tool batch.
+        if parent_scope
+            .get_inherited::<rcode_protocol::ToolCacheEpoch>(&keys::TOOL_CACHE_EPOCH)?
+            .is_some()
+        {
+            child_scope.set_local(
+                &keys::TOOL_CACHE_EPOCH,
+                rcode_protocol::ToolCacheEpoch::new(0, 0, Vec::new())?,
+            );
+        }
+        if let Some(parent_policy) = parent_scope
+            .get_inherited(&rcode_skills_contract::keys::SKILLS_SCOPE_POLICY)?
+        {
+            let narrowed = parent_policy
+                .narrow(&rcode_skills_contract::SkillScopePolicy::default());
+            child_scope.set_local(
+                &rcode_skills_contract::keys::SKILLS_SCOPE_POLICY,
+                narrowed,
+            );
+        }
         if let Some(primary) = candidates.first() {
             child_scope.set_local(&keys::TOOL_PRIMARY_MODEL, primary.clone());
         }

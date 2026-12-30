@@ -3,6 +3,7 @@
 //!
 //! Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03
 
+use super::checked_io;
 use super::render::compact_path;
 use crate::config::EditMode as ConfigEditMode;
 use crate::events::Identity;
@@ -72,6 +73,11 @@ pub(crate) struct AuthorizedFile {
     requested_destination: Option<PathBuf>,
     policy: WorkspacePolicy,
     boundaries: Boundaries,
+    /// Additional containment roots supplied by a forwarded disk route target.
+    within: Option<Vec<PathBuf>>,
+    /// Strong checked opened-handle identity captured during authorization for forwarded disk
+    /// read/edit hops; `None` for writes, direct disk paths, or an authorized missing target.
+    checked_identity: Option<checked_io::FileIdentity>,
     identity: Option<FileIdentity>,
     destination_identity: Option<FileIdentity>,
     scope: Scope,
@@ -126,6 +132,222 @@ impl AuthorizedFile {
             .await
             .map_err(|error| policy::io_error("read file", &self.resolved_path, error))?;
         Ok(bytes)
+    }
+
+    /// Additional containment roots supplied by a forwarded disk route target.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04
+    pub(crate) fn within(&self) -> Option<&[PathBuf]> {
+        self.within.as_deref()
+    }
+
+    /// Builds pinned containment roots for a forwarded disk terminal operation.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, PROTO-ACC-25
+    fn checked_roots(&self) -> CoreResult<checked_io::CheckedRoots> {
+        build_checked_roots(&self.boundaries, self.within())
+    }
+
+    /// Redacts internals from a checked terminal operation error so callers can map it to the
+    /// original requested target display path without leaking forwarded disk destinations.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05
+    fn sanitize_checked_error(&self, error: CoreError) -> CoreError {
+        if matches!(error, CoreError::Cancelled) {
+            return error;
+        }
+        let mut redactions: Vec<String> = vec![
+            self.requested_path.to_string_lossy().into_owned(),
+            self.resolved_path.to_string_lossy().into_owned(),
+            self.boundaries.workspace_root.to_string_lossy().into_owned(),
+            self.boundaries.lexical_workspace_root.to_string_lossy().into_owned(),
+            self.boundaries.base_directory.to_string_lossy().into_owned(),
+        ];
+        redactions.extend(
+            self.boundaries
+                .ancestor_roots
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        if let Some(roots) = &self.within {
+            redactions.extend(roots.iter().map(|path| path.to_string_lossy().into_owned()));
+        }
+        if let Some(path) = &self.requested_destination {
+            redactions.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(path) = &self.resolved_destination {
+            redactions.push(path.to_string_lossy().into_owned());
+        }
+        redactions.retain(|path| {
+            !path.is_empty()
+                && path != "/"
+                && path != "\\"
+                && Path::new(path.as_str()).is_absolute()
+        });
+        redactions.sort_by(|left, right| right.len().cmp(&left.len()));
+        redactions.dedup();
+        let redact = |message: String| {
+            let mut message = message;
+            for path in &redactions {
+                if message.contains(path.as_str()) {
+                    message = message.replace(path.as_str(), "<file>");
+                }
+            }
+            message
+        };
+        match error {
+            CoreError::Io(error) => {
+                let kind = error.kind();
+                let message = redact(error.to_string());
+                CoreError::Io(std::io::Error::new(kind, message))
+            }
+            CoreError::External { extension, message } => CoreError::External {
+                extension,
+                message: redact(message),
+            },
+            other => policy::tool_error(redact(other.to_string())),
+        }
+    }
+
+    /// Opens, contains and reads the complete authorized regular file through race-safe pinned
+    /// handles off the async poll in finite cancellable chunks, comparing opened identity to the
+    /// identity captured during authorization and rejecting presence changes.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, TOOL-ACC-17
+    pub(crate) async fn read_checked(&self) -> CoreResult<checked_io::CheckedRead> {
+        self.read_full_cancellable_checked().await
+    }
+
+    /// Reads a bounded portion of the authorized regular file off the async poll, comparing the
+    /// actually opened handle identity to the authorized identity and rejecting presence changes.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, TOOL-ACC-17
+    pub(crate) async fn read_bounded_checked(
+        &self,
+        max_bytes: usize,
+    ) -> CoreResult<checked_io::BoundedRead> {
+        self.revalidate()
+            .await
+            .map_err(|error| self.checked_setup_error(error))?;
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let roots = self
+            .checked_roots()
+            .map_err(|error| self.checked_setup_error(error))?;
+        let expected = self.checked_identity.as_ref();
+        let result = tokio::select! {
+            result = roots.read_bounded(&self.resolved_path, max_bytes, expected) => result,
+            _ = self.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+        };
+        self.checked_read_result(expected, result)
+    }
+
+    /// Reads the complete authorized regular file off the async poll in finite chunks with
+    /// cancellation and opened-identity enforcement.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, TOOL-ACC-17
+    pub(crate) async fn read_full_cancellable_checked(
+        &self,
+    ) -> CoreResult<checked_io::CheckedRead> {
+        self.revalidate()
+            .await
+            .map_err(|error| self.checked_setup_error(error))?;
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let roots = self
+            .checked_roots()
+            .map_err(|error| self.checked_setup_error(error))?;
+        let expected = self.checked_identity.as_ref();
+        let token = self.scope.cancellation().clone();
+        let result = tokio::select! {
+            result = roots.read_full_cancellable(
+                &self.resolved_path,
+                expected,
+                move || token.is_cancelled(),
+            ) => result,
+            _ = self.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+        };
+        self.checked_read_result(expected, result)
+    }
+
+    fn checked_read_result<T>(
+        &self,
+        expected: Option<&checked_io::FileIdentity>,
+        result: CoreResult<T>,
+    ) -> CoreResult<T> {
+        match result {
+            Ok(_) if expected.is_none() => Err(self.checked_presence_conflict()),
+            Ok(value) => Ok(value),
+            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+            Err(error) if expected.is_some() && is_not_found_error(&error) => {
+                Err(self.checked_presence_conflict())
+            }
+            Err(error) => Err(self.sanitize_checked_error(error)),
+        }
+    }
+
+    fn checked_presence_conflict(&self) -> CoreError {
+        self.sanitize_checked_error(policy::tool_error(
+            "file path identity is unstable: file presence changed during the operation",
+        ))
+    }
+
+    fn checked_setup_error(&self, error: CoreError) -> CoreError {
+        if matches!(error, CoreError::Cancelled) {
+            return CoreError::Cancelled;
+        }
+        match self.sanitize_checked_error(error) {
+            CoreError::Io(error) => {
+                policy::tool_error(format!("checked disk setup failed: {error}"))
+            }
+            other => other,
+        }
+    }
+
+    /// Writes the authorized regular file through a verified parent handle.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04
+    pub(crate) async fn write_checked(
+        &self,
+        contents: &[u8],
+        create_parents: bool,
+        expectation: checked_io::PreimageExpectation,
+    ) -> CoreResult<checked_io::CheckedTarget> {
+        self.revalidate()
+            .await
+            .map_err(|error| self.checked_setup_error(error))?;
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let roots = self
+            .checked_roots()
+            .map_err(|error| self.checked_setup_error(error))?;
+        roots
+            .write(&self.resolved_path, contents, create_parents, expectation)
+            .map_err(|error| self.sanitize_checked_error(error))
+    }
+
+    /// Deletes the authorized regular file through a verified parent handle.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04
+    pub(crate) async fn delete_checked(
+        &self,
+        expectation: checked_io::PreimageExpectation,
+    ) -> CoreResult<()> {
+        self.revalidate()
+            .await
+            .map_err(|error| self.checked_setup_error(error))?;
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let roots = self
+            .checked_roots()
+            .map_err(|error| self.checked_setup_error(error))?;
+        roots
+            .delete(&self.resolved_path, expectation)
+            .map_err(|error| self.sanitize_checked_error(error))
     }
 
     /// Revalidates the captured caller identity, policy boundaries, symlink-resolved path
@@ -196,6 +418,24 @@ impl AuthorizedFile {
     }
 }
 
+/// Builds pinned checked containment roots from canonical policy boundaries and route roots.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, PROTO-ACC-25
+fn build_checked_roots(
+    boundaries: &Boundaries,
+    within: Option<&[PathBuf]>,
+) -> CoreResult<checked_io::CheckedRoots> {
+    let mut ceilings = boundaries.ancestor_roots.clone();
+    if !ceilings.contains(&boundaries.workspace_root) {
+        ceilings.push(boundaries.workspace_root.clone());
+    }
+    checked_io::CheckedRoots::new(within, &ceilings)
+}
+
+fn is_not_found_error(error: &CoreError) -> bool {
+    matches!(error, CoreError::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn unstable_path_error(requested: &Path, expected: &Path, actual: &Path) -> CoreError {
     policy::tool_error(format!(
         "file path identity is unstable: '{}' now resolves to '{}' instead of '{}'",
@@ -230,7 +470,7 @@ pub(crate) async fn authorize(
     call_id: &str,
     description: Option<&str>,
 ) -> CoreResult<AuthorizedFile> {
-    authorize_with_resolved(scope, policy, action, path, destination, call_id, description, None).await
+    authorize_inner(scope, policy, action, path, destination, None, false, call_id, description, None).await
 }
 
 pub(crate) async fn authorize_with_resolved(
@@ -241,8 +481,49 @@ pub(crate) async fn authorize_with_resolved(
     destination: Option<&Path>,
     call_id: &str,
     description: Option<&str>,
+    resolved: Option<&mut Vec<(PathBuf, PathBuf)>>,
+) -> CoreResult<AuthorizedFile> {
+    authorize_inner(scope, policy, action, path, destination, None, false, call_id, description, resolved).await
+}
+
+/// Authorizes one forwarded disk route hop with additional required containment roots.
+///
+/// Ordinary file authorization (rules, narrowed ceiling, approvals over the actual absolute and
+/// resolved paths) runs unchanged; `within` roots are additionally enforced against the opened
+/// regular-file and verification parent handles by [`checked_io`].
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, PROTO-ACC-25
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authorize_disk_hop(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    path: &Path,
+    within: Option<&[PathBuf]>,
+    call_id: &str,
+    description: Option<&str>,
+) -> CoreResult<AuthorizedFile> {
+    authorize_inner(scope, policy, action, path, None, within, true, call_id, description, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_inner(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    path: &Path,
+    destination: Option<&Path>,
+    within: Option<&[PathBuf]>,
+    checked: bool,
+    call_id: &str,
+    description: Option<&str>,
     mut resolved: Option<&mut Vec<(PathBuf, PathBuf)>>,
 ) -> CoreResult<AuthorizedFile> {
+    if let Some(roots) = within {
+        if roots.is_empty() || roots.iter().any(|root| !root.is_absolute()) {
+            return Err(policy::tool_error("invalid disk route containment roots"));
+        }
+    }
     let boundaries = policy::resolve_boundaries(policy).await?;
     let requested_path = normalize_requested_path(&boundaries, path);
     let requested_destination = destination.map(|path| normalize_requested_path(&boundaries, path));
@@ -307,6 +588,12 @@ pub(crate) async fn authorize_with_resolved(
     } else {
         capture_identity(&resolved_path).await?
     };
+    let checked_identity = if checked && action != FileOperation::Write {
+        let roots = build_checked_roots(&boundaries, within)?;
+        roots.identity(&resolved_path)?
+    } else {
+        None
+    };
     let destination_identity = match (&resolved_destination, action) {
         (Some(destination), action) if action != FileOperation::Write => {
             capture_identity(destination).await?
@@ -345,6 +632,8 @@ pub(crate) async fn authorize_with_resolved(
         requested_destination,
         policy: policy.clone(),
         boundaries,
+        within: within.map(|roots| roots.to_vec()),
+        checked_identity,
         identity,
         destination_identity,
         scope: scope.clone(),
@@ -874,35 +1163,18 @@ impl ReadFileTool {
                 }
                 let result = match target {
                     Err(_) => Err(crate::virtual_access::malformed_target_error(scope, path)),
-                    Ok(Some(target)) => {
-                        let authorized = crate::virtual_access::authorize(
-                            scope, workspace_policy, FileOperation::Read, path, None,
-                            &call_id, description.as_deref(),
-                        ).await;
-                        match authorized {
-                            Err(error) => Err(error),
-                            Ok(authorized) => match authorized.revalidate() {
-                                Err(error) => Err(error),
-                                Ok(()) => match authorized.handle.provider().read(scope, &authorized.request).await {
-                                    Err(error) => Err(error),
-                                    Ok(None) => Err(policy::tool_error("virtual file not found")),
-                                    Ok(Some(snapshot)) => {
-                                        let feedback = snapshot.feedback;
-                                        let rendered = self.state.render_virtual_read(
-                                            scope,
-                                            authorized.handle.instance_id(),
-                                            target.prefix,
-                                            target.path,
-                                            snapshot.version,
-                                            snapshot.text,
-                                            credit_id,
-                                            mode,
-                                        );
-                                        Ok((Some(rendered), feedback))
-                                    }
-                                },
-                            },
-                        }
+                    Ok(Some(_)) => {
+                        read_virtual_route(
+                            scope,
+                            workspace_policy,
+                            path,
+                            &call_id,
+                            description.as_deref(),
+                            &self.state,
+                            mode,
+                            credit_id,
+                        )
+                        .await
                     }
                     Ok(None) => unreachable!(),
                 };
@@ -1205,8 +1477,15 @@ impl WriteFileTool {
                 let result = match target {
                     Err(_) => Err(crate::virtual_access::malformed_target_error(scope, path)),
                     Ok(Some(_)) => write_virtual(
-                        scope, workspace_policy, path, content, &call_id, description.as_deref(),
-                    ).await,
+                        scope,
+                        workspace_policy,
+                        path,
+                        content,
+                        create_parents,
+                        &call_id,
+                        description.as_deref(),
+                    )
+                    .await,
                     Ok(None) => unreachable!(),
                 };
                 return virtual_result(path, result, workspace_policy.max_output_bytes);
@@ -1276,39 +1555,299 @@ impl WriteFileTool {
     }
 }
 
+/// Maps a path-free checked terminal error onto the original requested target path.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05
+fn checked_route_error(
+    chain: &crate::virtual_access::RouteChain,
+    operation: &str,
+    error: CoreError,
+) -> CoreError {
+    if matches!(error, CoreError::Cancelled) {
+        return error;
+    }
+    policy::tool_error(format!(
+        "{operation} '{}' failed: {error}",
+        chain.display_path()
+    ))
+}
+
+/// Reads a virtual route's final destination, preserving disk read output and binding credit to
+/// the full ordered pinned chain plus final destination identity/version.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, PROTO-ACC-25
+#[allow(clippy::too_many_arguments)]
+async fn read_virtual_route(
+    scope: &Scope,
+    workspace_policy: &WorkspacePolicy,
+    path: &str,
+    call_id: &str,
+    description: Option<&str>,
+    state: &EditState,
+    mode: ConfigEditMode,
+    credit_id: &str,
+) -> CoreResult<(Option<String>, Option<VirtualFileFeedback>)> {
+    let chain = crate::virtual_access::authorize_route(
+        scope,
+        workspace_policy,
+        FileOperation::Read,
+        path,
+        call_id,
+        description,
+    )
+    .await?;
+    if chain.virtual_target().is_some() {
+        chain.revalidate()?;
+        let Some(snapshot) = chain.read_final(scope).await? else {
+            let message = if chain.forwarded() {
+                format!("virtual file not found: {}", chain.display_path())
+            } else {
+                "virtual file not found".to_string()
+            };
+            return Err(policy::tool_error(message));
+        };
+        let rendered = state.render_routed_virtual_read(
+            scope,
+            &chain,
+            snapshot.version,
+            snapshot.text,
+            credit_id,
+            mode,
+        );
+        return Ok((Some(rendered), snapshot.feedback));
+    }
+    let Some(disk) = chain.disk_target() else {
+        return Err(policy::tool_error("resolved file target is unavailable"));
+    };
+    chain.revalidate()?;
+    let cap = workspace_policy.max_output_bytes;
+    let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
+    if hashline_mode {
+        let read = disk
+            .authorization()
+            .read_full_cancellable_checked()
+            .await
+            .map_err(|error| checked_route_error(&chain, "read", error))?;
+        let checked_io::CheckedRead { target, bytes } = read;
+        return finish_routed_disk_read(
+            scope,
+            &chain,
+            state,
+            mode,
+            target,
+            bytes,
+            true,
+            cap,
+            credit_id,
+        );
+    }
+    const IMAGE_LIMIT: usize = 32 * 1024 * 1024 + 13;
+    let text_limit = cap.saturating_add(4);
+    let initial_limit = text_limit.max(12).min(IMAGE_LIMIT);
+    let initial = disk
+        .authorization()
+        .read_bounded_checked(initial_limit)
+        .await
+        .map_err(|error| checked_route_error(&chain, "read", error))?;
+    let checked_io::BoundedRead {
+        target,
+        bytes,
+        exceeded,
+    } = initial;
+    if is_routed_image(&bytes) {
+        let (target, bytes) = if !exceeded {
+            (target, bytes)
+        } else if initial_limit >= IMAGE_LIMIT {
+            return Err(routed_image_too_large(&chain));
+        } else {
+            let full = disk
+                .authorization()
+                .read_bounded_checked(IMAGE_LIMIT)
+                .await
+                .map_err(|error| checked_route_error(&chain, "read", error))?;
+            if full.exceeded {
+                return Err(routed_image_too_large(&chain));
+            }
+            (full.target, full.bytes)
+        };
+        return finish_routed_disk_read(
+            scope,
+            &chain,
+            state,
+            mode,
+            target,
+            bytes,
+            false,
+            cap,
+            credit_id,
+        );
+    }
+    let (target, bytes) = if exceeded && initial_limit < text_limit {
+        let full = disk
+            .authorization()
+            .read_bounded_checked(text_limit)
+            .await
+            .map_err(|error| checked_route_error(&chain, "read", error))?;
+        (full.target, full.bytes)
+    } else {
+        (target, bytes)
+    };
+    finish_routed_disk_read(
+        scope,
+        &chain,
+        state,
+        mode,
+        target,
+        bytes,
+        false,
+        cap,
+        credit_id,
+    )
+}
+
+fn is_routed_image(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(12)];
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(b"\xff\xd8\xff")
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+}
+
+fn routed_image_too_large(chain: &crate::virtual_access::RouteChain) -> CoreError {
+    policy::tool_error(format!(
+        "image '{}' exceeds the maximum supported size",
+        chain.display_path()
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_routed_disk_read(
+    scope: &Scope,
+    chain: &crate::virtual_access::RouteChain,
+    state: &EditState,
+    mode: ConfigEditMode,
+    target: checked_io::CheckedTarget,
+    mut bytes: Vec<u8>,
+    hashline_mode: bool,
+    cap: usize,
+    credit_id: &str,
+) -> CoreResult<(Option<String>, Option<VirtualFileFeedback>)> {
+    if is_routed_image(&bytes) {
+        let manager = scope
+            .service::<dyn ContextManager>()
+            .ok_or(CoreError::ServiceMissing("ContextManager"))?;
+        if bytes.len() > 32 * 1024 * 1024 + 13 {
+            return Err(routed_image_too_large(chain));
+        }
+        let images = manager.normalize_images(&[ImageInput::Bytes {
+            mime_type: None,
+            bytes: bytes.into(),
+        }])?;
+        virtual_output::set_images(images)?;
+        return Ok((Some(format!("Image: {}", chain.display_path())), None));
+    }
+    if !hashline_mode {
+        let text_limit = cap.saturating_add(4);
+        if bytes.len() > text_limit {
+            bytes.truncate(text_limit);
+        }
+    }
+    let output = if hashline_mode {
+        decode_text(bytes, usize::MAX)?
+    } else {
+        decode_text(bytes, cap)?
+    };
+    let checked_io::CheckedTarget {
+        path: checked_path,
+        identity,
+    } = target;
+    let preimage = identity.encode().into_bytes();
+    let rendered = state.render_routed_disk_read(
+        scope,
+        chain,
+        &checked_path,
+        &preimage,
+        output,
+        credit_id,
+        mode,
+    );
+    Ok((Some(rendered), None))
+}
+
+/// Writes a virtual route's final destination, preserving CAS, metadata-only preimages and
+/// content withholding for virtual endpoints and checked handle writes for disk endpoints.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, PROTO-ACC-25
+#[allow(clippy::too_many_arguments)]
 async fn write_virtual(
     scope: &Scope,
     policy: &WorkspacePolicy,
     path: &str,
     content: &str,
+    create_parents: bool,
     call_id: &str,
     description: Option<&str>,
 ) -> CoreResult<(Option<String>, Option<VirtualFileFeedback>)> {
-    let authorized = crate::virtual_access::authorize(
-        scope, policy, FileOperation::Write, path, None, call_id, description,
-    ).await?;
-    authorized.revalidate()?;
-    let snapshot = authorized.handle.provider().read(scope, &authorized.request).await?;
-    let expected = match snapshot {
-        Some(snapshot) => VirtualFileExpected::Version(snapshot.version),
-        None => VirtualFileExpected::Missing,
-    };
-    authorized.revalidate()?;
-    let committed = authorized.handle.provider().commit(
+    let chain = crate::virtual_access::authorize_route(
         scope,
-        &authorized.request,
-        VirtualFileCommit {
-            expected,
-            change: VirtualFileChange::Put { text: content.to_string() },
-        },
-    ).await?;
-    let output = if committed.content_withheld {
-        None
-    } else {
-        let persisted_len = committed.actual_text.as_deref().unwrap_or(content).len();
-        Some(format!("wrote {persisted_len} bytes to {path}"))
+        policy,
+        FileOperation::Write,
+        path,
+        call_id,
+        description,
+    )
+    .await?;
+    if chain.virtual_target().is_some() {
+        chain.revalidate()?;
+        let snapshot = chain.read_final(scope).await?;
+        let expected = match snapshot {
+            Some(snapshot) => VirtualFileExpected::Version(snapshot.version),
+            None => VirtualFileExpected::Missing,
+        };
+        chain.revalidate()?;
+        let committed = chain
+            .commit_final(
+                scope,
+                VirtualFileCommit {
+                    expected,
+                    change: VirtualFileChange::Put {
+                        text: content.to_string(),
+                    },
+                },
+            )
+            .await?;
+        let output = if committed.content_withheld {
+            None
+        } else {
+            let persisted_len = committed.actual_text.as_deref().unwrap_or(content).len();
+            Some(format!(
+                "wrote {persisted_len} bytes to {}",
+                chain.display_path()
+            ))
+        };
+        return Ok((output, committed.feedback));
+    }
+    let Some(disk) = chain.disk_target() else {
+        return Err(policy::tool_error("resolved file target is unavailable"));
     };
-    Ok((output, committed.feedback))
+    chain.revalidate()?;
+    let _guard = commit_guard().await;
+    chain.revalidate()?;
+    disk.authorization()
+        .write_checked(
+            content.as_bytes(),
+            create_parents,
+            checked_io::PreimageExpectation::Any,
+        )
+        .await
+        .map_err(|error| checked_route_error(&chain, "write", error))?;
+    Ok((
+        Some(format!(
+            "wrote {} bytes to {}",
+            content.len(),
+            chain.display_path()
+        )),
+        None,
+    ))
 }
 
 fn virtual_result(
@@ -1318,6 +1857,7 @@ fn virtual_result(
 ) -> CoreResult<String> {
     let (status, output, error, feedback) = match result {
         Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+        Err(error @ CoreError::ServiceMissing(_)) => return Err(error),
         Ok((output, feedback)) => ("success", output, None, feedback),
         Err(error) => ("failure", None, Some(error.to_string()), None),
     };

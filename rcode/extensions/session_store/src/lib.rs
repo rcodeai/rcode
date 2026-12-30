@@ -48,8 +48,8 @@ use rcode_core::{
     HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
-    SessionId, SessionLease, SessionMeta, SessionModelPatch, SessionSettingsInitializer,
-    SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
+    DataRoot, SessionId, SessionLease, SessionMeta, SessionModelPatch,
+    SessionSettingsInitializer, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -74,7 +74,8 @@ const DATA_DIR_COMPARATOR_ID: &str = "session_store.data_dir";
 pub enum StoreBackend {
     /// Zero filesystem I/O; histories are retained in process memory.
     Memory,
-    /// Durable append-only JSONL files under `<data_dir>/sessions/` (`STR-DEC-02`).
+    /// Durable append-only JSONL files under `<data_dir>/sessions/` or the
+    /// `<data_root>/local/sessions/` default (`STR-DEC-02`).
     Jsonl,
 }
 
@@ -91,7 +92,7 @@ pub struct SessionStoreConfig {
     /// Required field (no serde default): selected persistence backend.
     pub backend: StoreBackend,
     /// Optional base directory for JSONL files. When omitted for JSONL, each session resolves
-    /// to `~/.rcode/local/sessions/{id}/data/` (`STR-API-02`); ignored by `Memory`.
+    /// to `<data_root>/local/sessions/{id}/data/` (`STR-API-02`); ignored by `Memory`.
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
     /// Required field (no serde default): flush the file descriptor on every append for crash
@@ -261,7 +262,8 @@ impl Extension for SessionStoreExtension {
         let config = bindings
             .config_for_snapshot(scope.config())?
             .ok_or_else(missing_section_error)?;
-        let runtime = Arc::new(StoreRuntime::new(&config, context)?);
+        let registered_data_root = scope.service::<DataRoot>();
+        let runtime = Arc::new(StoreRuntime::new(&config, context, registered_data_root)?);
         let backend = Arc::new(BackendStore::open(Arc::clone(&runtime)).await?);
         let activation = {
             let mut active = lock_or_recover(&self.inner.active);

@@ -33,6 +33,7 @@ use rcode_core::{
     ConfigPath, ConfigResolutionContext, ConfigStore, CoreError, CoreResult, Extension,
     HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
 };
+use rcode_protocol::DataRoot;
 use rcode_vault_contract::{Vault, VaultError, VaultFuture, VaultKey, VaultValue};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -145,8 +146,16 @@ impl Extension for VaultExtension {
         scope.register_service(vault)?;
 
         let context = ConfigResolutionContext::new(self.home.clone());
+        let default_root = match scope.service::<DataRoot>() {
+            Some(root) => Some(root.path().to_path_buf()),
+            None => DataRoot::resolve(None, None, None, self.home.as_deref())
+                .ok()
+                .flatten()
+                .map(|root| root.path().to_path_buf()),
+        };
+        let default_context = ConfigResolutionContext::new(default_root.clone());
         let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
-        let owner = config::bindings::register(&registry, &context)?;
+        let owner = config::bindings::register(&registry, &context, &default_context)?;
         *self
             .inner
             .config
@@ -160,17 +169,20 @@ impl Extension for VaultExtension {
         let validation_registry = Arc::clone(&registry);
         let validation_owner = owner.clone();
         let validation_context = Arc::new(ConfigResolutionContext::new(self.home.clone()));
+        let validation_default_context = Arc::new(ConfigResolutionContext::new(default_root));
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
                 let registry = Arc::clone(&validation_registry);
                 let owner = validation_owner.clone();
                 let context = Arc::clone(&validation_context);
+                let default_context = Arc::clone(&validation_default_context);
                 Box::pin(async move {
                     Ok::<HookOutcome, CoreError>(config::bindings::validate_candidate(
                         &registry,
                         &owner,
                         context.as_ref(),
+                        default_context.as_ref(),
                         payload,
                     ))
                 })

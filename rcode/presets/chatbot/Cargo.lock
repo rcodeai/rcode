@@ -2902,6 +2902,8 @@ dependencies = [
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
+ "rcode-skills-contract",
+ "rcode-system-prompt-contract",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2938,6 +2940,7 @@ dependencies = [
  "rcode-protocol",
  "rcode-provider-command",
  "rcode-session-store",
+ "rcode-skills",
  "rcode-tool-runtime",
  "rcode-vault",
  "rcode-vault-contract",
@@ -3026,7 +3029,6 @@ name = "rcode-data-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
  "serde",
@@ -3153,6 +3155,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcode-skills"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rcode-config-contract",
+ "rcode-core",
+ "rcode-protocol",
+ "rcode-skills-contract",
+ "rcode-system-prompt-contract",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "rcode-skills-contract"
+version = "0.1.0"
+dependencies = [
+ "rcode-core",
+ "rcode-protocol",
+]
+
+[[package]]
+name = "rcode-system-prompt-contract"
+version = "0.1.0"
+dependencies = [
+ "rcode-core",
+ "rcode-protocol",
+]
+
+[[package]]
 name = "rcode-tool-runtime"
 version = "0.1.0"
 dependencies = [
@@ -3164,6 +3199,7 @@ dependencies = [
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
+ "rcode-system-prompt-contract",
  "rubash",
  "rustix",
  "serde",

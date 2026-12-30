@@ -464,3 +464,68 @@ fn history_helpers_reject_mismatches_and_malformed_active_prefixes() {
     ];
     assert!(child_history_prefix(&non_trailing_batch, Some(&["call".to_string()])).is_err());
 }
+
+#[test]
+fn volatile_tail_entries_are_excluded_from_canonical_history_helpers() {
+    let assistant = DialogMessage::assistant("call", vec![tool_call("call")], 1);
+    let result = success_result("call", 2);
+    let mut volatile_user = DialogMessage::user("volatile notice", 3);
+    volatile_user.id = None;
+    volatile_user
+        .extra
+        .insert(VOLATILE_TAIL_KEY.to_string(), json!(true));
+    let with_tail = vec![assistant.clone(), result.clone(), volatile_user];
+
+    assert_eq!(active_tool_history_start(&[assistant.clone(), result.clone()]), 0);
+    assert_eq!(
+        active_tool_history_start(&with_tail),
+        0,
+        "a volatile tail user notice never settles an active tool suffix"
+    );
+    assert!(validate_tool_history(&[assistant, result]).is_ok());
+    assert!(
+        validate_tool_history(&with_tail).is_err(),
+        "volatile tail entries are not canonical history"
+    );
+
+    let session = SessionId("session".to_string());
+    let agent = AgentId("agent".to_string());
+    let mut input = DialogMessage::user("input", 4);
+    input.id = Some(MessageId::new("input-1"));
+    let mut reply = DialogMessage::assistant("answer", Vec::new(), 5);
+    reply.id = Some(MessageId::new("reply-1"));
+    let proof = AcceptedReplyProof::new(
+        session.clone(),
+        agent.clone(),
+        MessageId::new("reply-1"),
+        MessageId::new("input-1"),
+    );
+    proof.write_to_message(&mut reply).expect("canonical proof");
+    assert_eq!(confirmed_prefix_end(&[input.clone(), reply.clone()], &session), 2);
+
+    let mut volatile_reply = DialogMessage::assistant("volatile answer", Vec::new(), 6);
+    volatile_reply.id = Some(MessageId::new("volatile-1"));
+    volatile_reply
+        .extra
+        .insert(VOLATILE_TAIL_KEY.to_string(), json!(true));
+    let forged = AcceptedReplyProof::new(
+        session.clone(),
+        agent,
+        MessageId::new("volatile-1"),
+        MessageId::new("reply-1"),
+    );
+    assert!(
+        forged.write_to_message(&mut volatile_reply).is_err(),
+        "volatile tail entries must never receive accepted-reply metadata"
+    );
+    volatile_reply.extra.insert(
+        ACCEPTED_REPLY_KEY.to_string(),
+        serde_json::to_value(&forged).expect("serialize forged proof"),
+    );
+    assert!(volatile_reply.accepted_reply_proof().is_none());
+    assert_eq!(
+        confirmed_prefix_end(&[input, reply, volatile_reply], &session),
+        2,
+        "a volatile tail entry never extends the confirmed canonical prefix"
+    );
+}

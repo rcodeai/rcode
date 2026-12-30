@@ -4,8 +4,8 @@
 //! Layout (IDs are validated single path components before any path is derived):
 //!
 //! ```text
-//! # Omitted data_dir (JSONL default, home injected for tests):
-//! ~/.rcode/local/sessions/
+//! # Omitted data_dir (JSONL default, `<data_root>/local/sessions/`):
+//! <data_root>/local/sessions/
 //! ├── <session_id>.lock            # stable sibling lease lock; never unlinked
 //! └── <session_id>/
 //!     └── data/
@@ -4574,6 +4574,7 @@ mod agent_blob_tests {
         let runtime = Arc::new(StoreRuntime::new(
             &config,
             Arc::new(rcode_core::ConfigResolutionContext::new(None)),
+            None,
         ).unwrap());
         let store = Arc::new(JsonlSessionStore::open(Arc::clone(&runtime)).await.unwrap());
         let session = SessionId::new("blob-cas");
@@ -4731,6 +4732,7 @@ mod agent_blob_tests {
         let runtime = Arc::new(StoreRuntime::new(
             &config,
             Arc::new(rcode_core::ConfigResolutionContext::new(None)),
+            None,
         ).unwrap());
         let store = Arc::new(JsonlSessionStore::open(runtime).await.unwrap());
         store.create_session(SessionMeta {

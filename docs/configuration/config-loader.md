@@ -11,7 +11,7 @@ The shared `/config` command is registered separately by the optional `rcode-con
 
 With the command extension but no Loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. A custom composition without the command extension has no `/config` command (`CCM-API-01`).
 
-With no path selector, the default is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+With no path selector, the default is `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default data root `~/.rcode`). On Unix the default root uses `$HOME`; on Windows it uses `%USERPROFILE%`.
 
 Selection happens before TOML is read, in this order:
 
@@ -19,11 +19,13 @@ Selection happens before TOML is read, in this order:
 2. fixed bootstrap `RCODE__CONFIG_LOADER__PATH`
 3. `config_loader.path` in preset-initial overrides
 4. `config_loader.path` in `PresetDefaults`
-5. the default path
+5. the default `<DataRoot>/shared/config.toml`
 
 Empty values for the first two environment selectors count as unset and fall through; an empty preset-supplied path is invalid rather than a fallback.
 
-On chatbot/daemon startup, the loader creates the default file's parent directories and writes a comment-only starter only when using that default and the file is missing; if home lookup or creation fails, it warns and continues without TOML.
+The data root is selected by bootstrap before configuration sources are prepared: `--data-dir` > `RCODE_DATA_DIR` > an injected `DataRoot` > `<home>/.rcode`. It is not a configuration field or path selector. `RCODE_CONFIG`, `RCODE__CONFIG_LOADER__PATH`, and preset paths remain authoritative regardless of the selected root. An explicit root that conflicts with an injected root fails startup.
+
+On chatbot/daemon startup, the loader creates the default file's parent directories and writes a comment-only starter only when using that default and the file is missing. If no root or home is available, or creation fails, it warns and continues without TOML. The loader is restart-only for root changes and reloads the same active file.
 
 Explicitly selected files are never auto-created and fail startup if missing or unreadable. Reload never creates a missing file and keeps reading the active file; a changed selected path remains restart-pending until restart.
 

@@ -3,10 +3,9 @@ name = "rcode-data-store"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
-description = "Shared/local data roots, helper extension directories, and cross-process atomic durable namespaced small data"
+description = "Single data-root shared/local subtrees, helper extension directories, and cross-process atomic durable namespaced small data"
 
 [dependencies]
-rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }

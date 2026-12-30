@@ -1,0 +1,10 @@
+[package]
+name = "rcode-system-prompt-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Zero-I/O system prompt registry, provider, placement, budget, and mid-turn hook contract for rcode"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../protocol" }

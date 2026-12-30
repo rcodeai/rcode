@@ -12,7 +12,7 @@ description: The rcode microkernel, extension composition, layout, and specifica
 ```text
 rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode-build)
         │
-        ├──▶ rcode/extensions/data_store (shared/local data roots; chatbot/daemon)
+        ├──▶ rcode/extensions/data_store (DataStore root service over DataRoot; shared/local subtrees; chatbot/daemon)
         ├──▶ rcode/extensions/context_management (compaction, status, images; chatbot/daemon)
         ├──▶ rcode/extensions/config_command (optional shared caller-bound `/config`)
         ├──▶ rcode/extensions/*          (other official extensions; auto-discovered)
@@ -26,7 +26,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 ```
 
 - **`rcode/core/` (`rcode-core`)**: Engine lifecycle, ordered graceful drain, `Scope` hierarchy, typed `Services`, `HookRegistry`, `EventBus`, and `ConfigStore`.
-- **`rcode/contracts/protocol/` (`rcode-protocol`)**: Shared zero-I/O agent DTOs, service traits (`SessionStore`, `LlmProvider`, `Tool`, `ToolExecutor`, `SubagentSpawner`), typed hooks, and event topics.
+- **`rcode/contracts/protocol/` (`rcode-protocol`)**: Shared zero-I/O agent DTOs, service traits (`SessionStore`, `DataStore`, `LlmProvider`, `Tool`, `ToolExecutor`, `SubagentSpawner`), the immutable `DataRoot` selector, typed hooks, and event topics.
 - **`rcode/build_support/` (`rcode-build`)**: Build-script crate. It discovers active direct normal dependencies that declare `[package.metadata.rcode]`.
 
   Dev and build dependencies are not discovered, and optional and feature/target selection are honored. `BuildOptions.excluded_packages` can omit exact Cargo package names from generated registration (`BLD-API-02`).
@@ -35,7 +35,7 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 
   User extensions and presets are standalone Cargo projects outside the root workspace. Each has its own lockfile; generated local compositions have separate lockfiles and resolve their user-extension path dependencies independently.
 - **`rcode/docs_support/` (`rcode-docs-support`)**: Offline documentation reference generator invoked via `cargo rcode-docs` (`DOC-API-01`). It emits `docs/.vitepress/data/reference.json` from an isolated ephemeral runtime and static `syn` AST inspection, keeping `rcode-build` free of runtime dependencies. Never linked into runtime binaries.
-- **`rcode/extensions/data_store/` (`rcode-data-store`)**: Optional shared/local data roots, extension data directories, and revision-checked global namespaced JSON data. Chatbot and daemon include it; minimal excludes it. Session-scoped data belongs exclusively to the session store.
+- **`rcode/extensions/data_store/` (`rcode-data-store`)**: Optional implementation of the root `DataStore` service over the bootstrap-selected `DataRoot`, providing fixed `shared`/`local` subtrees, owner-managed extension directories, and revision-checked global namespaced JSON data. It has no configuration section; chatbot and daemon include it and select the root with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`. Session-scoped data belongs exclusively to the session store and is delegated through Protocol session capabilities.
 - **`rcode/extensions/context_management/` (`rcode-context-management`)**: Optional usage inspection, reversible request compaction, `context://` virtual files, `{context}` status, and image normalization. Chatbot and daemon include it; without it, text-only operation continues and image-bearing requests fail explicitly.
 - **`rcode/extensions/config_command/` (`rcode-config-command`)**: Optional discoverable extension that registers the shared caller-bound `/config` command. It does not require the Loader or a frontend (`CCM-API-01`).
 - **`rcode/contracts/provider_auth/` (`rcode-provider-auth-contract`)**: Independent typed account lifecycle registry and handler contract, usable before inference provider activation (`PAU-API-01`).

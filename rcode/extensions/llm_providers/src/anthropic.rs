@@ -433,6 +433,8 @@ fn build_messages(
 ) -> CoreResult<(Option<String>, Vec<Value>)> {
     validate_tool_pairs(req, provider_id)?;
     let first_active = active_tool_history_start(&req.messages);
+    let canonical_prefix_len =
+        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     let mut system_parts: Vec<&str> = Vec::new();
     if let Some(system) = &req.system_prompt {
         if !system.is_empty() {
@@ -443,19 +445,30 @@ fn build_messages(
     let mut replayed_native_assistant = false;
     for (index, message) in req.messages.iter().enumerate() {
         let images = crate::images::attachments(message)?;
-        let mailbox_from = mailbox_source(message);
-        let injection_notice = canonical_system_notice(message);
-        let native_content = validate_native_message(
-            req,
-            message,
-            index,
-            first_active,
-            provider_id,
-            capability,
-        )?;
+        let volatile = index >= canonical_prefix_len;
+        let mailbox_from = if volatile { None } else { mailbox_source(message) };
+        let injection_notice = if volatile {
+            None
+        } else {
+            canonical_system_notice(message)
+        };
+        let native_content = if volatile {
+            None
+        } else {
+            validate_native_message(
+                req,
+                message,
+                index,
+                first_active,
+                provider_id,
+                capability,
+            )?
+        };
         replayed_native_assistant |= native_content.is_some();
         let assistant = match message.role {
-            Role::System if mailbox_from.is_some() || injection_notice.is_some() => false,
+            Role::System if volatile || mailbox_from.is_some() || injection_notice.is_some() => {
+                false
+            }
             Role::System => {
                 if !message.content.is_empty() {
                     // This suffix is outside the hash but would change the producing prompt.
@@ -512,7 +525,9 @@ fn build_messages(
                 }));
             }
             Role::System => {
-                let text = if let Some(notice) = injection_notice {
+                let text = if volatile {
+                    crate::volatile_tail::labelled_system_notice(&message.content)
+                } else if let Some(notice) = injection_notice {
                     notice
                 } else {
                     let source = mailbox_from.expect(
@@ -573,11 +588,13 @@ fn continuation_context(
             "{provider_id} cannot bind Anthropic native continuation to this request"
         )));
     }
+    let canonical_prefix_len =
+        crate::volatile_tail::canonical_prefix_len(provider_id, &req.messages)?;
     Ok(Some(NativeContinuationContext {
         provider: provider_id.to_string(),
         model: req.model.clone(),
         scope: capability.scope.clone(),
-        prefix: prefix_fingerprint(req, req.messages.len(), provider_id)?,
+        prefix: prefix_fingerprint(req, canonical_prefix_len, provider_id)?,
     }))
 }
 

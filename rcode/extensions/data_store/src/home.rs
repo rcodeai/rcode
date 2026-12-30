@@ -1,10 +1,10 @@
-//! Injectable home-directory lookup for default data-store roots (`DST-API-02`).
+//! Injectable home-directory lookup for the Protocol default data-root selector
+//! (`DST-API-02`, `PROTO-API-15`).
 //!
 //! `HOME` (Unix) / `USERPROFILE` (Windows) is resolved through a [`HomeReader`] closure so
 //! tests inject a temporary directory and never observe or touch the real user home
 //! (`CTR-INV-07`, `CTR-INV-09`). Only the environment is read; it is never mutated.
 
-use rcode_core::ConfigResolutionContext;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,9 +20,4 @@ pub(crate) fn system_home() -> Option<PathBuf> {
     std::env::var_os(VARIABLE)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-}
-
-/// Captures one immutable resolution context from the injected home seam.
-pub(crate) fn capture_context(home: &HomeReader) -> Arc<ConfigResolutionContext> {
-    Arc::new(ConfigResolutionContext::new(home()))
 }

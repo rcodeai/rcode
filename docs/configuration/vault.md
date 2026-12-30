@@ -23,6 +23,12 @@ All fields are optional and require a process restart to change. Unknown keys an
 
 See the [chatbot vault guide](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault guide](/presets/daemon#vault-and-macos-keychain) for migration behavior, macOS Keychain authorization notes, and warning events.
 
+## Defaults and paths
+
+When omitted, `store_path` defaults to `<DataRoot>/local/vault.db` and `key_path` to `<DataRoot>/local/vault.key` (`~/.rcode/local/vault.db` and `~/.rcode/local/vault.key` under the default data root `~/.rcode`). The bootstrap-selected root is resolved before configuration sources and requires a restart to change.
+
+Explicit values accept only absolute paths or `~/` paths resolved against the process home. They are validated lexically before use, never probed on disk, and `store_path` and `key_path` must differ.
+
 ## Example
 
 ```toml
@@ -31,3 +37,5 @@ system_storage = true
 store_path = "~/.rcode/local/vault.db"
 key_path = "~/.rcode/local/vault.key"
 ```
+
+These explicit `~/` paths resolve from the home directory, not the data root. Omit either field to follow the selected data root instead.

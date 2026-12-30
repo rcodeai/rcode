@@ -5,6 +5,7 @@
 mod validation;
 pub use validation::{validate_tool_description, ToolDefinitionError};
 
+use crate::keys;
 use crate::ToolCallRequest;
 use crate::ToolCallResult;
 use crate::ToolPresentationHandle;
@@ -14,7 +15,9 @@ use crate::WorkspacePolicy;
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// JSON-schema-compatible top-level parameter type.
@@ -76,6 +79,14 @@ pub const TOOL_DESCRIPTION_MAX_SCALARS: usize = 32;
 /// Spec: PROTO-API-04
 pub const RESERVED_TOOL_ARGUMENTS: &[&str] =
     &[TOOL_DESCRIPTION_ARGUMENT, BACKGROUND_TASK_ARGUMENT];
+
+/// Reserved framework bridge tool name for mid-epoch explicit overlay additions.
+///
+/// This is dispatch machinery only; `ToolRegistry` never pre-registers it or encodes any
+/// enable flag or extension policy (`PROTO-EXC-05`).
+///
+/// Spec: PROTO-API-04, PROTO-INV-07
+pub const DYNAMIC_TOOL_BRIDGE_NAME: &str = "dynamic_tool";
 
 /// JSON Schema for the reserved top-level `description` framework argument.
 ///
@@ -420,6 +431,273 @@ fn current_valid_scoped_definition(
     valid_definition_for_name(name, tool.definition_scoped(scope))
 }
 
+/// Allowlist policy for one scoped overlay tool addition (`PROTO-INV-02`).
+///
+/// Spec: PROTO-API-04, PROTO-INV-07
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverlayAllowlistMode {
+    /// Overlaid additions MUST satisfy effective `AgentContextState::allowed_tools` when
+    /// `Some(...)`.
+    #[default]
+    RequireAllowlist,
+}
+
+/// One scoped tool addition in a [`ToolOverlay`].
+///
+/// `origin` is a nonempty diagnostic label and never a secret. `Debug` redacts the tool handle.
+///
+/// Spec: PROTO-API-04, PROTO-INV-07
+#[derive(Clone)]
+pub struct ToolOverlayEntry {
+    /// Overlaid callable handle.
+    pub tool: Arc<dyn Tool>,
+    /// Nonempty diagnostic origin label; never a secret.
+    pub origin: String,
+    /// Allowlist policy enforced for this addition.
+    pub allowlist_mode: OverlayAllowlistMode,
+}
+
+impl fmt::Debug for ToolOverlayEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolOverlayEntry")
+            .field("tool", &"<redacted tool>")
+            .field("origin", &self.origin)
+            .field("allowlist_mode", &self.allowlist_mode)
+            .finish()
+    }
+}
+
+/// Composable non-wire per-scope tool delta carrying local additions and hides.
+///
+/// Stored under `keys::TOOL_OVERLAY`. Public construction and mutation use [`ToolOverlay::new`]
+/// and the local mutators; mutations on one scope use `Scope::update_local`, while
+/// [`ToolOverlay::merge_inherited`] folds Core's ordered ancestor values root-to-self.
+///
+/// Spec: PROTO-API-02, PROTO-API-04, PROTO-INV-07
+#[derive(Debug, Clone, Default)]
+pub struct ToolOverlay {
+    add: BTreeMap<String, ToolOverlayEntry>,
+    hide: HashSet<String>,
+}
+
+impl ToolOverlay {
+    /// Creates an empty overlay.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates a nonempty `origin` and executable definition, then adds or replaces a local
+    /// overlay entry under the tool's declared name with [`OverlayAllowlistMode::RequireAllowlist`].
+    ///
+    /// Never mutates the global `ToolRegistry`.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-07
+    pub fn insert(&mut self, origin: impl Into<String>, tool: Arc<dyn Tool>) -> CoreResult<()> {
+        let origin = origin.into();
+        if origin.trim().is_empty() {
+            return Err(reservation_error(
+                "tool overlay origin must not be empty".to_string(),
+            ));
+        }
+        let definition = tool.definition();
+        validate_executable_definition(&definition)
+            .map_err(ExecutableDefinitionError::into_core_error)?;
+        self.add.insert(
+            definition.name,
+            ToolOverlayEntry {
+                tool,
+                origin,
+                allowlist_mode: OverlayAllowlistMode::RequireAllowlist,
+            },
+        );
+        Ok(())
+    }
+
+    /// Removes a locally added entry by name without affecting base registry entries or ancestor
+    /// overlays.
+    pub fn remove_local(&mut self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.add.remove(name).map(|entry| entry.tool)
+    }
+
+    /// Adds `name` to this scope's hidden set.
+    ///
+    /// Hidden names remain blocked for discovery and execution on this scope and all descendants.
+    pub fn hide(&mut self, name: impl Into<String>) {
+        self.hide.insert(name.into());
+    }
+
+    /// Removes `name` from this node's local hidden set only; never clears an ancestor hide.
+    pub fn unhide_local(&mut self, name: &str) {
+        self.hide.remove(name);
+    }
+
+    /// Folds `keys::TOOL_OVERLAY` local values along the scope lineage root-to-self.
+    ///
+    /// Ancestor hide sets union monotonically (a descendant can never unhide an ancestor-hidden
+    /// tool) and closer additions override earlier non-hidden additions. Parent values are never
+    /// mutated.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-07
+    pub fn merge_inherited(scope: &Scope) -> CoreResult<ToolOverlay> {
+        let overlays = scope.get_ordered_local_values(&keys::TOOL_OVERLAY)?;
+        let mut merged = ToolOverlay::new();
+        for overlay in overlays {
+            merged.hide.extend(overlay.hide);
+            for (name, entry) in overlay.add {
+                merged.add.insert(name, entry);
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Whether `name` is blocked by the merged hidden set.
+    pub fn is_hidden(&self, name: &str) -> bool {
+        self.hide.contains(name)
+    }
+
+    /// Deterministic ascending iteration over added entries not shadowed by `hide`.
+    pub fn added(&self) -> impl Iterator<Item = (&str, &ToolOverlayEntry)> + '_ {
+        self.add
+            .iter()
+            .filter(|(name, _)| !self.hide.contains(name.as_str()))
+            .map(|(name, entry)| (name.as_str(), entry))
+    }
+
+    fn added_entry(&self, name: &str) -> Option<&ToolOverlayEntry> {
+        if self.hide.contains(name) {
+            return None;
+        }
+        self.add.get(name)
+    }
+}
+
+/// Immutable cache-epoch pre-hook wire snapshot for one agent and resolved target.
+///
+/// Binds `epoch_id`, the sampled [`ToolRegistry::generation`], and an ascending-sorted immutable
+/// `Vec<ToolDefinition>` baseline. Constructed only through [`ToolCacheEpoch::new`].
+///
+/// Spec: PROTO-API-02, PROTO-API-04, PROTO-INV-07
+#[derive(Clone, Debug)]
+pub struct ToolCacheEpoch {
+    epoch_id: u64,
+    registry_generation: u64,
+    definitions: Vec<ToolDefinition>,
+}
+
+impl ToolCacheEpoch {
+    /// Validates every definition, rejects duplicate tool names, and sorts ascending by name.
+    ///
+    /// Accepts both executable definitions and provider-projected wire definitions whose
+    /// framework `description`/`bgtask` fields were added by [`tool_json_schema`]. Performs no
+    /// I/O and never mutates a registry.
+    pub fn new(
+        epoch_id: u64,
+        registry_generation: u64,
+        mut definitions: Vec<ToolDefinition>,
+    ) -> CoreResult<Self> {
+        {
+            let mut names = HashSet::with_capacity(definitions.len());
+            for definition in &definitions {
+                if !valid_epoch_definition(definition) {
+                    return Err(invalid_tool_definition_error());
+                }
+                if !names.insert(definition.name.as_str()) {
+                    return Err(reservation_error(
+                        "duplicate tool name in tool cache epoch".to_string(),
+                    ));
+                }
+            }
+        }
+        definitions.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(Self {
+            epoch_id,
+            registry_generation,
+            definitions,
+        })
+    }
+
+    /// Runtime-assigned epoch identity for the agent/target pair.
+    pub fn epoch_id(&self) -> u64 {
+        self.epoch_id
+    }
+
+    /// [`ToolRegistry::generation`] sampled when the baseline was captured.
+    pub fn registry_generation(&self) -> u64 {
+        self.registry_generation
+    }
+
+    /// Immutable ascending-sorted pre-hook wire baseline for `LlmRequest.tools`.
+    pub fn definitions(&self) -> &[ToolDefinition] {
+        &self.definitions
+    }
+
+    /// Whether the baseline pins `name`.
+    pub fn contains_name(&self, name: &str) -> bool {
+        self.definitions
+            .binary_search_by(|definition| definition.name.as_str().cmp(name))
+            .is_ok()
+    }
+}
+
+fn valid_epoch_definition(definition: &ToolDefinition) -> bool {
+    if validate_executable_definition(definition).is_ok() {
+        return true;
+    }
+    // Provider-facing definitions carry the projected framework fields in `raw_json_schema`
+    // while `parameters` still describes only the executable arguments. Verify the pinned
+    // framework fields are exactly canonical (including description requiredness), validate the
+    // underlying executable definition, and confirm canonical reprojection reproduces the
+    // pinned schema byte-for-value.
+    let Some(raw) = definition.raw_json_schema.as_ref() else {
+        return false;
+    };
+    let Some(raw_object) = raw.as_object() else {
+        return false;
+    };
+    let Some(properties) = raw_object.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    let canonical_description = tool_description_schema();
+    let canonical_bgtask = background_task_schema();
+    if properties.get(TOOL_DESCRIPTION_ARGUMENT) != Some(&canonical_description)
+        || properties.get(BACKGROUND_TASK_ARGUMENT) != Some(&canonical_bgtask)
+    {
+        return false;
+    }
+    let mut underlying = raw_object.clone();
+    let Some(underlying_properties) = underlying.get_mut("properties").and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    underlying_properties.remove(TOOL_DESCRIPTION_ARGUMENT);
+    underlying_properties.remove(BACKGROUND_TASK_ARGUMENT);
+    let description_required = match underlying.get("required") {
+        Some(Value::Array(required)) => required
+            .iter()
+            .any(|entry| entry.as_str() == Some(TOOL_DESCRIPTION_ARGUMENT)),
+        Some(_) => return false,
+        None => false,
+    };
+    if let Some(Value::Array(required)) = underlying.get_mut("required") {
+        required.retain(|entry| entry.as_str() != Some(TOOL_DESCRIPTION_ARGUMENT));
+        if required
+            .iter()
+            .any(|entry| entry.as_str() == Some(BACKGROUND_TASK_ARGUMENT))
+        {
+            return false;
+        }
+    }
+    let underlying_schema = Value::Object(underlying);
+    let candidate = ToolDefinition {
+        raw_json_schema: Some(underlying_schema.clone()),
+        ..definition.clone()
+    };
+    if validate_executable_definition(&candidate).is_err() {
+        return false;
+    }
+    project_tool_schema(&underlying_schema, description_required) == *raw
+}
+
 /// Visibility of a callable tool registration for future registry lookups.
 ///
 /// Spec: PROTO-API-04, PROTO-INV-03
@@ -443,6 +721,20 @@ pub struct ToolReservation {
     registry: Arc<RegistryToken>,
 }
 
+/// Cloneable capability token bound to its registry and one unique process-lifetime
+/// registration generation.
+///
+/// Dropping the token does not unregister the tool. Only the token that owns the current
+/// generation can unregister or replace that entry.
+///
+/// Spec: PROTO-API-04, PROTO-INV-03, PROTO-INV-07
+#[derive(Debug, Clone)]
+pub struct ToolRegistration {
+    name: String,
+    generation: u64,
+    registry: Arc<RegistryToken>,
+}
+
 /// Private registry identity; possession of the matching `Arc` proves reservation ownership.
 #[derive(Debug, Default)]
 struct RegistryToken {
@@ -454,11 +746,32 @@ struct RegistryToken {
 struct RegistryState {
     reservations: HashSet<String>,
     tools: HashMap<String, RegisteredTool>,
+    generation: u64,
 }
 
 struct RegisteredTool {
     tool: Arc<dyn Tool>,
     visibility: ToolVisibility,
+    /// Process-lifetime registration generation for dynamic registrations; `None` for
+    /// reservation-owned or ordinary `register` entries.
+    registration_generation: Option<u64>,
+}
+
+static NEXT_REGISTRATION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_registration_generation() -> CoreResult<u64> {
+    NEXT_REGISTRATION_GENERATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| CoreError::LimitExceeded {
+            resource: "tool registration generation".to_string(),
+            limit: usize::MAX,
+        })
+}
+
+fn bump_mutation_generation(state: &mut RegistryState) {
+    state.generation = state.generation.saturating_add(1);
 }
 
 fn duplicate_tool_name(name: &str) -> CoreError {
@@ -536,8 +849,10 @@ impl ToolRegistry {
             RegisteredTool {
                 tool,
                 visibility: ToolVisibility::Visible,
+                registration_generation: None,
             },
         );
+        bump_mutation_generation(&mut state);
         Ok(())
     }
 
@@ -577,8 +892,13 @@ impl ToolRegistry {
         }
         state.tools.insert(
             reservation.name.clone(),
-            RegisteredTool { tool, visibility },
+            RegisteredTool {
+                tool,
+                visibility,
+                registration_generation: None,
+            },
         );
+        bump_mutation_generation(&mut state);
         Ok(())
     }
 
@@ -635,7 +955,134 @@ impl ToolRegistry {
                 registered.visibility = *visibility;
             }
         }
+        bump_mutation_generation(&mut state);
         Ok(())
+    }
+
+    /// Registers an unreserved visible tool under a fresh process-lifetime generation token.
+    ///
+    /// Samples and validates the definition outside registry locks; duplicate, reserved, or
+    /// invalid definitions fail without changing the registry.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-07
+    pub fn register_dynamic(&self, tool: Arc<dyn Tool>) -> CoreResult<ToolRegistration> {
+        let definition = tool.definition();
+        validate_executable_definition(&definition)
+            .map_err(ExecutableDefinitionError::into_core_error)?;
+        let name = definition.name;
+        let mut state = self.write();
+        if state.reservations.contains(&name) || state.tools.contains_key(&name) {
+            return Err(duplicate_tool_name(&name));
+        }
+        let generation = next_registration_generation()?;
+        state.tools.insert(
+            name.clone(),
+            RegisteredTool {
+                tool,
+                visibility: ToolVisibility::Visible,
+                registration_generation: Some(generation),
+            },
+        );
+        bump_mutation_generation(&mut state);
+        Ok(ToolRegistration {
+            name,
+            generation,
+            registry: Arc::clone(&self.token),
+        })
+    }
+
+    /// Removes the entry matching this exact registry and generation token, freeing its name.
+    ///
+    /// In-flight `Arc<dyn Tool>` handles remain usable and the retired handle drops outside
+    /// registry locks.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-07
+    pub fn unregister(&self, registration: &ToolRegistration) -> CoreResult<()> {
+        if !Arc::ptr_eq(&registration.registry, &self.token) {
+            return Err(reservation_error(
+                "tool registration is not owned by this registry".to_string(),
+            ));
+        }
+        let mut state = self.write();
+        let matches = state
+            .tools
+            .get(registration.name.as_str())
+            .is_some_and(|entry| entry.registration_generation == Some(registration.generation));
+        if !matches {
+            return Err(reservation_error(
+                "tool registration token is stale or owns no dynamic entry".to_string(),
+            ));
+        }
+        let retired = state.tools.remove(registration.name.as_str());
+        bump_mutation_generation(&mut state);
+        drop(state);
+        drop(retired);
+        Ok(())
+    }
+
+    /// Validates a replacement tool outside locks, swaps it atomically for the exact token-owned
+    /// entry, advances the generation, invalidates the old token, and returns a fresh token.
+    ///
+    /// The new definition's name must match the existing entry. Failures leave the existing
+    /// entry and token unchanged; the retired handle drops outside registry locks.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-07
+    pub fn replace(
+        &self,
+        registration: &ToolRegistration,
+        tool: Arc<dyn Tool>,
+    ) -> CoreResult<ToolRegistration> {
+        if !Arc::ptr_eq(&registration.registry, &self.token) {
+            return Err(reservation_error(
+                "tool registration is not owned by this registry".to_string(),
+            ));
+        }
+        let definition = tool.definition();
+        validate_executable_definition(&definition)
+            .map_err(ExecutableDefinitionError::into_core_error)?;
+        let definition_name = definition.name;
+        let mut state = self.write();
+        let Some(existing) = state.tools.get(registration.name.as_str()) else {
+            return Err(reservation_error(
+                "tool registration token is stale or owns no dynamic entry".to_string(),
+            ));
+        };
+        if existing.registration_generation != Some(registration.generation) {
+            return Err(reservation_error(
+                "tool registration token is stale or owns no dynamic entry".to_string(),
+            ));
+        }
+        if definition_name != registration.name {
+            return Err(reservation_error(
+                "tool definition name does not match registration".to_string(),
+            ));
+        }
+        let generation = next_registration_generation()?;
+        let retired = {
+            let entry = state
+                .tools
+                .get_mut(registration.name.as_str())
+                .expect("entry was verified above");
+            entry.registration_generation = Some(generation);
+            std::mem::replace(&mut entry.tool, tool)
+        };
+        bump_mutation_generation(&mut state);
+        drop(state);
+        drop(retired);
+        Ok(ToolRegistration {
+            name: registration.name.clone(),
+            generation,
+            registry: Arc::clone(&self.token),
+        })
+    }
+
+    /// Monotonic non-wrapping mutation counter bumped by successful registrations,
+    /// reservations' callable bindings, dynamic registrations, unregistrations, replacements,
+    /// and visibility changes (non-empty batches only).
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-07
+    pub fn generation(&self) -> u64 {
+        self.read().generation
     }
 
     /// Whether `name` has a callable registration, regardless of visibility.
@@ -757,6 +1204,111 @@ impl ToolRegistry {
                 Some(provider_definition(definition, tool.requires_description()))
             })
             .collect()
+    }
+
+    /// Resolves the effective tool and one sampled scoped definition for discovery and execution.
+    ///
+    /// Applies live overlay hides, optional allowlist exclusions, and the single override rule:
+    /// an unreserved explicit `overlay.add` entry overrides a base registration, while an overlay
+    /// addition can never shadow a reserved built-in name. Samples the candidate's
+    /// `definition_scoped` exactly once outside registry locks and returns that exact handle and
+    /// definition sample.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-02, PROTO-INV-07
+    pub fn resolve_effective_tool(
+        &self,
+        scope: &Scope,
+        allowlist: Option<&[String]>,
+        overlay: &ToolOverlay,
+        name: &str,
+    ) -> Option<(Arc<dyn Tool>, ToolDefinition)> {
+        if !allowlist_permits(allowlist, name) || overlay.is_hidden(name) {
+            return None;
+        }
+        let candidate = {
+            let state = self.read();
+            match overlay.added_entry(name) {
+                Some(entry) if !state.reservations.contains(name) => {
+                    if !overlay_entry_allows(entry, allowlist, name) {
+                        return None;
+                    }
+                    Arc::clone(&entry.tool)
+                }
+                _ => {
+                    let registered = state.tools.get(name)?;
+                    if registered.visibility != ToolVisibility::Visible {
+                        return None;
+                    }
+                    Arc::clone(&registered.tool)
+                }
+            }
+        };
+        let definition = candidate.definition_scoped(scope);
+        let definition = valid_definition_for_name(name, definition)?;
+        Some((candidate, definition))
+    }
+
+    /// Effective ascending-sorted scoped definitions using the same override, hide, allowlist,
+    /// and single-sample validation rules as [`ToolRegistry::resolve_effective_tool`].
+    ///
+    /// Base visible tools and explicit `overlay.add` entries combine; hidden names, reserved
+    /// shadow attempts, invalid or name-mismatched definitions, and names outside the allowlist
+    /// are excluded. Each candidate samples `definition_scoped` once outside registry locks.
+    ///
+    /// Spec: PROTO-API-04, PROTO-INV-02, PROTO-INV-07
+    pub fn definitions_effective_scoped(
+        &self,
+        scope: &Scope,
+        allowlist: Option<&[String]>,
+        overlay: &ToolOverlay,
+    ) -> Vec<ToolDefinition> {
+        let candidates: BTreeMap<String, Arc<dyn Tool>> = {
+            let state = self.read();
+            let mut candidates = BTreeMap::new();
+            for (name, registered) in &state.tools {
+                if registered.visibility != ToolVisibility::Visible
+                    || !allowlist_permits(allowlist, name)
+                    || overlay.is_hidden(name)
+                {
+                    continue;
+                }
+                candidates.insert(name.clone(), Arc::clone(&registered.tool));
+            }
+            for (name, entry) in overlay.added() {
+                if state.reservations.contains(name)
+                    || !allowlist_permits(allowlist, name)
+                    || !overlay_entry_allows(entry, allowlist, name)
+                {
+                    continue;
+                }
+                candidates.insert(name.to_string(), Arc::clone(&entry.tool));
+            }
+            candidates
+        };
+        candidates
+            .into_iter()
+            .filter_map(|(name, tool)| {
+                let definition = current_valid_scoped_definition(&name, tool.as_ref(), scope)?;
+                Some(provider_definition(definition, tool.requires_description()))
+            })
+            .collect()
+    }
+}
+
+fn allowlist_permits(allowlist: Option<&[String]>, name: &str) -> bool {
+    match allowlist {
+        Some(allowed) => allowed.iter().any(|entry| entry == name),
+        None => true,
+    }
+}
+
+fn overlay_entry_allows(
+    entry: &ToolOverlayEntry,
+    allowlist: Option<&[String]>,
+    name: &str,
+) -> bool {
+    match entry.allowlist_mode {
+        OverlayAllowlistMode::RequireAllowlist => allowlist_permits(allowlist, name),
     }
 }
 

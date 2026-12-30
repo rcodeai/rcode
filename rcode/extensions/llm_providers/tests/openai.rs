@@ -2638,3 +2638,136 @@ async fn injection_chat_preserves_positional_system_marker_and_capability() {
     assert_eq!(messages[4], json!({"role": "user", "content": "follow up"}));
     assert!(!body.to_string().contains("turn_injection"));
 }
+
+fn continuation_prefix(request: &LlmRequest, prefix_len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = rcode_protocol::native_continuation_replay_prefix_bytes(request, prefix_len)
+        .expect("serialize continuation prefix");
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn volatile_tail_message(role: Role, content: &str, timestamp_ms: u64) -> DialogMessage {
+    let mut message = match role {
+        Role::System => DialogMessage::system(content, timestamp_ms),
+        Role::User => DialogMessage::user(content, timestamp_ms),
+        other => panic!("unsupported volatile tail test role: {other:?}"),
+    };
+    message.id = None;
+    message.extra.insert(
+        rcode_protocol::VOLATILE_TAIL_KEY.to_string(),
+        json!(true),
+    );
+    message
+}
+
+#[tokio::test]
+async fn volatile_tail_preserves_positional_system_and_isolates_deepseek_continuation_prefix() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "id": "chatcmpl-volatile",
+            "model": "gpt-test",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "ok",
+                    "tool_calls": [],
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        })),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "streamed"},
+                }],
+            })),
+            frame(json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                }],
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_chat(
+        &server,
+        &env,
+        Some("deepseek"),
+        Some("chat-volatile-account"),
+    );
+    let capability = provider
+        .native_continuation()
+        .expect("deepseek Chat advertises native continuation");
+    assert_eq!(capability.dialect, NativeContinuationDialect::DeepseekChat);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut canonical = request(0);
+    canonical.messages = vec![DialogMessage::user("hello", 1)];
+    let expected_prefix = continuation_prefix(&canonical, 1);
+    let mut request_with_tail = canonical.clone();
+    request_with_tail
+        .messages
+        .push(volatile_tail_message(Role::System, "ephemeral schema notice", 2));
+    request_with_tail
+        .messages
+        .push(volatile_tail_message(Role::User, "ephemeral user reminder", 3));
+
+    let response = provider
+        .complete(&scope, &request_with_tail)
+        .await
+        .expect("complete request with volatile tail");
+    assert_eq!(native_payload(&response).prefix, expected_prefix);
+    let streamed = completed_stream(&provider, &scope, &request_with_tail).await;
+    assert_eq!(native_payload(&streamed).prefix, expected_prefix);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for recorded in requests {
+        let body = recorded.json();
+        let messages = body["messages"].as_array().expect("Chat messages");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[0],
+            json!({"role": "system", "content": "You are rcode."})
+        );
+        assert_eq!(messages[1], json!({"role": "user", "content": "hello"}));
+        assert_eq!(
+            messages[2],
+            json!({"role": "system", "content": "ephemeral schema notice"})
+        );
+        assert_eq!(
+            messages[3],
+            json!({"role": "user", "content": "ephemeral user reminder"})
+        );
+        let serialized = body.to_string();
+        assert!(!serialized.contains("volatile_tail_v1"));
+        assert!(!serialized.contains("provider_continuation"));
+    }
+}
+
+#[tokio::test]
+async fn volatile_tail_marker_before_canonical_history_fails_without_network() {
+    let server = MockServer::start(Vec::new()).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut request = request(0);
+    request.messages = vec![
+        volatile_tail_message(Role::System, "early notice", 1),
+        DialogMessage::user("later canonical", 2),
+    ];
+    let error = provider
+        .complete(&scope, &request)
+        .await
+        .expect_err("marked volatile entry before canonical history must fail");
+    assert!(matches!(error, CoreError::External { .. }));
+    assert_eq!(server.request_count(), 0);
+}

@@ -29,6 +29,8 @@ mod sse;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 mod transport;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+mod volatile_tail;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 mod native_scope;
 #[cfg(feature = "anthropic")]
 mod turn_injection;

@@ -15,6 +15,7 @@ mod executor;
 mod executor_bgtask;
 mod output;
 mod policy;
+mod prompt;
 mod shell_bindings;
 mod shell_config;
 mod shell_worker;
@@ -63,6 +64,8 @@ struct BuiltinBindings {
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
     resume_subagent: ToolReservation,
+    dynamic_tool: ToolReservation,
+    dynamic_tool_tool: Arc<dyn Tool>,
     bgtask_list: ToolReservation,
     bgtask_get: ToolReservation,
     bgtask_stop: ToolReservation,
@@ -88,11 +91,12 @@ impl BuiltinBindings {
         configuration: &ToolRuntimeConfig,
         shell: &ShellConfig,
     ) -> Vec<(&ToolReservation, ToolVisibility)> {
-        let mut updates = Vec::with_capacity(7);
+        let mut updates = Vec::with_capacity(8);
         updates.push((&self.read_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.edit, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.shell, visibility(shell.enabled)));
+        updates.push((&self.dynamic_tool, ToolVisibility::Visible));
         if self.spawner_bound {
             updates.push((
                 &self.spawn_subagent,
@@ -292,6 +296,14 @@ impl Extension for ToolRuntimeExtension {
         let virtual_registry = scope.get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
         scope.register_service::<virtual_access::CanonicalRegistry>(Arc::new(virtual_access::CanonicalRegistry(virtual_registry)))?;
         scope.register_service::<ApprovalBroker>(Arc::new(ApprovalBroker::default()))?;
+        let prompt_registry = scope.get_or_init_service::<rcode_system_prompt_contract::SystemPromptRegistry, _>(
+            || Arc::new(rcode_system_prompt_contract::SystemPromptRegistry::default()),
+        );
+        let workspace_context: Arc<dyn rcode_system_prompt_contract::SystemPromptProvider> =
+            Arc::new(prompt::WorkspaceContextProvider::new(Arc::clone(
+                &self.edit_mode_default,
+            )));
+        prompt_registry.register(workspace_context)?;
 
         // Reserve every built-in name unconditionally for the registry lifetime, even when the
         // tool is disabled or the spawner turns out to be unavailable at `post_init`.
@@ -302,13 +314,15 @@ impl Extension for ToolRuntimeExtension {
         let spawn_subagent = registry.reserve("spawn_subagent")?;
         let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
         let resume_subagent = registry.reserve("resume_subagent")?;
+        let dynamic_tool = registry.reserve(rcode_protocol::DYNAMIC_TOOL_BRIDGE_NAME)?;
         let bgtask_list = registry.reserve(tools::BGTASK_LIST_TOOL_NAME)?;
         let bgtask_get = registry.reserve(tools::BGTASK_GET_TOOL_NAME)?;
         let bgtask_stop = registry.reserve(tools::BGTASK_STOP_TOOL_NAME)?;
         let bgtask_wait = registry.reserve(tools::BGTASK_WAIT_TOOL_NAME)?;
 
-        // Keep the exact shell implementation in the executor before it is callable-bound.
+        // Keep exact bound built-in handles in the executor before they are callable-bound.
         let shell_tool: Arc<dyn Tool> = Arc::new(tools::ShellTool);
+        let dynamic_tool_tool: Arc<dyn Tool> = Arc::new(tools::DynamicToolBridge);
         let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
         let subagent_limits = Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default()));
         let executor = Arc::new(executor::ToolRuntimeExecutor::new(
@@ -332,6 +346,8 @@ impl Extension for ToolRuntimeExtension {
             spawn_subagent,
             spawn_custom_subagent,
             resume_subagent,
+            dynamic_tool,
+            dynamic_tool_tool,
             bgtask_list,
             bgtask_get,
             bgtask_stop,
@@ -415,6 +431,14 @@ impl Extension for ToolRuntimeExtension {
             &bindings.shell,
             Arc::clone(&bindings.shell_tool),
             visibility(shell_configuration.enabled),
+        )?;
+        bindings
+            .executor
+            .set_bound_dynamic_tool(Arc::clone(&bindings.dynamic_tool_tool));
+        bindings.registry.register_reserved(
+            &bindings.dynamic_tool,
+            Arc::clone(&bindings.dynamic_tool_tool),
+            ToolVisibility::Visible,
         )?;
         // Management tools are ordinary visible built-ins bound unconditionally: the per-batch
         // `BgTaskOwner` is resolved from the caller scope at execution because composition does

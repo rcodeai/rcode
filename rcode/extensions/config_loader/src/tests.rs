@@ -28,7 +28,7 @@ use rcode_config_contract::{
     SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::{
-    ActivityStatus, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
+    ActivityStatus, DataRoot, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     OperationSource, ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus,
     SafeReloadFailure, topics,
 };
@@ -506,6 +506,25 @@ async fn init_harness_full(
     default_file: Option<PathBuf>,
     with_signals: bool,
 ) -> Harness {
+    init_harness_full_with_data_root(
+        environment,
+        preset,
+        defaults,
+        default_file,
+        None,
+        with_signals,
+    )
+    .await
+}
+
+async fn init_harness_full_with_data_root(
+    environment: MapEnvironment,
+    preset: Value,
+    defaults: Option<Value>,
+    default_file: Option<PathBuf>,
+    data_root: Option<DataRoot>,
+    with_signals: bool,
+) -> Harness {
     let (signal, receiver) = if with_signals {
         let (sender, receiver) = mpsc::unbounded_channel();
         (Some(sender), Some(receiver))
@@ -523,6 +542,11 @@ async fn init_harness_full(
         scope
             .register_service::<PresetDefaults>(Arc::new(PresetDefaults::new(document(defaults))))
             .expect("register PresetDefaults");
+    }
+    if let Some(data_root) = data_root {
+        scope
+            .register_service::<DataRoot>(Arc::new(data_root))
+            .expect("register DataRoot");
     }
     engine.init().await.expect("config loader init");
     Harness {
@@ -1019,8 +1043,13 @@ fn path_string(path: &Path) -> String {
 }
 
 fn default_config_path(home: &Path) -> PathBuf {
-    home.join(super::DEFAULT_CONFIG_DIR)
+    home.join(".rcode")
         .join(super::DEFAULT_CONFIG_SUBDIR)
+        .join(super::DEFAULT_CONFIG_FILE)
+}
+
+fn default_config_path_in_root(root: &Path) -> PathBuf {
+    root.join(super::DEFAULT_CONFIG_SUBDIR)
         .join(super::DEFAULT_CONFIG_FILE)
 }
 
@@ -2676,6 +2705,168 @@ async fn missing_default_is_created_with_comments_and_watched() {
         .expect("merged demo section");
     assert_eq!(demo.get("retained"), Some(&json!(true)));
     stop_run(&harness, task).await;
+}
+
+// CFG-ACC-41: default path comes from the captured DataRoot and selector isolation.
+#[tokio::test]
+async fn registered_data_root_default_is_created_read_written_and_watched() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let data_root_path = directory.path().join("injected-root");
+    let home = directory.path().join("unrelated-home");
+    std::fs::create_dir_all(&home).expect("create injected home");
+    let other_data = directory.path().join("environment-data-root");
+    let config_path = default_config_path_in_root(&data_root_path);
+    assert!(
+        !config_path.exists(),
+        "the default file is absent before startup"
+    );
+    let data_root = DataRoot::new(data_root_path.clone()).expect("absolute injected data root");
+    let defaults = json!({
+        "demo": { "value": "from-defaults", "retained": true },
+        "config_loader": { "watch_enabled": true, "debounce_ms": 20 }
+    });
+    let harness = init_harness_full_with_data_root(
+        MapEnvironment::new()
+            .with(super::HOME_ENV, path_string(&home))
+            .with("RCODE_DATA_DIR", path_string(&other_data)),
+        json!({}),
+        Some(defaults),
+        None,
+        Some(data_root),
+        false,
+    )
+    .await;
+
+    let contents = std::fs::read_to_string(&config_path).expect("default root config is created");
+    assert_eq!(contents, super::DEFAULT_CONFIG_TEMPLATE);
+    assert!(!home.join(".rcode").exists(), "the home default root is ignored");
+    assert!(
+        !other_data.exists(),
+        "RCODE_DATA_DIR is never used as a configuration path selector"
+    );
+    let snapshot = harness.scope.config();
+    assert_eq!(demo_value(&harness).as_deref(), Some("from-defaults"));
+    assert!(!snapshot.document().contains_key("data_store"));
+    assert!(!snapshot.document().contains_key("data_root"));
+    assert!(!snapshot.document().contains_key("RCODE_DATA_DIR"));
+    let loader: ConfigLoaderConfig = snapshot
+        .section("config_loader")
+        .expect("deserialize loader settings")
+        .expect("loader settings present");
+    assert_eq!(loader.path.as_deref(), Some(config_path.as_path()));
+    assert!(loader.watch_enabled);
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+
+    let mut reloaded = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let task = start_run(&harness).await;
+    assert!(has_watcher(&harness), "the generated root default is watched");
+    write_file(&config_path, "[demo]\nvalue = \"from-root\"\n");
+    let (watched_version, _) = wait_for_demo_value(&harness, &mut reloaded, "from-root").await;
+    assert!(watched_version > 1);
+    let snapshot = harness.scope.config();
+    let demo = snapshot
+        .document()
+        .get("demo")
+        .and_then(Value::as_object)
+        .expect("merged demo section");
+    assert_eq!(demo.get("retained"), Some(&json!(true)));
+    stop_run(&harness, task).await;
+}
+
+#[tokio::test]
+async fn selector_removal_falls_back_to_captured_data_root_on_reload() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let data_root_path = directory.path().join("injected-root");
+    let home = directory.path().join("unrelated-home");
+    std::fs::create_dir_all(&home).expect("create injected home");
+    let config_path = default_config_path_in_root(&data_root_path);
+    std::fs::create_dir_all(config_path.parent().expect("default config parent"))
+        .expect("create default config parent");
+    write_file(&config_path, "[demo]\nvalue = \"from-root\"\n");
+    let other_data = directory.path().join("changed-environment-data-root");
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE_DATA_DIR", path_string(&data_root_path))
+        .with(super::HOME_ENV, path_string(&home));
+    let environment_handle = environment.clone();
+    let data_root = DataRoot::new(data_root_path).expect("absolute injected data root");
+    let harness = init_harness_full_with_data_root(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        None,
+        None,
+        Some(data_root),
+        false,
+    )
+    .await;
+    assert_eq!(demo_value(&harness).as_deref(), Some("from-root"));
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+    let active_version = harness.scope.config().version();
+
+    environment_handle.remove("RCODE_CONFIG");
+    environment_handle.set("RCODE_DATA_DIR", path_string(&other_data));
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    let outcome = reloader
+        .reload_now()
+        .await
+        .expect("selector removal falls back to the captured root");
+    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    assert_eq!(outcome.version, active_version);
+    assert!(outcome.pending_paths.is_empty());
+    assert_eq!(demo_value(&harness).as_deref(), Some("from-root"));
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+    assert!(!other_data.exists());
+}
+
+#[tokio::test]
+async fn explicit_selectors_win_over_registered_data_root_without_creating_default() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let a = directory.path().join("a.toml");
+    let b = directory.path().join("b.toml");
+    write_file(&a, "[demo]\nvalue = \"explicit\"\n");
+    write_file(&b, "[demo]\nvalue = \"bootstrap\"\n");
+    let data_root_path = directory.path().join("injected-root");
+    let default_path = default_config_path_in_root(&data_root_path);
+    let home = directory.path().join("unrelated-home");
+    std::fs::create_dir_all(&home).expect("create injected home");
+    let other_data = directory.path().join("environment-data-root");
+    let data_root = DataRoot::new(data_root_path).expect("absolute injected data root");
+    let harness = init_harness_full_with_data_root(
+        MapEnvironment::new()
+            .with("RCODE_CONFIG", path_string(&a))
+            .with("RCODE__CONFIG_LOADER__PATH", path_string(&b))
+            .with("RCODE_DATA_DIR", path_string(&other_data))
+            .with(super::HOME_ENV, path_string(&home)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        None,
+        None,
+        Some(data_root),
+        false,
+    )
+    .await;
+
+    assert_eq!(demo_value(&harness).as_deref(), Some("explicit"));
+    assert_eq!(active_path(&harness).as_deref(), Some(a.as_path()));
+    let loader: ConfigLoaderConfig = harness
+        .scope
+        .config()
+        .section("config_loader")
+        .expect("deserialize loader settings")
+        .expect("loader settings present");
+    assert_eq!(loader.path.as_deref(), Some(a.as_path()));
+    assert!(
+        !default_path.exists(),
+        "explicit selectors never create or read the root default"
+    );
+    assert!(!home.join(".rcode").exists());
+    assert!(!other_data.exists());
 }
 
 #[tokio::test]
@@ -5164,7 +5355,7 @@ async fn command_values_resolve_across_layers_cache_and_reload() {
 toml_value = '!toml-command'
 env_value = '!file-env-command'
 nested = { value = '!nested-command' }
-items = ['!array-command', '\!literal', '\\!stays']
+items = ['!array-command', '\!literal', '\\!stays', '\\\!triple', '\\server\share', '\n']
 "#,
     );
     let environment = MapEnvironment::new()
@@ -5211,7 +5402,19 @@ items = ['!array-command', '\!literal', '\\!stays']
     );
     assert_eq!(
         command_snapshot_array_string(&harness.scope, &["demo", "items"], 2).as_deref(),
-        Some("\\\\!stays")
+        Some("\\!stays")
+    );
+    assert_eq!(
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 3).as_deref(),
+        Some("\\\\!triple")
+    );
+    assert_eq!(
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 4).as_deref(),
+        Some("\\\\server\\share")
+    );
+    assert_eq!(
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 5).as_deref(),
+        Some("\\n")
     );
 
     for _ in 0..3 {

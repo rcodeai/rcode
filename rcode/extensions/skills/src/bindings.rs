@@ -1,0 +1,540 @@
+//! Owner-local configuration declarations, typed facts, validation hook, and safe presentation
+//! (`SKL-API-02`, `CQC-API-01`, `CQC-API-02`).
+
+use crate::config::{clone_context, parse_config, ParsedSkillsConfig};
+use rcode_config_contract::{
+    ApplyTiming, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure,
+    DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull,
+    FieldPath, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax,
+    MapSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax, ObjectSyntax,
+    OneOfSyntax, ArraySyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
+    PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
+    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
+    CONFIG_CONTRACT_PRESENTATION,
+};
+use rcode_core::{
+    ConfigDiagnostic, ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult,
+    HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
+};
+use rcode_protocol::DataRoot;
+use std::path::Path;
+use std::sync::Arc;
+
+const OWNER: &str = "skills";
+const NAMESPACE: &str = "skills";
+const VALIDATOR_ID: &str = "skills.validate";
+
+const DEFAULT_ENABLED_FIELD: FieldKey = FieldKey::new("default_enabled");
+const MAX_DESCRIPTION_FIELD: FieldKey = FieldKey::new("max_description_bytes");
+const MAX_BODY_FIELD: FieldKey = FieldKey::new("max_body_bytes");
+const TRUSTED_ROOTS_FIELD: FieldKey = FieldKey::new("trusted_roots");
+const ITEMS_FIELD: FieldKey = FieldKey::new("items");
+
+const DEFAULT_ENABLED_PATH: FieldPath = FieldPath::new(&["skills", "default_enabled"]);
+const MAX_DESCRIPTION_PATH: FieldPath = FieldPath::new(&["skills", "max_description_bytes"]);
+const MAX_BODY_PATH: FieldPath = FieldPath::new(&["skills", "max_body_bytes"]);
+const TRUSTED_ROOTS_PATH: FieldPath = FieldPath::new(&["skills", "trusted_roots"]);
+const ITEMS_PATH: FieldPath = FieldPath::new(&["skills", "items"]);
+
+const DEFAULT_ENABLED_KEY: PresentationKey =
+    PresentationKey::new("skills.default_enabled", DEFAULT_ENABLED_PATH);
+const MAX_DESCRIPTION_KEY: PresentationKey =
+    PresentationKey::new("skills.max_description_bytes", MAX_DESCRIPTION_PATH);
+const MAX_BODY_KEY: PresentationKey = PresentationKey::new("skills.max_body_bytes", MAX_BODY_PATH);
+const TRUSTED_ROOTS_KEY: PresentationKey =
+    PresentationKey::new("skills.trusted_roots", TRUSTED_ROOTS_PATH);
+const ITEMS_KEY: PresentationKey = PresentationKey::new("skills.items", ITEMS_PATH);
+
+const SKILLS_DEFAULT: FactKey<ParsedSkillsConfig> = FactKey::new("skills.default");
+const SKILLS_VALUE: FactKey<ParsedSkillsConfig> = FactKey::new("skills.value");
+
+static MAX_BYTES_ALTERNATIVES: [InputSyntax; 2] = [
+    InputSyntax::Integer(&IntegerSyntax {
+        min: Some(256),
+        max: None,
+        rule: Some("byte count of at least 256"),
+    }),
+    InputSyntax::ConstrainedString(
+        "exact byte-size string with one unit such as 4KiB or 128KiB, at least 256 bytes",
+    ),
+];
+
+static MAX_BYTES_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &MAX_BYTES_ALTERNATIVES,
+    rule: Some("rendered output budget of at least 256 bytes"),
+});
+
+static TRUSTED_ROOTS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
+    items: InputSyntax::ConstrainedString(
+        "directory path; leading ~ expands to home, relative paths resolve against DataRoot",
+    ),
+    min_items: None,
+    max_items: None,
+    unique: false,
+    rule: Some("explicitly approved parent directories under which resources_dir must reside"),
+};
+
+static TAGS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
+    items: InputSyntax::ConstrainedString("unique nonempty ASCII display-safe tag"),
+    min_items: None,
+    max_items: None,
+    unique: true,
+    rule: Some("unique nonempty ASCII display-safe tags"),
+};
+
+static ALLOWED_TOOLS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
+    items: InputSyntax::ConstrainedString("nonempty display-safe advisory tool name"),
+    min_items: None,
+    max_items: None,
+    unique: false,
+    rule: Some("advisory metadata only; never widens tool permissions"),
+};
+
+static METADATA_MAP_SYNTAX: MapSyntax = MapSyntax {
+    key: MapKeySyntax {
+        non_empty: true,
+        rule: Some("nonempty display-safe metadata key"),
+    },
+    value: InputSyntax::String,
+    key_completion: MapKeyCompletion::None,
+    rule: Some("non-secret string key/value parameters"),
+};
+
+static ITEM_FIELDS: &[ObjectFieldSyntax] = &[
+    ObjectFieldSyntax {
+        name: "body",
+        required: true,
+        syntax: InputSyntax::String,
+    },
+    ObjectFieldSyntax {
+        name: "resources_dir",
+        required: false,
+        syntax: InputSyntax::ConstrainedString(
+            "directory path; leading ~ expands to home, relative paths resolve against DataRoot",
+        ),
+    },
+    ObjectFieldSyntax {
+        name: "enabled",
+        required: false,
+        syntax: InputSyntax::Bool,
+    },
+    ObjectFieldSyntax {
+        name: "name",
+        required: true,
+        syntax: InputSyntax::ConstrainedString("nonempty single-line display-safe label"),
+    },
+    ObjectFieldSyntax {
+        name: "description",
+        required: true,
+        syntax: InputSyntax::ConstrainedString("nonempty display-safe summary"),
+    },
+    ObjectFieldSyntax {
+        name: "version",
+        required: false,
+        syntax: InputSyntax::ConstrainedString(
+            "1 to 128 byte display-safe explicit version without control characters",
+        ),
+    },
+    ObjectFieldSyntax {
+        name: "tags",
+        required: false,
+        syntax: InputSyntax::Array(&TAGS_ARRAY_SYNTAX),
+    },
+    ObjectFieldSyntax {
+        name: "when_to_use",
+        required: false,
+        syntax: InputSyntax::ConstrainedString("nonempty single-line display-safe guidance"),
+    },
+    ObjectFieldSyntax {
+        name: "allowed_tools",
+        required: false,
+        syntax: InputSyntax::Array(&ALLOWED_TOOLS_ARRAY_SYNTAX),
+    },
+    ObjectFieldSyntax {
+        name: "metadata",
+        required: false,
+        syntax: InputSyntax::Map(&METADATA_MAP_SYNTAX),
+    },
+    ObjectFieldSyntax {
+        name: "visibility",
+        required: false,
+        syntax: InputSyntax::Enum(&["listed", "hidden"]),
+    },
+];
+
+static ITEM_OBJECT_SYNTAX: ObjectSyntax = ObjectSyntax {
+    fields: ITEM_FIELDS,
+    unknown_fields: UnknownFields::Reject,
+    rule: Some("inline markdown body with optional resources_dir and skill metadata"),
+};
+
+static ITEMS_MAP_SYNTAX: MapSyntax = MapSyntax {
+    key: MapKeySyntax {
+        non_empty: true,
+        rule: Some("lowercase skill identifier matching [a-z0-9][a-z0-9_-]* of length 1 to 64"),
+    },
+    value: InputSyntax::Object(&ITEM_OBJECT_SYNTAX),
+    key_completion: MapKeyCompletion::None,
+    rule: Some("configured skill items keyed by skill identifier"),
+};
+
+static ITEM_SELECTION_FIELDS: &[(&'static str, MemberSelection)] = &[
+    ("body", MemberSelection::Scalar),
+    ("resources_dir", MemberSelection::Scalar),
+    ("enabled", MemberSelection::Scalar),
+    ("name", MemberSelection::Scalar),
+    ("description", MemberSelection::Scalar),
+    ("version", MemberSelection::Scalar),
+    (
+        "tags",
+        MemberSelection::Array(&MemberSelection::Scalar),
+    ),
+    ("when_to_use", MemberSelection::Scalar),
+    (
+        "allowed_tools",
+        MemberSelection::Array(&MemberSelection::Scalar),
+    ),
+    ("metadata", MemberSelection::Map(&MemberSelection::Scalar)),
+    ("visibility", MemberSelection::Scalar),
+];
+
+static ITEM_SELECTION: MemberSelection = MemberSelection::Fields(ITEM_SELECTION_FIELDS);
+static ITEMS_SELECTION: MemberSelection = MemberSelection::Map(&ITEM_SELECTION);
+
+pub(crate) fn register(
+    scope: &Scope,
+    context: &ConfigResolutionContext,
+    data_root: Option<Arc<DataRoot>>,
+) -> CoreResult<()> {
+    let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+    let declaration = OwnerDeclaration::new(
+        OWNER,
+        NAMESPACE,
+        VALIDATOR_ID,
+        SectionAbsent::Defaults,
+        SectionNull::Reject,
+        PartialSection::FillFieldDefaults,
+        UnknownFields::Reject,
+        vec![
+            FieldDeclaration::new(
+                DEFAULT_ENABLED_FIELD,
+                DEFAULT_ENABLED_PATH,
+                SKILLS_VALUE.id(),
+                Some(SKILLS_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                MAX_DESCRIPTION_FIELD,
+                MAX_DESCRIPTION_PATH,
+                SKILLS_VALUE.id(),
+                Some(SKILLS_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                MAX_BODY_FIELD,
+                MAX_BODY_PATH,
+                SKILLS_VALUE.id(),
+                Some(SKILLS_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                TRUSTED_ROOTS_FIELD,
+                TRUSTED_ROOTS_PATH,
+                SKILLS_VALUE.id(),
+                Some(SKILLS_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                ITEMS_FIELD,
+                ITEMS_PATH,
+                SKILLS_VALUE.id(),
+                Some(SKILLS_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+        ],
+    );
+    let owner = registry.register_owner(declaration);
+    owner.register_fact(FactDeclaration::new(
+        SKILLS_DEFAULT,
+        clone_context(context),
+        [],
+        [],
+        default_skills_config,
+    ))?;
+    owner.register_fact(FactDeclaration::new(
+        SKILLS_VALUE,
+        clone_context(context),
+        [
+            DEFAULT_ENABLED_FIELD,
+            MAX_DESCRIPTION_FIELD,
+            MAX_BODY_FIELD,
+            TRUSTED_ROOTS_FIELD,
+            ITEMS_FIELD,
+        ],
+        [InputDeclaration::required(SKILLS_DEFAULT)],
+        compute_skills_config,
+    ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            DEFAULT_ENABLED_KEY,
+            "control whether configured skills are enabled by default",
+            [],
+            [DEFAULT_ENABLED_FIELD],
+        )
+        .with_member_selection(MemberSelection::Scalar)
+        .with_syntax(InputSyntax::Bool),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            MAX_DESCRIPTION_KEY,
+            "bound rendered skill index and usage prompt output bytes",
+            [],
+            [MAX_DESCRIPTION_FIELD],
+        )
+        .with_member_selection(MemberSelection::Scalar)
+        .with_syntax(MAX_BYTES_SYNTAX),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            MAX_BODY_KEY,
+            "bound each configured inline skill body size",
+            [],
+            [MAX_BODY_FIELD],
+        )
+        .with_member_selection(MemberSelection::Scalar)
+        .with_syntax(MAX_BYTES_SYNTAX),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            TRUSTED_ROOTS_KEY,
+            "approve parent directories for configured skill resource directories",
+            [],
+            [TRUSTED_ROOTS_FIELD],
+        )
+        .with_member_selection(MemberSelection::Array(&MemberSelection::Scalar))
+        .with_syntax(InputSyntax::Array(&TRUSTED_ROOTS_ARRAY_SYNTAX)),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            ITEMS_KEY,
+            "configure inline skills and optional auxiliary resource directories",
+            [],
+            [ITEMS_FIELD],
+        )
+        .with_member_selection(ITEMS_SELECTION)
+        .with_syntax(InputSyntax::Map(&ITEMS_MAP_SYNTAX)),
+    )?;
+
+    let validation_registry = registry.clone();
+    let validation_context = clone_context(context);
+    let validation_data_root = data_root;
+    scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+        let registry = validation_registry.clone();
+        let context = clone_context(&validation_context);
+        let data_root = validation_data_root.clone();
+        Box::pin(async move {
+            if let Err(error) = registry.verify() {
+                payload.rejection_reason = Some(error.diagnostic(OWNER));
+                return Ok(HookOutcome::ShortCircuit);
+            }
+            if let Err(diagnostic) = validate_candidate(payload, &context, data_root.as_deref()) {
+                payload.rejection_reason = Some(diagnostic);
+                return Ok(HookOutcome::ShortCircuit);
+            }
+            Ok(HookOutcome::Continue)
+        })
+    })?;
+
+    let presentation_owner = owner.clone();
+    scope.hooks().register(
+        &CONFIG_CONTRACT_PRESENTATION,
+        0,
+        move |_scope, batch: &mut PresentationBatch| {
+            let owner = presentation_owner.clone();
+            Box::pin(async move {
+                batch.for_owner(&owner, |payload| project(payload, &owner))?;
+                Ok(HookOutcome::Continue)
+            })
+        },
+    )?;
+    Ok(())
+}
+
+fn validate_candidate(
+    payload: &ConfigValidationPayload,
+    context: &ConfigResolutionContext,
+    data_root: Option<&DataRoot>,
+) -> Result<(), ConfigDiagnostic> {
+    parse_config(payload.candidate.document(), context, data_root, true).map(|_| ())
+}
+
+fn default_skills_config(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<ParsedSkillsConfig> {
+    Ok(ParsedSkillsConfig::defaults())
+}
+
+fn compute_skills_config(
+    candidate: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<ParsedSkillsConfig> {
+    let context = candidate.context();
+    candidate.with_raw_field(&DEFAULT_ENABLED_FIELD, |document, _| {
+        parse_config(document, context, None, false)
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+    })
+}
+
+fn field_for_key(key: PresentationKey) -> Option<FieldKey> {
+    if key == DEFAULT_ENABLED_KEY {
+        Some(DEFAULT_ENABLED_FIELD)
+    } else if key == MAX_DESCRIPTION_KEY {
+        Some(MAX_DESCRIPTION_FIELD)
+    } else if key == MAX_BODY_KEY {
+        Some(MAX_BODY_FIELD)
+    } else if key == TRUSTED_ROOTS_KEY {
+        Some(TRUSTED_ROOTS_FIELD)
+    } else if key == ITEMS_KEY {
+        Some(ITEMS_FIELD)
+    } else {
+        None
+    }
+}
+
+fn default_display_for_key(config: &ParsedSkillsConfig, key: PresentationKey) -> SafeDisplayValue {
+    if key == DEFAULT_ENABLED_KEY {
+        SafeDisplayValue::boolean(config.default_enabled)
+    } else if key == MAX_DESCRIPTION_KEY {
+        SafeDisplayValue::integer(config.max_description_bytes as i128)
+    } else if key == MAX_BODY_KEY {
+        SafeDisplayValue::integer(config.max_body_bytes as i128)
+    } else if key == TRUSTED_ROOTS_KEY {
+        SafeDisplayValue::array(
+            config
+                .trusted_roots
+                .iter()
+                .map(|path| SafeDisplayValue::string(path_display(path)))
+                .collect(),
+        )
+    } else if key == ITEMS_KEY {
+        SafeDisplayValue::inline_table(Vec::new())
+    } else {
+        SafeDisplayValue::absent()
+    }
+}
+
+fn path_display(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn member_to_display(value: MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => None,
+        MemberValue::Scalar(MemberScalar::Boolean(value)) => Some(SafeDisplayValue::boolean(value)),
+        MemberValue::Scalar(MemberScalar::Integer(value)) => {
+            Some(SafeDisplayValue::integer(value as i128))
+        }
+        MemberValue::Scalar(MemberScalar::Unsigned(value)) => {
+            Some(SafeDisplayValue::integer(value as i128))
+        }
+        MemberValue::Scalar(MemberScalar::Float(value)) if value.is_finite() => {
+            Some(SafeDisplayValue::float(value))
+        }
+        MemberValue::Scalar(MemberScalar::Float(_)) => None,
+        MemberValue::Scalar(MemberScalar::String(value)) => {
+            Some(SafeDisplayValue::string(value))
+        }
+        MemberValue::Array(items) => Some(SafeDisplayValue::array(
+            items
+                .into_iter()
+                .map(|item| member_to_display(item).unwrap_or_else(SafeDisplayValue::absent))
+                .collect(),
+        )),
+        MemberValue::Map(entries) => Some(SafeDisplayValue::inline_table(
+            entries
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    member_to_display(value).map(|value| (key.to_owned(), value))
+                })
+                .collect(),
+        )),
+        MemberValue::Fields(fields) => Some(SafeDisplayValue::inline_table(
+            fields
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    member_to_display(value).map(|value| (key.to_owned(), value))
+                })
+                .collect(),
+        )),
+    }
+}
+
+fn project(payload: &mut ConfigPresentationPayload, owner: &OwnerRegistration) -> CoreResult<()> {
+    let key = *payload.request().metadata.key();
+    let Some(field_key) = field_for_key(key) else {
+        return Ok(());
+    };
+    if payload.is_default_only() {
+        let Some(default) = payload.evaluation(owner, &key, &SKILLS_DEFAULT)? else {
+            return Ok(());
+        };
+        let display = default_display_for_key(&default, key);
+        payload.push(
+            owner,
+            PresentationRow::default_only(key, Some(display)),
+        )?;
+        return Ok(());
+    }
+    let effective = {
+        let Some(members) = payload.selected_members(owner, &key)? else {
+            return Ok(());
+        };
+        member_to_display(members)
+            .unwrap_or_else(|| default_display_for_key(&ParsedSkillsConfig::defaults(), key))
+    };
+    let Some(field) = payload
+        .request()
+        .metadata
+        .field_closure()
+        .iter()
+        .find(|field| field.key() == &field_key)
+    else {
+        return Ok(());
+    };
+    let Disclosure::Known(source) = payload.evidence().source(field) else {
+        return Ok(());
+    };
+    let default = default_display_for_key(&ParsedSkillsConfig::defaults(), key);
+    let row = PresentationRow::new(
+        key,
+        Disclosure::Known(Some(default)),
+        Disclosure::Known(effective),
+        Disclosure::Known(ApplyTiming::NextTurn),
+        Disclosure::Known(source),
+    );
+    payload.push(owner, row)?;
+    Ok(())
+}

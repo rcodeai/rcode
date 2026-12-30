@@ -7,7 +7,7 @@ description: Use rcode-minimal as a clean starting point for a custom binary.
 
 `rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and `rcode-build`; the stock build auto-discovers zero extensions and links no storage, data store, context manager, config loader, agent runtime, CLI, or daemon.
 
-It has no configuration loader, `rcode-config-command`, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime. Because there is no configuration loader, it does not read `~/.rcode/shared/config.toml`, any other TOML file, or rcode configuration environment variables, and it creates no session, data, or shared directories.
+It has no configuration loader, `rcode-config-command`, TOML or environment configuration layer, data-root bootstrap, built-in CLI, daemon, or agent runtime. Because there is no configuration loader, it does not read `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root), any other TOML file, or rcode configuration environment variables. It parses neither `--data-dir` nor `RCODE_DATA_DIR`, and creates no session, data, or shared directories.
 
 ## Lifecycle defaults
 
@@ -50,7 +50,7 @@ Copy [`rcode/presets/minimal/`](https://github.com/rcodeai/rcode/tree/main/rcode
 
 The template's build script discovers active direct normal extension dependencies that declare `[package.metadata.rcode]` at build time, so adding one does not require editing `src/main.rs` just to register it.
 
-Adding `rcode-session-store` and `rcode-data-store` enables session persistence and shared/local data roots. Adding `rcode-context-management` enables context commands, status, virtual files, and image normalization; without it, image-bearing requests fail explicitly.
+Adding `rcode-session-store` and `rcode-data-store` enables session persistence and the root `DataStore` service over the bootstrap-selected or injected `DataRoot`, with fixed `shared` and `local` subtrees. There is no `[data_store]` configuration section; without a registered root, home `~/.rcode` is used. Adding `rcode-context-management` enables context commands, status, virtual files, and image normalization; without it, image-bearing requests fail explicitly.
 
 The shared `/config` command is optional: include `rcode-config-command` in a custom composition to register it. It can show owner-attested built-in defaults without a configuration loader, but status, editing, saving, and `/config reload` require the Loader; without the command extension there is no `/config` fallback.
 
@@ -60,6 +60,6 @@ Only that selected instance receives the private store-bound configuration sourc
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions cannot change restart-required configuration.
 
-Choose only the other extensions your binary needs. The unmodified `rcode-minimal` itself still has no built-in agent, terminal interface, daemon, TOML/environment configuration loading, session storage, or data store.
+Choose only the other extensions your binary needs. The unmodified `rcode-minimal` itself still has no built-in agent, terminal interface, daemon, TOML/environment configuration loading, data-root bootstrap, session storage, or data store.
 
 See the [presets overview](/presets/) for the other starting points and the [lifecycle guide](/guide/lifecycle) for graceful-drain behavior.

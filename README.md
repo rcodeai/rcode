@@ -14,7 +14,7 @@
 - Async Rust microkernel with structured lifecycle, typed services, events, and hooks.
 - Compile-time extension discovery with no dynamic loader or scripting runtime.
 - Pure-Rust HTTPS/TLS using `rustls`.
-- Append-only JSONL session storage, shared/local data roots, and graceful shutdown without global checkpoints.
+- Append-only JSONL session storage, a bootstrap-selected data root with fixed shared/local storage, and graceful shutdown without global checkpoints.
 - Reversible context compaction, measured context status, bounded image inputs, and model preset aliases.
 - Three standalone presets for an interactive CLI, a daemon, or a custom composition.
 
@@ -40,11 +40,11 @@ Builds require a stable Rust toolchain and a C compiler (`clang`, `gcc`, or MSVC
 
 ## Quick Start
 
-Configure the default file at `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix, `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+Configure the default file at `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix, `%USERPROFILE%\.rcode\shared\config.toml` on Windows). This path is `<DataRoot>/shared/config.toml` under the default data root `~/.rcode`. Select another root with `--data-dir` or `RCODE_DATA_DIR`; precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`.
 
 When `rcode-chatbot` or `rcode-daemon` starts without a higher-priority path selector, it creates the parent directories and a comment-only starter file if this default file is missing.
 
-Add the provider below to the file; the generated template contains no active settings. If home lookup or file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+Add the provider below to the file; the generated template contains no active settings. If no data root or home is available, or file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG=/path/to/custom-config.toml` overrides the default and has the highest selector precedence. Other explicit selectors include `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; a missing explicitly selected file fails startup rather than being auto-created.
 
@@ -119,7 +119,9 @@ Older stored sessions initialize missing settings on attach without re-resolving
 
 Image inputs accept single-frame PNG, JPEG, and WebP. The runtime detects the actual format, validates MIME and base64, enforces per-message and byte/pixel limits, and downsizes oversized images when possible. Chatbot uses `/attach <path>`; daemon clients send inline images with `turn.submit`. The `read` tool returns authorized images as typed attachments.
 
-Chatbot and daemon include `rcode-data-store`, which owns shared/local roots (`~/.rcode/shared` and `~/.rcode/local`) and global namespaced small data. Session data lives exclusively in the session store, with JSONL session namespaces appended to `session_data.jsonl`. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).
+Chatbot and daemon include `rcode-data-store`, which provides the root `DataStore` service over one bootstrap-selected `DataRoot`. Its fixed shared and local subtrees hold extension directories and global namespaced small data. There is no `[data_store]` TOML section; removed `shared_dir` and `local_dir` keys are rejected as unknown settings.
+
+Precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `~/.rcode`. Session data lives exclusively in the session store, with JSONL session namespaces appended to `session_data.jsonl`. Global checkpoints and startup restore do not exist. See [data store](docs/configuration/data-store.md) and [session store](docs/configuration/session-store.md).
 
 ## Presets
 

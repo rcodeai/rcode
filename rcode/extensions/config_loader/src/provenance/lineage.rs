@@ -264,8 +264,8 @@ fn sanitize_lower_value(
             }
         }
         Value::String(text) => {
-            if !is_selector_path(path) && text.starts_with("\\!") {
-                text.remove(0);
+            if !is_selector_path(path) {
+                let _ = crate::strip_escaped_command_literal(text);
             }
         }
         _ => {}

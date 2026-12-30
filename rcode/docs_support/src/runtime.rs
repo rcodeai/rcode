@@ -12,6 +12,7 @@ use rcode_config_contract::{
 use rcode_core::{
     ConfigDocument, ConfigPath, CoreResult, EngineBuilder, ExtensionRegistry,
 };
+use rcode_data_store::DataRoot;
 use rcode_protocol::{status_variable_declarations, CommandHistory, CommandRegistry};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -55,23 +56,12 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
     std::fs::create_dir_all(&config_dir)?;
     let empty_toml = config_dir.join("config.toml");
     std::fs::write(&empty_toml, "")?;
-    let data_store_shared = temp_home.join(".rcode").join("shared");
-    let data_store_local = temp_home.join(".rcode").join("local");
-    std::fs::create_dir_all(&data_store_shared)?;
-    std::fs::create_dir_all(&data_store_local)?;
 
     let mut initial = ConfigDocument::new();
     initial.insert(
         "config_loader".to_string(),
         json!({
             "path": empty_toml.to_string_lossy(),
-        }),
-    );
-    initial.insert(
-        "data_store".to_string(),
-        json!({
-            "shared_dir": data_store_shared.to_string_lossy(),
-            "local_dir": data_store_local.to_string_lossy(),
         }),
     );
     initial.insert(
@@ -118,6 +108,9 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
         .build()?;
 
     let root = engine.root_scope();
+    let data_root = DataRoot::resolve(None, None, None, Some(&temp_home))?
+        .ok_or_else(|| rcode_core::CoreError::Config("data root is unavailable".to_string()))?;
+    root.register_service::<DataRoot>(Arc::new(data_root))?;
 
     engine.init().await?;
 

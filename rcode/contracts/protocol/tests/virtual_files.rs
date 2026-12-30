@@ -1,7 +1,9 @@
 use std::future::Future;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use rcode_core::{CoreResult, Scope};
+use rcode_core::{CoreResult, Scope, ScopeId};
 use rcode_protocol::*;
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -201,6 +203,89 @@ fn provider_default_action_defaults_to_ask() {
     let request = trusted_request(FileOperation::Read, "values/key");
     let provider: Arc<dyn VirtualFileProvider> = Arc::new(Provider);
     assert_eq!(block_on(provider.default_action(&request)), FileAction::Ask);
+}
+
+#[test]
+fn provider_route_defaults_to_local_without_content_io() {
+    struct CountingProvider {
+        reads: AtomicUsize,
+        commits: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl VirtualFileProvider for CountingProvider {
+        async fn read(&self, _: &Scope, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        async fn commit(&self, _: &Scope, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(VirtualFileCommitResult { version: None, actual_text: None, content_withheld: false, feedback: None })
+        }
+    }
+
+    let scope = Scope::new_root(serde_json::Map::new());
+    let request = trusted_request(FileOperation::Edit, "values/key");
+    let concrete = Arc::new(CountingProvider {
+        reads: AtomicUsize::new(0),
+        commits: AtomicUsize::new(0),
+    });
+    let provider: Arc<dyn VirtualFileProvider> = concrete.clone();
+    assert_eq!(block_on(provider.route(&scope, &request)).unwrap(), VirtualFileRoute::Local);
+    assert_eq!(concrete.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(concrete.commits.load(Ordering::SeqCst), 0);
+    assert!(block_on(provider.read(&scope, &request)).unwrap().is_none());
+    assert_eq!(concrete.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(concrete.commits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn provider_route_returns_explicit_virtual_and_disk_targets() {
+    struct FixedRouteProvider {
+        route: VirtualFileRoute,
+        calls: Mutex<Vec<(ScopeId, VirtualFileRequest)>>,
+    }
+    #[async_trait::async_trait]
+    impl VirtualFileProvider for FixedRouteProvider {
+        async fn read(&self, _: &Scope, _: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
+            unreachable!("route performs no content I/O")
+        }
+        async fn commit(&self, _: &Scope, _: &VirtualFileRequest, _: VirtualFileCommit) -> CoreResult<VirtualFileCommitResult> {
+            unreachable!("route performs no content I/O")
+        }
+        async fn route(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<VirtualFileRoute> {
+            self.calls.lock().unwrap().push((scope.id(), request.clone()));
+            Ok(self.route.clone())
+        }
+    }
+
+    let routes = [
+        VirtualFileRoute::Forward(VirtualFileForwardTarget::Virtual { uri: "second://values/key".into() }),
+        VirtualFileRoute::Forward(VirtualFileForwardTarget::Disk {
+            path: PathBuf::from("/workspace/resources/file.txt"),
+            within: Some(vec![PathBuf::from("/workspace/resources"), PathBuf::from("/workspace")]),
+        }),
+        VirtualFileRoute::Forward(VirtualFileForwardTarget::Disk {
+            path: PathBuf::from("/workspace/plain.txt"),
+            within: None,
+        }),
+    ];
+    for route in routes {
+        for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
+            let scope = Scope::new_root(serde_json::Map::new());
+            let request = trusted_request(intent, "a/../%2f");
+            let concrete = Arc::new(FixedRouteProvider {
+                route: route.clone(),
+                calls: Mutex::new(Vec::new()),
+            });
+            let provider: Arc<dyn VirtualFileProvider> = concrete.clone();
+            assert_eq!(block_on(provider.route(&scope, &request)).unwrap(), route);
+            let calls = concrete.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, scope.id());
+            assert_eq!(calls[0].1, request);
+            assert_eq!(calls[0].1.intent, intent);
+        }
+    }
 }
 
 #[test]

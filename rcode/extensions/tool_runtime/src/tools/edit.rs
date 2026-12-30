@@ -4,6 +4,7 @@ mod apply;
 mod disk_unit;
 mod display;
 mod mixed;
+mod route;
 mod source;
 mod virtual_edit;
 mod virtual_source;
@@ -42,6 +43,73 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 const EDIT_DISPLAY_ID: &str = "rcode.edit";
 const MAX_AUTHORIZE_ROUNDS: usize = 16;
 
+/// One virtual hop in a pinned forwarding chain, in request order.
+///
+/// The initial hop is the original requested virtual target; every forwarded virtual hop follows
+/// in order, including the final local provider. `prefix` is ASCII-normalized (lowercase) and
+/// `suffix` is the exact opaque suffix.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-ACC-25
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RouteHopIdentity {
+    pub(crate) instance: VirtualFileInstanceId,
+    pub(crate) prefix: String,
+    pub(crate) suffix: String,
+}
+
+/// Final destination identity bound into a route credit key.
+///
+/// Virtual destinations bind the final `VirtualFileVersion`; disk destinations bind the
+/// canonical checked absolute path and checked preimage identity token.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CreditDestination {
+    Virtual { version: VirtualFileVersion },
+    Disk { path: std::path::PathBuf, preimage: Vec<u8> },
+}
+
+/// Full route-bound credit identity for hashline tags and read/write/edit credit.
+///
+/// Re-registration or alias/direct chains produce distinct identities even when final
+/// destination paths and versions coincide.
+///
+/// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, PROTO-ACC-25
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CreditRouteIdentity {
+    pub(crate) hops: Vec<RouteHopIdentity>,
+    pub(crate) destination: CreditDestination,
+}
+
+/// Internal location-map key; `None` versions/identities represent a missing preimage that is
+/// never granted credit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CreditLocationKey {
+    Virtual {
+        hops: Vec<RouteHopIdentity>,
+        version: Option<VirtualFileVersion>,
+    },
+    Disk {
+        hops: Vec<RouteHopIdentity>,
+        path: std::path::PathBuf,
+        preimage: Option<Vec<u8>>,
+    },
+}
+
+fn credit_location_key(route: &CreditRouteIdentity) -> CreditLocationKey {
+    match &route.destination {
+        CreditDestination::Virtual { version } => CreditLocationKey::Virtual {
+            hops: route.hops.clone(),
+            version: Some(version.clone()),
+        },
+        CreditDestination::Disk { path, preimage } => CreditLocationKey::Disk {
+            hops: route.hops.clone(),
+            path: path.clone(),
+            preimage: Some(preimage.clone()),
+        },
+    }
+}
+
 fn omp_mode(mode: ConfigEditMode) -> OmpEditMode {
     match mode {
         ConfigEditMode::Replace => OmpEditMode::Replace,
@@ -63,7 +131,7 @@ pub(crate) struct EditState {
     /// Pending hashline read credit keyed by the presentation execution ID, which is unique per
     /// invocation even when model call IDs overlap.
     pending_reads: Mutex<HashMap<(String, String), HashMap<String, PendingRead>>>,
-    virtual_locations: Mutex<HashMap<(String, String, VirtualFileInstanceId, String, String, Option<VirtualFileVersion>), Location>>,
+    route_locations: Mutex<HashMap<(String, String, CreditLocationKey), Location>>,
     virtual_pending_reads: Mutex<HashMap<(String, String), HashMap<String, PendingRead>>>,
     virtual_pending_edits: Mutex<HashMap<(String, String), HashMap<String, Vec<PendingEdit>>>>,
 }
@@ -96,7 +164,7 @@ impl EditState {
             stores: Mutex::new(HashMap::new()),
             settle_locks: Mutex::new(HashMap::new()),
             pending_reads: Mutex::new(HashMap::new()),
-            virtual_locations: Mutex::new(HashMap::new()),
+            route_locations: Mutex::new(HashMap::new()),
             virtual_pending_edits: Mutex::new(HashMap::new()),
             virtual_pending_reads: Mutex::new(HashMap::new()),
         }
@@ -143,36 +211,84 @@ impl EditState {
             .clone()
     }
 
-    fn virtual_location(
-        &self,
-        scope: &Scope,
-        instance: VirtualFileInstanceId,
-        prefix: &str,
-        suffix: &str,
-        version: Option<VirtualFileVersion>,
-    ) -> Location {
+    fn route_location(&self, scope: &Scope, key: CreditLocationKey) -> Location {
         let (session, agent) = agent_key(scope);
-        let key = (session, agent, instance, prefix.to_ascii_lowercase(), suffix.to_owned(), version);
-        let mut locations = self.virtual_locations.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (session, agent, key);
+        let mut locations = self
+            .route_locations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let next = locations.len();
-        locations.entry(key).or_insert_with(|| Location::Virtual(next.to_string())).clone()
+        locations
+            .entry(key)
+            .or_insert_with(|| Location::Virtual(next.to_string()))
+            .clone()
     }
 
-    pub(crate) fn render_virtual_read(
+    /// Returns the isolated `Location` for a full route-bound credit identity.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05
+    pub(crate) fn credit_location(&self, scope: &Scope, route: &CreditRouteIdentity) -> Location {
+        self.route_location(scope, credit_location_key(route))
+    }
+
+    /// Maps a virtual preimage/edit location to its route-bound `Location`. A missing preimage
+    /// (`None` version) receives a distinct location that never settles credit.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04
+    pub(crate) fn virtual_route_location(
         &self,
         scope: &Scope,
-        instance: VirtualFileInstanceId,
-        prefix: &str,
-        suffix: &str,
-        version: VirtualFileVersion,
+        hops: &[RouteHopIdentity],
+        version: Option<VirtualFileVersion>,
+    ) -> Location {
+        self.route_location(
+            scope,
+            CreditLocationKey::Virtual {
+                hops: hops.to_vec(),
+                version,
+            },
+        )
+    }
+
+    /// Maps a forwarded disk destination to its route-bound `Location`.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05
+    pub(crate) fn disk_route_location(
+        &self,
+        scope: &Scope,
+        hops: &[RouteHopIdentity],
+        path: &Path,
+        preimage: Option<&[u8]>,
+    ) -> Location {
+        self.route_location(
+            scope,
+            CreditLocationKey::Disk {
+                hops: hops.to_vec(),
+                path: path.to_path_buf(),
+                preimage: preimage.map(<[u8]>::to_vec),
+            },
+        )
+    }
+
+    /// Renders a routed read (virtual or forwarded disk final destination) in hashline mode.
+    /// Credit binds to the full ordered chain plus final destination version/identity. `display_path`
+    /// is always the original requested target, never a forwarded destination.
+    ///
+    /// Spec: TOOL-API-06, TOOL-API-04, PROTO-API-04, PROTO-ACC-25
+    pub(crate) fn render_routed_read(
+        &self,
+        scope: &Scope,
+        route: &CreditRouteIdentity,
+        display_path: &str,
         text: String,
-        execution_id: &str,
+        credit_id: &str,
         mode: ConfigEditMode,
     ) -> String {
         if !matches!(mode, ConfigEditMode::Hashline) {
             return text;
         }
-        let location = self.virtual_location(scope, instance, prefix, suffix, Some(version));
+        let location = self.credit_location(scope, route);
         let (_, body) = strip_bom(&text);
         let normalized = normalize_to_lf(body).into_owned();
         let tag = file_hash(&normalized);
@@ -180,16 +296,75 @@ impl EditState {
         let numbered = format_numbered_lines(&selected, 1);
         let count = u32::try_from(numbered.split('\n').count()).unwrap_or(u32::MAX);
         let displayed: Vec<u32> = (1..=count).collect();
-        let rendered = format!("[{prefix}://{suffix}#{tag}]\n{numbered}");
-        if execution_id.is_empty() {
+        let rendered = format!("[{display_path}#{tag}]\n{numbered}");
+        if credit_id.is_empty() {
             credit_read(&self.store_for(scope), &location, &normalized, &displayed);
         } else {
-            self.virtual_pending_reads.lock().unwrap_or_else(PoisonError::into_inner)
-                .entry(agent_key(scope)).or_default().insert(execution_id.to_owned(), PendingRead {
-                    location, text: normalized, rendered: rendered.clone(), displayed,
-                });
+            self.virtual_pending_reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(agent_key(scope))
+                .or_default()
+                .insert(
+                    credit_id.to_owned(),
+                    PendingRead {
+                        location,
+                        text: normalized,
+                        rendered: rendered.clone(),
+                        displayed,
+                    },
+                );
         }
         rendered
+    }
+
+    /// Routed read credit for a virtual final destination using the pinned chain's original
+    /// display path.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-ACC-25
+    pub(crate) fn render_routed_virtual_read(
+        &self,
+        scope: &Scope,
+        chain: &crate::virtual_access::RouteChain,
+        version: VirtualFileVersion,
+        text: String,
+        credit_id: &str,
+        mode: ConfigEditMode,
+    ) -> String {
+        let route = route::virtual_credit(chain, version);
+        self.render_routed_read(
+            scope,
+            &route,
+            chain.display_path(),
+            text,
+            credit_id,
+            mode,
+        )
+    }
+
+    /// Routed read credit for a disk final destination reached through a virtual chain, bound to
+    /// the checked canonical path and checked preimage identity token.
+    ///
+    /// Spec: TOOL-API-06, PROTO-API-04, PROTO-ACC-25
+    pub(crate) fn render_routed_disk_read(
+        &self,
+        scope: &Scope,
+        chain: &crate::virtual_access::RouteChain,
+        path: &Path,
+        preimage: &[u8],
+        text: String,
+        credit_id: &str,
+        mode: ConfigEditMode,
+    ) -> String {
+        let route = route::disk_credit(chain, path.to_path_buf(), preimage.to_vec());
+        self.render_routed_read(
+            scope,
+            &route,
+            chain.display_path(),
+            text,
+            credit_id,
+            mode,
+        )
     }
 
     pub(crate) fn settle_virtual_read_call(
@@ -223,16 +398,6 @@ impl EditState {
         self.virtual_pending_edits.lock().unwrap_or_else(PoisonError::into_inner)
             .entry(agent_key(scope)).or_default().entry(execution_id.to_owned()).or_default()
             .push(PendingEdit { path: path.to_owned(), location, tag, rendered });
-    }
-
-    fn remap_virtual_edit_path(&self, scope: &Scope, execution_id: &str, old_path: &str, new_path: &str) {
-        if let Some(entries) = self.virtual_pending_edits.lock().unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&agent_key(scope)).and_then(|pending| pending.get_mut(execution_id))
-        {
-            for entry in entries.iter_mut().filter(|entry| entry.path == old_path) {
-                entry.path = new_path.to_owned();
-            }
-        }
     }
 
 

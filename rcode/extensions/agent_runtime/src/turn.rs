@@ -33,18 +33,19 @@ use rcode_protocol::{
     LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload,
     LlmStreamEvent, LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability,
     NativeContinuationDialect, OperationId, OperationSource, ProviderContinuation,
-    ProviderRegistry, Role, SessionId, SessionLease, SessionModelConfig, ThinkingDisplay,
+    ProviderRegistry, Role, SessionId, SessionLease, SessionMeta, SessionModelConfig, ThinkingDisplay,
     InvocationFailureFeedback, InvocationRetryPolicy, ProviderAdmission, ProviderFailure,
     RouteFeedback,
     TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext, TokenUsage, ToolCallRequest,
-    ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentationHandle, ToolRegistry,
+    ToolCallResult, ToolExecutor, ToolOverlay, ToolPresentationHandle, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
     TurnStartedEvent, TurnState, TurnSubmittedEvent, ImageAttachment, ImageAttachments,
     IMAGE_ATTACHMENTS_KEY, PROVIDER_CONTINUATION_KEY, ACCEPTED_REPLY_KEY,
     THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY, TOOL_PRESENTATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
     TOOL_RESULT_OUTCOME_KEY, BGTASK_PRIVATE_EXTRA_KEYS, active_tool_history_start,
-    strip_bgtask_extra, validate_tool_history,
+    strip_bgtask_extra, validate_tool_history, WorkspacePolicy,
 };
+use rcode_system_prompt_contract::BeforeIterationPromptPayload;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::future::Future;
@@ -224,6 +225,7 @@ struct LlmSuccess {
     request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
     effective_window: Option<u64>,
+    prompt_binding: crate::volatile::AcceptedPromptBinding,
 }
 
 enum ToolFailure {
@@ -247,6 +249,7 @@ struct ProviderAttempt {
     request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
     effective_window: Option<u64>,
+    prompt_binding: crate::volatile::AcceptedPromptBinding,
 }
 
 struct PinnedNativeProvider {
@@ -658,6 +661,7 @@ fn mask_request_message_keys(request: &mut LlmRequest) {
     request.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     request.extra.remove(TOOL_PRESENTATION_KEY);
     request.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY);
+    request.extra.remove(rcode_protocol::VOLATILE_TAIL_KEY);
     strip_bgtask_extra(&mut request.extra);
     for message in &mut request.messages {
         message.extra.remove(ACCEPTED_REPLY_KEY);
@@ -666,6 +670,7 @@ fn mask_request_message_keys(request: &mut LlmRequest) {
         message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
         message.extra.remove(TOOL_PRESENTATION_KEY);
         message.extra.remove(rcode_protocol::NATIVE_COMPACTION_KEY);
+        message.extra.remove(rcode_protocol::VOLATILE_TAIL_KEY);
         strip_bgtask_extra(&mut message.extra);
     }
 }
@@ -676,31 +681,24 @@ fn mask_response_keys(response: &mut LlmResponse) {
     response.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.extra.remove(TOOL_PRESENTATION_KEY);
+    response.extra.remove(rcode_protocol::VOLATILE_TAIL_KEY);
     strip_bgtask_extra(&mut response.extra);
     response.message.extra.remove(ACCEPTED_REPLY_KEY);
     response.message.extra.remove(THINKING_DISPLAY_KEY);
     response.message.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.message.extra.remove(TOOL_PRESENTATION_KEY);
+    response.message.extra.remove(rcode_protocol::VOLATILE_TAIL_KEY);
     strip_bgtask_extra(&mut response.message.extra);
 }
 
-/// Builds a provider-facing copy only when the resolved provider needs positional projection and
-/// the canonical request actually contains marked system injections.
+/// Builds a provider-facing copy with canonical projection and the trusted runtime volatile tail.
 fn projected_provider_request(
     provider: &dyn LlmProvider,
     canonical: &LlmRequest,
+    tail: &[DialogMessage],
 ) -> Option<LlmRequest> {
-    if provider.positional_system_injection()
-        || !canonical.messages.iter().any(|message| {
-            crate::injection_projection::canonical_system_injection(message).is_some()
-        })
-    {
-        return None;
-    }
-    let mut projected = canonical.clone();
-    crate::injection_projection::project(provider, &mut projected);
-    Some(projected)
+    crate::volatile::projected_provider_request(provider, canonical, tail)
 }
 
 
@@ -729,6 +727,7 @@ fn native_history_message_matches(authoritative: &DialogMessage, request: &Dialo
                 | PROVIDER_CONTINUATION_KEY
                 | TURN_DISPLAY_ANCHOR_KEY
                 | TOOL_PRESENTATION_KEY
+                | rcode_protocol::VOLATILE_TAIL_KEY
         ) || BGTASK_PRIVATE_EXTRA_KEYS.contains(&key)
     };
     authoritative.role == request.role
@@ -2640,6 +2639,14 @@ impl RuntimeCore {
         let mut pinned_provider: Option<PinnedNativeProvider> = None;
         let mut committed_native: Vec<CommittedNativeState> = Vec::new();
         let mut next_llm_call_id = Some(0_u64);
+        let prompt_bindings = turn_scope
+            .service::<crate::volatile::AgentPromptBindings>()
+            .unwrap_or_else(|| Arc::new(crate::volatile::AgentPromptBindings::new()));
+        let mut prompt_binding_guard = prompt_bindings.inner.lock().await;
+        let prompt_state = &mut *prompt_binding_guard;
+        if let Some(bound) = prompt_state.bound.as_ref() {
+            turn_scope.set_local(&keys::TOOL_CACHE_EPOCH, bound.epoch.clone());
+        }
 
         'iterations: for iteration in 1..=max_iterations {
             if turn_scope.cancellation().is_cancelled() {
@@ -2647,6 +2654,13 @@ impl RuntimeCore {
                     recovery.note_retryable_interruption().await;
                 }
                 return TurnOutcome::cancelled(total_usage);
+            }
+            if let Err(error) = turn_scope.update_local(&keys::TURN_STATE, |state| {
+                state.iteration = iteration;
+                state.provider = initial_candidate.provider.clone();
+                state.model = initial_candidate.model.clone();
+            }) {
+                return TurnOutcome::failed(error);
             }
             let iteration_scope = turn_scope.fork();
 
@@ -2765,10 +2779,111 @@ impl RuntimeCore {
                 }
             }
 
-            let tools: Vec<ToolDefinition> = match turn_scope.service::<ToolRegistry>() {
-                Some(registry) => registry
-                    .definitions_scoped(&turn_scope, agent.allowed_tools.as_deref()),
-                None => Vec::new(),
+            let overlay = match ToolOverlay::merge_inherited(&iteration_scope) {
+                Ok(overlay) => overlay,
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let iteration_agent = match turn_scope
+                .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+            {
+                Ok(Some(context)) => context,
+                Ok(None) => agent.clone(),
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let (effective_tools, registry_generation) = match turn_scope.service::<ToolRegistry>() {
+                Some(registry) => (
+                    registry.definitions_effective_scoped(
+                        &iteration_scope,
+                        iteration_agent.allowed_tools.as_deref(),
+                        &overlay,
+                    ),
+                    registry.generation(),
+                ),
+                None => (Vec::new(), 0),
+            };
+            let session_meta = match turn_scope.get_inherited::<SessionMeta>(&keys::SESSION_META) {
+                Ok(meta) => meta,
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let workspace_policy = match turn_scope.get_inherited::<WorkspacePolicy>(&keys::WORKSPACE_POLICY) {
+                Ok(policy) => policy,
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let pinned_config = turn_scope.config();
+            let turn_data = crate::volatile::PromptTurnData {
+                session_id: session.session_id.clone(),
+                turn_id: turn_id.clone(),
+                session_meta,
+                primary_model: initial_candidate.clone(),
+                workspace_policy,
+                pinned_config,
+                iteration,
+            };
+            let turn_state = match turn_scope.get_inherited::<TurnState>(&keys::TURN_STATE) {
+                Ok(Some(state)) => state,
+                Ok(None) => return TurnOutcome::failed("turn state is missing from the turn scope"),
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let volatile_target = prompt_state
+                .bound
+                .as_ref()
+                .map(|bound| bound.target.spec.clone())
+                .unwrap_or_else(|| initial_candidate.clone());
+            let volatile_base = match turn_data.compose_turn_volatile(
+                turn_scope,
+                &iteration_agent,
+                &turn_state,
+                &volatile_target,
+                config,
+                &effective_tools,
+            ) {
+                Ok(sections) => sections,
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let initial_volatile_ids = crate::prompt::initial_volatile_ids(&volatile_base);
+            let mut prompt_payload = BeforeIterationPromptPayload {
+                session_id: session.session_id.clone(),
+                agent_id: agent.agent_id.clone(),
+                turn_id: turn_id.clone(),
+                iteration,
+                primary_model: initial_candidate.clone(),
+                volatile_sections: volatile_base,
+            };
+            let prompt_hook_outcome = turn_scope
+                .hooks()
+                .trigger(
+                    &rcode_system_prompt_contract::hooks::BEFORE_ITERATION,
+                    turn_scope,
+                    &mut prompt_payload,
+                )
+                .await;
+            if turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery.as_ref() {
+                    recovery.note_retryable_interruption().await;
+                }
+                return TurnOutcome::cancelled(total_usage);
+            }
+            if let Err(error) = prompt_hook_outcome {
+                return TurnOutcome::failed(error);
+            }
+            let volatile_sections = match turn_data.finalize_turn_volatile(
+                turn_scope,
+                &iteration_agent,
+                &turn_state,
+                &volatile_target,
+                config,
+                &initial_volatile_ids,
+                prompt_payload.volatile_sections,
+            ) {
+                Ok(sections) => sections,
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            let iteration_prompt = crate::volatile::IterationPromptState {
+                turn: turn_data,
+                volatile_sections,
+                effective_tools: effective_tools.clone(),
+                registry_generation,
+                legacy_prompt: system_prompt.clone(),
             };
             let mut response = None;
             let mut trusted_post_hook = None;
@@ -2787,12 +2902,47 @@ impl RuntimeCore {
                     return TurnOutcome::failed(error);
                 }
 
+                let turn_state = match turn_scope.get_inherited::<TurnState>(&keys::TURN_STATE) {
+                    Ok(Some(state)) => state,
+                    Ok(None) => return TurnOutcome::failed("turn state is missing from the turn scope"),
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                let (pre_hook_epoch, pre_hook_target, reusable_static) =
+                    if let Some(bound) = prompt_state.bound.as_ref().cloned() {
+                        let reusable = (bound.turn_id == *turn_id)
+                            .then_some(bound.static_prefix.clone());
+                        (bound.epoch, bound.target.spec, reusable)
+                    } else {
+                        let epoch = match prompt_state.allocate_epoch(
+                            iteration_prompt.registry_generation,
+                            &iteration_prompt.effective_tools,
+                        ) {
+                            Ok(epoch) => epoch,
+                            Err(error) => return TurnOutcome::failed(error),
+                        };
+                        (epoch, candidate.clone(), None)
+                    };
+                let pre_hook_static = match reusable_static {
+                    Some(prefix) => prefix,
+                    None => match iteration_prompt.turn.compose_static(
+                        turn_scope,
+                        &iteration_agent,
+                        &turn_state,
+                        &pre_hook_target,
+                        config,
+                        &iteration_prompt.effective_tools,
+                        iteration_prompt.legacy_prompt.as_deref(),
+                    ) {
+                        Ok(prefix) => prefix,
+                        Err(error) => return TurnOutcome::failed(error),
+                    },
+                };
                 let mut request = LlmRequest {
                     provider: candidate.provider.clone(),
                     model: candidate.model.clone(),
-                    system_prompt: system_prompt.clone(),
+                    system_prompt: pre_hook_static.clone(),
                     messages: authoritative_messages.clone(),
-                    tools: tools.clone(),
+                    tools: pre_hook_epoch.definitions().to_vec(),
                     temperature,
                     max_tokens,
                     timeout_ms: Some(limits.request_timeout_ms),
@@ -2977,6 +3127,13 @@ impl RuntimeCore {
                 let mut request = request_payload.request;
                 // Hook-injected reserved keys are never authoritative native state.
                 mask_request_message_keys(&mut request);
+                let prompt_baseline = crate::volatile::PromptBaseline {
+                    system_prompt_edited: request.system_prompt != pre_hook_static,
+                    tools_edited: request.tools != pre_hook_epoch.definitions(),
+                    pre_hook_static,
+                    pre_hook_target,
+                    pre_hook_epoch,
+                };
 
                 if let Some(pinned) = pinned_provider.as_ref() {
                     if request.provider != pinned.logical.provider
@@ -3035,6 +3192,9 @@ impl RuntimeCore {
                             prompt_cache.context(),
                             config,
                             limits,
+                            &iteration_prompt,
+                            &prompt_baseline,
+                            prompt_state,
                             &mut context_recovery_used,
                             &mut next_llm_call_id,
                         ),
@@ -3146,6 +3306,7 @@ impl RuntimeCore {
                             request_output_duration_ns,
                             cache_candidate,
                             effective_window,
+                            prompt_binding,
                         } = success;
                         trusted_post_hook = Some(post_hook_request);
                         response = Some(success_response);
@@ -3160,6 +3321,7 @@ impl RuntimeCore {
                             request_output_duration_ns,
                             cache_candidate,
                             effective_window,
+                            prompt_binding,
                         });
                         break;
                     }
@@ -3422,6 +3584,11 @@ impl RuntimeCore {
                     "tool-call response has an incomplete or failed finish reason",
                 );
             }
+            if trusted_completion_accepted {
+                if let Some(binding) = attempt.as_ref().map(|attempt| attempt.prompt_binding.clone()) {
+                    prompt_state.bind(turn_scope, binding, turn_id);
+                }
+            }
             if matches!(
                 trusted_finish_reason,
                 FinishReason::Stop | FinishReason::ToolCalls
@@ -3478,6 +3645,7 @@ impl RuntimeCore {
             assistant.extra.remove(THINKING_DISPLAY_KEY);
             assistant.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
             assistant.extra.remove(TOOL_PRESENTATION_KEY);
+            assistant.extra.remove(rcode_protocol::VOLATILE_TAIL_KEY);
             if let Some(thinking) = completed_thinking {
                 if let Ok(display) = serde_json::to_value(ThinkingDisplay {
                     turn_id: turn_id.clone(),
@@ -3508,6 +3676,22 @@ impl RuntimeCore {
             }
             }
             let batch = if has_tool_calls {
+                let own_epoch = match (
+                    prompt_state.bound.as_ref(),
+                    turn_scope.get_inherited::<rcode_protocol::ToolCacheEpoch>(&keys::TOOL_CACHE_EPOCH),
+                ) {
+                    (Some(bound), Ok(Some(installed))) => {
+                        bound.epoch.epoch_id() == installed.epoch_id()
+                            && bound.epoch.registry_generation() == installed.registry_generation()
+                    }
+                    (_, Ok(_)) => false,
+                    (_, Err(error)) => return TurnOutcome::failed(error),
+                };
+                if !own_epoch {
+                    return TurnOutcome::failed(
+                        "cannot execute a tool batch without the agent's own accepted tool cache epoch",
+                    );
+                }
                 let batch_id = format!("{}:batch-{}", turn_id.0, iteration);
                 let registry = match turn_scope.service::<SettlementRegistry>() {
                     Some(registry) => registry,
@@ -4294,6 +4478,9 @@ impl RuntimeCore {
         cache_context: &PromptCacheContext,
         config: &AgentRuntimeConfig,
         limits: recovery::EffectiveExecutionLimits,
+        iteration_prompt: &crate::volatile::IterationPromptState,
+        prompt_baseline: &crate::volatile::PromptBaseline,
+        prompt_state: &mut crate::volatile::PromptBindingState,
         context_recovery_used: &mut bool,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
@@ -4303,6 +4490,9 @@ impl RuntimeCore {
         let mut excluded = Vec::new();
         let mut last_failure = None;
         let mut resumed_provider: Option<ResumedNativeDispatch> = None;
+        let mut prompt_static_cache = std::collections::BTreeMap::new();
+        let mut prompt_epoch_cache = std::collections::BTreeMap::new();
+        let mut cold_boundary = false;
         let registry = turn_scope.require_service::<ProviderRegistry>().map_err(LlmFailure::Unavailable)?;
         let logical = ModelSpec {
             provider: request.provider.clone(),
@@ -4315,6 +4505,7 @@ impl RuntimeCore {
             dispatch_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
         );
         let mut recovered_projection = None;
+        let mut pending_epoch_tools: Option<Vec<rcode_protocol::ToolDefinition>> = None;
         loop {
             if dispatch_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
@@ -4354,6 +4545,62 @@ impl RuntimeCore {
             } else {
                 direct_window
             };
+            let prompt_turn_state = match turn_scope.get_inherited::<TurnState>(&keys::TURN_STATE) {
+                Ok(Some(state)) => state,
+                Ok(None) => {
+                    return Err(LlmFailure::PreDispatch(CoreError::Config(
+                        "turn state is missing from the turn scope".to_string(),
+                    )))
+                }
+                Err(error) => return Err(LlmFailure::PreDispatch(error)),
+            };
+            let final_spec = ModelSpec {
+                provider: attempt_request.provider.clone(),
+                model: attempt_request.model.clone(),
+                thinking_level: attempt_request.thinking_level.clone(),
+            };
+            let final_target = crate::volatile::ResolvedTarget::physical(
+                final_spec,
+                capability.as_ref(),
+            );
+            let mut prompt_binding = match crate::volatile::resolve_final_prompt_binding(
+                iteration_prompt,
+                config,
+                turn_scope,
+                agent,
+                &prompt_turn_state,
+                prompt_baseline,
+                prompt_state,
+                &final_target,
+                cold_boundary,
+                pending_epoch_tools
+                    .as_deref()
+                    .unwrap_or(iteration_prompt.effective_tools.as_slice()),
+                &mut prompt_static_cache,
+                &mut prompt_epoch_cache,
+            ) {
+                Ok(binding) => binding,
+                Err(error) => return Err(LlmFailure::PreDispatch(error)),
+            };
+            if !prompt_baseline.system_prompt_edited {
+                attempt_request.system_prompt = prompt_binding.static_prefix.clone();
+            }
+            if !prompt_baseline.tools_edited {
+                attempt_request.tools = prompt_binding.epoch.definitions().to_vec();
+            }
+            let reused_bound_epoch =
+                !cold_boundary && prompt_state.is_reused_bound_epoch(&prompt_binding);
+            let pre_manager_tools = attempt_request.tools.clone();
+            let probe_effective_tools = manager.is_some()
+                && recovered_projection.is_none()
+                && reused_bound_epoch
+                && !prompt_state.has_seen_native()
+                && !prompt_baseline.tools_edited
+                && iteration_prompt.effective_tools != attempt_request.tools;
+            if probe_effective_tools {
+                attempt_request.tools = iteration_prompt.effective_tools.clone();
+            }
+            let mut overflow_request = attempt_request.clone();
             let invocation_scope = dispatch_scope.fork();
             let feedback = Arc::new(InvocationFailureFeedback::default());
             invocation_scope.register_service(Arc::clone(&feedback)).map_err(LlmFailure::PreDispatch)?;
@@ -4416,7 +4663,6 @@ impl RuntimeCore {
                     Ok((child, prepared))
                 }),
             );
-            let overflow_request = attempt_request.clone();
             let recovering = recovered_projection.is_some();
             let mut native_binding = None;
             if let Some(manager) = manager.as_ref() {
@@ -4435,6 +4681,53 @@ impl RuntimeCore {
                         }
                     }
                 };
+                let transition = prompt_state
+                    .observe_projection(&projection)
+                    .map_err(LlmFailure::PreDispatch)?;
+                if transition && reused_bound_epoch && !cold_boundary {
+                    cold_boundary = true;
+                    prompt_epoch_cache.clear();
+                    let epoch_tools = if projection.native.is_some()
+                        && !prompt_baseline.tools_edited
+                    {
+                        attempt_request.tools.clone()
+                    } else {
+                        iteration_prompt.effective_tools.clone()
+                    };
+                    pending_epoch_tools = if projection.native.is_some() {
+                        Some(epoch_tools.clone())
+                    } else {
+                        None
+                    };
+                    prompt_binding = match crate::volatile::resolve_final_prompt_binding(
+                        iteration_prompt,
+                        config,
+                        turn_scope,
+                        agent,
+                        &prompt_turn_state,
+                        prompt_baseline,
+                        prompt_state,
+                        &final_target,
+                        cold_boundary,
+                        &epoch_tools,
+                        &mut prompt_static_cache,
+                        &mut prompt_epoch_cache,
+                    ) {
+                        Ok(binding) => binding,
+                        Err(error) => return Err(LlmFailure::PreDispatch(error)),
+                    };
+                    if !prompt_baseline.system_prompt_edited {
+                        attempt_request.system_prompt = prompt_binding.static_prefix.clone();
+                        overflow_request.system_prompt = attempt_request.system_prompt.clone();
+                    }
+                    if !prompt_baseline.tools_edited {
+                        attempt_request.tools = prompt_binding.epoch.definitions().to_vec();
+                        overflow_request.tools = attempt_request.tools.clone();
+                    }
+                } else if probe_effective_tools && !cold_boundary {
+                    attempt_request.tools = pre_manager_tools.clone();
+                    overflow_request.tools = pre_manager_tools;
+                }
                 if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
                     return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) });
                 }
@@ -4499,6 +4792,16 @@ impl RuntimeCore {
                     routed: routed.clone(),
                 });
             }
+            let tail_messages = match crate::volatile::build_tail_messages(
+                iteration_prompt,
+                dispatch_scope,
+                agent,
+                &prompt_binding.epoch,
+                prompt_turn_state.started_at_ms,
+            ) {
+                Ok(messages) => messages,
+                Err(error) => return Err(LlmFailure::PreDispatch(error)),
+            };
 
             let result = if config.stream_responses {
                 self.stream_llm(
@@ -4517,6 +4820,8 @@ impl RuntimeCore {
                     logical.clone(),
                     cache_context,
                     timeout_ms,
+                    tail_messages,
+                    prompt_binding,
                     next_llm_call_id,
                 )
                 .await
@@ -4557,7 +4862,7 @@ impl RuntimeCore {
                     }
                 };
                 let projected =
-                    projected_provider_request(provider.as_ref(), &attempt_request);
+                    projected_provider_request(provider.as_ref(), &attempt_request, &tail_messages);
                 let provider_request =
                     projected.as_ref().unwrap_or(&attempt_request);
                 let provider_call = async {
@@ -4610,6 +4915,7 @@ impl RuntimeCore {
                             .candidate
                             .map(ProviderCacheCandidate::Immediate),
                         effective_window,
+                        prompt_binding: prompt_binding.clone(),
                     }),
                     Err(failure) => Err(failure),
                 }
@@ -4655,8 +4961,20 @@ impl RuntimeCore {
                                 }
                             };
                             if let Some(projection) = projection {
+                                prompt_state
+                                    .observe_projection(&projection)
+                                    .map_err(LlmFailure::Overflow)?;
+                                pending_epoch_tools = if projection.native.is_some() {
+                                    Some(overflow_request.tools.clone())
+                                } else {
+                                    None
+                                };
                                 if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
                                     return Err(LlmFailure::Overflow(error));
+                                }
+                                if !cold_boundary {
+                                    cold_boundary = true;
+                                    prompt_epoch_cache.clear();
                                 }
                                 resumed_provider = Some(recovery_route);
                                 recovered_projection = Some(projection);
@@ -4715,6 +5033,8 @@ impl RuntimeCore {
         logical: ModelSpec,
         cache_context: &PromptCacheContext,
         timeout_ms: u64,
+        tail_messages: Vec<DialogMessage>,
+        prompt_binding: crate::volatile::AcceptedPromptBinding,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
         self.ensure_provider_available(turn_scope, &request.provider)
@@ -4740,7 +5060,7 @@ impl RuntimeCore {
                 });
             }
         };
-        let projected = projected_provider_request(provider.as_ref(), &request);
+        let projected = projected_provider_request(provider.as_ref(), &request, &tail_messages);
         let provider_request = projected.as_ref().unwrap_or(&request);
         let provider_call = async {
             crate::injection_wake::acknowledge_request_reports(
@@ -4875,6 +5195,7 @@ impl RuntimeCore {
                     request_output_duration_ns,
                     cache_candidate: candidate,
                     effective_window: None,
+                    prompt_binding,
                 })
             }
             None => Err(LlmFailure::Error {

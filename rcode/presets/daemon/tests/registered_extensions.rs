@@ -1,28 +1,16 @@
 include!(concat!(env!("OUT_DIR"), "/generated_registry.rs"));
 
-use rcode_core::{ConfigDocument, EngineBuilder, ExtensionRegistry};
+use rcode_core::{EngineBuilder, ExtensionRegistry};
+use rcode_data_store::DataRoot;
 use rcode_protocol::{
     complete_input_with_sources, CommandCaller, CommandCompletionContext, CommandContext,
     CommandHistory, CommandRegistry, DataStore,
 };
-use serde_json::json;
-use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-fn data_store_config(shared_dir: &Path, local_dir: &Path) -> ConfigDocument {
-    let mut config = ConfigDocument::new();
-    config.insert(
-        "data_store".to_string(),
-        json!({
-            "shared_dir": shared_dir.to_string_lossy(),
-            "local_dir": local_dir.to_string_lossy()
-        }),
-    );
-    config
-}
-
 #[tokio::test]
-async fn generated_registry_discovers_config_and_data_store_with_generic_command_inputs() {
+async fn generated_registry_discovers_config_data_store_and_skills_with_generic_command_inputs() {
     let generated = build_generated_registry().expect("build daemon generated registry");
     // BAL-API-01: the stock daemon includes the virtual-provider owner.
     assert_eq!(generated.iter().filter(|extension| extension.name() == "llm_balancer").count(), 1);
@@ -47,6 +35,11 @@ async fn generated_registry_discovers_config_and_data_store_with_generic_command
             .count(),
         1
     );
+    // SKL-API-01: the stock daemon includes the skills catalog.
+    assert_eq!(
+        generated.iter().filter(|extension| extension.name() == "skills").count(),
+        1
+    );
 
     let mut isolated = ExtensionRegistry::new();
     isolated
@@ -62,27 +55,40 @@ async fn generated_registry_discovers_config_and_data_store_with_generic_command
                 .expect("discovered data store"),
         )
         .expect("register discovered data store");
+    isolated
+        .register(generated.get("skills").expect("discovered skills"))
+        .expect("register discovered skills");
 
     let temporary = tempfile::tempdir().expect("create isolated data-store directory");
-    let shared_dir = temporary.path().join("shared");
-    let local_dir = temporary.path().join("local");
+    let data_root = temporary.path().join("data-root");
+    let data_root_service = DataRoot::new(data_root.clone()).expect("validate isolated data root");
     let engine = EngineBuilder::new()
         .with_registry(isolated)
         .expect("install isolated generated extensions")
-        .with_initial_config(data_store_config(&shared_dir, &local_dir))
         .with_drain_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build isolated composition");
     let root = engine.root_scope();
+    root.register_service::<DataRoot>(Arc::new(data_root_service))
+        .expect("register isolated data root");
     engine.init().await.expect("initialize isolated composition");
 
+    let data_store = root
+        .service::<dyn DataStore>()
+        .expect("discovered data store installs the shared service");
+    let activated_root = data_store
+        .data_root()
+        .expect("activated data store exposes its root");
+    assert_eq!(activated_root.path(), data_root.as_path());
     assert!(
-        root.service::<dyn DataStore>().is_some(),
-        "discovered data store installs the shared service"
+        data_root.join("shared").is_dir(),
+        "shared data root is activated"
     );
-    assert!(shared_dir.is_dir(), "shared data root is activated");
-    assert!(local_dir.is_dir(), "local data root is activated");
+    assert!(
+        data_root.join("local").is_dir(),
+        "local data root is activated"
+    );
 
     let commands = root
         .service::<CommandRegistry>()
@@ -97,12 +103,12 @@ async fn generated_registry_discovers_config_and_data_store_with_generic_command
         1
     );
     let invocation = commands
-        .parse("/config set data_store.shared_dir \"value\"")
+        .parse("/config set skills.default_enabled true")
         .expect("parse valid config command grammar");
     assert_eq!(invocation.command_name, "/config");
-    assert!(commands.parse("/config set data_store.shared_dir").is_err());
+    assert!(commands.parse("/config set skills.default_enabled").is_err());
 
-    let completion_input = "/config set data_store.";
+    let completion_input = "/config set skills.";
     let inputs = commands.command_inputs(&root, completion_input).await;
     let completion_sources = inputs.completion_sources(completion_input);
     let completion = complete_input_with_sources(
@@ -112,47 +118,69 @@ async fn generated_registry_discovers_config_and_data_store_with_generic_command
         &CommandCompletionContext::default(),
         &completion_sources,
     )
-    .expect("complete config paths from the discovered handler");
-    assert!(completion
-        .candidates
-        .iter()
-        .any(|candidate| candidate.label == "data_store.shared_dir"));
-    assert!(completion
-        .candidates
-        .iter()
-        .any(|candidate| candidate.label == "data_store.local_dir"));
-    assert!(!completion
-        .candidates
-        .iter()
-        .any(|candidate| candidate.label == "data_store.unverified"));
+    .expect("complete config paths from the discovered skills metadata");
+    for label in [
+        "skills.default_enabled",
+        "skills.max_description_bytes",
+        "skills.max_body_bytes",
+        "skills.trusted_roots",
+        "skills.items",
+    ] {
+        assert!(
+            completion
+                .candidates
+                .iter()
+                .any(|candidate| candidate.label == label),
+            "skills namespace completes {label}"
+        );
+    }
+    assert!(
+        !completion
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label.starts_with("data_store.")),
+        "data_store contributes no configuration fields"
+    );
 
     assert_eq!(
         inputs.history(
-            "/config show data_store.shared_dir",
+            "/config show skills.default_enabled",
             CommandHistory::Persistent
         ),
         CommandHistory::Persistent
     );
     assert_eq!(
         inputs.history(
-            "/config show data_store.unverified",
+            "/config show skills.unverified",
             CommandHistory::Persistent
         ),
         CommandHistory::Process
     );
     assert_eq!(
         inputs.history(
-            "/config set data_store.shared_dir secret-value",
+            "/config show data_store.shared_dir",
+            CommandHistory::Persistent
+        ),
+        CommandHistory::Process
+    );
+    assert_eq!(
+        inputs.history(
+            "/config set skills.default_enabled secret-value",
             CommandHistory::Persistent
         ),
         CommandHistory::Process
     );
 
-    let shared_text = shared_dir.to_string_lossy().into_owned();
-    let local_text = local_dir.to_string_lossy().into_owned();
+    let data_root_text = data_root.to_string_lossy().into_owned();
     for (input, field) in [
-        ("/config show data_store.shared_dir", "shared_dir"),
-        ("/config show data_store.local_dir", "local_dir"),
+        ("/config show skills.default_enabled", "default_enabled"),
+        (
+            "/config show skills.max_description_bytes",
+            "max_description_bytes",
+        ),
+        ("/config show skills.max_body_bytes", "max_body_bytes"),
+        ("/config show skills.trusted_roots", "trusted_roots"),
+        ("/config show skills.items", "items"),
     ] {
         let prepared = commands
             .prepare(input)
@@ -199,44 +227,53 @@ async fn generated_registry_discovers_config_and_data_store_with_generic_command
             "{input} should withhold apply and source evidence: {content}"
         );
         assert!(
-            !content.contains(&shared_text) && !content.contains(&local_text),
-            "{input} disclosed an effective configured data-store path without Loader evidence: {content}"
+            !content.contains(&data_root_text),
+            "{input} disclosed the data-store root without Loader evidence: {content}"
         );
     }
 
-    let input = "/config show data_store.unverified";
-    let prepared = commands
-        .prepare(input)
-        .expect("prepare a syntactically valid config path");
-    let result = commands
-        .execute_caller(
-            &root,
-            &mut CommandCaller::default(),
-            None,
-            &CommandContext::default(),
-            prepared,
-        )
-        .await
-        .expect("execute discovered config path projection");
-    let content = &result.output.content;
-    assert!(
-        result.output.is_error,
-        "{input} must fail closed for an unregistered path: {content}"
-    );
-    assert!(
-        content.contains(
-            "No safe setting is registered for that path. Use /config show without a path to browse registered settings."
-        ),
-        "{input} should return the path-specific private response: {content}"
-    );
-    assert!(
-        content.contains("Field: data_store.unverified"),
-        "{input} should identify the exact requested field: {content}"
-    );
-    assert!(
-        !content.contains(&shared_text) && !content.contains(&local_text),
-        "{input} disclosed a data-store root without Loader evidence: {content}"
-    );
+    for input in [
+        "/config show data_store.shared_dir",
+        "/config show data_store.local_dir",
+        "/config show data_store.unverified",
+        "/config show skills.unverified",
+    ] {
+        let prepared = commands
+            .prepare(input)
+            .expect("prepare a syntactically valid config path");
+        let result = commands
+            .execute_caller(
+                &root,
+                &mut CommandCaller::default(),
+                None,
+                &CommandContext::default(),
+                prepared,
+            )
+            .await
+            .expect("execute discovered config path projection");
+        let content = &result.output.content;
+        assert!(
+            result.output.is_error,
+            "{input} must fail closed for an unregistered path: {content}"
+        );
+        assert!(
+            content.contains(
+                "No safe setting is registered for that path. Use /config show without a path to browse registered settings."
+            ),
+            "{input} should return the path-specific private response: {content}"
+        );
+        let field = input
+            .strip_prefix("/config show ")
+            .expect("input is a config show path");
+        assert!(
+            content.contains(&format!("Field: {field}")),
+            "{input} should identify the exact requested field: {content}"
+        );
+        assert!(
+            !content.contains(&data_root_text),
+            "{input} disclosed the data-store root without Loader evidence: {content}"
+        );
+    }
 
     engine.shutdown().await.expect("shut down isolated composition");
 }

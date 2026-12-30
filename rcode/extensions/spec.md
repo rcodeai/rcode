@@ -16,6 +16,7 @@ Graceful drain is part of the mandatory `rcode_core::Extension` contract for eve
 extensions/
 ├── spec.md                   # This container specification
 ├── data_store/               # Package: rcode-data-store (PROTO-API-15)
+├── skills/                   # Package: rcode-skills (SKL-API-01..06)
 ├── provider_command/         # Package: rcode-provider-command
 ├── config_command/           # Package: rcode-config-command
 ├── context_management/       # Package: rcode-context-management (CTX-API-01)

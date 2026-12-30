@@ -1,35 +1,30 @@
-//! Deterministic, isolated tests for roots, global namespace storage, durability boundaries,
-//! configuration validation and session delegation (`DST-ACC-01..05`).
+//! Deterministic, isolated tests for the single data root, global namespace storage,
+//! durability boundaries, root selection and session delegation (`DST-ACC-01..05`).
 //!
 //! Every test uses its own `Scope` and unique `tempfile::TempDir`; default-root tests inject a
 //! temporary home seam and never consult the real home directory (`CTR-INV-07`).
 
 use super::*;
-use crate::config_bindings::{
-    LOCAL_COMPARATOR_ID, SHARED_COMPARATOR_ID,
-};
 use crate::storage::CommitHooks;
 use async_trait::async_trait;
-use rcode_config_contract::{BindingRegistry, PresentationKey};
 use rcode_core::{
-    ConfigDocument, ConfigReloadStatus, ConfigValidationPayload, CoreError, CoreResult,
-    EventReceiver, Extension, HookOutcome, Scope, ScopeFilter, TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigDocument, ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome,
+    Scope, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::keys::SESSION_DATA;
 use rcode_protocol::{
     AgentId, DataApplied, DataCommit, DataEntry, DataExpectation, DataMutationOutcome,
-    DataNamespace, DataScope, DataStore, DialogMessage, SessionDataAccess, SessionDataCapability,
-    SessionDataGrant, SessionDataOwner, SessionId, SessionLease, SessionMeta, SessionModelPatch,
-    SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome, DATA_KEY_MAX_BYTES,
-    DATA_NAMESPACE_MAX_BYTES, DATA_NAMESPACE_MAX_KEYS, DATA_VALUE_MAX_BYTES,
+    DataNamespace, DataRoot, DataScope, DataStore, DialogMessage, SessionDataAccess,
+    SessionDataCapability, SessionDataGrant, SessionDataOwner, SessionId, SessionLease,
+    SessionMeta, SessionModelPatch, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
+    DATA_KEY_MAX_BYTES, DATA_NAMESPACE_MAX_BYTES, DATA_NAMESPACE_MAX_KEYS, DATA_VALUE_MAX_BYTES,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, Weak};
-use std::task::Poll;
 
 struct Harness {
     _temp: tempfile::TempDir,
@@ -38,26 +33,24 @@ struct Harness {
     store: Arc<dyn DataStore>,
 }
 
-fn explicit_document(temp: &tempfile::TempDir) -> ConfigDocument {
-    let shared = temp.path().join("shared");
-    let local = temp.path().join("local");
-    raw_document(json!({
-        "shared_dir": shared.to_string_lossy(),
-        "local_dir": local.to_string_lossy(),
-    }))
+fn register_data_root(scope: &Scope, path: &Path) {
+    let root = DataRoot::new(path.to_path_buf()).expect("absolute data root");
+    scope
+        .register_service::<DataRoot>(Arc::new(root))
+        .expect("register data root service");
 }
 
-fn raw_document(section: Value) -> ConfigDocument {
-    let mut document = ConfigDocument::new();
-    document.insert(CONFIG_NAMESPACE.to_string(), section);
-    document
+fn activated_root(store: &dyn DataStore) -> PathBuf {
+    let root = store.data_root().expect("activated data root");
+    std::fs::canonicalize(root.path()).expect("canonical data root")
 }
 
-fn restart_paths() -> Vec<ConfigPath> {
-    vec![
-        ConfigPath::new([CONFIG_NAMESPACE, "local_dir"]).expect("valid local_dir path"),
-        ConfigPath::new([CONFIG_NAMESPACE, "shared_dir"]).expect("valid shared_dir path"),
-    ]
+fn scope_root(store: &dyn DataStore, scope: DataScope) -> PathBuf {
+    let name = match scope {
+        DataScope::Shared => "shared",
+        DataScope::Local => "local",
+    };
+    activated_root(store).join(name)
 }
 
 async fn validate_startup(scope: &Scope) -> CoreResult<()> {
@@ -101,8 +94,9 @@ async fn start_extension(
 
 async fn setup_explicit() -> Harness {
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let document = explicit_document(&temp);
-    let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let root = temp.path().join("data-root");
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &root);
     let extension = Arc::new(DataStoreExtension::with_home(Some(temp.path().join("home"))));
     start_extension(&extension, &scope)
         .await
@@ -120,15 +114,6 @@ async fn setup_explicit() -> Harness {
 
 fn namespace(owner: &str, name: &str) -> DataNamespace {
     DataNamespace::new(owner, name).expect("valid namespace")
-}
-
-async fn has_pending_event<T: Send + Sync + 'static>(receiver: &mut EventReceiver<T>) -> bool {
-    let mut receive = std::pin::pin!(receiver.recv());
-    std::future::poll_fn(|context| match receive.as_mut().poll(context) {
-        Poll::Ready(_) => Poll::Ready(true),
-        Poll::Pending => Poll::Ready(false),
-    })
-    .await
 }
 
 fn external_message(error: &CoreError) -> Option<&str> {
@@ -154,10 +139,14 @@ async fn extension_identity_lifecycle_service_and_activation_failure() {
 
     let scope = Scope::new_root(ConfigDocument::new());
     extension.init(&scope).await.expect("init registers service");
+    assert!(
+        scope.service::<DataRoot>().is_none(),
+        "init must not register a DataRoot service"
+    );
     let store = scope
         .require_service::<dyn DataStore>()
         .expect("service registered in init");
-    let error = store.roots().expect_err("inactive before post_init");
+    let error = store.data_root().expect_err("inactive before post_init");
     assert_eq!(external_message(&error), Some("data_store is not activated"));
     let namespace = namespace("owner", "name");
     assert!(store
@@ -187,48 +176,47 @@ async fn extension_identity_lifecycle_service_and_activation_failure() {
     extension.shutdown(&scope).await.expect("pre-activation shutdown");
     extension.shutdown(&scope).await.expect("idempotent shutdown");
     assert_eq!(
-        external_message(&store.roots().expect_err("shut down service inactive")),
+        external_message(&store.data_root().expect_err("shut down service inactive")),
         Some("data_store is not activated")
     );
 
-    // Activation failure (equal canonical roots) leaves no active state and no fallback.
+    // Activation failure in a store-owned descendant leaves no active state and no fallback.
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let same = temp.path().join("same-root");
-    let document = raw_document(json!({
-        "shared_dir": same.to_string_lossy(),
-        "local_dir": same.to_string_lossy(),
-    }));
-    let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let blocked_root = temp.path().join("blocked-root");
+    std::fs::create_dir_all(&blocked_root).expect("create root");
+    std::fs::write(blocked_root.join("shared"), b"blocking file").expect("write blocking file");
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &blocked_root);
     let failing = Arc::new(DataStoreExtension::with_home(Some(temp.path().join("home"))));
     failing.init(&scope).await.expect("init");
-    validate_startup(&scope).await.expect("valid section shape");
+    validate_startup(&scope).await.expect("validation");
     scope.config_store().freeze_startup().expect("freeze");
     failing
         .post_init(&scope)
         .await
-        .expect_err("equal roots must fail activation");
+        .expect_err("blocking shared entry must fail activation");
     let service = scope
         .require_service::<dyn DataStore>()
         .expect("facade remains registered");
     assert_eq!(
-        external_message(&service.roots().expect_err("inactive after failure")),
+        external_message(&service.data_root().expect_err("inactive after failure")),
         Some("data_store is not activated")
     );
-    assert!(!same.join("data_store").exists(), "no partial active layout installed");
+    assert!(
+        !blocked_root.join("shared").join("data_store").exists(),
+        "no partial active layout installed"
+    );
+    assert!(!blocked_root.join("local").exists());
     failing.shutdown(&scope).await.expect("cleanup shutdown");
 
     // A root path that is an existing file also fails startup without fallback.
     let file_root = temp.path().join("not-a-directory");
     std::fs::write(&file_root, b"file").expect("create file root");
-    let local = temp.path().join("local-root");
-    let document = raw_document(json!({
-        "shared_dir": file_root.to_string_lossy(),
-        "local_dir": local.to_string_lossy(),
-    }));
-    let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &file_root);
     let failing = Arc::new(DataStoreExtension::with_home(None));
     failing.init(&scope).await.expect("init");
-    validate_startup(&scope).await.expect("valid paths");
+    validate_startup(&scope).await.expect("validation");
     scope.config_store().freeze_startup().expect("freeze");
     assert!(failing.post_init(&scope).await.is_err());
     assert!(failing.shutdown(&scope).await.is_ok());
@@ -245,41 +233,50 @@ async fn run_awaits_root_cancellation() {
 }
 
 #[tokio::test]
-async fn roots_layout_extension_dirs_and_distinct_shared_local_paths() {
+async fn root_layout_extension_dirs_and_distinct_shared_local_paths() {
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let shared = temp.path().join("shared");
-    let local = temp.path().join("local");
+    let root = temp.path().join("rcode-root");
+    let shared = root.join("shared");
+    let local = root.join("local");
     // Pre-existing other-owner entries must remain untouched by activation.
-    std::fs::create_dir_all(shared.join("sessions")).expect("create sessions entry");
+    std::fs::create_dir_all(shared.join("sessions")).expect("create shared sessions entry");
+    std::fs::create_dir_all(local.join("sessions")).expect("create local sessions entry");
     std::fs::write(shared.join("config.toml"), b"existing = true\n").expect("write config");
-    let document = raw_document(json!({
-        "shared_dir": shared.to_string_lossy(),
-        "local_dir": local.to_string_lossy(),
-    }));
-    let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &root);
     let extension = Arc::new(DataStoreExtension::with_home(None));
     start_extension(&extension, &scope)
         .await
-        .expect("activation without home for explicit paths");
+        .expect("activation for registered root without home");
     let store = scope
         .require_service::<dyn DataStore>()
         .expect("DataStore service");
 
-    let roots = store.roots().expect("activated roots");
-    assert!(roots.shared.is_absolute() && roots.local.is_absolute());
-    assert_eq!(roots.shared, std::fs::canonicalize(&shared).expect("canonical shared"));
-    assert_eq!(roots.local, std::fs::canonicalize(&local).expect("canonical local"));
-    assert_ne!(roots.shared, roots.local);
+    let registered = scope
+        .require_service::<DataRoot>()
+        .expect("registered DataRoot service");
+    assert_eq!(
+        store.data_root().expect("activated data root").path(),
+        root.as_path()
+    );
+    assert_eq!(registered.path(), root.as_path());
+    let canonical_root = activated_root(&*store);
+    let shared_root = canonical_root.join("shared");
+    let local_root = canonical_root.join("local");
+    assert!(canonical_root.is_absolute());
+    assert!(shared_root.is_dir() && local_root.is_dir());
+    assert_ne!(shared_root, local_root);
     assert_eq!(
         std::fs::read(shared.join("config.toml")).expect("config preserved"),
         b"existing = true\n"
     );
     assert!(shared.join("sessions").is_dir());
-    for root in [&roots.shared, &roots.local] {
-        assert!(root.join("data_store").join("namespaces").is_dir());
-        assert!(root.join("extensions").is_dir());
+    assert!(local.join("sessions").is_dir());
+    for scope_root in [&shared_root, &local_root] {
+        assert!(scope_root.join("data_store").join("namespaces").is_dir());
+        assert!(scope_root.join("extensions").is_dir());
         // Activation creates no namespace files or lock files.
-        let entries: Vec<_> = std::fs::read_dir(root.join("data_store").join("namespaces"))
+        let entries: Vec<_> = std::fs::read_dir(scope_root.join("data_store").join("namespaces"))
             .expect("namespaces dir")
             .collect();
         assert!(entries.is_empty(), "namespace files and locks are created lazily");
@@ -293,8 +290,8 @@ async fn roots_layout_extension_dirs_and_distinct_shared_local_paths() {
         .extension_dir(DataScope::Local, "alpha_1-beta")
         .await
         .expect("local extension dir");
-    assert_eq!(shared_ext, roots.shared.join("extensions").join("alpha_1-beta"));
-    assert_eq!(local_ext, roots.local.join("extensions").join("alpha_1-beta"));
+    assert_eq!(shared_ext, shared_root.join("extensions").join("alpha_1-beta"));
+    assert_eq!(local_ext, local_root.join("extensions").join("alpha_1-beta"));
     assert_ne!(shared_ext, local_ext);
     assert!(shared_ext.is_dir() && local_ext.is_dir());
     assert_eq!(
@@ -321,17 +318,17 @@ async fn roots_layout_extension_dirs_and_distinct_shared_local_paths() {
             .await
             .is_err());
     }
-    assert!(!roots.shared.join("escape").exists());
+    assert!(!shared_root.join("escape").exists());
 
     // Existing file at the helper directory path is rejected, never replaced.
-    std::fs::write(roots.shared.join("extensions").join("blocker"), b"owner file")
+    std::fs::write(shared_root.join("extensions").join("blocker"), b"owner file")
         .expect("blocking file");
     assert!(store
         .extension_dir(DataScope::Shared, "blocker")
         .await
         .is_err());
     assert_eq!(
-        std::fs::read(roots.shared.join("extensions").join("blocker")).expect("file untouched"),
+        std::fs::read(shared_root.join("extensions").join("blocker")).expect("file untouched"),
         b"owner file"
     );
 
@@ -380,20 +377,17 @@ async fn roots_layout_extension_dirs_and_distinct_shared_local_paths() {
             .value,
         json!("local-value")
     );
-    assert!(roots
-        .shared
+    assert!(shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.state.json")
         .is_file());
-    assert!(roots
-        .local
+    assert!(local_root
         .join("data_store")
         .join("namespaces")
         .join("owner.state.json")
         .is_file());
-    assert!(roots
-        .shared
+    assert!(shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.state.lock")
@@ -404,8 +398,9 @@ async fn roots_layout_extension_dirs_and_distinct_shared_local_paths() {
 async fn portable_store_owned_paths_and_containment_reject_aliases() {
     let harness = setup_explicit().await;
     let store = &harness.store;
-    let roots = store.roots().expect("roots");
-    let ns_dir = roots.shared.join("data_store").join("namespaces");
+    let root = activated_root(&**store);
+    let shared_root = root.join("shared");
+    let ns_dir = shared_root.join("data_store").join("namespaces");
 
     let reserved = DataNamespace::new("con", "state").expect("reserved namespace");
     let outcome = store
@@ -481,14 +476,14 @@ async fn portable_store_owned_paths_and_containment_reject_aliases() {
             .extension_dir(DataScope::Shared, extension)
             .await
             .expect("reserved extension directory");
-        assert_eq!(path, roots.shared.join("extensions").join(encoded));
+        assert_eq!(path, shared_root.join("extensions").join(encoded));
         assert!(path.is_dir());
     }
     let normal_ext = store
         .extension_dir(DataScope::Shared, "console")
         .await
         .expect("normal extension directory");
-    assert_eq!(normal_ext, roots.shared.join("extensions").join("console"));
+    assert_eq!(normal_ext, shared_root.join("extensions").join("console"));
 }
 
 #[cfg(unix)]
@@ -497,20 +492,16 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let shared = temp.path().join("shared");
-    let local = temp.path().join("local");
+    let root = temp.path().join("root");
+    let shared = root.join("shared");
     let outside = temp.path().join("outside");
     std::fs::create_dir_all(&outside).expect("outside dir");
     std::fs::create_dir_all(&shared).expect("shared dir");
-    std::fs::create_dir_all(&local).expect("local dir");
 
     // Activation rejects a store-owned descendant that is a symlink escaping its root.
     symlink(&outside, shared.join("data_store")).expect("symlink data_store");
-    let document = raw_document(json!({
-        "shared_dir": shared.to_string_lossy(),
-        "local_dir": local.to_string_lossy(),
-    }));
-    let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &root);
     let extension = Arc::new(DataStoreExtension::with_home(None));
     extension.init(&scope).await.expect("init");
     validate_startup(&scope).await.expect("validation");
@@ -522,17 +513,14 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
     assert!(std::fs::read_dir(&outside).expect("outside dir").next().is_none());
     extension.shutdown(&scope).await.expect("shutdown");
 
-    // Activation rejects distinct root spellings that alias through a symlink root.
+    // Activation rejects a symlinked root alias and never creates its target layout.
     let temp_alias = tempfile::TempDir::new().expect("temp alias dir");
     let real_root = temp_alias.path().join("real");
     std::fs::create_dir_all(&real_root).expect("real root");
     let link_root = temp_alias.path().join("link");
     symlink(&real_root, &link_root).expect("root symlink");
-    let document_alias = raw_document(json!({
-        "shared_dir": real_root.to_string_lossy(),
-        "local_dir": link_root.to_string_lossy(),
-    }));
-    let (scope_alias, _authority_alias) = Scope::new_root_with_config_source(document_alias);
+    let scope_alias = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope_alias, &link_root);
     let extension_alias = Arc::new(DataStoreExtension::with_home(None));
     extension_alias.init(&scope_alias).await.expect("init");
     validate_startup(&scope_alias).await.expect("validation");
@@ -543,17 +531,45 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
     extension_alias
         .post_init(&scope_alias)
         .await
-        .expect_err("aliasing root symlink must be rejected");
+        .expect_err("symlinked root alias must be rejected");
+    assert!(!real_root.join("shared").exists());
     extension_alias.shutdown(&scope_alias).await.expect("shutdown");
+
+    // Activation rejects shared/local cross-aliases through a symlinked scope root.
+    let temp_cross = tempfile::TempDir::new().expect("temp cross dir");
+    let cross_root = temp_cross.path().join("root");
+    std::fs::create_dir_all(cross_root.join("shared")).expect("shared dir");
+    symlink(
+        cross_root.join("shared"),
+        cross_root.join("local"),
+    )
+    .expect("local alias symlink");
+    let scope_cross = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope_cross, &cross_root);
+    let extension_cross = Arc::new(DataStoreExtension::with_home(None));
+    extension_cross.init(&scope_cross).await.expect("init");
+    validate_startup(&scope_cross).await.expect("validation");
+    scope_cross
+        .config_store()
+        .freeze_startup()
+        .expect("freeze");
+    extension_cross
+        .post_init(&scope_cross)
+        .await
+        .expect_err("shared/local cross-alias must be rejected");
+    assert!(!cross_root.join("shared").join("data_store").exists());
+    extension_cross.shutdown(&scope_cross).await.expect("shutdown");
 
     // Activated store rejects symlink aliases introduced at store-owned paths later.
     let harness = setup_explicit().await;
     let store = &harness.store;
-    let roots = store.roots().expect("roots");
+    let canonical_root = activated_root(&**store);
+    let shared_root = canonical_root.join("shared");
+    let local_root = canonical_root.join("local");
     let outside_child = outside.join("ext-target");
     symlink(
         &outside_child,
-        roots.shared.join("extensions").join("alpha"),
+        shared_root.join("extensions").join("alpha"),
     )
     .expect("symlink extension child");
     assert!(store
@@ -562,10 +578,10 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
         .is_err());
     assert!(!outside_child.exists());
 
-    std::fs::remove_file(roots.shared.join("extensions").join("alpha"))
+    std::fs::remove_file(shared_root.join("extensions").join("alpha"))
         .expect("remove symlink child");
-    std::fs::remove_dir(roots.shared.join("extensions")).expect("remove extensions dir");
-    symlink(&outside, roots.shared.join("extensions")).expect("symlink extensions dir");
+    std::fs::remove_dir(shared_root.join("extensions")).expect("remove extensions dir");
+    symlink(&outside, shared_root.join("extensions")).expect("symlink extensions dir");
     assert!(store
         .extension_dir(DataScope::Shared, "beta")
         .await
@@ -573,7 +589,7 @@ async fn store_owned_paths_reject_symlink_aliases_and_escapes() {
     assert!(!outside.join("beta").exists());
 
     // Symlinked data and lock files fail closed and are never followed or rewritten.
-    let ns_dir = roots.local.join("data_store").join("namespaces");
+    let ns_dir = local_root.join("data_store").join("namespaces");
     let outside_data = outside.join("target.json");
     let outside_bytes = b"{\"version\":1,\"entries\":{}}".to_vec();
     std::fs::write(&outside_data, &outside_bytes).expect("outside data");
@@ -757,9 +773,9 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
 
     // Corrupt, unknown-version and malformed files fail closed for reads and mutations,
     // and are never repaired, truncated, or treated as empty.
-    let roots = store.roots().expect("roots");
-    let corrupt_path = roots
-        .shared
+    let root = activated_root(&**store);
+    let shared_root = root.join("shared");
+    let corrupt_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.corrupt.json");
@@ -784,8 +800,7 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
         bad_bytes
     );
 
-    let unknown_version_path = roots
-        .shared
+    let unknown_version_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.unknown.json");
@@ -804,8 +819,7 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
     );
 
     // Revision overflow is rejected before mutation.
-    let overflow_path = roots
-        .shared
+    let overflow_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.overflow.json");
@@ -832,8 +846,7 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
     );
 
     // Stored key/value/field corruption is rejected without replacement.
-    let malformed_path = roots
-        .shared
+    let malformed_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.malformed.json");
@@ -847,8 +860,7 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
     );
 
     // Namespace key-count and encoded-size limits fail closed without truncating the file.
-    let many_path = roots
-        .shared
+    let many_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.many.json");
@@ -870,8 +882,7 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
     assert!(matches!(error, CoreError::LimitExceeded { .. }));
     assert_eq!(std::fs::read(&many_path).expect("many bytes remain"), many_bytes);
 
-    let oversized_path = roots
-        .shared
+    let oversized_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.oversized.json");
@@ -897,20 +908,15 @@ async fn namespace_storage_cas_revisions_limits_and_fail_closed_corruption() {
 #[tokio::test]
 async fn concurrent_same_namespace_cas_and_distinct_namespace_independence() {
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let shared = temp.path().join("shared");
-    let local = temp.path().join("local");
-    let document = || {
-        raw_document(json!({
-            "shared_dir": shared.to_string_lossy(),
-            "local_dir": local.to_string_lossy(),
-        }))
-    };
-    let (scope_a, _authority_a) = Scope::new_root_with_config_source(document());
+    let root = temp.path().join("data-root");
+    let scope_a = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope_a, &root);
     let ext_a = Arc::new(DataStoreExtension::with_home(None));
     start_extension(&ext_a, &scope_a).await.expect("store A");
     let store_a = scope_a.require_service::<dyn DataStore>().expect("service A");
 
-    let (scope_b, _authority_b) = Scope::new_root_with_config_source(document());
+    let scope_b = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope_b, &root);
     let ext_b = Arc::new(DataStoreExtension::with_home(None));
     start_extension(&ext_b, &scope_b).await.expect("store B");
     let store_b = scope_b.require_service::<dyn DataStore>().expect("service B");
@@ -1074,11 +1080,7 @@ async fn pre_commit_cancellation_and_post_commit_durability_failure() {
         .await
         .expect("get after cancellation")
         .is_none());
-    let namespaces_dir = harness
-        .store
-        .roots()
-        .expect("roots")
-        .shared
+    let namespaces_dir = scope_root(&*harness.store, DataScope::Shared)
         .join("data_store")
         .join("namespaces");
     let leftovers: Vec<_> = std::fs::read_dir(&namespaces_dir)
@@ -1198,7 +1200,7 @@ async fn pre_commit_cancellation_and_post_commit_durability_failure() {
 #[tokio::test]
 async fn commit_handoff_survives_caller_drop_quiesce_and_shutdown() {
     let harness = setup_explicit().await;
-    let roots = harness.store.roots().expect("roots");
+    let shared_root = scope_root(&*harness.store, DataScope::Shared);
     let ns = namespace("owner", "handoff");
     let scope = DataScope::Shared;
 
@@ -1285,8 +1287,7 @@ async fn commit_handoff_survives_caller_drop_quiesce_and_shutdown() {
     finished.notified().await;
     harness.extension.clear_test_hooks();
 
-    let committed_path = roots
-        .shared
+    let committed_path = shared_root
         .join("data_store")
         .join("namespaces")
         .join("owner.handoff.json");
@@ -1304,174 +1305,183 @@ async fn commit_handoff_survives_caller_drop_quiesce_and_shutdown() {
 }
 
 #[tokio::test]
-async fn config_defaults_validation_pending_restart_and_representation_equivalence() {
-    // Defaults use the injected immutable home seam.
+async fn root_lookup_fallback_no_config_and_restart_lifetime() {
+    // Registered DataRoot is used without overwrite; no configuration section, validator, or
+    // restart declaration is owned by data_store.
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let home = temp.path().join("home");
-    let (scope, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
-    let extension = Arc::new(DataStoreExtension::with_home(Some(home.clone())));
-    start_extension(&extension, &scope).await.expect("default roots activation");
+    let root = temp.path().join("registered-root");
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &root);
+    let registered = scope
+        .require_service::<DataRoot>()
+        .expect("registered DataRoot service");
+    let extension = Arc::new(DataStoreExtension::with_home(Some(temp.path().join("home"))));
+    start_extension(&extension, &scope)
+        .await
+        .expect("registered root activation");
     let store = scope.require_service::<dyn DataStore>().expect("service");
-    let roots = store.roots().expect("default roots");
+    let retained = scope
+        .require_service::<DataRoot>()
+        .expect("DataRoot service retained");
+    assert!(Arc::ptr_eq(&registered, &retained));
     assert_eq!(
-        roots.shared,
-        std::fs::canonicalize(home.join(".rcode").join("shared")).expect("shared canonical")
+        store.data_root().expect("activated data root").path(),
+        root.as_path()
     );
-    assert_eq!(
-        roots.local,
-        std::fs::canonicalize(home.join(".rcode").join("local")).expect("local canonical")
-    );
-    assert_eq!(scope.config_store().restart_required_paths(), restart_paths());
+    assert!(scope.config().document().get("data_store").is_none());
+    assert!(scope.config_store().restart_required_paths().is_empty());
     assert!(scope.config_store().pending_restart_paths().is_empty());
+    assert!(!temp.path().join("home").join(".rcode").exists());
+    let _ = extension.shutdown(&scope).await;
 
-    // Binding registry exposes the two presentations and restart comparator IDs.
-    let registry = scope.require_service::<BindingRegistry>().expect("binding registry");
-    let graph = registry.verify().expect("verified owner graph");
-    let metadata: Vec<_> = graph.presentation_metadata_iter().cloned().collect();
-    let keys: Vec<PresentationKey> = metadata.iter().map(|entry| *entry.key()).collect();
-    assert!(keys.contains(&PresentationKey::new(
-        "data_store.shared_dir",
-        rcode_config_contract::FieldPath::new(&["data_store", "shared_dir"]),
-    )));
-    assert!(keys.contains(&PresentationKey::new(
-        "data_store.local_dir",
-        rcode_config_contract::FieldPath::new(&["data_store", "local_dir"]),
-    )));
-    let shared_core_path = ConfigPath::new([CONFIG_NAMESPACE, "shared_dir"]).expect("path");
-    let shared_restart = graph
-        .restart_declaration_for_path(&shared_core_path)
-        .expect("shared restart declaration");
-    assert_eq!(shared_restart.comparator_id, SHARED_COMPARATOR_ID);
-    let local_core_path = ConfigPath::new([CONFIG_NAMESPACE, "local_dir"]).expect("path");
-    assert_eq!(
-        graph
-            .restart_declaration_for_path(&local_core_path)
-            .expect("local restart declaration")
-            .comparator_id,
-        LOCAL_COMPARATOR_ID
-    );
-
-    // Omitted, explicit null and explicit default spelling normalize equal.
-    let omitted = ConfigDocument::new();
-    let explicit_null = raw_document(json!(null));
-    let explicit_default = raw_document(json!({"shared_dir": "~/.rcode/shared"}));
-    assert!((shared_restart.comparator)(&omitted, &explicit_null, &shared_core_path).expect("compare"));
-    assert!((shared_restart.comparator)(&omitted, &explicit_default, &shared_core_path).expect("compare"));
-    let explicit_different = raw_document(json!({"shared_dir": "/different/root"}));
-    assert!(!(shared_restart.comparator)(&omitted, &explicit_different, &shared_core_path).expect("compare"));
-    let local_restart = graph
-        .restart_declaration_for_path(&local_core_path)
-        .expect("local restart");
-    assert!((local_restart.comparator)(&omitted, &raw_document(json!({"local_dir": "~/.rcode/local"})), &local_core_path).expect("compare"));
-
-    // Representation-only reload applies without pending restart and without reopening storage.
-    let mut restart_events = scope
-        .event_bus()
-        .subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
-        .expect("subscribe restart");
-    let outcome = authority
-        .propose_reload(
-            &scope,
-            raw_document(json!({"shared_dir": "~/.rcode/shared", "local_dir": null})),
-        )
+    // A malformed data_store section is not claimed or validated by this extension.
+    let mut malformed = ConfigDocument::new();
+    malformed.insert("data_store".to_string(), json!({"shared_dir": 42}));
+    let (malformed_scope, _malformed_authority) =
+        Scope::new_root_with_config_source(malformed);
+    register_data_root(&malformed_scope, &temp.path().join("malformed-root"));
+    let malformed_extension = Arc::new(DataStoreExtension::with_home(None));
+    start_extension(&malformed_extension, &malformed_scope)
         .await
-        .expect("representation-only reload");
-    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    assert!(outcome.pending_paths.is_empty());
-    assert!(scope.config_store().pending_restart_paths().is_empty());
-    assert!(!has_pending_event(&mut restart_events).await);
-    assert_eq!(store.roots().expect("active roots").shared, roots.shared);
-    assert_eq!(store.roots().expect("active roots").local, roots.local);
-
-    // A real root change becomes pending and never creates or activates the new root.
-    let moved_shared = temp.path().join("moved-shared");
-    let active_version = scope.config().version();
-    let outcome = authority
-        .propose_reload(
-            &scope,
-            raw_document(json!({
-                "shared_dir": moved_shared.to_string_lossy(),
-                "local_dir": null,
-            })),
-        )
-        .await
-        .expect("valid reload accepted as pending restart");
-    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
-    assert_eq!(outcome.version, active_version);
-    assert_eq!(outcome.pending_paths, vec![shared_core_path.clone()]);
+        .expect("no data_store configuration validator");
+    let malformed_store = malformed_scope
+        .require_service::<dyn DataStore>()
+        .expect("service");
     assert_eq!(
-        scope.config_store().pending_restart_paths(),
-        vec![shared_core_path.clone()]
+        malformed_store
+            .data_root()
+            .expect("activated malformed-root")
+            .path(),
+        temp.path().join("malformed-root").as_path()
     );
-    assert!(!moved_shared.exists(), "pending root must not be created or opened");
-    assert_eq!(store.roots().expect("active roots unchanged").shared, roots.shared);
+    assert!(malformed_scope
+        .config_store()
+        .restart_required_paths()
+        .is_empty());
+    let _ = malformed_extension.shutdown(&malformed_scope).await;
 
-    // Validation is side-effect-free and rejects malformed paths value-free.
-    let bad_dir = temp.path().join("never-created");
-    for (section, field, code) in [
-        (json!({"shared_dir": ""}), "shared_dir", "path"),
-        (json!({"shared_dir": "relative/path"}), "shared_dir", "path"),
-        (json!({"shared_dir": "~other/path"}), "shared_dir", "path"),
-        (json!({"local_dir": format!("{}/", temp.path().join("trailing").display())}), "local_dir", "path"),
-        (json!({"local_dir": format!("{}/.", temp.path().join("dot").display())}), "local_dir", "path"),
-        (json!({"shared_dir": 42}), "shared_dir", "type"),
-        (json!({"unknown": true}), "section", "unknown_field"),
-    ] {
-        let (bad_scope, _bad_authority) = Scope::new_root_with_config_source(raw_document(section));
-        let bad_extension = Arc::new(DataStoreExtension::with_home(Some(home.clone())));
-        bad_extension.init(&bad_scope).await.expect("init");
-        let error = validate_startup(&bad_scope).await.expect_err("invalid config rejected");
-        let CoreError::ConfigReloadRejected { reason } = error else {
-            panic!("validation rejection must surface ConfigReloadRejected");
-        };
-        assert_eq!(reason.owner(), EXTENSION_NAME);
-        assert_eq!(reason.field(), field);
-        assert_eq!(reason.code(), code);
-        let _ = bad_extension.shutdown(&bad_scope).await;
-    }
-    assert!(!bad_dir.exists());
+    // Protocol default fallback with an injected home resolves <home>/.rcode, not cwd.
+    let fallback_home = temp.path().join("fallback-home");
+    let fallback_scope = Scope::new_root(ConfigDocument::new());
+    let fallback_extension =
+        Arc::new(DataStoreExtension::with_home(Some(fallback_home.clone())));
+    start_extension(&fallback_extension, &fallback_scope)
+        .await
+        .expect("default fallback activation");
+    let fallback_store = fallback_scope
+        .require_service::<dyn DataStore>()
+        .expect("fallback service");
+    assert_eq!(
+        fallback_store
+            .data_root()
+            .expect("fallback data root")
+            .path(),
+        fallback_home.join(".rcode").as_path()
+    );
+    let canonical_fallback = std::fs::canonicalize(fallback_home.join(".rcode"))
+        .expect("canonical fallback root");
+    assert!(canonical_fallback
+        .join("shared")
+        .join("data_store")
+        .join("namespaces")
+        .is_dir());
+    assert!(canonical_fallback
+        .join("local")
+        .join("data_store")
+        .join("namespaces")
+        .is_dir());
+    assert_eq!(
+        fallback_store
+            .extension_dir(DataScope::Shared, "alpha")
+            .await
+            .expect("fallback extension dir"),
+        canonical_fallback
+            .join("shared")
+            .join("extensions")
+            .join("alpha")
+    );
+    assert!(!fallback_scope
+        .config()
+        .document()
+        .get("data_store")
+        .is_some());
+    let _ = fallback_extension.shutdown(&fallback_scope).await;
 
-    // Missing home rejects default roots but accepts explicit absolute roots.
-    let (no_home_scope, _no_home_authority) = Scope::new_root_with_config_source(ConfigDocument::new());
+    // Missing root and home fails activation value-free with no cwd fallback.
+    let cwd_marker = std::env::current_dir()
+        .expect("current dir")
+        .join(".rcode");
+    let cwd_existed = cwd_marker.exists();
+    let no_home_scope = Scope::new_root(ConfigDocument::new());
     let no_home = Arc::new(DataStoreExtension::with_home(None));
-    no_home.init(&no_home_scope).await.expect("init");
-    let error = validate_startup(&no_home_scope)
+    let error = start_extension(&no_home, &no_home_scope)
         .await
-        .expect_err("default roots require home");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert_eq!(reason.field(), "shared_dir");
-            assert_eq!(reason.code(), "missing_home");
-        }
-        other => panic!("unexpected missing-home error: {other:?}"),
-    }
+        .expect_err("missing root and home must fail activation");
+    assert!(!format!("{error}").contains(&temp.path().to_string_lossy().to_string()));
+    assert_eq!(cwd_marker.exists(), cwd_existed);
+    let no_home_store = no_home_scope
+        .require_service::<dyn DataStore>()
+        .expect("facade remains registered");
+    assert_eq!(
+        external_message(
+            &no_home_store
+                .data_root()
+                .expect_err("inactive after missing-home failure")
+        ),
+        Some("data_store is not activated")
+    );
     let _ = no_home.shutdown(&no_home_scope).await;
 
-    // Explicit leading `~` paths resolve through the same injected home seam.
-    let explicit_home = temp.path().join("explicit-home");
-    let (tilde_scope, _tilde_authority) = Scope::new_root_with_config_source(raw_document(
-        json!({"shared_dir": "~/explicit-shared", "local_dir": "~/explicit-local"}),
-    ));
-    let tilde_extension = Arc::new(DataStoreExtension::with_home(Some(explicit_home.clone())));
-    start_extension(&tilde_extension, &tilde_scope)
+    // The immutable root is not a reload subject; a changed root takes effect only after a
+    // fresh composition/restart.
+    let (reload_scope, authority) =
+        Scope::new_root_with_config_source(ConfigDocument::new());
+    let reload_root = temp.path().join("reload-root");
+    register_data_root(&reload_scope, &reload_root);
+    let reload_extension = Arc::new(DataStoreExtension::with_home(None));
+    start_extension(&reload_extension, &reload_scope)
         .await
-        .expect("explicit tilde roots activation");
-    let tilde_roots = tilde_scope
+        .expect("reload root activation");
+    let reload_store = reload_scope
         .require_service::<dyn DataStore>()
-        .expect("tilde service")
-        .roots()
-        .expect("tilde roots");
+        .expect("reload service");
+    let active_path = reload_store
+        .data_root()
+        .expect("active root")
+        .path()
+        .to_path_buf();
+    let _ = authority
+        .propose_reload(&reload_scope, ConfigDocument::new())
+        .await
+        .expect("root-neutral reload");
     assert_eq!(
-        tilde_roots.shared,
-        std::fs::canonicalize(explicit_home.join("explicit-shared"))
-            .expect("explicit shared canonical")
+        reload_store
+            .data_root()
+            .expect("root unchanged by reload")
+            .path(),
+        active_path.as_path()
     );
+    assert!(reload_scope.config_store().pending_restart_paths().is_empty());
+    let _ = reload_extension.shutdown(&reload_scope).await;
+
+    let restarted_root = temp.path().join("restarted-root");
+    let restarted_scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&restarted_scope, &restarted_root);
+    let restarted_extension = Arc::new(DataStoreExtension::with_home(None));
+    start_extension(&restarted_extension, &restarted_scope)
+        .await
+        .expect("restarted root activation");
+    let restarted_store = restarted_scope
+        .require_service::<dyn DataStore>()
+        .expect("restarted service");
     assert_eq!(
-        tilde_roots.local,
-        std::fs::canonicalize(explicit_home.join("explicit-local"))
-            .expect("explicit local canonical")
+        restarted_store
+            .data_root()
+            .expect("restarted data root")
+            .path(),
+        restarted_root.as_path()
     );
-    let _ = tilde_extension.shutdown(&tilde_scope).await;
+    let _ = restarted_extension.shutdown(&restarted_scope).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2280,11 +2290,17 @@ async fn open_session_data_reports_missing_service_and_unsupported_lease_default
             }
         }
     }
-    let roots = harness.store.roots().expect("roots");
+    let root = activated_root(&*harness.store);
     let mut shared_files = Vec::new();
     let mut local_files = Vec::new();
-    collect_files(&roots.shared.join("data_store").join("namespaces"), &mut shared_files);
-    collect_files(&roots.local.join("data_store").join("namespaces"), &mut local_files);
+    collect_files(
+        &root.join("shared").join("data_store").join("namespaces"),
+        &mut shared_files,
+    );
+    collect_files(
+        &root.join("local").join("data_store").join("namespaces"),
+        &mut local_files,
+    );
     assert!(shared_files.is_empty());
     assert!(local_files.is_empty());
 }
@@ -2304,8 +2320,7 @@ const TWO_PROCESS_INCREMENTS: usize = 25;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TwoProcessChildConfig {
-    shared_dir: PathBuf,
-    local_dir: PathBuf,
+    root: PathBuf,
     barrier_dir: PathBuf,
     worker: usize,
     increments: usize,
@@ -2319,11 +2334,8 @@ struct TwoProcessChildResult {
 }
 
 async fn run_two_process_child(config: TwoProcessChildConfig) {
-    let document = raw_document(json!({
-        "shared_dir": config.shared_dir.to_string_lossy(),
-        "local_dir": config.local_dir.to_string_lossy(),
-    }));
-    let (scope, _authority) = Scope::new_root_with_config_source(document);
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &config.root);
     let extension = Arc::new(DataStoreExtension::with_home(Some(
         config.barrier_dir.join(format!("home-{}", config.worker)),
     )));
@@ -2499,15 +2511,9 @@ async fn cross_process_global_cas_contention_and_namespace_independence() {
     }
 
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let shared = temp.path().join("shared");
-    let local = temp.path().join("local");
-    let document = || {
-        raw_document(json!({
-            "shared_dir": shared.to_string_lossy(),
-            "local_dir": local.to_string_lossy(),
-        }))
-    };
-    let (scope, _authority) = Scope::new_root_with_config_source(document());
+    let root = temp.path().join("data-root");
+    let scope = Scope::new_root(ConfigDocument::new());
+    register_data_root(&scope, &root);
     let extension = Arc::new(DataStoreExtension::with_home(Some(
         temp.path().join("parent-home"),
     )));
@@ -2545,8 +2551,7 @@ async fn cross_process_global_cas_contention_and_namespace_independence() {
     };
     for worker in 0..TWO_PROCESS_WORKERS {
         let payload = serde_json::to_string(&TwoProcessChildConfig {
-            shared_dir: shared.clone(),
-            local_dir: local.clone(),
+            root: root.clone(),
             barrier_dir: temp.path().to_path_buf(),
             worker,
             increments: TWO_PROCESS_INCREMENTS,
@@ -2693,7 +2698,11 @@ async fn cross_process_global_cas_contention_and_namespace_independence() {
 
     // Raw on-disk namespace files: only .json and .lock direct regular files, no leftover
     // staging files, every .json is a valid versioned snapshot matching committed state.
-    let namespaces_dir = shared.join("data_store").join("namespaces");
+    let canonical_root = activated_root(&*store);
+    let namespaces_dir = canonical_root
+        .join("shared")
+        .join("data_store")
+        .join("namespaces");
     let mut json_files = Vec::new();
     let mut contended_files = 0usize;
     for entry in std::fs::read_dir(&namespaces_dir).expect("read namespaces dir") {
@@ -2742,7 +2751,10 @@ async fn cross_process_global_cas_contention_and_namespace_independence() {
     assert_eq!(contended_files, 1);
     assert_eq!(json_files.len(), TWO_PROCESS_WORKERS + 1);
 
-    let local_namespaces = local.join("data_store").join("namespaces");
+    let local_namespaces = canonical_root
+        .join("local")
+        .join("data_store")
+        .join("namespaces");
     assert_eq!(
         std::fs::read_dir(&local_namespaces)
             .expect("read local namespaces dir")

@@ -42,11 +42,13 @@ Source archives such as GitHub zip or tarball downloads omit submodule contents;
 
 The default agent primary target is `openai/gpt-4o-mini:default` (provider `"openai"`, model `"gpt-4o-mini"`, thinking level `"default"`, meaning unspecified upstream thinking). Overriding it via `[agent_runtime]` defaults affects future session captures and resets: unroled sessions sample current defaults, while a selected main role uses frozen role-adjusted defaults. Reloads never change settings already captured by a session.
 
-By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+By default, `rcode-chatbot` and `rcode-daemon` read `<DataRoot>/shared/config.toml`. Under the default data root `~/.rcode`, this is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+
+Bootstrap selects the data root with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`. It is not a configuration field, and an explicit root that conflicts with an injected `DataRoot` fails startup. There is no `[data_store]` TOML section; removed `shared_dir` and `local_dir` keys are rejected as unknown.
 
 If no explicit path selector is set and the file is missing, startup creates the parent directories and a comment-only starter without overwriting existing files. Add the provider shown below to that file—the starter has no active settings.
 
-If home lookup or default-file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+If no data root or home is available, or default-file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG` is the highest-priority path selector; it overrides `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`. Explicitly selected missing files fail startup rather than being auto-created.
 
@@ -127,9 +129,11 @@ Conservative built-in allows still run without prompting. Add `[shell]` rules to
 
 ## Default data locations
 
-The chatbot and daemon presets use JSONL session storage by default. Session data is stored under `~/.rcode/local/sessions/<session_id>/data/`. Both presets also include `rcode-data-store`, whose shared and local roots default to `~/.rcode/shared` and `~/.rcode/local`. `rcode-minimal` composes no storage or data store and has no global checkpoint or startup restore.
+The chatbot and daemon presets use JSONL session storage by default. Session data is stored under `<DataRoot>/local/sessions/<session_id>/data/` (`~/.rcode/local/sessions/<session_id>/data/` under the default data root `~/.rcode`).
 
-The chatbot and daemon presets also compose the optional Vault service. Its single `redb` database defaults to `~/.rcode/local/vault.db`, and its private master-key file, used only in file custody, defaults to `~/.rcode/local/vault.key`; the master key otherwise lives in the OS credential service.
+Both presets also include `rcode-data-store`, which provides the root `DataStore` service over that single data root. Its fixed shared and local subtrees are `<DataRoot>/shared` and `<DataRoot>/local`; there are no `data_store.shared_dir` or `data_store.local_dir` settings. `rcode-minimal` composes no storage or data store and has no global checkpoint or startup restore.
+
+The chatbot and daemon presets also compose the optional Vault service. Its single `redb` database defaults to `<DataRoot>/local/vault.db`, and its private master-key file, used only in file custody, defaults to `<DataRoot>/local/vault.key`; the master key otherwise lives in the OS credential service.
 
 Startup registers Vault without storage I/O, so these files are created or opened only on the first vault operation and may not exist while nothing uses the vault.
 
@@ -137,12 +141,14 @@ Configure `[vault]` with `store_path`, `key_path`, and tri-state `system_storage
 
 See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain).
 
-For these default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change the session-data root with `session_store.data_dir`, and the data-store roots with `data_store.shared_dir` and `data_store.local_dir`; these settings take effect after a restart and never move existing data.
+The default data root is `~/.rcode`. Bootstrap selects it with `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`. It is not a TOML field, requires a restart to change, and never moves or copies existing data; removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown.
+
+For default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change session-data paths with `session_store.data_dir`, which also requires a restart and never moves existing data. Omitted Vault paths follow the selected data root; explicit `~/` paths resolve from the process home.
 
 See [session store configuration](/configuration/session-store), [data store configuration](/configuration/data-store), and the [lifecycle guide](/guide/lifecycle) for startup and shutdown behavior.
 
 Restart does not automatically resume or retry interrupted work; explicit retry, child resume, and crash durability rules are in the lifecycle guide.
 
-`rcode-chatbot` and `rcode-daemon` have no CLI flags or subcommands; they use `~/.rcode/shared/config.toml` by default (or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority path selector. `rcode-minimal` has no configuration loader.
+`rcode-chatbot` and `rcode-daemon` accept only the bootstrap `--data-dir <path>` option (also `--data-dir=<path>`) and no subcommands. They read `<DataRoot>/shared/config.toml` by default (`~/.rcode/shared/config.toml` under the default root, or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority config path selector. `rcode-minimal` has no configuration loader and no data-root bootstrap.
 
 See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for signals, reloads, and shutdown behavior.

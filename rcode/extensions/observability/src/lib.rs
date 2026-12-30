@@ -362,7 +362,7 @@ fn stats_namespace() -> CoreResult<DataNamespace> {
 /// The canonical root `DataStore` service when present and activated (`OBS-API-05`).
 fn active_data_store(scope: &Scope) -> Option<Arc<dyn DataStore>> {
     let store = scope.service::<dyn DataStore>()?;
-    store.roots().ok()?;
+    store.data_root().ok()?;
     Some(store)
 }
 

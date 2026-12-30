@@ -553,9 +553,10 @@ async fn main_role_freezes_prompt_limits_and_tool_ceiling_across_reload() {
             reviewer_request.thinking_level,
             Some(rcode_protocol::ThinkingLevel::High)
         );
-        assert_eq!(
+        common::assert_legacy_prompt_composed(
             reviewer_request.system_prompt.as_deref(),
-            Some("Frozen prompt")
+            "Frozen prompt",
+            "role/role-model:high",
         );
         assert_eq!(reviewer_request.temperature, Some(0.4));
         assert_eq!(reviewer_request.max_tokens, Some(64));
@@ -648,9 +649,10 @@ async fn main_role_freezes_prompt_limits_and_tool_ceiling_across_reload() {
             frozen_request.thinking_level,
             Some(rcode_protocol::ThinkingLevel::High)
         );
-        assert_eq!(
+        common::assert_legacy_prompt_composed(
             frozen_request.system_prompt.as_deref(),
-            Some("Frozen prompt")
+            "Frozen prompt",
+            "role/role-model:high",
         );
         assert_eq!(frozen_request.temperature, Some(0.4));
         assert_eq!(frozen_request.max_tokens, Some(64));
@@ -716,9 +718,10 @@ async fn main_role_freezes_prompt_limits_and_tool_ceiling_across_reload() {
             new_request.thinking_level,
             Some(rcode_protocol::ThinkingLevel::Max)
         );
-        assert_eq!(
+        common::assert_legacy_prompt_composed(
             new_request.system_prompt.as_deref(),
-            Some("Reloaded prompt")
+            "Reloaded prompt",
+            "role/reloaded-model:max",
         );
         assert_eq!(new_request.temperature, Some(0.8));
         assert_eq!(new_request.max_tokens, Some(99));
@@ -762,9 +765,10 @@ async fn main_role_freezes_prompt_limits_and_tool_ceiling_across_reload() {
             removal_request.thinking_level,
             Some(rcode_protocol::ThinkingLevel::High)
         );
-        assert_eq!(
+        common::assert_legacy_prompt_composed(
             removal_request.system_prompt.as_deref(),
-            Some("Frozen prompt")
+            "Frozen prompt",
+            "role/role-model:high",
         );
         assert_eq!(removal_request.temperature, Some(0.4));
         assert_eq!(removal_request.max_tokens, Some(64));
@@ -1281,9 +1285,10 @@ async fn attach_restores_frozen_role_and_rejects_malformed_stored_role() {
             request.thinking_level,
             Some(rcode_protocol::ThinkingLevel::High)
         );
-        assert_eq!(
+        common::assert_legacy_prompt_composed(
             request.system_prompt.as_deref(),
-            Some("Frozen attach prompt")
+            "Frozen attach prompt",
+            "role/role-model:high",
         );
         assert_eq!(request.temperature, Some(0.3));
         assert_eq!(request.max_tokens, Some(50));

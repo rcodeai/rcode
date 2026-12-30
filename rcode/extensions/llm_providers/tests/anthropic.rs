@@ -3667,6 +3667,158 @@ async fn injection_anthropic_system_notice_does_not_close_active_native_suffix()
     assert_eq!(server.request_count(), 0);
 }
 
+fn volatile_tail_message(role: Role, content: &str, timestamp_ms: u64) -> DialogMessage {
+    let mut message = match role {
+        Role::System => DialogMessage::system(content, timestamp_ms),
+        Role::User => DialogMessage::user(content, timestamp_ms),
+        other => panic!("unsupported volatile tail test role: {other:?}"),
+    };
+    message.id = None;
+    message.extra.insert(
+        rcode_protocol::VOLATILE_TAIL_KEY.to_string(),
+        json!(true),
+    );
+    message
+}
+
+#[tokio::test]
+async fn volatile_tail_keeps_native_suffix_and_projects_labelled_notice_at_tail() {
+    let response = || {
+        Reply::json(json!({
+            "id": "msg-volatile",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-test",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }))
+    };
+    let stream_response = || {
+        Reply::sse(vec![
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "ok"})),
+            block_stop(0),
+            data_frame(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})),
+            data_frame(json!({"type": "message_stop"})),
+        ])
+    };
+    let server = MockServer::start(vec![response(), stream_response()]).await;
+    let env = env();
+    let scope_name = "anthropic-volatile-account";
+    let provider = provider_with_scope(&server, &env, scope_name);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut canonical = request(0);
+    canonical.messages = vec![DialogMessage::user("read the file", 1)];
+    let prior_prefix = prefix_fingerprint(&canonical, 1);
+    let call = ToolCallRequest {
+        id: "call_active".to_string(),
+        name: "shell".to_string(),
+        arguments: Map::from_iter([("cmd".to_string(), json!("ls"))]),
+    };
+    let payload = json!([{
+        "type": "tool_use",
+        "id": "call_active",
+        "name": "shell",
+        "input": {"cmd": "ls"},
+    }]);
+    let mut assistant = DialogMessage::assistant("", vec![call], 2);
+    let continuation = ProviderContinuation {
+        version: 1,
+        provider: canonical.provider.clone(),
+        model: canonical.model.clone(),
+        dialect: NativeContinuationDialect::AnthropicMessages,
+        scope: scope_name.to_string(),
+        payload,
+        prefix: prior_prefix,
+    };
+    assistant.extra.insert(
+        PROVIDER_CONTINUATION_KEY.to_string(),
+        serde_json::to_value(continuation).expect("serialize continuation"),
+    );
+    canonical.messages.push(assistant);
+    canonical.messages.push(DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call_active".to_string(),
+            name: "shell".to_string(),
+            output: "tool output".to_string(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        },
+        3,
+    ));
+    let canonical_prefix = prefix_fingerprint(&canonical, canonical.messages.len());
+    let mut request_with_tail = canonical.clone();
+    request_with_tail
+        .messages
+        .push(volatile_tail_message(Role::System, "ephemeral schema notice", 4));
+    request_with_tail
+        .messages
+        .push(volatile_tail_message(Role::User, "ephemeral user reminder", 5));
+
+    let response = provider
+        .complete(&scope, &request_with_tail)
+        .await
+        .expect("complete request with volatile tail");
+    assert_eq!(
+        response.message.extra[PROVIDER_CONTINUATION_KEY]["prefix"],
+        json!(canonical_prefix.clone())
+    );
+    let mut stream = provider
+        .stream(&scope, &request_with_tail)
+        .await
+        .expect("stream request with volatile tail");
+    let mut streamed = None;
+    while let Some(event) = stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("volatile tail stream") {
+            streamed = Some(response);
+        }
+    }
+    assert_eq!(
+        streamed
+            .expect("volatile tail stream completed")
+            .message
+            .extra[PROVIDER_CONTINUATION_KEY]["prefix"],
+        json!(canonical_prefix)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for recorded in requests {
+        let body = recorded.json();
+        assert_eq!(body["system"], json!("You are rcode."));
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "user", "content": [{"type": "text", "text": "read the file"}]})
+        );
+        assert_eq!(body["messages"][1]["role"], json!("assistant"));
+        assert_eq!(
+            body["messages"][1]["content"][0],
+            json!({"type": "tool_use", "id": "call_active", "name": "shell", "input": {"cmd": "ls"}})
+        );
+        assert_eq!(body["messages"][2]["role"], json!("user"));
+        assert_eq!(body["messages"][2]["content"][0]["type"], json!("tool_result"));
+        assert_eq!(
+            body["messages"][2]["content"][0]["tool_use_id"],
+            json!("call_active")
+        );
+        assert_eq!(
+            body["messages"][2]["content"][1],
+            json!({"type": "text", "text": "[Volatile runtime notice]\nephemeral schema notice"})
+        );
+        assert_eq!(
+            body["messages"][2]["content"][2],
+            json!({"type": "text", "text": "ephemeral user reminder"})
+        );
+        let serialized = body.to_string();
+        assert!(!serialized.contains("volatile_tail_v1"));
+        assert!(!serialized.contains("turn_injection"));
+        assert!(!serialized.contains("provider_continuation"));
+    }
+}
+
 #[tokio::test]
 async fn anthropic_overflow_feedback_covers_http_stream_and_visible_progress() {
     use rcode_protocol::{InvocationFailureFeedback, ProviderFailure};

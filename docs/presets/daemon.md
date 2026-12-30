@@ -7,9 +7,9 @@ description: Configure and call the rcode-daemon JSON-RPC service.
 
 `rcode-daemon` is a headless, multi-session service. Clients send JSON-RPC 2.0 messages over newline-delimited JSON (NDJSON), using loopback TCP by default or another supported transport.
 
-The daemon binary has no command-line flags or subcommands; it reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
+The daemon binary accepts no subcommands and only the bootstrap `--data-dir <path>` option (also `--data-dir=<path>`). It reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
 
-The preset includes JSONL session storage, shared/local data roots, and context management. It has no global checkpoint or startup snapshot restore; sessions load when attached, and shutdown flushes owner-local state during graceful drain.
+The preset includes JSONL session storage, a bootstrap-selected data root with fixed shared/local storage, and context management. It has no global checkpoint or startup snapshot restore; sessions load when attached, and shutdown flushes owner-local state during graceful drain.
 
 ## Provider accounts
 
@@ -45,9 +45,11 @@ For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--de
 
 Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected. Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
 
-The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file.
+The data root precedence is `--data-dir` > `RCODE_DATA_DIR` > injected `DataRoot` > `<home>/.rcode`; it is not a TOML field, and the removed `[data_store]` section and `shared_dir`/`local_dir` keys are rejected as unknown.
 
-If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+The default configuration file is `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default data root `~/.rcode`; Unix home uses `$HOME`, Windows uses `%USERPROFILE%`). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file.
+
+If no data root or home is available, or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG` is the highest-priority selector and overrides the default; a missing file selected explicitly (including via `RCODE__CONFIG_LOADER__PATH` or preset-supplied `config_loader.path`) fails startup rather than being created. See the [configuration overview](/configuration/) for the complete selector order.
 
@@ -61,13 +63,13 @@ Storage is created or opened only on the first vault operation; if no consumer u
 
 All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault.
 
-Paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
+Explicit paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. Omitted paths follow the bootstrap-selected data root. A path change selects a location; it never moves, searches for, or deletes files.
 
 | Field | Type | Omitted | Meaning |
 | --- | --- | --- | --- |
 | `system_storage` | Boolean | Automatic | `true` requires system credential-store custody; `false` selects private file custody without probing the OS service; omitted selects automatic custody. |
-| `store_path` | File path | `~/.rcode/local/vault.db` | Single `redb` database file, directly inside the `local` directory. |
-| `key_path` | File path | `~/.rcode/local/vault.key` | Private master-key file used only in file custody. |
+| `store_path` | File path | `<DataRoot>/local/vault.db` (`~/.rcode/local/vault.db` under the default root) | Single `redb` database file, directly inside the `local` directory. |
+| `key_path` | File path | `<DataRoot>/local/vault.key` (`~/.rcode/local/vault.key` under the default root) | Private master-key file used only in file custody. |
 
 ```toml
 [vault]
@@ -75,6 +77,8 @@ system_storage = true
 store_path = "~/.rcode/local/vault.db"
 key_path = "~/.rcode/local/vault.key"
 ```
+
+These explicit `~/` paths resolve from the home directory, not the data root. Omit either field to follow the selected data root instead.
 
 In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service and uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback.
 
@@ -1214,7 +1218,7 @@ See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) fo
 
 ## Storage, context, and images
 
-Daemon defaults to JSONL session storage under `~/.rcode/local/sessions/<id>/data/`, including `session_data.jsonl` for session-scoped small data. Its data-store roots default to `~/.rcode/shared` and `~/.rcode/local`. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
+Daemon defaults to JSONL session storage under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root), including `session_data.jsonl` for session-scoped small data. `rcode-data-store` provides the root `DataStore` service over the bootstrap-selected root and its fixed `shared` and `local` subtrees; there is no `[data_store]` TOML section. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
 
 Context management adds `/context` and `/compact` through `command.execute`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. `{context}` participates in `status.get` and status-bar reads when the extension is available and both used tokens and the effective total window are measured; it is unavailable otherwise. The default shared status bar does not include `{context}`.
 

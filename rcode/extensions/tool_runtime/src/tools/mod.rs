@@ -3,9 +3,11 @@
 //! Spec: TOOL-API-04, TOOL-EXC-02, TOOL-EXC-03, TOOL-EXC-04
 
 mod bgtask;
+mod checked_io;
+mod dynamic;
 mod edit;
 mod shell;
-mod fs;
+pub(crate) mod fs;
 mod render;
 mod subagent;
 
@@ -13,6 +15,7 @@ pub(crate) use bgtask::{
     BgtaskGetTool, BgtaskListTool, BgtaskStopTool, BgtaskWaitTool, BGTASK_GET_TOOL_NAME,
     BGTASK_LIST_TOOL_NAME, BGTASK_STOP_TOOL_NAME, BGTASK_WAIT_TOOL_NAME,
 };
+pub(crate) use dynamic::DynamicToolBridge;
 pub(crate) use edit::{EditState, EditTool};
 pub(crate) use shell::{ShellTool, CALL_ID_ARGUMENT};
 pub(crate) use fs::{ReadFileTool, WriteFileTool};

@@ -100,6 +100,32 @@ pub fn as_store(store: Arc<MemoryStore>) -> Arc<dyn SessionStore> {
     store
 }
 
+/// Asserts that a legacy system prompt remains the first `StaticPrefix` section ahead of the
+/// runtime's built-in context providers (`AGT-API-11`).
+pub fn assert_legacy_prompt_composed(
+    prompt: Option<&str>,
+    legacy: &str,
+    active_model: &str,
+) {
+    let prompt = prompt.expect("system prompt must be present");
+    assert!(
+        prompt.starts_with(&format!("{legacy}\n\n")),
+        "legacy prompt must remain the first section, got: {prompt:?}"
+    );
+    assert!(
+        prompt.contains("Current date: "),
+        "built-in current date context must be composed, got: {prompt:?}"
+    );
+    assert!(
+        prompt.contains(&format!("Active model: {active_model}")),
+        "built-in model info context must identify the active model, got: {prompt:?}"
+    );
+    assert!(
+        prompt.contains("Session: "),
+        "built-in session context must be composed, got: {prompt:?}"
+    );
+}
+
 /// Serializable initial configuration for a `Scope::new_root` composition.
 pub fn config_document(config: &AgentRuntimeConfig) -> ConfigDocument {
     let mut document = ConfigDocument::new();

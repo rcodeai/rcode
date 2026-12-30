@@ -1,6 +1,7 @@
 use crate::config::{
-    resolve_history_file_value, resolve_local_state_dir_value, CliConfig, NotificationGrouping,
-    ResolvedFrontendConfig, SharedFrontendTemplates, ToolResultMode, CLI_OWNER, SHARED_OWNER,
+    canonical_data_root, resolve_history_file_value, resolve_local_state_dir_value, CliConfig,
+    NotificationGrouping, ResolvedFrontendConfig, SharedFrontendTemplates, ToolResultMode,
+    CLI_OWNER, SHARED_OWNER,
 };
 #[cfg(feature = "tui")]
 use crate::config::TuiKeybindings;
@@ -18,8 +19,8 @@ use rcode_core::{
     Scope,
 };
 use rcode_protocol::{
-    status_template_from_raw, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
-    DEFAULT_TURN_FOOTER_TEMPLATE,
+    status_template_from_raw, DataRoot, DEFAULT_BOTTOM_STATUS_TEMPLATE,
+    DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -325,6 +326,7 @@ pub(crate) struct CliBindings {
     registry: Arc<BindingRegistry>,
     cli_owner: OwnerRegistration,
     shared_owner: OwnerRegistration,
+    data_root: Option<Arc<DataRoot>>,
 }
 
 impl CliBindings {
@@ -335,7 +337,11 @@ impl CliBindings {
         let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
         let cli_owner = registry.register_owner(cli_declaration());
         let shared_owner = registry.register_owner(shared_declaration());
-        register_cli_facts(&cli_owner, resolution)?;
+        let data_root = canonical_data_root(scope, resolution);
+        let default_context = ConfigResolutionContext::new(
+            data_root.as_ref().map(|root| root.path().to_path_buf()),
+        );
+        register_cli_facts(&cli_owner, resolution, &default_context)?;
         register_shared_facts(&shared_owner, resolution)?;
         register_cli_presentations(&cli_owner)?;
         register_shared_presentations(&shared_owner)?;
@@ -346,6 +352,7 @@ impl CliBindings {
             registry,
             cli_owner,
             shared_owner,
+            data_root,
         });
         scope.register_service(Arc::clone(&bindings))?;
         scope.hooks().register(
@@ -379,6 +386,10 @@ impl CliBindings {
 
     pub(crate) fn verify(&self) -> Result<BindingGraph, rcode_config_contract::BindingGraphError> {
         self.registry.verify()
+    }
+
+    pub(crate) fn data_root(&self) -> Option<&DataRoot> {
+        self.data_root.as_deref()
     }
 
     pub(crate) fn resolve(
@@ -878,10 +889,13 @@ fn final_history_file(
 }
 
 fn default_local_state_dir(
-    _: &Candidate<'_>,
+    candidate: &Candidate<'_>,
     _: &DeclaredInputs<'_>,
 ) -> CoreResult<PathBuf> {
-    Ok(CliConfig::default().local_state_dir)
+    Ok(match candidate.context().home_dir() {
+        Some(root) => root.join("local"),
+        None => PathBuf::new(),
+    })
 }
 
 fn final_local_state_dir(
@@ -890,17 +904,12 @@ fn final_local_state_dir(
 ) -> CoreResult<PathBuf> {
     let default = inputs.get(&LOCAL_STATE_DIR_DEFAULT)?;
     with_raw_field(candidate, &FIELD_LOCAL_STATE_DIR, |raw, context| match raw {
-        None => {
-            let raw_default = Value::String(
-                default
-                    .to_str()
-                    .expect("CLI local-state default is UTF-8")
-                    .to_string(),
-            );
-            resolve_local_state_dir_value(Some(&raw_default), context)
+        None if default.as_os_str().is_empty() => {
+            resolve_local_state_dir_value(None, context, None)
                 .map_err(|error| CoreError::Config(error.to_string()))
         }
-        Some(value) => resolve_local_state_dir_value(Some(value), context)
+        None => Ok(default.as_ref().clone()),
+        Some(value) => resolve_local_state_dir_value(Some(value), context, None)
             .map_err(|error| CoreError::Config(error.to_string())),
     })
 }
@@ -1197,6 +1206,7 @@ fn register_shared_facts(
 fn register_cli_facts(
     owner: &OwnerRegistration,
     context: &ConfigResolutionContext,
+    default_context: &ConfigResolutionContext,
 ) -> CoreResult<()> {
     register_fact_pair!(owner, context, PROMPT_DEFAULT, PROMPT_FINAL, FIELD_PROMPT, default_prompt, final_prompt);
     register_fact_pair!(
@@ -1225,7 +1235,7 @@ fn register_cli_facts(
     ))?;
     owner.register_fact(FactDeclaration::new(
         LOCAL_STATE_DIR_DEFAULT,
-        owner_context(context),
+        owner_context(default_context),
         [],
         [],
         default_local_state_dir,
@@ -2351,6 +2361,35 @@ mod tests {
     }
 
     #[test]
+    fn canonical_data_root_supplies_default_while_explicit_home_paths_expand_home() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root_path = temp.path().join("data-root");
+        let home = PathBuf::from("/home/cli-bindings-test");
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        owner_scope
+            .register_service::<DataRoot>(
+                Arc::new(DataRoot::new(root_path.clone()).expect("absolute data root")),
+            )
+            .expect("register data root");
+        let context = ConfigResolutionContext::new(Some(home.clone()));
+        let bindings = CliBindings::register(&owner_scope, &context)
+            .expect("CLI bindings register");
+
+        let default = bindings
+            .resolve(owner_scope.config())
+            .expect("root-derived default resolves");
+        assert_eq!(default.cli.local_state_dir, root_path.join("local"));
+
+        let candidate = scope_with_frontend(json!({
+            "cli": { "local_state_dir": "~/custom" }
+        }));
+        let explicit = bindings
+            .resolve(candidate.config())
+            .expect("explicit home path resolves");
+        assert_eq!(explicit.cli.local_state_dir, home.join("custom"));
+    }
+
+    #[test]
     fn explicit_local_state_path_resolves_without_home_and_partial_fields_default() {
         let context = ConfigResolutionContext::new(None);
         let owner_scope = Scope::new_root(ConfigDocument::new());
@@ -2750,7 +2789,8 @@ mod tests {
             .expect("local_state_dir row");
         assert!(matches!(
             &local_state_row.default,
-            Disclosure::Known(Some(value)) if value.as_str() == "\"~/.rcode/local\""
+            Disclosure::Known(Some(value))
+                if value.as_str() == "\"/home/cli-bindings-test/.rcode/local\""
         ));
         assert!(matches!(
             &local_state_row.effective,
@@ -2821,7 +2861,8 @@ mod tests {
             .expect("default local_state_dir row");
         assert!(matches!(
             &default_local_state.default,
-            Disclosure::Known(Some(value)) if value.as_str() == "\"~/.rcode/local\""
+            Disclosure::Known(Some(value))
+                if value.as_str() == "\"/home/cli-bindings-test/.rcode/local\""
         ));
         assert!(matches!(
             &default_local_state.effective,

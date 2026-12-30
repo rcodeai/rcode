@@ -18,8 +18,8 @@ use rcode_llm_providers::{
 };
 use rcode_protocol::{
     DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent,
-    NativeContinuationDialect, ParamType, ParameterSpec, ProviderContinuation, ThinkingLevel,
-    ToolCallResult, ToolDefinition, PROVIDER_CONTINUATION_KEY,
+    NativeContinuationDialect, ParamType, ParameterSpec, ProviderContinuation, Role,
+    ThinkingLevel, ToolCallResult, ToolDefinition, PROVIDER_CONTINUATION_KEY,
 };
 #[cfg(feature = "openai-compat")]
 use rcode_protocol::{PromptCacheContext, PromptCacheStrategy, ProviderRegistry};
@@ -4327,5 +4327,175 @@ async fn injection_responses_preserve_positional_system_marker_and_capability() 
         );
         assert_eq!(input[3], json!({"role": "user", "content": "follow up"}));
         assert!(!body.to_string().contains("turn_injection"));
+    }
+}
+
+fn continuation_prefix(request: &LlmRequest, prefix_len: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = rcode_protocol::native_continuation_replay_prefix_bytes(request, prefix_len)
+        .expect("serialize continuation prefix");
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn volatile_tail_message(role: Role, content: &str, timestamp_ms: u64) -> DialogMessage {
+    let mut message = match role {
+        Role::System => DialogMessage::system(content, timestamp_ms),
+        Role::User => DialogMessage::user(content, timestamp_ms),
+        other => panic!("unsupported volatile tail test role: {other:?}"),
+    };
+    message.id = None;
+    message.extra.insert(
+        rcode_protocol::VOLATILE_TAIL_KEY.to_string(),
+        json!(true),
+    );
+    message
+}
+
+#[tokio::test]
+async fn volatile_tail_preserves_positional_input_and_isolates_responses_continuation_prefix() {
+    let output = || {
+        vec![json!({
+            "id": "msg_ok",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}],
+        })]
+    };
+    let server = MockServer::start(vec![
+        Reply::json(terminal_response(
+            "resp_volatile_openai",
+            "gpt-test",
+            output(),
+        )),
+        Reply::json(terminal_response(
+            "resp_volatile_replay_openai",
+            "gpt-test",
+            output(),
+        )),
+        Reply::json(terminal_response(
+            "resp_volatile_deepseek",
+            "gpt-test",
+            output(),
+        )),
+        Reply::json(terminal_response(
+            "resp_volatile_replay_deepseek",
+            "gpt-test",
+            output(),
+        )),
+    ])
+    .await;
+    let scope = Scope::new_root(ConfigDocument::new());
+    let prior_payload = json!([{
+        "id": "msg_prior",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Prior answer"}],
+    }]);
+
+    for (dialect, provider_id) in [
+        (ResponsesDialect::Openai, "openai-volatile"),
+        (ResponsesDialect::Deepseek, "deepseek-volatile"),
+    ] {
+        let provider = provider(&server, provider_id, dialect);
+        let native_dialect = match dialect {
+            ResponsesDialect::Openai => NativeContinuationDialect::OpenaiResponses,
+            ResponsesDialect::Deepseek => NativeContinuationDialect::DeepseekResponses,
+        };
+
+        let canonical = request(provider_id, vec![DialogMessage::user("hello", 1)], Vec::new());
+        let expected_prefix = continuation_prefix(&canonical, 1);
+        let mut with_tail = canonical.clone();
+        with_tail
+            .messages
+            .push(volatile_tail_message(Role::System, "ephemeral schema notice", 2));
+        with_tail
+            .messages
+            .push(volatile_tail_message(Role::User, "ephemeral user reminder", 3));
+        let response = provider
+            .complete(&scope, &with_tail)
+            .await
+            .expect("complete request with volatile tail");
+        let continuation: ProviderContinuation = serde_json::from_value(
+            response.message.extra[PROVIDER_CONTINUATION_KEY].clone(),
+        )
+        .expect("decode volatile continuation");
+        assert_eq!(continuation.prefix, expected_prefix);
+
+        let prior_prefix = continuation_prefix(&canonical, 1);
+        let mut prior = DialogMessage::assistant("Prior answer", Vec::new(), 2);
+        let continuation = ProviderContinuation {
+            version: 1,
+            provider: provider_id.to_string(),
+            model: "gpt-test".to_string(),
+            dialect: native_dialect,
+            scope: "responses-test-account".to_string(),
+            payload: prior_payload.clone(),
+            prefix: prior_prefix,
+        };
+        prior.extra.insert(
+            PROVIDER_CONTINUATION_KEY.to_string(),
+            serde_json::to_value(continuation).expect("serialize prior continuation"),
+        );
+        let replay_canonical = request(
+            provider_id,
+            vec![DialogMessage::user("hello", 1), prior],
+            Vec::new(),
+        );
+        let expected_replay_prefix = continuation_prefix(&replay_canonical, 2);
+        let mut replay_with_tail = replay_canonical.clone();
+        replay_with_tail
+            .messages
+            .push(volatile_tail_message(Role::System, "ephemeral schema notice", 3));
+        replay_with_tail
+            .messages
+            .push(volatile_tail_message(Role::User, "ephemeral user reminder", 4));
+        let replay_response = provider
+            .complete(&scope, &replay_with_tail)
+            .await
+            .expect("complete replay request with volatile tail");
+        let replay_continuation: ProviderContinuation = serde_json::from_value(
+            replay_response.message.extra[PROVIDER_CONTINUATION_KEY].clone(),
+        )
+        .expect("decode replay volatile continuation");
+        assert_eq!(replay_continuation.prefix, expected_replay_prefix);
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, recorded) in requests.iter().enumerate() {
+        let body = recorded.json();
+        assert_eq!(body["instructions"], json!("Follow the instructions."));
+        let input = body["input"].as_array().expect("Responses input");
+        assert_eq!(input[0], json!({"role": "user", "content": "hello"}));
+        if index % 2 == 0 {
+            assert_eq!(input.len(), 3);
+            assert_eq!(
+                input[1],
+                json!({"role": "system", "content": "ephemeral schema notice"})
+            );
+            assert_eq!(
+                input[2],
+                json!({"role": "user", "content": "ephemeral user reminder"})
+            );
+        } else {
+            assert_eq!(input.len(), 4);
+            assert_eq!(input[1], prior_payload[0]);
+            assert_eq!(
+                input[2],
+                json!({"role": "system", "content": "ephemeral schema notice"})
+            );
+            assert_eq!(
+                input[3],
+                json!({"role": "user", "content": "ephemeral user reminder"})
+            );
+        }
+        let serialized = body.to_string();
+        assert!(!serialized.contains("volatile_tail_v1"));
+        assert!(!serialized.contains("provider_continuation"));
     }
 }

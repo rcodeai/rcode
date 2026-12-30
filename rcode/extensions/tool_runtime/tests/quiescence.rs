@@ -163,6 +163,7 @@ async fn restart_uses_the_current_configuration_and_preserves_custom_tools() {
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
             "custom_probe".to_string(),
+            "dynamic_tool".to_string(),
             "edit".to_string(),
             "read".to_string(),
             "shell".to_string(),
@@ -213,6 +214,7 @@ async fn restart_uses_the_current_configuration_and_preserves_custom_tools() {
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
             "custom_probe".to_string(),
+            "dynamic_tool".to_string(),
             "shell".to_string()
         ],
         "visibility must follow the current enable flags, not the previous configuration"

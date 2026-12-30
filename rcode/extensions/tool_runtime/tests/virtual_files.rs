@@ -1,6 +1,10 @@
 //! Virtual file integration scenarios: PROTO-API-04, TOOL-API-06, TOOL-ACC-13..15.
 
 mod common;
+#[path = "virtual_files/forwarding.rs"]
+mod forwarding;
+#[path = "virtual_files/support.rs"]
+mod support;
 
 use async_trait::async_trait;
 use common::{call, caller, config_document, execute, init, initialized, section_with};
@@ -16,7 +20,7 @@ use rcode_protocol::{
     ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, ToolResultDisplay, TurnId,
     VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
     VirtualFileFeedback, VirtualFilePolicy, VirtualFileProvider, VirtualFileRegistry,
-    VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion,
+    VirtualFileRequest, VirtualFileRoute, VirtualFileSnapshot, VirtualFileVersion,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +42,11 @@ struct ProviderState {
     default_action: Option<FileAction>,
     default_action_calls: Vec<VirtualFileRequest>,
     withheld: HashSet<String>,
+    route: Option<VirtualFileRoute>,
+    route_by_path: HashMap<String, VirtualFileRoute>,
+    route_failure: bool,
+    route_requests: Vec<VirtualFileRequest>,
+    route_scopes: Vec<ScopeId>,
 }
 
 #[derive(Default)]
@@ -169,6 +178,24 @@ impl VirtualFileProvider for TextProvider {
         let mut state = self.0.lock().unwrap();
         state.default_action_calls.push(request.clone());
         state.default_action.unwrap_or(FileAction::Ask)
+    }
+
+    async fn route(&self, scope: &Scope, request: &VirtualFileRequest) -> CoreResult<VirtualFileRoute> {
+        let mut state = self.0.lock().unwrap();
+        state.route_scopes.push(scope.id());
+        state.route_requests.push(request.clone());
+        if state.route_failure {
+            return Err(CoreError::External {
+                extension: "virtual_test".into(),
+                message: "route failed".into(),
+            });
+        }
+        Ok(state
+            .route_by_path
+            .get(&request.path)
+            .cloned()
+            .or_else(|| state.route.clone())
+            .unwrap_or(VirtualFileRoute::Local))
     }
 }
 
@@ -1257,9 +1284,12 @@ async fn mixed_symlink_alias_failure_is_not_lost_after_success() {
     assert!(result.is_error, "{}", result.output);
     assert_eq!(value["status"], "partial");
     let results = value["results"].as_array().unwrap();
-    assert!(results.iter().any(|item| (item["path"] == "real.txt" || item["path"] == "alias.txt") && item["status"] == "failure"), "{}", result.output);
+    let disk: Vec<_> = results.iter().filter(|item| item["path"] == "real.txt" || item["path"] == "alias.txt").collect();
+    assert_eq!(disk.len(), 2, "{}", result.output);
+    assert!(disk.iter().all(|item| item["status"] == "failure"), "{}", result.output);
+    assert!(disk.iter().all(|item| item["error"].as_str().is_some_and(|error| error.contains("conflicting edit targets"))), "{}", result.output);
     assert!(results.iter().any(|item| item["path"] == "mem://note" && item["status"] == "success"), "{}", result.output);
-    assert_eq!(std::fs::read_to_string(temp.path().join("real.txt")).unwrap(), "changed\n");
+    assert_eq!(std::fs::read_to_string(temp.path().join("real.txt")).unwrap(), "old\n");
     assert_eq!(provider.0.lock().unwrap().files["note"].0, "after\n");
 }
 
@@ -1372,7 +1402,7 @@ async fn hidden_success_output_does_not_credit_changed_or_unread_lines() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlink_workspace_aggregates_alias_failure_into_one_disk_outcome() {
+async fn symlink_workspace_reports_conflicting_aliases_without_disk_changes() {
     use std::os::unix::fs::symlink;
 
     let temp = TempDir::new().unwrap();
@@ -1397,10 +1427,14 @@ async fn symlink_workspace_aggregates_alias_failure_into_one_disk_outcome() {
     assert_eq!(value["status"], "partial");
     let results = value["results"].as_array().unwrap();
     let disk: Vec<_> = results.iter().filter(|item| item["path"] == "real.txt" || item["path"] == "alias.txt").collect();
-    assert_eq!(disk.len(), 1, "{}", result.output);
-    assert_eq!(disk[0]["status"], "failure");
+    assert_eq!(disk.len(), 2, "{}", result.output);
+    assert!(
+        disk.iter().all(|item| item["status"] == "failure"),
+        "{}",
+        result.output
+    );
     assert!(results.iter().any(|item| item["path"] == "mem://note" && item["status"] == "success"), "{}", result.output);
-    assert_eq!(std::fs::read_to_string(workspace.join("real.txt")).unwrap(), "changed\n");
+    assert_eq!(std::fs::read_to_string(workspace.join("real.txt")).unwrap(), "old\n");
     assert_eq!(provider.0.lock().unwrap().files["note"].0, "after\n");
 }
 
@@ -1494,7 +1528,7 @@ async fn patch_move_conflict_reports_actual_staged_destination() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlink_workspace_merges_alias_policy_denial_without_exposing_canonical_path() {
+async fn symlink_workspace_conflicting_alias_failures_hide_canonical_path() {
     use std::os::unix::fs::symlink;
 
     let temp = TempDir::new().unwrap();
@@ -1520,13 +1554,13 @@ async fn symlink_workspace_merges_alias_policy_denial_without_exposing_canonical
     assert_eq!(value["status"], "partial");
     let results = value["results"].as_array().unwrap();
     let disk: Vec<_> = results.iter().filter(|item| item["path"] == "real.txt" || item["path"] == "alias.txt").collect();
-    assert_eq!(disk.len(), 1, "{}", result.output);
-    assert_eq!(disk[0]["status"], "failure");
-    assert!(disk[0]["error"].as_str().unwrap().contains("denied by file policy"));
+    assert_eq!(disk.len(), 2, "{}", result.output);
+    assert!(disk.iter().all(|item| item["status"] == "failure"), "{}", result.output);
+    assert!(disk.iter().all(|item| item["error"].as_str().is_some_and(|error| error.contains("conflicting edit targets"))), "{}", result.output);
     assert!(results.iter().any(|item| item["path"] == "mem://note" && item["status"] == "success"), "{}", result.output);
     let canonical = std::fs::canonicalize(workspace.join("real.txt")).unwrap();
     assert!(!result.output.contains(canonical.to_str().unwrap()), "{}", result.output);
-    assert_eq!(std::fs::read_to_string(workspace.join("real.txt")).unwrap(), "changed\n");
+    assert_eq!(std::fs::read_to_string(workspace.join("real.txt")).unwrap(), "old\n");
     assert_eq!(provider.0.lock().unwrap().files["note"].0, "after\n");
 }
 

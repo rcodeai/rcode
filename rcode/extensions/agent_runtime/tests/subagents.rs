@@ -1004,12 +1004,44 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             ..AgentRuntimeConfig::default()
         };
         let responder: Respond = Arc::new(
-            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+            |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
                 'static,
                 CoreResult<LlmResponse>,
             > {
                 if has_user_content(&request, "shared task") {
-                    Box::pin(async move { Ok(common::text_response("shared answer")) })
+                    Box::pin(async move {
+                        let session_data = scope
+                            .get_inherited(&keys::SESSION_DATA)
+                            .expect("session data lookup")
+                            .expect("active child session data capability");
+                        let artifacts = scope
+                            .get_inherited(&keys::SHARED_ARTIFACTS)
+                            .expect("shared artifacts lookup")
+                            .expect("shared artifact store");
+                        let child_context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)
+                            .expect("child context lookup")
+                            .expect("child agent context");
+                        let binding = rcode_protocol::SessionDataBinding::new(
+                            session_data,
+                            rcode_protocol::SessionDataOwner::Session,
+                            rcode_protocol::DataNamespace::parse("agent_runtime.artifacts")
+                                .expect("artifact namespace"),
+                        );
+                        artifacts
+                            .append(
+                                &binding,
+                                ArtifactEntry {
+                                    key: "notes".to_string(),
+                                    author: child_context.agent_id,
+                                    content: "shared artifact".to_string(),
+                                    created_at_ms: 1,
+                                },
+                            )
+                            .await
+                            .expect("append shared artifact during active turn");
+                        Ok(common::text_response("shared answer"))
+                    })
                 } else if has_tool_result(&request) {
                     Box::pin(async move { Ok(common::text_response("parent done")) })
                 } else {
@@ -1085,12 +1117,6 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             .unwrap()
             .expect("inherited artifact store");
         assert!(Arc::ptr_eq(&parent_artifacts, &child_artifacts));
-        parent_artifacts.append(ArtifactEntry {
-            key: "notes".to_string(),
-            author: child_context.agent_id.clone(),
-            content: "shared artifact".to_string(),
-            created_at_ms: 1,
-        });
         assert_eq!(
             child_artifacts.latest("notes").expect("artifact").content,
             "shared artifact"
@@ -3585,7 +3611,11 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         assert_eq!(primary_request.provider, "role-primary");
         assert_eq!(primary_request.model, "role-model");
         assert_eq!(primary_request.thinking_level, None);
-        assert_eq!(primary_request.system_prompt.as_deref(), Some("Review changes carefully"));
+        common::assert_legacy_prompt_composed(
+            primary_request.system_prompt.as_deref(),
+            "Review changes carefully",
+            "role-primary/role-model:default",
+        );
         assert_eq!(primary_request.temperature, Some(0.75));
         assert_eq!(primary_request.max_tokens, Some(321));
 
@@ -3594,7 +3624,11 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         assert_eq!(fallback_request.provider, "role-fallback");
         assert_eq!(fallback_request.model, "role-backup");
         assert_eq!(fallback_request.thinking_level, Some(ThinkingLevel::Low));
-        assert_eq!(fallback_request.system_prompt.as_deref(), Some("Review changes carefully"));
+        common::assert_legacy_prompt_composed(
+            fallback_request.system_prompt.as_deref(),
+            "Review changes carefully",
+            "role-fallback/role-backup:low",
+        );
         assert_eq!(fallback_request.temperature, Some(0.75));
         assert_eq!(fallback_request.max_tokens, Some(321));
         assert_eq!(
@@ -6324,7 +6358,11 @@ async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
                 );
                 assert_eq!(request.provider, "fake");
                 assert_eq!(request.model, "original-model");
-                assert_eq!(request.system_prompt.as_deref(), Some("original prompt"));
+                common::assert_legacy_prompt_composed(
+                    request.system_prompt.as_deref(),
+                    "original prompt",
+                    "fake/original-model:high",
+                );
                 assert_eq!(request.thinking_level, Some(ThinkingLevel::High));
                 assert_eq!(request.temperature, Some(0.75));
                 assert_eq!(request.max_tokens, Some(321));

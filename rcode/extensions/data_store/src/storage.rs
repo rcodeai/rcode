@@ -4,7 +4,7 @@
 
 use rcode_protocol::{
     DataApplied, DataCommit, DataEntry, DataExpectation, DataMutationOutcome, DataNamespace,
-    DataRoots, DataScope, DATA_KEY_MAX_BYTES, DATA_NAMESPACE_MAX_BYTES, DATA_NAMESPACE_MAX_KEYS,
+    DataRoot, DataScope, DATA_KEY_MAX_BYTES, DATA_NAMESPACE_MAX_BYTES, DATA_NAMESPACE_MAX_KEYS,
     DATA_VALUE_MAX_BYTES,
 };
 use rcode_core::{CoreError, CoreResult};
@@ -88,16 +88,14 @@ impl StoreLayout {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveDataStore {
+    root_path: PathBuf,
     shared: StoreLayout,
     local: StoreLayout,
 }
 
 impl ActiveDataStore {
-    pub(crate) fn roots(&self) -> DataRoots {
-        DataRoots {
-            shared: self.shared.root.clone(),
-            local: self.local.root.clone(),
-        }
+    pub(crate) fn data_root(&self) -> CoreResult<DataRoot> {
+        DataRoot::new(self.root_path.clone())
     }
 
     fn layout(&self, scope: DataScope) -> &StoreLayout {
@@ -122,10 +120,11 @@ impl ActiveDataStore {
         }
         let shared_paths = self.shared.owned_paths();
         let local_paths = self.local.owned_paths();
-        if shared_paths
-            .iter()
-            .chain(local_paths.iter())
-            .any(|owned| *owned == path.as_path())
+        if path == self.root_path
+            || shared_paths
+                .iter()
+                .chain(local_paths.iter())
+                .any(|owned| *owned == path.as_path())
         {
             return Err(data_error("extension directory aliases a data store root"));
         }
@@ -639,19 +638,21 @@ fn data_error(message: &'static str) -> CoreError {
     }
 }
 
-/// Creates and canonicalizes both root directories, verifies all roots and store-owned layout
-/// directories are contained, non-aliasing real directories, and creates the DataStore-owned
-/// subdirectories (`DST-API-02`).
-pub(crate) fn activate_sync(shared: PathBuf, local: PathBuf) -> CoreResult<ActiveDataStore> {
-    let shared = ensure_root_directory(shared)?;
-    let local = ensure_root_directory(local)?;
-    if shared == local {
+/// Creates and canonicalizes the single selected `DataRoot` and its fixed `shared`/`local`
+/// subtrees, verifies every store-owned layout directory is contained, non-aliasing and real,
+/// and creates the DataStore-owned subdirectories (`DST-API-02`).
+pub(crate) fn activate_sync(root_path: PathBuf) -> CoreResult<ActiveDataStore> {
+    let canonical_root = ensure_root_directory(root_path.clone())?;
+    let shared_root = ensure_real_child_directory(&canonical_root, "shared")?;
+    let local_root = ensure_real_child_directory(&canonical_root, "local")?;
+    if shared_root == local_root {
         return Err(data_error("shared and local data roots must be distinct"));
     }
-    let shared_layout = create_store_layout(shared)?;
-    let local_layout = create_store_layout(local)?;
-    validate_layout_pair(&shared_layout, &local_layout)?;
+    let shared_layout = create_store_layout(shared_root)?;
+    let local_layout = create_store_layout(local_root)?;
+    validate_layout_pair(&shared_layout, &local_layout, &canonical_root)?;
     Ok(ActiveDataStore {
+        root_path,
         shared: shared_layout,
         local: local_layout,
     })
@@ -671,22 +672,36 @@ fn create_store_layout(root: PathBuf) -> CoreResult<StoreLayout> {
     Ok(layout)
 }
 
-fn validate_layout_pair(shared: &StoreLayout, local: &StoreLayout) -> CoreResult<()> {
+fn validate_layout_pair(
+    shared: &StoreLayout,
+    local: &StoreLayout,
+    canonical_root: &Path,
+) -> CoreResult<()> {
     let shared_paths = shared.owned_paths();
     let local_paths = local.owned_paths();
     for shared_path in &shared_paths {
+        if *shared_path == canonical_root || !(*shared_path).starts_with(canonical_root) {
+            return Err(data_error("data store directory escapes the activated root"));
+        }
+        if canonical_root.starts_with(*shared_path) {
+            return Err(data_error("data root aliases another data store path"));
+        }
         for local_path in &local_paths {
-            if shared_path == local_path {
+            if *shared_path == *local_path {
                 return Err(data_error("shared and local data store paths must not alias"));
+            }
+            if (*shared_path).starts_with(*local_path) || (*local_path).starts_with(*shared_path) {
+                return Err(data_error("data root aliases another data store path"));
             }
         }
     }
-    if shared.root.starts_with(local.data_store.as_path())
-        || shared.root.starts_with(local.extensions.as_path())
-        || local.root.starts_with(shared.data_store.as_path())
-        || local.root.starts_with(shared.extensions.as_path())
-    {
-        return Err(data_error("data root aliases another data store path"));
+    for local_path in &local_paths {
+        if *local_path == canonical_root || !(*local_path).starts_with(canonical_root) {
+            return Err(data_error("data store directory escapes the activated root"));
+        }
+        if canonical_root.starts_with(*local_path) {
+            return Err(data_error("data root aliases another data store path"));
+        }
     }
     Ok(())
 }
@@ -695,18 +710,18 @@ fn ensure_root_directory(path: PathBuf) -> CoreResult<PathBuf> {
     if !path.is_absolute() {
         return Err(data_error("data root must be an absolute directory"));
     }
-    match std::fs::metadata(&path) {
+    match std::fs::symlink_metadata(&path) {
         Ok(target) => {
-            if !target.is_dir() {
+            if is_link_like(&target) || !target.is_dir() {
                 return Err(data_error("data root is not an absolute directory"));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(&path)
                 .map_err(|_| data_error("failed to create data root directory"))?;
-            let target = std::fs::metadata(&path)
+            let target = std::fs::symlink_metadata(&path)
                 .map_err(|_| data_error("failed to inspect data root directory"))?;
-            if !target.is_dir() {
+            if is_link_like(&target) || !target.is_dir() {
                 return Err(data_error("data root is not an absolute directory"));
             }
         }
