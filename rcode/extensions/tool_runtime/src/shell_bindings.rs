@@ -96,6 +96,63 @@ const EXECUTE_POLICY_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     min_items: None, max_items: None, unique: false, rule: None,
 });
 
+const ENABLED_GUIDE: &str = r#"`shell.enabled` controls visibility of the built-in shell tool. A committed change applies to future tool lookups; a call that already resolved the tool keeps its handle. Disabling hides the tool but leaves its reserved name and does not change backend, startup loading, or execution policy.
+
+Synthetic example (illustrative only):
+
+```toml
+[shell]
+enabled = false
+```"#;
+
+const BACKEND_GUIDE: &str = r#"`shell.backend` currently accepts only `managed`, which starts a fresh noninteractive Bash-compatible managed interpreter for each call. `native` is reserved and rejected during validation; configuration never silently substitutes another backend. The backend is validated and hot-reloaded with the rest of `[shell]`."#;
+
+const NATIVE_EXECUTABLE_GUIDE: &str = r#"`shell.native_executable` is an optional executable path for the reserved native backend. It must be a nonempty string without NUL. The `native` backend is not accepted today, so this value is validated but has no effect with the `managed` backend and does not trigger a fallback or substitution. It is not home-expanded."#;
+
+const PROFILE_GUIDE: &str = r#"`load_profile` loads trusted system and user login profiles before agent input; `load_bashrc` loads the user bashrc before agent input. Both settle before the agent command runs, using trusted home paths independent of the agent's working directory.
+
+Startup scripts run as user code without per-operation approval. That exemption never extends to functions, aliases, traps, or sourced code invoked by agent input, which are authorized as shell operations. A call keeps the startup policy captured when it starts; reloads affect later calls.
+
+Synthetic example (illustrative only), disabling both startup sources for a minimal environment:
+
+```toml
+[shell]
+load_profile = false
+load_bashrc = false
+```"#;
+
+const POLICY_GUIDE: &str = r#"Shell operations are authorized in order: user `execute_policy` rules first, then conservative built-in allow rules, then `default_action` for unmatched operations. The first matching rule wins at each stage. Rules match expanded operation tokens case-sensitively, not concatenated shell source. Nested commands, substitutions, pipelines, and redirects are evaluated independently.
+
+`default_action` is the fallback `allow`, `deny`, or `ask`. To deny or ask for a built-in-allowed operation, add a matching user rule: all user rules are evaluated before the built-in allows, so an explicit user rule overrides a built-in allow. Built-in allows cover simple builtins `pwd`, `echo`, `true`, `false`, workspace-local `cd`, ordinary variable exports, and no-argument `ls`, `uname`, and `whoami` at fixed trusted system paths; they never match arbitrary PATH entries or same-named functions.
+
+Each `execute_policy` rule accepts only:
+- `kind` (required): `external`, `builtin`, `function`, `source`, or `redirect`
+- `target` (required nonempty string): expanded command name, resolved external path, or file target
+- `args` (optional array of strings): omitted matches any arguments; empty matches only zero arguments; in glob mode a final standalone `**` matches the remaining arguments
+- `match` (optional): `exact` (default) or `glob`; glob supports `*` and `?` within one token
+- `action` (required): `allow`, `deny`, or `ask`
+
+An `exact` external target must be an absolute resolved path. No rule can bypass workspace boundaries, cancellation, or scope limits.
+
+Synthetic example (illustrative only), allowing one external command family while overriding the built-in allow for `cd`:
+
+```toml
+[shell]
+default_action = "deny"
+
+[[shell.execute_policy]]
+kind = "external"
+target = "/opt/example/bin/example-tool"
+args = ["status", "**"]
+match = "glob"
+action = "allow"
+
+[[shell.execute_policy]]
+kind = "builtin"
+target = "cd"
+action = "ask"
+```"#;
+
 /// Owner-bound shell configuration registration and exact-candidate evaluation.
 #[derive(Clone)]
 pub(crate) struct ShellOwnerBindings {
@@ -416,6 +473,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLED_PRESENTATION,
         "enable the built-in shell tool",
+        Some(ENABLED_GUIDE),
         Some(InputSyntax::Bool),
         ENABLED_FIELD,
         ENABLED_DEFAULT,
@@ -425,6 +483,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         BACKEND_PRESENTATION,
         "select the shell execution backend",
+        Some(BACKEND_GUIDE),
         Some(InputSyntax::Enum(BACKEND_SYNTAX)),
         BACKEND_FIELD,
         BACKEND_DEFAULT,
@@ -434,6 +493,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         NATIVE_EXECUTABLE_PRESENTATION,
         "select the executable for the native shell backend",
+        Some(NATIVE_EXECUTABLE_GUIDE),
         Some(InputSyntax::ConstrainedString("nonempty executable path without NUL")),
         NATIVE_EXECUTABLE_FIELD,
         NATIVE_EXECUTABLE_DEFAULT,
@@ -443,6 +503,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         LOAD_PROFILE_PRESENTATION,
         "load trusted login profiles before agent input",
+        Some(PROFILE_GUIDE),
         Some(InputSyntax::Bool),
         LOAD_PROFILE_FIELD,
         LOAD_PROFILE_DEFAULT,
@@ -452,6 +513,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         LOAD_BASHRC_PRESENTATION,
         "load the user bashrc before agent input",
+        Some(PROFILE_GUIDE),
         Some(InputSyntax::Bool),
         LOAD_BASHRC_FIELD,
         LOAD_BASHRC_DEFAULT,
@@ -461,6 +523,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         DEFAULT_ACTION_PRESENTATION,
         "choose the action for shell operations without a matching rule",
+        Some(POLICY_GUIDE),
         Some(InputSyntax::Enum(ACTION_SYNTAX)),
         DEFAULT_ACTION_FIELD,
         DEFAULT_ACTION_DEFAULT,
@@ -470,6 +533,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         EXECUTE_POLICY_PRESENTATION,
         "allow, deny, or ask shell operations by ordered rule",
+        Some(POLICY_GUIDE),
         Some(EXECUTE_POLICY_SYNTAX),
         EXECUTE_POLICY_FIELD,
         EXECUTE_POLICY_DEFAULT,

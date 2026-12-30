@@ -341,11 +341,17 @@ Custom tool names must not collide with reserved built-in names (`read`, `write`
 
 ## Tool presentation providers
 
-Tools control only display hints and display projections for their invocations; they never change canonical results, hooks, model input, or feedback. `Tool::presentation(&self, call)` returns `ToolPresentationHints { mode, title?, summary? }`, defaulting to the generic `collapsible` mode with no live body.
+Tools control only display hints and display projections for their invocations; they never change canonical results, hooks, model input, or feedback. `Tool::presentation(&self, call)` returns `ToolPresentationHints { mode, title?, target?, summary? }`, defaulting to the generic `collapsible` mode with no live body.
 
-When a tool declares no distinct provider title, the original invocation `description` becomes the presentation title. Meaningful provider titles such as subagent names are retained. Provider mode and summary hints keep their declared values and defaults, and failure reasons remain independent of the title.
+When a tool declares no distinct provider title, the original invocation `description` becomes the presentation title. Meaningful provider titles such as subagent names are retained. Provider mode, target, and summary hints keep their declared values, and failure reasons remain independent of the title.
 
-For `read`, `write`, and `edit`, the title appends the compact path after a distinct description (` · `), using parsed path fields only, never file contents. Disk paths keep the full basename with shortened parents (`…/src/main.rs`). Syntactic `prefix://` targets (including reserved/unregistered, Windows drive precedence) retain the original `prefix://`, first segment, and filename after `…`: `mem://project/docs/archive/notes/today.md` → `mem://project/…/today.md`; one or two suffix segments remain unchanged; escape control characters. Moves compact each endpoint (`source → destination`); multiple targets show first plus `+N`.
+For `read`, `write`, and `edit`, the original requested target is the separate optional `target` hint, using parsed path fields only, never file contents. Disk paths keep the full basename with shortened parents (`…/src/main.rs`). Targets are terminal-safe single-line text under the title budget and use safe plain display values.
+
+Syntactic `prefix://` targets (including reserved/unregistered, Windows drive precedence) retain the original `prefix://` and, when more than three suffix segments exist, the first two and last with `…`: `mem://project/docs/archive/notes/today.md` → `mem://project/docs/…/today.md`; at most three segments stay unchanged. Escape control characters and never abbreviate actual paths or contents.
+
+For `read`, append requested bounds to the target with `:` for lines and `@` for characters, such as `file.rs:10@301-600`, `file.rs:10-`, or `file.rs:-20`; equal endpoints collapse and omitted endpoints stay open. The annotation is display-only and not part of the path. Moves compact each endpoint (`source → destination`); multiple targets show the first plus `+N` in request order, with the normal fallback when no target is available.
+
+Preserve the target through starts, live updates, child and background reports, compact metadata, and replay, including when bodies are omitted; decode missing targets as absent and never parse a legacy title to reconstruct one. Targets convey no execution or authorization authority.
 
 A tool that needs live updates overrides `Tool::execute_presented` and uses the supplied `ToolPresentationHandle`; the default delegates unchanged to `Tool::execute`. `ToolPresentationHandle::set_preview(Option<ToolPreview>)` replaces or clears a transient preview with a revisioned snapshot, never a synthetic raw chunk.
 
@@ -359,7 +365,11 @@ A tool that needs live updates overrides `Tool::execute_presented` and uses the 
 
 `Tool::render_result(&self, call: &ToolCallRequest, result: &ToolCallResult, extra: Option<&serde_json::Map<String, serde_json::Value>>, hook_rewritten: bool) -> Option<ToolResultDisplay>` is an optional deterministic display-only callback defaulting to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, optional accepted provider extra, and the framework's rewrite flag. The flag applies to live, replayed, and background results; legacy history defaults it to false. Reference bridges are excluded; panics or failures never alter execution or re-execute tools.
 
-`ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, `header_suffix: Option<String>`, and `failure_reason: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 4), preserved only with Markdown and never a server-side cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header, and may stand alone with empty Markdown. `failure_reason` is an optional direct tool-owned reason honored only for confirmed failures, sanitized and bounded by the shared projection; it is never rendered as Markdown or as the header suffix.
+`ToolResultDisplay` contains `markdown: String`, `max_lines: Option<NonZeroU16>`, `header_suffix: Option<String>`, and `failure_reason: Option<String>`; `ToolResultDisplay::markdown(text)` sets only Markdown. `max_lines` is an advisory visual-row hint for brief clients (default 4), preserved only with Markdown and never a server-side cut.
+
+`header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header, and may stand alone with empty Markdown. `failure_reason` is an optional direct tool-owned reason honored only for confirmed failures, sanitized and bounded by the shared projection; it is never rendered as Markdown or as the header suffix.
+
+For trusted virtual or mixed results, `read`, `write`, and `edit` supply `failure_reason` from their owned provider extra and typed per-target output; legacy rows without trusted metadata use the shared generic projection and never parse result text.
 
 Nonempty Markdown is capped at 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary. This byte cap is separate from the advisory visual-row line hint. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render framed Markdown below the tool according to shared clipping and visibility rules.
 
@@ -383,7 +393,7 @@ Background task descriptions resolve from the original top-level description, ot
 
 Built-in display choices include `shell` (`stream`, a bounded `tool` preview, and canonical output as literal Markdown code) and subagent launch/resume tools (`reference` links). `read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
 
-`write` shows the original requested content as additions only on confirmed success, without reading the old file. Only when hooks rewrite it does the fence receive an original-request label; the label is not evidence of actual file contents.
+`write` on disk shows the original requested content as additions only on confirmed success, without reading the old file. On virtual targets it presents only the confirmed value-free status and permitted feedback, never the requested content as a diff; `content_withheld` suppresses content presentation entirely. Only a rewritten disk request receives an original-request label, which is not evidence of actual file contents.
 
 `edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
 

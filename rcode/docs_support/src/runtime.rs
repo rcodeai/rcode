@@ -121,6 +121,133 @@ pub async fn introspect_runtime() -> CoreResult<RuntimeSnapshot> {
     Ok(snapshot)
 }
 
+/// Verifies that every complex public setting in this composition carries an owner guide.
+///
+/// Spec: CQC-API-02, DOC-ACC-01
+#[cfg(test)]
+fn assert_complex_guide_coverage(graph: &rcode_config_contract::BindingGraph) {
+    const COMPLEX_KEYS: &[&str] = &[
+        "agent_runtime.auto_create_session",
+        "agent_runtime.default_model",
+        "agent_runtime.default_provider",
+        "agent_runtime.default_thinking_level",
+        "agent_runtime.fallback_models",
+        "agent_runtime.mailbox_capacity",
+        "agent_runtime.max_retries",
+        "agent_runtime.max_subagent_depth",
+        "agent_runtime.model_presets",
+        "agent_runtime.request_timeout_ms",
+        "agent_runtime.roles",
+        "agent_runtime.streaming_timeout_ms",
+        "agent_runtime.system_prompt",
+        "agent_runtime.system_prompts",
+        "agent_runtime.time_context",
+        "agent_runtime.tool_batch_timeout_ms",
+        "config_loader.debounce_ms",
+        "config_loader.env_prefix",
+        "config_loader.path",
+        "context_management.output_reserve_ratio",
+        "context_management.recovery_target_ratio",
+        "context_management.strategy_order",
+        "context_management.summary_target",
+        "context_management.threshold",
+        "context_management.threshold_tokens",
+        "context_management.triggers",
+        "frontend.status_bar",
+        "frontend.top_status_bar",
+        "frontend.turn_footer",
+        "frontend.cli.divider_color",
+        "frontend.cli.hidden_notifications",
+        "frontend.cli.history_file",
+        "frontend.cli.keybindings.cancel_turn",
+        "frontend.cli.keybindings.clear_input",
+        "frontend.cli.keybindings.newline",
+        "frontend.cli.keybindings.next_session",
+        "frontend.cli.keybindings.pop_injection",
+        "frontend.cli.keybindings.quit",
+        "frontend.cli.keybindings.scroll_down",
+        "frontend.cli.keybindings.scroll_up",
+        "frontend.cli.keybindings.submit",
+        "frontend.cli.local_state_dir",
+        "frontend.cli.notification_grouping",
+        "frontend.cli.prompt",
+        "frontend.cli.show_thinking",
+        "frontend.cli.show_tool_output",
+        "frontend.cli.tool_result_mode",
+        "frontend.daemon.max_connections",
+        "frontend.daemon.max_frame_bytes",
+        "frontend.daemon.max_requests_per_second",
+        "frontend.daemon.max_request_burst",
+        "frontend.daemon.schedules",
+        "frontend.daemon.transport",
+        "llm_balancer.providers",
+        "llm_providers.providers",
+        "observability.format",
+        "observability.log_file",
+        "observability.log_filter",
+        "session_store.backend",
+        "session_store.data_dir",
+        "session_store.fsync_on_append",
+        "shell.backend",
+        "shell.default_action",
+        "shell.enabled",
+        "shell.execute_policy",
+        "shell.load_bashrc",
+        "shell.load_profile",
+        "shell.native_executable",
+        "tool_runtime.bgtask_auto_after_ms",
+        "tool_runtime.bgtask_wake_delay_ms",
+        "tool_runtime.default_timeout_ms",
+        "tool_runtime.edit_mode",
+        "tool_runtime.edit_rules",
+        "tool_runtime.enable_builtin_fs",
+        "tool_runtime.enable_builtin_subagent_tool",
+        "tool_runtime.enable_custom_subagent",
+        "tool_runtime.file_policy",
+        "tool_runtime.max_output_bytes",
+        "tool_runtime.virtual_files",
+        "tool_runtime.workspace_root",
+        "vault.key_path",
+        "vault.store_path",
+        "vault.system_storage",
+    ];
+
+    let metadata: BTreeMap<String, bool> = graph
+        .presentation_metadata_iter()
+        .map(|metadata| {
+            let path = metadata
+                .key()
+                .path()
+                .segments()
+                .iter()
+                .map(|segment| (*segment).to_string())
+                .collect::<Vec<_>>()
+                .join(".");
+            (path, metadata.guide().is_some())
+        })
+        .collect();
+
+    let missing_keys: Vec<&str> = COMPLEX_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !metadata.contains_key(*key))
+        .collect();
+    assert!(
+        missing_keys.is_empty(),
+        "complex configuration keys are not registered in docs_support composition: {missing_keys:?}"
+    );
+
+    let missing_guides: Vec<&str> = COMPLEX_KEYS
+        .iter()
+        .copied()
+        .filter(|key| metadata.get(*key) != Some(&true))
+        .collect();
+    assert!(
+        missing_guides.is_empty(),
+        "complex configuration settings missing verified owner guides: {missing_guides:?}"
+    );
+}
+
 async fn collect_from_scope(
     root: &rcode_core::Scope,
     temp_home: &Path,
@@ -130,6 +257,8 @@ async fn collect_from_scope(
     let graph = binding_registry
         .verify()
         .map_err(|err| rcode_core::CoreError::Config(err.to_string()))?;
+    #[cfg(test)]
+    assert_complex_guide_coverage(&graph);
 
     let all_metadata: Vec<PresentationMetadata> = graph
         .presentation_metadata_iter()

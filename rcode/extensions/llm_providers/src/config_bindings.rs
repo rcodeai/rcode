@@ -36,6 +36,46 @@ const PRESENTATION_KEY: PresentationKey =
     PresentationKey::new("llm_providers.providers", PROVIDERS_PATH);
 const PRESENTATION_DESCRIPTION: &str =
     "configure LLM provider entries and their nonsecret settings";
+// Spec: LLM-API-02, LLM-API-05, CQC-API-02
+const PROVIDERS_GUIDE: &str = r#"Configures physical provider entries under `llm_providers.providers`. Map keys are provider registration IDs; only entries present in this map are registered, and an absent or empty section registers no providers. Each entry requires a supported, feature-enabled `kind`: `openai` (Responses), `anthropic` (Messages), `openai_compat` (Chat Completions), or `deepseek_responses` (Responses).
+
+Kind-specific rules:
+- `chat_protocol` is valid only with `openai_compat` and accepts `generic`, `deepseek`, or `kimi`; omission means `generic`, and the value is never inferred from a provider ID, model, or URL. Chat Completions entries previously written as `kind = "openai"` use `openai_compat` with an explicit protocol.
+- `thinking_source` is valid only with `openai`, accepts `live_first` or `prefer_summary`, and defaults to `live_first` when omitted. It affects only displayed reasoning text and is never sent upstream.
+- Endpoints: built-in kinds default to their official endpoint, while `openai_compat` requires an explicit absolute `http` or `https` URL with a host. Any explicitly configured endpoint is treated as a custom route for automatic discovery, even when it spells the official URL.
+
+`auto_discover`: omission permits automatic catalog discovery only for a built-in kind using its unmodified official endpoint; setting `true` opts a discovery-capable provider in, and `false` disables automatic discovery only (explicit refresh still works). `openai_compat` does not auto-discover by default. Manual model IDs remain available when discovery is disabled or unsupported.
+
+Credentials resolve with environment precedence: an environment-backed source, whether configured or supplied by the kind's built-in default, is read at request time and always wins; an inline credential is used only when that environment variable is unset or empty. `openai_compat` has no built-in credential fallback. Empty or whitespace-only configured credentials are rejected. Environment-backed values are resolved at request time and never copied into snapshots; inline credentials are redacted from diagnostics, logs, events, and safe presentation.
+
+Prompt caching is opt-in per provider entry through its nested prompt-cache object, never as a section-level alias. When present it requires a nonempty, stable, nonsecret account/route label that must be rotated when that authority changes, rejects unknown nested keys, and defaults explicit cache-write controls to off. Without that object no new cache hints or write controls are sent. Only eligible official endpoints receive provider-specific cache controls; changing the label or write policy changes the cache binding for subsequent requests only.
+
+`default_timeout_ms` is a positive fallback timeout in integer milliseconds or a strict duration string (ASCII digits plus one case-sensitive `ms`, `s`, `m`, `h`, or `d` unit; no whitespace, signs, fractions, or rounding). A request without its own timeout uses this fallback, a request value overrides it, and a request-level explicit zero disables the deadline. `default_max_retries` is a nonnegative retry fallback: a request without a retry budget uses it, a request value overrides it, and a request-level explicit zero disables retries. Omitted defaults mean no deadline or no retries.
+
+`models` is manual public metadata. Each `id` must be nonempty, unique within the provider, and control-free; optional `display_name` is inert text and must also be control-free. `context_window` and `max_output_tokens` take a positive integer or a strict base-1000 count string with unit `k`, `m`, `g`, or `t` (case-insensitive, decimals allowed, exact positive integer conversion). `thinking_levels` is an ordered list of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or nonempty custom tokens without whitespace, controls, colon, or comma (`default` and `auto` are reserved). `vision` and `tool_calling` are booleans. For a matching exact model ID, manual fields override remote values; missing manual fields may be filled from known remote values; manual-only IDs remain listed. Never infer metadata from model names.
+
+Changes apply on the next use: in-flight requests keep the provider entry captured when they began. A rejected validation or reload keeps the active providers unchanged.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[llm_providers.providers.example_openai]
+kind = "openai"
+thinking_source = "prefer_summary"
+auto_discover = false
+default_timeout_ms = "30s"
+default_max_retries = 1
+
+[[llm_providers.providers.example_openai.models]]
+id = "example-model"
+display_name = "Example Model"
+context_window = "128k"
+max_output_tokens = 8192
+thinking_levels = ["low", "high"]
+vision = true
+tool_calling = true
+```
+"#;
 const PROVIDERS_SELECTION: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
     ("kind", MemberSelection::Scalar),
     ("chat_protocol", MemberSelection::Scalar),
@@ -192,7 +232,9 @@ pub(crate) fn register(
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(PRESENTATION_KEY, PRESENTATION_DESCRIPTION, [], [])
-            .with_member_selection(PROVIDERS_SELECTION).with_syntax(PROVIDERS_SYNTAX),
+            .with_member_selection(PROVIDERS_SELECTION)
+            .with_syntax(PROVIDERS_SYNTAX)
+            .with_guide(PROVIDERS_GUIDE),
     )?;
     Ok((registry, owner))
 }
@@ -674,5 +716,24 @@ mod syntax_tests {
         assert!(model.fields.iter().any(|field| field.name == "id" && field.required));
         assert_eq!(model.unknown_fields, UnknownFields::Reject);
         assert_eq!(graph.presentation_metadata_iter().find(|metadata| *metadata.key() == USAGE_PRESENTATION).unwrap().syntax(), Some(USAGE_SYNTAX));
+
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| *metadata.key() == PRESENTATION_KEY)
+            .expect("providers presentation metadata");
+        let guide = metadata.guide().expect("providers usage guide");
+        assert!(!guide.trim().is_empty());
+        assert!(guide.chars().count() <= 8_000);
+        assert!(guide.chars().all(|character| !character.is_control() || character == '\n' || character == '\t'));
+        assert!(guide.contains("```toml"));
+        for hidden in [
+            "base_url",
+            "api_key",
+            "api_key_env",
+            "native_context_scope",
+            "extra_headers",
+        ] {
+            assert!(!guide.contains(hidden), "guide must not expose hidden member {hidden}");
+        }
     }
 }

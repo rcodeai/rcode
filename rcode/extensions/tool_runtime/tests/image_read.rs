@@ -76,3 +76,42 @@ async fn after_hook_cannot_forge_image_provenance() {
     assert!(!result[0].is_error);
     assert!(result[0].images.is_empty());
 }
+
+#[tokio::test]
+async fn image_read_rejects_explicit_ranges_before_normalization() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("image"), b"\x89PNG\r\n\x1a\nvalid").unwrap();
+    let (root, _extension) = common::initialized(common::section(dir.path())).await;
+    let manager = Arc::new(Images(AtomicUsize::new(0)));
+    root.register_service::<dyn ContextManager>(manager.clone()).unwrap();
+    let caller = common::caller(&root);
+    let results = common::execute(
+        &caller,
+        vec![
+            common::call("line", "read", json!({"path":"image", "start_line": 1})),
+            common::call("char", "read", json!({"path":"image", "end_char": 1})),
+            common::call(
+                "both",
+                "read",
+                json!({
+                    "path": "image",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "start_char": 1,
+                    "end_char": 1
+                }),
+            ),
+        ],
+    )
+    .await;
+    for (result, id) in results.iter().zip(["line", "char", "both"]) {
+        assert!(result.is_error, "{id}: {}", result.output);
+        assert!(result.images.is_empty(), "{id}");
+        assert!(!result.output.is_empty(), "{id}");
+    }
+    assert_eq!(
+        manager.0.load(Ordering::SeqCst),
+        0,
+        "explicit ranges must be rejected before image normalization"
+    );
+}

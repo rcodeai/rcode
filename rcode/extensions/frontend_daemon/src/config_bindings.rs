@@ -364,7 +364,8 @@ impl DaemonConfigBindings {
                 [TRANSPORT_FIELD],
             )
             .with_member_schema(TRANSPORT_MEMBER_SCHEMA)
-            .with_syntax(TRANSPORT_SYNTAX),
+            .with_syntax(TRANSPORT_SYNTAX)
+            .with_guide(crate::guides::TRANSPORT_GUIDE),
             PresentationDeclaration::new(
                 SCHEDULES_PRESENTATION,
                 "configure periodic daemon session triggers",
@@ -372,19 +373,24 @@ impl DaemonConfigBindings {
                 [SCHEDULES_FIELD],
             )
             .with_member_schema(SCHEDULES_MEMBER_SCHEMA)
-            .with_syntax(SCHEDULES_SYNTAX),
+            .with_syntax(SCHEDULES_SYNTAX)
+            .with_guide(crate::guides::SCHEDULES_GUIDE),
             PresentationDeclaration::new(
                 MAX_CONNECTIONS_PRESENTATION,
                 "limit simultaneous daemon client connections",
                 [MAX_CONNECTIONS_FINAL.id(), MAX_CONNECTIONS_DEFAULT.id()],
                 [MAX_CONNECTIONS_FIELD],
-            ).with_syntax(POSITIVE_INTEGER),
+            )
+            .with_syntax(POSITIVE_INTEGER)
+            .with_guide(crate::guides::MAX_CONNECTIONS_GUIDE),
             PresentationDeclaration::new(
                 MAX_FRAME_BYTES_PRESENTATION,
                 "limit incoming daemon JSON-RPC frame size",
                 [MAX_FRAME_BYTES_FINAL.id(), MAX_FRAME_BYTES_DEFAULT.id()],
                 [MAX_FRAME_BYTES_FIELD],
-            ).with_syntax(FRAME_SIZE),
+            )
+            .with_syntax(FRAME_SIZE)
+            .with_guide(crate::guides::MAX_FRAME_BYTES_GUIDE),
             PresentationDeclaration::new(
                 MAX_REQUESTS_PER_SECOND_PRESENTATION,
                 "limit the per-connection daemon request rate",
@@ -393,13 +399,17 @@ impl DaemonConfigBindings {
                     MAX_REQUESTS_PER_SECOND_DEFAULT.id(),
                 ],
                 [MAX_REQUESTS_PER_SECOND_FIELD],
-            ).with_syntax(POSITIVE_U32),
+            )
+            .with_syntax(POSITIVE_U32)
+            .with_guide(crate::guides::RATE_LIMITS_GUIDE),
             PresentationDeclaration::new(
                 MAX_REQUEST_BURST_PRESENTATION,
                 "limit the per-connection daemon request burst capacity",
                 [MAX_REQUEST_BURST_FINAL.id(), MAX_REQUEST_BURST_DEFAULT.id()],
                 [MAX_REQUEST_BURST_FIELD],
-            ).with_syntax(POSITIVE_U32),
+            )
+            .with_syntax(POSITIVE_U32)
+            .with_guide(crate::guides::RATE_LIMITS_GUIDE),
         ] {
             owner.register_presentation(declaration)?;
         }

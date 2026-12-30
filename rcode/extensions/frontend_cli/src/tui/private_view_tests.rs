@@ -3096,6 +3096,7 @@ fn tool_presentation(
         result_markdown: None,
         result_max_lines: None,
         result_header_suffix: None,
+        target: None,
         hook_rewritten: false,
         consumed_report_execution_ids: Vec::new(),
     }
@@ -4021,6 +4022,7 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     ));
     presentation.result_max_lines = std::num::NonZeroU16::new(2);
     presentation.result_header_suffix = Some("16 lines".to_string());
+    presentation.target = Some("src/main.rs:10@301-600".to_string());
     presentation.hook_rewritten = true;
     let mut tool_message = subagent_message(rcode_protocol::Role::Tool, "RAW-CHILD-CONTENT");
     tool_message.presentation = Some(presentation);
@@ -4044,6 +4046,11 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     assert!(brief.contains("line 00"), "{brief}");
     assert!(brief.contains("..."), "{brief}");
     assert!(brief.contains("16 lines"), "{brief}");
+    let target = brief
+        .find("src/main.rs:10@301-600")
+        .expect("child inspector shows target");
+    let suffix = brief.find("16 lines").expect("child inspector shows suffix");
+    assert!(target < suffix, "{brief}");
     assert_eq!(brief.matches(notice).count(), 1, "{brief}");
     assert!(!brief.contains("line 01"), "{brief}");
     assert!(!brief.contains("RAW-CHILD-CONTENT"), "{brief}");
@@ -4063,6 +4070,7 @@ async fn tool_result_mode_reflows_mounted_child_inspector_from_parent_setting() 
     let hidden = rendered(&draw_rows(&mut surface));
     assert!(hidden.contains("Read child file"), "{hidden}");
     assert!(hidden.contains("16 lines"), "{hidden}");
+    assert!(hidden.contains("src/main.rs:10@301-600"), "{hidden}");
     assert_eq!(hidden.matches(notice).count(), 1, "{hidden}");
     assert!(!hidden.contains("line 00"), "{hidden}");
     assert!(!hidden.contains('┌'), "{hidden}");

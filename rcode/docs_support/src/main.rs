@@ -220,9 +220,58 @@ mod tests {
 
         let doc: model::ReferenceDoc =
             serde_json::from_str(&rendered).expect("parse generated JSON");
-        assert!(doc.extensions.iter().any(|extension| extension.name == "context_management"));
-        assert!(doc.extensions.iter().any(|extension| extension.name == "data_store"));
+        assert!(doc.extensions.iter().any(|extension| extension.dir == "context_management"));
+        assert!(doc.extensions.iter().any(|extension| extension.dir == "data_store"));
         assert!(doc.sections.iter().all(|section| section.name != "data_store"));
+
+        let context_management = doc
+            .sections
+            .iter()
+            .find(|section| section.name == "context_management")
+            .expect("context_management section");
+        let context_fields: Vec<&str> = context_management
+            .fields
+            .iter()
+            .map(|field| field.path.as_str())
+            .collect();
+        let expected_context_fields = [
+            "context_management.triggers",
+            "context_management.strategy_order",
+            "context_management.threshold",
+            "context_management.threshold_tokens",
+            "context_management.output_reserve_ratio",
+            "context_management.recovery_target_ratio",
+            "context_management.summary_target",
+        ];
+        assert_eq!(
+            context_fields.len(),
+            expected_context_fields.len(),
+            "context_management must expose only its individual settings: {context_fields:?}"
+        );
+        for field in expected_context_fields {
+            assert!(
+                context_fields.contains(&field),
+                "missing context_management setting {field}: {context_fields:?}"
+            );
+        }
+        assert!(
+            !context_fields.contains(&"context_management"),
+            "context_management must not register an object presentation row"
+        );
+        for field in &context_management.fields {
+            assert!(
+                field.children.is_empty(),
+                "context_management setting {} must not expand a section object: {:?}",
+                field.path,
+                field.children
+            );
+            assert_eq!(
+                field.apply.as_deref(),
+                Some("next_use"),
+                "context_management setting {} must apply at next use",
+                field.path
+            );
+        }
 
         // Spec: DOC-ACC-01 — every official presentation, including TUI, has syntax.
         for field in doc.sections.iter().flat_map(|section| &section.fields) {

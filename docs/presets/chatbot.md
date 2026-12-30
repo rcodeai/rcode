@@ -229,7 +229,13 @@ The display modes are:
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
 
-Tool headers show the tool name once; a title equivalent to the name ignoring case is omitted. For `read`, `write`, and `edit`, the title appends the compact target path after a distinct intent description, separated by ` · ` — for example, `intent · …/src/main.rs` before the tool name and status. Moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only.
+Show distinct intent, tool name, status, and existing execution annotations first, then the separate optional compact `target`, and then any result suffix at the very end, omitting missing parts. Tool headers show the tool name once; a title equivalent to the name ignoring case is omitted. For example, `Inspect · read · succeeded · …/src/main.rs:10-` is a valid header.
+
+A `read` target includes requested bounds using `:` for lines and `@` for characters, such as `…/src/main.rs:10@301-600`, `…/src/main.rs:10-`, or `…/src/main.rs:-20`; equal endpoints collapse and omitted endpoints stay open. Moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only.
+
+Syntactic `prefix://` targets keep the original `prefix://` and, when more than three suffix segments exist, the first two and last with `…`; `mem://project/docs/archive/notes/today.md` shows as `mem://project/docs/…/today.md`, while at most three segments stay unchanged. Preserve targets for running, failed, completed, and replayed tools even when bodies are hidden; targets are terminal-safe single-line text omitted when absent and never reconstructed from a legacy title or abbreviated in actual paths or contents.
+
+Targets convey no execution or authorization authority and use safe plain display values.
 
 When a tool declares no distinct provider title, the original invocation description becomes the presentation title; meaningful provider titles are retained, and failure reasons stay independent of the title. Without a target, keep the normal fallback.
 
@@ -247,7 +253,7 @@ Nonempty Markdown renders below the tool in a four-sided frame spanning the tran
 
 Sanitize previews and Markdown, and wrap result bodies within the inset inside the frame (`PROTO-API-13`). Unframed transcript rows preserve the outer transcript inset. Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary, identical live and restored. Frames are local paint only and never alter history, Plain output, or daemon events.
 
-`ToolResultDisplay` carries Markdown, an optional `max_lines` visual-row hint, and an optional `header_suffix`. `result_max_lines` applies only with Markdown and is advisory, never a server-side cut; `result_header_suffix` is terminal-safe single-line text of at most 256 UTF-8 bytes at the very end of the header and may stand alone with empty Markdown.
+`ToolResultDisplay` carries Markdown, an optional `max_lines` visual-row hint, an optional `header_suffix`, and an optional `failure_reason`. `result_max_lines` applies only with Markdown and is advisory, never a server-side cut; `result_header_suffix` is terminal-safe single-line text of at most 256 UTF-8 bytes at the very end of the header and may stand alone with empty Markdown. `failure_reason` is an optional tool-owned reason honored only for confirmed failures and never rendered as Markdown or the header suffix.
 
 `[frontend.cli].tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 4, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch.
 
@@ -269,7 +275,7 @@ Built-in `shell` uses `stream`, pushes a bounded `tool` preview, and renders can
 
 `read` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
 
-`write` shows the original requested content as additions only on confirmed success, without reading the old file. Only when hooks rewrite it does the fence receive an original-request label; the label is not evidence of actual file contents.
+`write` on disk shows the original requested content as additions only on confirmed success, without reading the old file. On virtual targets it presents only the confirmed value-free status and permitted feedback, never the requested content as a diff; `content_withheld` suppresses content presentation entirely. Only a rewritten disk request receives an original-request label, which is not evidence of actual file contents.
 
 `edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
 
@@ -281,7 +287,7 @@ Built-in `shell` uses `stream`, pushes a bounded `tool` preview, and renders can
 
 Only `write`, `edit`, and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
 
-Legacy stored tool messages without valid presentation metadata use the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the complete display and replay rules.
+Legacy stored tool messages without valid presentation metadata use the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference; legacy rows without the trusted reason marker use the shared generic failure projection. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the complete display and replay rules.
 
 A running child reference's preview uses only one latest visible activity from the exact linked child's authoritative session and execution identity, never guessed history, arguments, or bridge text. It is live-only, retired on completion or ownership loss, and adds no parent messages, persistence, model input, or event payloads.
 

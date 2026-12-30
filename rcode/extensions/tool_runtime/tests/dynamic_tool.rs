@@ -142,6 +142,7 @@ impl Tool for ProbeTool {
             mode: ToolPresentationMode::Inline,
             title: Some(format!("Title {}", self.name)),
             summary: Some("target summary".to_string()),
+            ..Default::default()
         }
     }
 

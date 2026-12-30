@@ -2895,6 +2895,24 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
             .expect("presentation metadata")
             .syntax()
     };
+    for name in [
+        "session_store.backend",
+        "session_store.data_dir",
+        "session_store.fsync_on_append",
+    ] {
+        let guide = metadata
+            .iter()
+            .find(|item| item.key().name() == name)
+            .expect("presentation metadata")
+            .guide()
+            .expect("recommended key has a usage guide");
+        assert!(!guide.trim().is_empty());
+        assert!(guide.chars().count() <= 8_000);
+        assert!(guide
+            .chars()
+            .all(|character| !character.is_control() || character == '\n' || character == '\t'));
+        assert!(guide.contains("```toml"));
+    }
     assert_eq!(
         syntax_for("session_store.backend"),
         Some(InputSyntax::Enum(&["memory", "jsonl"]))

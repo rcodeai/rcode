@@ -2969,11 +2969,13 @@ fn paired_background_request(
 pub(crate) fn background_unknown_report(
     ack: &BgTaskAck,
     request: ToolCallRequest,
+    target: Option<String>,
 ) -> CoreResult<BgTaskReport> {
     let report = BgTaskReport {
         version: BGTASK_RECORD_VERSION,
         task_id: ack.task_id.clone(),
         description: ack.description.clone(),
+        target,
         policy: ack.policy,
         status: BgTaskStatus::OutcomeUnknown,
         origin: ack.origin.clone(),
@@ -3032,7 +3034,11 @@ pub(crate) fn unresolved_background_reports(
             continue;
         }
         let request = paired_background_request(history, index, &ack);
-        reports.push(background_unknown_report(&ack, request)?);
+        let target =
+            rcode_protocol::SubagentMessage::from_dialog_for(session_id, agent_id, message)
+                .presentation
+                .and_then(|presentation| presentation.target);
+        reports.push(background_unknown_report(&ack, request, target)?);
     }
     Ok(reports)
 }
@@ -6556,6 +6562,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new(task_id),
             description: "background work".to_string(),
+            target: None,
             policy: BgTaskPolicy::Always,
             status,
             origin: BgTaskOrigin {

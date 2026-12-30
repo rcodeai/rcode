@@ -221,6 +221,131 @@ const VIRTUAL_FILES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     min_items: None, max_items: None, unique: false, rule: None,
 });
 
+const WORKSPACE_ROOT_GUIDE: &str = r#"`workspace_root` sets the boundary for built-in file tools and shell working directories.
+
+- A leading `~` or `~/...` expands against the configured home directory; `~name` stays literal.
+- An absolute path is fixed. A relative path (including `.`) is kept lexical: session-bound calls resolve it against that session's directory, and unbound or legacy calls use the process working directory.
+- A narrowed child workspace remains a hard ceiling that rules and approval cannot widen.
+
+Calls already running keep the policy and limits captured when they started; a committed reload affects only later captures.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+workspace_root = "~/projects/example"
+```"#;
+
+const DURATION_GUIDE: &str = r#"`default_timeout_ms`, `bgtask_auto_after_ms`, and `bgtask_wake_delay_ms` accept a nonnegative integer number of milliseconds or a duration string: ASCII decimal digits followed by exactly one case-sensitive unit `ms`, `s`, `m`, `h`, or `d`. Signs, fractions, whitespace, bare numeric strings, compound expressions, unknown units, rounding, and overflow are rejected.
+
+- `default_timeout_ms` bounds each tool call and must be at least 50 ms.
+- `bgtask_auto_after_ms` is the threshold for moving a long-running call to background execution; it is a transfer threshold, not an execution deadline.
+- `bgtask_wake_delay_ms` debounces waking the owner after background completion; it is not an execution deadline.
+
+`default_timeout_ms` is captured per call, and both background timing values are captured per invocation. A committed reload changes future captures only; running calls retain their captured values.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+default_timeout_ms = "2m"
+bgtask_auto_after_ms = 30000
+bgtask_wake_delay_ms = "5s"
+```"#;
+
+const MAX_OUTPUT_BYTES_GUIDE: &str = r#"`max_output_bytes` caps returned output for each tool call.
+
+Use a nonnegative integer byte count or a strict byte-size string: ASCII decimal digits followed by exactly one case-sensitive unit `B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, or `TiB`. `KB`/`MB`/`GB`/`TB` are powers of 1000; `KiB`/`MiB`/`GiB`/`TiB` are powers of 1024. Signs, fractions, whitespace, bare numeric strings, and rounding are rejected, and the value must be at least 256 bytes.
+
+Output beyond the cap is truncated on a UTF-8 boundary and marked truncated. The limit is captured per call, so a reload affects only calls that start later.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+max_output_bytes = "32KiB"
+```"#;
+
+const EDIT_SELECTION_GUIDE: &str = r#"`edit_mode` selects the default edit grammar; `edit_rules` can override it by ordered rules. Both are captured into a session when it starts: a reload changes future sessions and the default `edit_mode` for unbound invocations, but not an existing bound session's captured mode and rules. An unbound or legacy invocation without captured settings uses the current owner default `edit_mode` and no rules.
+
+- `edit_mode` is one of `replace`, `patch`, `apply_patch`, `hashline`, or `sloppy`.
+- Each `edit_rules` entry requires `mode` and accepts only optional, nonempty string selectors `agent`, `role`, `provider`, `model`, and `thinking_level`.
+- `agent` must be exactly `main` or `subagent`. For the other selectors, `*` matches zero or more characters; matching is case-sensitive against the whole value.
+- A missing attribute never satisfies a selector. The first rule whose present selectors all match wins; otherwise `edit_mode` applies.
+- `thinking_level` uses canonical thinking tokens; `default` means no explicit level and is distinct from `none`.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+edit_mode = "patch"
+
+[[tool_runtime.edit_rules]]
+mode = "hashline"
+agent = "subagent"
+model = "example-*"
+```"#;
+
+const FILE_POLICY_GUIDE: &str = r#"`file_policy` is an ordered list of first-match rules for built-in `read`, `write`, and `edit` operations on disk targets.
+
+Each rule accepts only `path` (required nonempty string without NUL), optional `operation` (`read`, `write`, or `edit`; omitted matches all), optional `recursive` (default `false`), and required `action` (`allow`, `deny`, or `ask`). A relative `path` is anchored at the original workspace root, and both paths normalize lexically before comparison. `recursive = true` matches the path and its descendants; `recursive = false` matches only that normalized path.
+
+Both the requested path and the symlink-resolved path (and both endpoints of a move) are evaluated, and the strictest result wins: narrowed-child ceiling, then explicit deny, then ask, then allow. When no rule matches, a target inside the effective workspace allows and a target outside it asks. A strictly narrowed child workspace is a hard ceiling that no rule or approval can override. Virtual targets use `virtual_files` instead.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+
+[[tool_runtime.file_policy]]
+path = "internal"
+operation = "read"
+recursive = true
+action = "deny"
+
+[[tool_runtime.file_policy]]
+path = "generated"
+action = "ask"
+```"#;
+
+const VIRTUAL_FILES_GUIDE: &str = r#"`virtual_files` is an ordered list of first-match rules for virtual `prefix://suffix` targets used by `read`, `write`, and `edit`. Disk targets are governed by `file_policy`.
+
+Each rule accepts only `path` (required virtual target match text), optional `operation` (`read`, `write`, or `edit`; omitted matches all), and required `action` (`allow`, `deny`, or `ask`). Schemes must be valid and unreserved, and suffixes nonempty. Matching is exact and case-sensitive except for one trailing `*`, which matches any suffix prefix; a trailing `\*` (backslash then star) matches one literal trailing `*`. All other characters are literal, with no extra wildcards, decoding, normalization, or filesystem resolution.
+
+The first matching rule wins over a provider's default action. A matched `deny` rejects before provider callbacks or approval; a matched `ask` requests approval; a matched `allow` authorizes only what the provider still permits, so read-only providers cannot be made writable and explicit rules or approval never bypass trust, scope, or generation checks.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+
+[[tool_runtime.virtual_files]]
+path = "docs://notes/*"
+operation = "read"
+action = "allow"
+```"#;
+
+const ENABLE_BUILTIN_FS_GUIDE: &str = r#"`enable_builtin_fs` controls visibility of the built-in `read`, `write`, and `edit` tools. A committed change applies to future tool lookups; an already-resolved call keeps its handle and finishes under the policy it captured. Disabling does not remove the reserved names or bypass file and workspace policy.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+enable_builtin_fs = false
+```"#;
+
+const SUBAGENT_TOOLS_GUIDE: &str = r#"`enable_builtin_subagent_tool` exposes `spawn_subagent` and lets that child be resumed; `enable_custom_subagent` exposes `spawn_custom_subagent` for custom model, prompt, or iteration overrides and lets that child be resumed. `resume_subagent` is exposed while either switch is enabled.
+
+The bridges are bound once after startup validation only when a subagent spawner service is present. If no spawner was available then, later enabling these switches cannot create the missing bridge. Changes affect future tool lookups; a call that already resolved its tool keeps it. Both spawn tools describe `allowed_tools` as optional: omit it to inherit parent and role permissions, pass a subset to narrow them, or pass `[]` to disable all tools.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+enable_builtin_subagent_tool = true
+enable_custom_subagent = true
+```"#;
+
 #[derive(Clone)]
 pub(crate) struct OwnerBindings {
     registry: Arc<BindingRegistry>,
@@ -654,6 +779,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         WORKSPACE_ROOT_PRESENTATION,
         "set the workspace boundary for file and command access",
+        Some(WORKSPACE_ROOT_GUIDE),
         Some(InputSyntax::ConstrainedString("nonempty path without NUL; leading ~ expands using the configured home")),
         WORKSPACE_ROOT_FIELD,
         WORKSPACE_ROOT_DEFAULT,
@@ -663,6 +789,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         DEFAULT_TIMEOUT_MS_PRESENTATION,
         "limit the duration of each tool call",
+        Some(DURATION_GUIDE),
         Some(TIMEOUT_SYNTAX),
         DEFAULT_TIMEOUT_MS_FIELD,
         DEFAULT_TIMEOUT_MS_DEFAULT,
@@ -672,6 +799,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         BGTASK_AUTO_AFTER_MS_PRESENTATION,
         "move long-running tool calls to background execution after this delay",
+        Some(DURATION_GUIDE),
         Some(DURATION_SYNTAX),
         BGTASK_AUTO_AFTER_MS_FIELD,
         BGTASK_AUTO_AFTER_MS_DEFAULT,
@@ -681,6 +809,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         BGTASK_WAKE_DELAY_MS_PRESENTATION,
         "wait for quiet before waking an owner for background task completion",
+        Some(DURATION_GUIDE),
         Some(DURATION_SYNTAX),
         BGTASK_WAKE_DELAY_MS_FIELD,
         BGTASK_WAKE_DELAY_MS_DEFAULT,
@@ -690,6 +819,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         MAX_OUTPUT_BYTES_PRESENTATION,
         "limit returned output bytes for each tool call",
+        Some(MAX_OUTPUT_BYTES_GUIDE),
         Some(OUTPUT_SYNTAX),
         MAX_OUTPUT_BYTES_FIELD,
         MAX_OUTPUT_BYTES_DEFAULT,
@@ -699,6 +829,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         MAX_PARALLEL_CALLS_PRESENTATION,
         "limit concurrent tool calls in a batch",
+        None,
         Some(InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None })),
         MAX_PARALLEL_CALLS_FIELD,
         MAX_PARALLEL_CALLS_DEFAULT,
@@ -708,6 +839,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLE_BUILTIN_FS_PRESENTATION,
         "enable built-in file reading, writing, and editing",
+        Some(ENABLE_BUILTIN_FS_GUIDE),
         Some(InputSyntax::Bool),
         ENABLE_BUILTIN_FS_FIELD,
         ENABLE_BUILTIN_FS_DEFAULT,
@@ -717,6 +849,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         EDIT_MODE_PRESENTATION,
         "select the default edit tool grammar captured for new sessions",
+        Some(EDIT_SELECTION_GUIDE),
         Some(InputSyntax::Enum(EDIT_MODE_SYNTAX)),
         EDIT_MODE_FIELD,
         EDIT_MODE_DEFAULT,
@@ -726,6 +859,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         EDIT_RULES_PRESENTATION,
         "override the edit tool grammar by ordered selector rules",
+        Some(EDIT_SELECTION_GUIDE),
         Some(EDIT_RULES_SYNTAX),
         EDIT_RULES_FIELD,
         EDIT_RULES_DEFAULT,
@@ -735,20 +869,27 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         FILE_POLICY_PRESENTATION,
         "allow, deny, or ask file operations by ordered rule",
+        Some(FILE_POLICY_GUIDE),
         Some(FILE_POLICY_SYNTAX),
         FILE_POLICY_FIELD,
         FILE_POLICY_DEFAULT,
         FILE_POLICY_FINAL,
     )?;
     register_presentation(
-        registration, VIRTUAL_FILES_PRESENTATION,
-        "allow, deny, or ask virtual file operations by ordered rule", Some(VIRTUAL_FILES_SYNTAX),
-        VIRTUAL_FILES_FIELD, VIRTUAL_FILES_DEFAULT, VIRTUAL_FILES_FINAL,
+        registration,
+        VIRTUAL_FILES_PRESENTATION,
+        "allow, deny, or ask virtual file operations by ordered rule",
+        Some(VIRTUAL_FILES_GUIDE),
+        Some(VIRTUAL_FILES_SYNTAX),
+        VIRTUAL_FILES_FIELD,
+        VIRTUAL_FILES_DEFAULT,
+        VIRTUAL_FILES_FINAL,
     )?;
     register_presentation(
         registration,
         ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION,
         "enable spawning configured subagents",
+        Some(SUBAGENT_TOOLS_GUIDE),
         Some(InputSyntax::Bool),
         ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
         ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
@@ -758,6 +899,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLE_CUSTOM_SUBAGENT_PRESENTATION,
         "enable custom subagent model and prompt overrides",
+        Some(SUBAGENT_TOOLS_GUIDE),
         Some(InputSyntax::Bool),
         ENABLE_CUSTOM_SUBAGENT_FIELD,
         ENABLE_CUSTOM_SUBAGENT_DEFAULT,
@@ -769,6 +911,7 @@ pub(crate) fn register_presentation<T>(
     registration: &OwnerRegistration,
     key: PresentationKey,
     description: &'static str,
+    guide: Option<&'static str>,
     syntax: Option<InputSyntax>,
     field: FieldKey,
     default_fact: FactKey<T>,
@@ -780,6 +923,10 @@ pub(crate) fn register_presentation<T>(
         [default_fact.id(), final_fact.id()],
         [field],
     );
+    let declaration = match guide {
+        Some(guide) => declaration.with_guide(guide),
+        None => declaration,
+    };
     let declaration = match syntax {
         Some(syntax) => declaration.with_syntax(syntax),
         None => declaration,

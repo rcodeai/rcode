@@ -6,12 +6,32 @@ use std::path::{Component, Path, MAIN_SEPARATOR};
 
 const DIFF_LANGUAGE: &str = "diff";
 
-/// Projects one parsed path field into a compact display title.
+/// Provider-extra key recording that a disk `read` clipped content with its own bound.
+///
+/// Spec: TOOL-API-04, PROTO-API-13
+pub(crate) const READ_FILE_CLIPPED_EXTRA: &str = "clipped";
+
+/// Whether accepted provider extra reports trusted disk `read` clipping.
+///
+/// The executor uses this trusted, output-independent observation to mark the result as
+/// truncated rather than inferring clipping from the rendered text.
+///
+/// Spec: TOOL-API-04, PROTO-API-13
+pub(crate) fn read_extra_clipped(
+    extra: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    extra.is_some_and(|extra| {
+        extra.get(READ_FILE_CLIPPED_EXTRA) == Some(&serde_json::Value::Bool(true))
+    })
+}
+
+/// Projects one parsed path field into a compact display target.
 ///
 /// Syntactic URI targets (`prefix://suffix` under Protocol URI-candidate and scheme syntax,
 /// honoring Windows drive precedence and including reserved or unregistered prefixes) retain the
-/// original prefix and the first and last slash-separated suffix segments, with `…` replacing
-/// omitted middle segments; URIs with at most two suffix segments are unchanged.
+/// original prefix and the first two and last slash-separated suffix segments, with `…` replacing
+/// omitted middle segments when there are more than three suffix segments; URIs with at most
+/// three suffix segments are unchanged.
 ///
 /// Disk targets preserve the full basename. At most one parent component is kept, with a leading
 /// `…` when earlier directories are omitted, and components are joined with the native path
@@ -117,6 +137,9 @@ fn valid_uri_scheme(prefix: &str) -> bool {
 fn compact_uri(path: &str, prefix: &str, suffix: &str) -> String {
     let mut segments = suffix.split('/');
     let first = segments.next().unwrap_or_default();
+    let Some(second) = segments.next() else {
+        return escape_controls(path);
+    };
     let Some(_) = segments.next() else {
         return escape_controls(path);
     };
@@ -126,13 +149,58 @@ fn compact_uri(path: &str, prefix: &str, suffix: &str) -> String {
     for segment in segments {
         last = segment;
     }
-    let mut output = String::with_capacity(prefix.len() + first.len() + last.len() + 8);
+    let mut output =
+        String::with_capacity(prefix.len() + first.len() + second.len() + last.len() + 9);
     output.push_str(prefix);
     output.push_str("://");
     output.push_str(&escape_controls(first));
+    output.push('/');
+    output.push_str(&escape_controls(second));
     output.push_str("/…/");
     output.push_str(&escape_controls(last));
     output
+}
+
+/// Appends requested line and character bounds to a compact read target.
+///
+/// Line bounds use `:` and character bounds use `@`; equal endpoints collapse to one value and
+/// an omitted endpoint stays open with a bare `-`. Bounds come only from positive integer fields
+/// of the original arguments object and never alter the projected path.
+///
+/// Spec: TOOL-API-04, PROTO-API-13
+pub(crate) fn read_target(path: &str, input: &serde_json::Value) -> String {
+    let mut target = compact_path(path);
+    if target.is_empty() {
+        return target;
+    }
+    if let Some(range) = bound_range(input, "start_line", "end_line") {
+        target.push(':');
+        target.push_str(&range);
+    }
+    if let Some(range) = bound_range(input, "start_char", "end_char") {
+        target.push('@');
+        target.push_str(&range);
+    }
+    target
+}
+
+fn bound_range(input: &serde_json::Value, start_key: &str, end_key: &str) -> Option<String> {
+    let object = input.as_object()?;
+    let start = positive_bound(object.get(start_key));
+    let end = positive_bound(object.get(end_key));
+    match (start, end) {
+        (None, None) => None,
+        (Some(start), Some(end)) if start == end => Some(start.to_string()),
+        (Some(start), Some(end)) => Some(format!("{start}-{end}")),
+        (Some(start), None) => Some(format!("{start}-")),
+        (None, Some(end)) => Some(format!("-{end}")),
+    }
+}
+
+fn positive_bound(value: Option<&serde_json::Value>) -> Option<u64> {
+    value
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value > 0)
 }
 
 fn escape_controls(value: &str) -> String {
@@ -229,6 +297,7 @@ fn longest_backtick_run(text: &str) -> usize {
 mod tests {
     use super::{
         additions_only_diff_markdown, compact_path, diff_fence, fenced_literal_markdown,
+        read_extra_clipped, read_target, READ_FILE_CLIPPED_EXTRA,
     };
     use std::path::MAIN_SEPARATOR;
 
@@ -325,7 +394,7 @@ mod tests {
     fn compact_path_projects_syntactic_uri_titles() {
         assert_eq!(
             compact_path("mem://project/docs/archive/notes/today.md"),
-            "mem://project/…/today.md"
+            "mem://project/docs/…/today.md"
         );
         assert_eq!(
             compact_path("mem://project/today.md"),
@@ -334,18 +403,147 @@ mod tests {
         assert_eq!(compact_path("mem://today.md"), "mem://today.md");
         assert_eq!(compact_path("mem://"), "mem://");
         assert_eq!(
+            compact_path("mem://one/two/three"),
+            "mem://one/two/three"
+        );
+        assert_eq!(
+            compact_path("mem://one/two/three/four"),
+            "mem://one/two/…/four"
+        );
+        assert_eq!(
+            compact_path("mem://one/two/three/four/five"),
+            "mem://one/two/…/five"
+        );
+        assert_eq!(
+            compact_path("HTTPS://example.com/a/b/c/d"),
+            "HTTPS://example.com/a/…/d"
+        );
+        assert_eq!(
             compact_path("HTTPS://example.com/a/b/c"),
-            "HTTPS://example.com/…/c"
+            "HTTPS://example.com/a/…/c"
+        );
+        assert_eq!(
+            compact_path("HTTPS://example.com/a/b"),
+            "HTTPS://example.com/a/b"
         );
         assert_eq!(
             compact_path("file:///home/user/docs/notes.txt"),
-            "file:///…/notes.txt"
+            "file:///home/…/notes.txt"
         );
         assert_eq!(
             compact_path("x-custom+1.0://a/b/c/d"),
-            "x-custom+1.0://a/…/d"
+            "x-custom+1.0://a/b/…/d"
         );
-        assert_eq!(compact_path("mem://project/docs/"), "mem://project/…/");
+        assert_eq!(compact_path("mem://project/docs/"), "mem://project/docs/");
+    }
+
+    #[test]
+    fn read_target_appends_line_and_character_bounds() {
+        use serde_json::json;
+        assert_eq!(read_target("src/main.rs", &json!({})), "src/main.rs");
+        assert_eq!(
+            read_target("src/main.rs", &json!({ "start_line": 10 })),
+            "src/main.rs:10-"
+        );
+        assert_eq!(
+            read_target("src/main.rs", &json!({ "end_line": 20 })),
+            "src/main.rs:-20"
+        );
+        assert_eq!(
+            read_target(
+                "src/main.rs",
+                &json!({ "start_line": 10, "end_line": 20 })
+            ),
+            "src/main.rs:10-20"
+        );
+        assert_eq!(
+            read_target(
+                "src/main.rs",
+                &json!({ "start_line": 10, "end_line": 10 })
+            ),
+            "src/main.rs:10"
+        );
+        assert_eq!(
+            read_target(
+                "src/main.rs",
+                &json!({ "start_char": 301, "end_char": 600 })
+            ),
+            "src/main.rs@301-600"
+        );
+        assert_eq!(
+            read_target("src/main.rs", &json!({ "start_char": 301 })),
+            "src/main.rs@301-"
+        );
+        assert_eq!(
+            read_target("src/main.rs", &json!({ "end_char": 600 })),
+            "src/main.rs@-600"
+        );
+        assert_eq!(
+            read_target(
+                "src/main.rs",
+                &json!({ "start_char": 301, "end_char": 301 })
+            ),
+            "src/main.rs@301"
+        );
+        assert_eq!(
+            read_target(
+                "src/main.rs",
+                &json!({
+                    "start_line": 10,
+                    "end_line": 10,
+                    "start_char": 301,
+                    "end_char": 600
+                })
+            ),
+            "src/main.rs:10@301-600"
+        );
+        assert_eq!(
+            read_target(
+                "mem://project/docs/archive/notes/today.md",
+                &json!({ "start_line": 2, "end_line": 4, "start_char": 5 })
+            ),
+            "mem://project/docs/…/today.md:2-4@5-"
+        );
+    }
+
+    #[test]
+    fn read_target_ignores_invalid_bounds_and_escapes_paths() {
+        use serde_json::json;
+        assert_eq!(
+            read_target("", &json!({ "start_line": 3, "end_char": 9 })),
+            ""
+        );
+        assert_eq!(
+            read_target(
+                "dir/line\nbreak.rs",
+                &json!({
+                    "start_line": 0,
+                    "end_line": -3,
+                    "start_char": "5",
+                    "end_char": 1.5
+                })
+            ),
+            compact_path("dir/line\nbreak.rs")
+        );
+        assert_eq!(
+            read_target("src/main.rs", &json!(["not", "an", "object"])),
+            "src/main.rs"
+        );
+    }
+
+    #[test]
+    fn read_extra_clipping_requires_trusted_true_flag() {
+        use serde_json::{json, Map, Value};
+        let mut extra = Map::new();
+        assert!(!read_extra_clipped(None));
+        assert!(!read_extra_clipped(Some(&extra)));
+        extra.insert(READ_FILE_CLIPPED_EXTRA.to_string(), Value::Bool(false));
+        assert!(!read_extra_clipped(Some(&extra)));
+        extra.insert(READ_FILE_CLIPPED_EXTRA.to_string(), Value::Bool(true));
+        assert!(read_extra_clipped(Some(&extra)));
+        let mut other = Map::new();
+        other.insert("unrelated".to_string(), json!(true));
+        assert!(!read_extra_clipped(Some(&other)));
     }
 
     #[test]
@@ -364,7 +562,7 @@ mod tests {
     fn compact_path_escapes_controls_in_uri_titles() {
         assert_eq!(
             compact_path("mem://pro\nject/docs/archive/end\u{1b}[2J.txt"),
-            "mem://pro\\nject/…/end\\u{1b}[2J.txt"
+            "mem://pro\\nject/docs/…/end\\u{1b}[2J.txt"
         );
         assert_eq!(
             compact_path("mem://a/line\nbreak.txt"),
@@ -373,7 +571,7 @@ mod tests {
         let rendered = compact_path("mem://pro\u{2028}ject/docs/end\t.txt");
         assert!(!rendered.chars().any(char::is_control));
         assert!(!rendered.contains('\u{2028}'));
-        assert_eq!(rendered, "mem://pro\\u{2028}ject/…/end\\t.txt");
+        assert_eq!(rendered, "mem://pro\\u{2028}ject/docs/end\\t.txt");
     }
 
     #[cfg(windows)]

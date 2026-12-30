@@ -332,6 +332,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new("job-projection"),
             description: "run lookup".to_string(),
+            target: None,
             policy: BgTaskPolicy::Always,
             status: BgTaskStatus::Succeeded,
             origin: BgTaskOrigin {

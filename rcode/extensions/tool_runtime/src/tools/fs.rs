@@ -3,8 +3,11 @@
 //!
 //! Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03
 
+pub(crate) mod selection;
+
+use self::selection::{ReadSelection, SelectedText};
 use super::checked_io;
-use super::render::compact_path;
+use super::render::{compact_path, read_target, READ_FILE_CLIPPED_EXTRA};
 use crate::config::EditMode as ConfigEditMode;
 use crate::events::Identity;
 use crate::executor::DESCRIPTION_ARGUMENT;
@@ -36,12 +39,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const PATH_ARGUMENT: &str = "path";
 const CONTENT_ARGUMENT: &str = "content";
 const CREATE_PARENTS_ARGUMENT: &str = "create_parents";
+const START_LINE_ARGUMENT: &str = "start_line";
+const END_LINE_ARGUMENT: &str = "end_line";
+const START_CHAR_ARGUMENT: &str = "start_char";
+const END_CHAR_ARGUMENT: &str = "end_char";
 const READ_FILE_DISPLAY_ID: &str = "rcode.read";
 const WRITE_FILE_DISPLAY_ID: &str = "rcode.write";
 const READ_FILE_LEN_EXTRA: &str = "file_len";
 const READ_FILE_FORMAT_EXTRA: &str = "format";
 const READ_FILE_FORMAT_HASHLINE: &str = "hashline";
 const READ_FILE_FORMAT_TEXT: &str = "text";
+const READ_FILE_TOTAL_LINES_EXTRA: &str = "total_lines";
+const READ_FILE_TOTAL_CHARS_EXTRA: &str = "total_chars";
+const READ_FILE_RETURNED_LINES_EXTRA: &str = "returned_lines";
+const READ_FILE_SELECTED_EXTRA: &str = "selected";
+const READ_IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024 + 13;
+const READ_IMAGE_TOO_LARGE: &str = "image exceeds the maximum supported size";
+const READ_RANGE_IMAGE_ERROR: &str = "read line or character bounds are not supported for images";
 const REQUESTED_ADDITIONS_LABEL: &str = "Requested additions";
 const MAX_SYMLINK_DEPTH: usize = 40;
 
@@ -761,19 +775,41 @@ fn take_file_description(arguments: &mut Map<String, Value>) -> CoreResult<Optio
         .map(|description| description.map(str::to_owned))
 }
 
-/// Projects only the parsed `path` field into a compact provider title. Missing, non-string, or
-/// empty targets leave the provider title unset so the executor keeps the normal fallback.
+/// Projects the parsed `path` and requested read bounds into the separate compact target field.
+/// Missing, non-string, or empty targets leave the target unset for the normal fallback.
 ///
 /// Spec: TOOL-API-04, PROTO-API-13
-fn path_presentation(call: &ToolCallRequest) -> ToolPresentationHints {
-    let title = call
+fn read_path_presentation(call: &ToolCallRequest) -> ToolPresentationHints {
+    let target = call
         .arguments
         .get(PATH_ARGUMENT)
         .and_then(Value::as_str)
-        .map(compact_path)
-        .filter(|title| !title.trim().is_empty());
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| {
+            read_target(
+                path,
+                &Value::Object(call.arguments.clone()),
+            )
+        });
     ToolPresentationHints {
-        title,
+        target,
+        ..ToolPresentationHints::default()
+    }
+}
+
+/// Projects only the parsed `path` field into the separate compact target field for `write`.
+/// Missing, non-string, or empty targets leave the target unset for the normal fallback.
+///
+/// Spec: TOOL-API-04, PROTO-API-13
+fn write_path_presentation(call: &ToolCallRequest) -> ToolPresentationHints {
+    let target = call
+        .arguments
+        .get(PATH_ARGUMENT)
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map(compact_path);
+    ToolPresentationHints {
+        target,
         ..ToolPresentationHints::default()
     }
 }
@@ -922,13 +958,43 @@ struct ReadDefinitionCache {
 impl ReadDefinitionCache {
     fn new() -> Self {
         let parameters = || {
-            vec![parameter(
-                PATH_ARGUMENT,
-                "Path relative to the workspace root, or an absolute path inside it",
-                ParamType::String,
-                true,
-                None,
-            )]
+            vec![
+                parameter(
+                    PATH_ARGUMENT,
+                    "Path relative to the workspace root, or an absolute path inside it",
+                    ParamType::String,
+                    true,
+                    None,
+                ),
+                parameter(
+                    START_LINE_ARGUMENT,
+                    "Optional 1-based inclusive first source line to read",
+                    ParamType::Integer,
+                    false,
+                    None,
+                ),
+                parameter(
+                    END_LINE_ARGUMENT,
+                    "Optional 1-based inclusive last source line to read",
+                    ParamType::Integer,
+                    false,
+                    None,
+                ),
+                parameter(
+                    START_CHAR_ARGUMENT,
+                    "Optional 1-based inclusive first Unicode scalar position relative to the selected lines",
+                    ParamType::Integer,
+                    false,
+                    None,
+                ),
+                parameter(
+                    END_CHAR_ARGUMENT,
+                    "Optional 1-based inclusive last Unicode scalar position relative to the selected lines",
+                    ParamType::Integer,
+                    false,
+                    None,
+                ),
+            ]
         };
         Self {
             plain: ToolDefinition {
@@ -999,7 +1065,7 @@ impl ReadFileTool {
         _mode: ConfigEditMode,
         call: &ToolCallRequest,
     ) -> ToolPresentationHints {
-        path_presentation(call)
+        read_path_presentation(call)
     }
 }
 
@@ -1022,7 +1088,7 @@ impl Tool for ReadFileTool {
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
-        path_presentation(call)
+        read_path_presentation(call)
     }
 
     fn output_is_error(&self, output: &str) -> bool {
@@ -1045,7 +1111,7 @@ impl Tool for ReadFileTool {
         _call: &ToolCallRequest,
         result: &ToolCallResult,
         extra: Option<&Map<String, Value>>,
-        _hook_rewritten: bool,
+        hook_rewritten: bool,
     ) -> Option<ToolResultDisplay> {
         if result.is_error {
             return virtual_output::virtual_failure_reason(&result.output, extra).map(
@@ -1063,23 +1129,39 @@ impl Tool for ReadFileTool {
             .and_then(|extra| extra.get(READ_FILE_FORMAT_EXTRA))
             .and_then(Value::as_str)
             == Some(READ_FILE_FORMAT_HASHLINE);
-        if virtual_output::trusted_virtual_extra(extra) {
+        let suffix = if virtual_output::trusted_virtual_extra(extra) {
             let (output, truncated) = virtual_output::read_output(&result.output)?;
-            let count = output.lines().count().saturating_sub(usize::from(hashline && !output.is_empty()));
-            let label = if count == 1 { "line" } else { "lines" };
-            let suffix = if truncated {
-                format!("{count} {label} shown (partial)")
+            if read_stats(extra).is_some() {
+                read_information_suffix(
+                    &output,
+                    hashline,
+                    truncated,
+                    extra,
+                    hook_rewritten,
+                )
             } else {
-                format!("{count} {label}")
-            };
-            return Some(ToolResultDisplay {
-                markdown: String::new(),
-                max_lines: None,
-                header_suffix: Some(suffix),
-                failure_reason: None,
-            });
-        }
-        let suffix = read_file_header_suffix(result, extra, hashline);
+                let count = output
+                    .lines()
+                    .count()
+                    .saturating_sub(usize::from(hashline && !output.is_empty()));
+                let label = if count == 1 { "line" } else { "lines" };
+                if truncated {
+                    format!("{count} {label} shown (partial)")
+                } else {
+                    format!("{count} {label}")
+                }
+            }
+        } else if read_stats(extra).is_some() {
+            read_information_suffix(
+                &result.output,
+                hashline,
+                result.truncated,
+                extra,
+                hook_rewritten,
+            )
+        } else {
+            read_file_header_suffix(result, extra, hashline)
+        };
         Some(ToolResultDisplay {
             markdown: String::new(),
             max_lines: None,
@@ -1130,11 +1212,19 @@ impl ReadFileTool {
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_default();
         let description = take_file_description(&mut arguments)?;
+        let selection = ReadSelection::parse_object(&arguments)?;
         let execution_id = presentation
             .as_ref()
             .map(|presentation| presentation.snapshot().execution_id)
             .unwrap_or_default();
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
+        let cap = workspace_policy.max_output_bytes;
+        let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
+        let format = if hashline_mode {
+            READ_FILE_FORMAT_HASHLINE
+        } else {
+            READ_FILE_FORMAT_TEXT
+        };
         match parse_virtual_target(path) {
             Ok(None) => {}
             target => {
@@ -1148,20 +1238,7 @@ impl ReadFileTool {
                     None
                 };
                 let credit_id = direct_credit_id.as_deref().unwrap_or(&execution_id);
-                if let Some(presentation) = &presentation {
-                    let mut extra = Map::new();
-                    extra.insert(virtual_output::VIRTUAL_EXTRA.to_string(), Value::Bool(true));
-                    extra.insert(
-                        READ_FILE_FORMAT_EXTRA.to_string(),
-                        Value::String(if matches!(mode, ConfigEditMode::Hashline) {
-                            READ_FILE_FORMAT_HASHLINE
-                        } else {
-                            READ_FILE_FORMAT_TEXT
-                        }.to_string()),
-                    );
-                    let _ = presentation.submit_extra(extra);
-                }
-                let result = match target {
+                let route = match target {
                     Err(_) => Err(crate::virtual_access::malformed_target_error(scope, path)),
                     Ok(Some(_)) => {
                         read_virtual_route(
@@ -1173,15 +1250,66 @@ impl ReadFileTool {
                             &self.state,
                             mode,
                             credit_id,
+                            &selection,
                         )
                         .await
                     }
                     Ok(None) => unreachable!(),
                 };
-                let output = virtual_result(path, result, workspace_policy.max_output_bytes)?;
+                let finalized = match route {
+                    Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                    Err(error @ CoreError::ServiceMissing(_)) => return Err(error),
+                    other => other,
+                };
+                let output = match finalized {
+                    Ok(success) => {
+                        submit_read_extra(
+                            presentation.as_ref(),
+                            format,
+                            success.file_len,
+                            success.stats.as_ref(),
+                            success.truncated,
+                            true,
+                        );
+                        virtual_output::envelope(
+                            vec![TargetResult {
+                                path: path.to_string(),
+                                status: "success".to_string(),
+                                output: success.output,
+                                error: None,
+                                truncated: success.truncated,
+                                feedback: None,
+                            }
+                            .with_feedback(success.feedback)],
+                            cap,
+                        )
+                    }
+                    Err(error) => {
+                        submit_read_extra(
+                            presentation.as_ref(),
+                            format,
+                            None,
+                            None,
+                            false,
+                            true,
+                        );
+                        virtual_output::envelope(
+                            vec![TargetResult {
+                                path: path.to_string(),
+                                status: "failure".to_string(),
+                                output: None,
+                                error: Some(error.to_string()),
+                                truncated: false,
+                                feedback: None,
+                            }],
+                            cap,
+                        )
+                    }
+                };
                 if let Some(credit_id) = direct_credit_id {
                     if let Some((body, truncated)) = virtual_output::read_output(&output) {
-                        self.state.settle_virtual_read_call(scope, &credit_id, &body, truncated, mode);
+                        self.state
+                            .settle_virtual_read_call(scope, &credit_id, &body, truncated, mode);
                     } else {
                         self.state.discard_read_call(scope, &credit_id);
                     }
@@ -1200,73 +1328,429 @@ impl ReadFileTool {
         )
         .await?;
         let target = authorized.resolved_path.clone();
-        let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
 
         let mut file = authorized.open_checked().await?;
-        let cap = workspace_policy.max_output_bytes;
         let observed_len = file.metadata().await.ok().map(|metadata| metadata.len());
         let mut prefix = [0u8; 12];
         let mut prefix_len = 0;
         while prefix_len < prefix.len() {
-            let count = file.read(&mut prefix[prefix_len..]).await
+            let count = file
+                .read(&mut prefix[prefix_len..])
+                .await
                 .map_err(|error| policy::io_error("read file", &target, error))?;
-            if count == 0 { break; }
+            if count == 0 {
+                break;
+            }
             prefix_len += count;
         }
         let head = &prefix[..prefix_len];
-        let image = head.starts_with(b"\x89PNG\r\n\x1a\n")
-            || head.starts_with(b"\xff\xd8\xff")
-            || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"));
-        if image {
-            let manager = scope.service::<dyn ContextManager>()
+        if is_routed_image(head) {
+            if selection.is_explicit() {
+                return Err(policy::tool_error(READ_RANGE_IMAGE_ERROR));
+            }
+            let manager = scope
+                .service::<dyn ContextManager>()
                 .ok_or(CoreError::ServiceMissing("ContextManager"))?;
+            let limit = READ_IMAGE_MAX_BYTES.saturating_add(1);
             let mut bytes = head.to_vec();
-            file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes).await
-                .map_err(|error| policy::io_error("read file", &target, error))?;
-            let images = manager.normalize_images(&[ImageInput::Bytes { mime_type: None, bytes: bytes.into() }])?;
+            if bytes.len() < limit {
+                let remaining = u64::try_from(limit - bytes.len()).unwrap_or(u64::MAX);
+                file.take(remaining)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|error| policy::io_error("read file", &target, error))?;
+            }
+            if bytes.len() > READ_IMAGE_MAX_BYTES {
+                return Err(policy::tool_error(format!(
+                    "image '{}' {READ_IMAGE_TOO_LARGE}",
+                    target.display()
+                )));
+            }
+            let images = manager.normalize_images(&[ImageInput::Bytes {
+                mime_type: None,
+                bytes: bytes.into(),
+            }])?;
             virtual_output::set_images(images)?;
             return Ok(format!("Image: {}", target.display()));
         }
-        let read_limit = if hashline_mode { usize::MAX } else { cap.saturating_add(4) };
-        let mut bytes = head[..head.len().min(read_limit)].to_vec();
-        if bytes.len() < read_limit {
-            file.take(u64::try_from(read_limit - bytes.len()).unwrap_or(u64::MAX))
-                .read_to_end(&mut bytes).await
+        if hashline_mode {
+            let mut bytes = head.to_vec();
+            file.read_to_end(&mut bytes)
+                .await
                 .map_err(|error| policy::io_error("read file", &target, error))?;
+            let text = decode_text(bytes, usize::MAX)?;
+            let selected = hashline_selected(&selection, &text);
+            let stats = hashline_stats(&selection, &selected);
+            let clipped = selected.default_clipped;
+            let rendered = if execution_id.is_empty() {
+                self.state
+                    .render_read(scope, workspace_policy, &target, text, &selection, mode)
+            } else {
+                self.state.render_read_call(
+                    scope,
+                    workspace_policy,
+                    &target,
+                    text,
+                    &execution_id,
+                    &selection,
+                    mode,
+                )
+            };
+            submit_read_extra(
+                presentation.as_ref(),
+                format,
+                observed_len,
+                Some(&stats),
+                clipped,
+                false,
+            );
+            return Ok(rendered);
         }
-        let output = if hashline_mode {
-            decode_text(bytes, usize::MAX)?
-        } else {
-            decode_text(bytes, cap)?
-        };
-        // Hashline credit is keyed by the unique presentation execution id, not the reusable
-        // protocol call id; direct execution without a presentation credits immediately.
+        let mut scanner = selection.scanner(Some(cap));
+        scanner.push_bytes(head)?;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            if scope.cancellation().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let count = file
+                .read(&mut buffer)
+                .await
+                .map_err(|error| policy::io_error("read file", &target, error))?;
+            if count == 0 {
+                break;
+            }
+            scanner.push_bytes(&buffer[..count])?;
+        }
+        let selected = scanner.finish()?;
+        let PlainRead {
+            output,
+            stats,
+            clipped,
+        } = finish_plain_read(&selection, selected, cap);
         let rendered = if execution_id.is_empty() {
             self.state
-                .render_read(scope, workspace_policy, &target, output, mode)
+                .render_read(scope, workspace_policy, &target, output, &selection, mode)
         } else {
-            self.state
-                .render_read_call(scope, workspace_policy, &target, output, &execution_id, mode)
+            self.state.render_read_call(
+                scope,
+                workspace_policy,
+                &target,
+                output,
+                &execution_id,
+                &selection,
+                mode,
+            )
         };
-        if let Some(presentation) = presentation {
-            let format = if hashline_mode {
-                READ_FILE_FORMAT_HASHLINE
-            } else {
-                READ_FILE_FORMAT_TEXT
-            };
-            let mut extra = Map::new();
-            extra.insert(
-                READ_FILE_FORMAT_EXTRA.to_string(),
-                Value::String(format.to_string()),
-            );
-            if let Some(len) = observed_len {
-                extra.insert(READ_FILE_LEN_EXTRA.to_string(), Value::from(len));
-            }
-            // Display metadata is best-effort and never changes a successful read.
-            let _ = presentation.submit_extra(extra);
-        }
+        submit_read_extra(
+            presentation.as_ref(),
+            format,
+            observed_len,
+            Some(&stats),
+            clipped,
+            false,
+        );
         Ok(rendered)
     }
+}
+
+/// Trusted read-owned observations persisted for suffix replay.
+#[derive(Clone, Copy, Debug)]
+struct ReadStats {
+    total_lines: u64,
+    total_chars: u64,
+    returned_lines: u64,
+    selected: bool,
+}
+
+/// Selected plain-text output plus its trusted observations and truthful truncation flag.
+struct PlainRead {
+    output: String,
+    stats: ReadStats,
+    /// True when content was limited by the default 8,000-scalar omission or a hard byte budget.
+    clipped: bool,
+}
+
+/// Successful routed read output before envelope serialization.
+struct RouteReadSuccess {
+    output: Option<String>,
+    feedback: Option<VirtualFileFeedback>,
+    truncated: bool,
+    stats: Option<ReadStats>,
+    file_len: Option<u64>,
+}
+
+fn truncate_utf8(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text.truncate(boundary);
+}
+
+fn count_source_lines(text: &str) -> u64 {
+    u64::try_from(text.lines().count()).unwrap_or(u64::MAX)
+}
+
+fn finish_plain_read(
+    selection: &ReadSelection,
+    selected: SelectedText,
+    cap: usize,
+) -> PlainRead {
+    let SelectedText {
+        text: mut body,
+        total_lines,
+        total_chars,
+        line_range_count,
+        default_clipped,
+        hint,
+        capture_clipped,
+        ..
+    } = selected;
+    let mut clipped = capture_clipped || default_clipped;
+    let mut body_clipped = capture_clipped;
+    let hint_bytes = hint.as_ref().map_or(0, String::len);
+    if hint_bytes > 0 && hint_bytes <= cap {
+        let available = cap - hint_bytes;
+        if body.len() > available {
+            truncate_utf8(&mut body, available);
+            clipped = true;
+            body_clipped = true;
+        }
+    } else if body.len() > cap {
+        truncate_utf8(&mut body, cap);
+        clipped = true;
+        body_clipped = true;
+    }
+    let returned_lines = if selection.has_line_bounds() && !body_clipped {
+        line_range_count
+    } else {
+        count_source_lines(&body)
+    };
+    let stats = ReadStats {
+        total_lines,
+        total_chars,
+        returned_lines,
+        selected: selection.is_explicit(),
+    };
+    let output = if hint_bytes > 0 && hint_bytes <= cap {
+        let mut output = body;
+        if let Some(hint) = hint {
+            output.push_str(&hint);
+        }
+        output
+    } else {
+        body
+    };
+    PlainRead {
+        output,
+        stats,
+        clipped,
+    }
+}
+
+fn hashline_selected(selection: &ReadSelection, text: &str) -> SelectedText {
+    let (_, body) = omp_edit::text::strip_bom(text);
+    selection.select(body)
+}
+
+fn hashline_stats(selection: &ReadSelection, selected: &SelectedText) -> ReadStats {
+    ReadStats {
+        total_lines: selected.total_lines,
+        total_chars: selected.total_chars,
+        returned_lines: if selection.has_line_bounds() {
+            selected.line_range_count
+        } else {
+            u64::try_from(selected.lines.len()).unwrap_or(u64::MAX)
+        },
+        selected: selection.is_explicit(),
+    }
+}
+
+fn scan_text_bounded(
+    selection: &ReadSelection,
+    text: &str,
+    cap: usize,
+) -> CoreResult<SelectedText> {
+    let mut scanner = selection.scanner(Some(cap));
+    scanner.push_str(text);
+    scanner.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_read_extra(
+    presentation: Option<&ToolPresentationHandle>,
+    format: &str,
+    file_len: Option<u64>,
+    stats: Option<&ReadStats>,
+    clipped: bool,
+    virtual_dispatch: bool,
+) {
+    let Some(presentation) = presentation else {
+        return;
+    };
+    let mut extra = Map::new();
+    if virtual_dispatch {
+        extra.insert(
+            virtual_output::VIRTUAL_EXTRA.to_string(),
+            Value::Bool(true),
+        );
+    }
+    extra.insert(
+        READ_FILE_FORMAT_EXTRA.to_string(),
+        Value::String(format.to_string()),
+    );
+    if let Some(len) = file_len {
+        extra.insert(READ_FILE_LEN_EXTRA.to_string(), Value::from(len));
+    }
+    if let Some(stats) = stats {
+        extra.insert(
+            READ_FILE_TOTAL_LINES_EXTRA.to_string(),
+            Value::from(stats.total_lines),
+        );
+        extra.insert(
+            READ_FILE_TOTAL_CHARS_EXTRA.to_string(),
+            Value::from(stats.total_chars),
+        );
+        extra.insert(
+            READ_FILE_RETURNED_LINES_EXTRA.to_string(),
+            Value::from(stats.returned_lines),
+        );
+        extra.insert(
+            READ_FILE_SELECTED_EXTRA.to_string(),
+            Value::Bool(stats.selected),
+        );
+    }
+    if clipped {
+        extra.insert(READ_FILE_CLIPPED_EXTRA.to_string(), Value::Bool(true));
+    }
+    // Display metadata is best-effort and never changes a successful read.
+    let _ = presentation.submit_extra(extra);
+}
+
+fn read_stats(extra: Option<&Map<String, Value>>) -> Option<ReadStats> {
+    let extra = extra?;
+    let total_lines = extra.get(READ_FILE_TOTAL_LINES_EXTRA)?.as_u64()?;
+    let total_chars = extra.get(READ_FILE_TOTAL_CHARS_EXTRA)?.as_u64()?;
+    let returned_lines = extra.get(READ_FILE_RETURNED_LINES_EXTRA)?.as_u64()?;
+    let selected = extra
+        .get(READ_FILE_SELECTED_EXTRA)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(ReadStats {
+        total_lines,
+        total_chars,
+        returned_lines,
+        selected,
+    })
+}
+
+fn line_label(count: u64) -> String {
+    if count == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{count} lines")
+    }
+}
+
+/// Removes the trusted default-omission hint (or a clipped prefix of it) before counting visible
+/// source lines, so hint rows never inflate or distort returned-line statistics.
+fn strip_omission_hint<'a>(
+    body: &'a str,
+    stats: ReadStats,
+    truncated: bool,
+) -> &'a str {
+    let hint_expected = !stats.selected && stats.total_chars > selection::DEFAULT_READ_CHARS as u64;
+    if !hint_expected {
+        return body;
+    }
+    let hint = selection::omission_hint(stats.total_lines, stats.total_chars);
+    if let Some(prefix) = body.strip_suffix(&hint) {
+        return prefix;
+    }
+    if truncated {
+        if let Some(index) = body.rfind(selection::OMISSION_HINT_MARKER) {
+            return &body[..index];
+        }
+    }
+    body
+}
+
+fn visible_line_count(body: &str, hashline: bool) -> u64 {
+    if hashline {
+        let mut lines = body.lines();
+        let Some(first) = lines.next() else {
+            return 0;
+        };
+        if first.starts_with('[') {
+            if first.ends_with(']') {
+                u64::try_from(lines.count()).unwrap_or(u64::MAX)
+            } else {
+                0
+            }
+        } else {
+            count_source_lines(body)
+        }
+    } else {
+        count_source_lines(body)
+    }
+}
+
+fn read_information_suffix(
+    output: &str,
+    hashline: bool,
+    truncated: bool,
+    extra: Option<&Map<String, Value>>,
+    hook_rewritten: bool,
+) -> String {
+    let Some(stats) = read_stats(extra) else {
+        return String::new();
+    };
+    let Some(extra) = extra else {
+        return String::new();
+    };
+    let body = strip_omission_hint(output, stats, truncated);
+    let returned = if truncated || hook_rewritten {
+        visible_line_count(body, hashline)
+    } else {
+        stats.returned_lines
+    };
+    let default_clipped =
+        !stats.selected && stats.total_chars > selection::DEFAULT_READ_CHARS as u64;
+    let whole_complete = !stats.selected
+        && !default_clipped
+        && !truncated
+        && !hook_rewritten
+        && returned == stats.total_lines;
+    if whole_complete {
+        let mut suffix = line_label(stats.total_lines);
+        let observed_len = extra
+            .get(READ_FILE_LEN_EXTRA)
+            .and_then(Value::as_u64);
+        let returned_len = u64::try_from(output.len()).unwrap_or(u64::MAX);
+        if !hashline {
+            if let Some(len) = observed_len {
+                if len == returned_len {
+                    suffix.push_str(&format!(", {len} B"));
+                }
+            }
+        }
+        return suffix;
+    }
+    let mut suffix = format!("{returned} of {}", line_label(stats.total_lines));
+    if truncated {
+        suffix.push_str(" (partial)");
+        if let Some(len) = extra
+            .get(READ_FILE_LEN_EXTRA)
+            .and_then(Value::as_u64)
+        {
+            suffix.push_str(&format!(", {len} B file"));
+        }
+    }
+    suffix
 }
 
 fn read_file_header_suffix(
@@ -1353,7 +1837,7 @@ impl Tool for WriteFileTool {
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
-        path_presentation(call)
+        write_path_presentation(call)
     }
 
     fn output_is_error(&self, output: &str) -> bool {
@@ -1586,7 +2070,8 @@ async fn read_virtual_route(
     state: &EditState,
     mode: ConfigEditMode,
     credit_id: &str,
-) -> CoreResult<(Option<String>, Option<VirtualFileFeedback>)> {
+    selection: &ReadSelection,
+) -> CoreResult<RouteReadSuccess> {
     let chain = crate::virtual_access::authorize_route(
         scope,
         workspace_policy,
@@ -1606,15 +2091,50 @@ async fn read_virtual_route(
             };
             return Err(policy::tool_error(message));
         };
+        let cap = workspace_policy.max_output_bytes;
+        if matches!(mode, ConfigEditMode::Hashline) {
+            let selected = hashline_selected(selection, &snapshot.text);
+            let stats = hashline_stats(selection, &selected);
+            let truncated = selected.default_clipped;
+            let rendered = state.render_routed_virtual_read(
+                scope,
+                &chain,
+                snapshot.version,
+                snapshot.text,
+                credit_id,
+                mode,
+                selection,
+            );
+            return Ok(RouteReadSuccess {
+                output: Some(rendered),
+                feedback: snapshot.feedback,
+                truncated,
+                stats: Some(stats),
+                file_len: None,
+            });
+        }
+        let selected = scan_text_bounded(selection, &snapshot.text, cap)?;
+        let PlainRead {
+            output,
+            stats,
+            clipped,
+        } = finish_plain_read(selection, selected, cap);
         let rendered = state.render_routed_virtual_read(
             scope,
             &chain,
             snapshot.version,
-            snapshot.text,
+            output,
             credit_id,
             mode,
+            selection,
         );
-        return Ok((Some(rendered), snapshot.feedback));
+        return Ok(RouteReadSuccess {
+            output: Some(rendered),
+            feedback: snapshot.feedback,
+            truncated: clipped,
+            stats: Some(stats),
+            file_len: None,
+        });
     }
     let Some(disk) = chain.disk_target() else {
         return Err(policy::tool_error("resolved file target is unavailable"));
@@ -1629,21 +2149,41 @@ async fn read_virtual_route(
             .await
             .map_err(|error| checked_route_error(&chain, "read", error))?;
         let checked_io::CheckedRead { target, bytes } = read;
-        return finish_routed_disk_read(
+        if is_routed_image(&bytes) {
+            return routed_image_read(scope, &chain, selection, bytes);
+        }
+        let file_len = u64::try_from(bytes.len()).ok();
+        let text = decode_text(bytes, usize::MAX)?;
+        let selected = hashline_selected(selection, &text);
+        let stats = hashline_stats(selection, &selected);
+        let truncated = selected.default_clipped;
+        let checked_io::CheckedTarget {
+            path: checked_path,
+            identity,
+        } = target;
+        let preimage = identity.encode().into_bytes();
+        let rendered = state.render_routed_disk_read(
             scope,
             &chain,
-            state,
-            mode,
-            target,
-            bytes,
-            true,
-            cap,
+            &checked_path,
+            &preimage,
+            text,
             credit_id,
+            mode,
+            selection,
         );
+        return Ok(RouteReadSuccess {
+            output: Some(rendered),
+            feedback: None,
+            truncated,
+            stats: Some(stats),
+            file_len,
+        });
     }
-    const IMAGE_LIMIT: usize = 32 * 1024 * 1024 + 13;
-    let text_limit = cap.saturating_add(4);
-    let initial_limit = text_limit.max(12).min(IMAGE_LIMIT);
+    let initial_limit = cap
+        .saturating_add(4)
+        .max(12)
+        .min(READ_IMAGE_MAX_BYTES);
     let initial = disk
         .authorization()
         .read_bounded_checked(initial_limit)
@@ -1655,54 +2195,70 @@ async fn read_virtual_route(
         exceeded,
     } = initial;
     if is_routed_image(&bytes) {
-        let (target, bytes) = if !exceeded {
-            (target, bytes)
-        } else if initial_limit >= IMAGE_LIMIT {
+        if selection.is_explicit() {
+            return Err(checked_route_error(
+                &chain,
+                "read",
+                policy::tool_error(READ_RANGE_IMAGE_ERROR),
+            ));
+        }
+        let bytes = if !exceeded {
+            bytes
+        } else if initial_limit >= READ_IMAGE_MAX_BYTES {
             return Err(routed_image_too_large(&chain));
         } else {
             let full = disk
                 .authorization()
-                .read_bounded_checked(IMAGE_LIMIT)
+                .read_bounded_checked(READ_IMAGE_MAX_BYTES)
                 .await
                 .map_err(|error| checked_route_error(&chain, "read", error))?;
             if full.exceeded {
                 return Err(routed_image_too_large(&chain));
             }
-            (full.target, full.bytes)
+            full.bytes
         };
-        return finish_routed_disk_read(
-            scope,
-            &chain,
-            state,
-            mode,
-            target,
-            bytes,
-            false,
-            cap,
-            credit_id,
-        );
+        return routed_image_read(scope, &chain, selection, bytes);
     }
-    let (target, bytes) = if exceeded && initial_limit < text_limit {
+    let (target, bytes) = if exceeded {
         let full = disk
             .authorization()
-            .read_bounded_checked(text_limit)
+            .read_full_cancellable_checked()
             .await
             .map_err(|error| checked_route_error(&chain, "read", error))?;
         (full.target, full.bytes)
     } else {
         (target, bytes)
     };
-    finish_routed_disk_read(
+    let file_len = u64::try_from(bytes.len()).ok();
+    let text = decode_text(bytes, usize::MAX)?;
+    let selected = scan_text_bounded(selection, &text, cap)?;
+    let PlainRead {
+        output,
+        stats,
+        clipped,
+    } = finish_plain_read(selection, selected, cap);
+    let checked_io::CheckedTarget {
+        path: checked_path,
+        identity,
+    } = target;
+    let preimage = identity.encode().into_bytes();
+    let rendered = state.render_routed_disk_read(
         scope,
         &chain,
-        state,
-        mode,
-        target,
-        bytes,
-        false,
-        cap,
+        &checked_path,
+        &preimage,
+        output,
         credit_id,
-    )
+        mode,
+        selection,
+    );
+    Ok(RouteReadSuccess {
+        output: Some(rendered),
+        feedback: None,
+        truncated: clipped,
+        stats: Some(stats),
+        file_len,
+    })
 }
 
 fn is_routed_image(bytes: &[u8]) -> bool {
@@ -1714,63 +2270,42 @@ fn is_routed_image(bytes: &[u8]) -> bool {
 
 fn routed_image_too_large(chain: &crate::virtual_access::RouteChain) -> CoreError {
     policy::tool_error(format!(
-        "image '{}' exceeds the maximum supported size",
+        "image '{}' {READ_IMAGE_TOO_LARGE}",
         chain.display_path()
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_routed_disk_read(
+fn routed_image_read(
     scope: &Scope,
     chain: &crate::virtual_access::RouteChain,
-    state: &EditState,
-    mode: ConfigEditMode,
-    target: checked_io::CheckedTarget,
-    mut bytes: Vec<u8>,
-    hashline_mode: bool,
-    cap: usize,
-    credit_id: &str,
-) -> CoreResult<(Option<String>, Option<VirtualFileFeedback>)> {
-    if is_routed_image(&bytes) {
-        let manager = scope
-            .service::<dyn ContextManager>()
-            .ok_or(CoreError::ServiceMissing("ContextManager"))?;
-        if bytes.len() > 32 * 1024 * 1024 + 13 {
-            return Err(routed_image_too_large(chain));
-        }
-        let images = manager.normalize_images(&[ImageInput::Bytes {
-            mime_type: None,
-            bytes: bytes.into(),
-        }])?;
-        virtual_output::set_images(images)?;
-        return Ok((Some(format!("Image: {}", chain.display_path())), None));
+    selection: &ReadSelection,
+    bytes: Vec<u8>,
+) -> CoreResult<RouteReadSuccess> {
+    if selection.is_explicit() {
+        return Err(checked_route_error(
+            chain,
+            "read",
+            policy::tool_error(READ_RANGE_IMAGE_ERROR),
+        ));
     }
-    if !hashline_mode {
-        let text_limit = cap.saturating_add(4);
-        if bytes.len() > text_limit {
-            bytes.truncate(text_limit);
-        }
+    if bytes.len() > READ_IMAGE_MAX_BYTES {
+        return Err(routed_image_too_large(chain));
     }
-    let output = if hashline_mode {
-        decode_text(bytes, usize::MAX)?
-    } else {
-        decode_text(bytes, cap)?
-    };
-    let checked_io::CheckedTarget {
-        path: checked_path,
-        identity,
-    } = target;
-    let preimage = identity.encode().into_bytes();
-    let rendered = state.render_routed_disk_read(
-        scope,
-        chain,
-        &checked_path,
-        &preimage,
-        output,
-        credit_id,
-        mode,
-    );
-    Ok((Some(rendered), None))
+    let manager = scope
+        .service::<dyn ContextManager>()
+        .ok_or(CoreError::ServiceMissing("ContextManager"))?;
+    let images = manager.normalize_images(&[ImageInput::Bytes {
+        mime_type: None,
+        bytes: bytes.into(),
+    }])?;
+    virtual_output::set_images(images)?;
+    Ok(RouteReadSuccess {
+        output: Some(format!("Image: {}", chain.display_path())),
+        feedback: None,
+        truncated: false,
+        stats: None,
+        file_len: None,
+    })
 }
 
 /// Writes a virtual route's final destination, preserving CAS, metadata-only preimages and

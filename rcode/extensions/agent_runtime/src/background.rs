@@ -526,6 +526,7 @@ fn build_report(
         version: BGTASK_RECORD_VERSION,
         task_id,
         description,
+        target: presentation.snapshot().target,
         policy,
         status,
         origin,
@@ -1630,7 +1631,7 @@ mod tests {
             name: "mock".to_string(),
             arguments: serde_json::Map::new(),
         };
-        let presentation = ToolPresentation::running(
+        let mut presentation = ToolPresentation::running(
             env.session_id.clone(),
             env.agent_id.clone(),
             env.turn_id.clone(),
@@ -1639,6 +1640,7 @@ mod tests {
             true,
             &request,
         );
+        presentation.target = Some("mock target".to_string());
         let presentation_owner = ToolPresentationOwner::new(presentation);
         let invocation = BgTaskInvocation::new(
             request,
@@ -1695,6 +1697,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new(task_id),
             description: format!("seed {task_id}"),
+            target: None,
             policy: BgTaskPolicy::Always,
             status,
             origin,
@@ -1891,7 +1894,7 @@ mod tests {
             name: "mock".to_string(),
             arguments: serde_json::Map::new(),
         };
-        let presentation = ToolPresentation::running(
+        let mut presentation = ToolPresentation::running(
             session_id.clone(),
             agent_id.clone(),
             turn_id.clone(),
@@ -1900,6 +1903,7 @@ mod tests {
             true,
             &request,
         );
+        presentation.target = Some("mock target".to_string());
         let handle = ToolPresentationOwner::new(presentation).handle();
         let mut extra = serde_json::Map::new();
         extra.insert("rows".to_string(), serde_json::json!([1, 2]));
@@ -1929,6 +1933,7 @@ mod tests {
             Some(4),
         );
         assert!(success.validate().is_ok());
+        assert_eq!(success.target.as_deref(), Some("mock target"));
         assert!(success.display_eligible);
         assert_eq!(success.display_id.as_deref(), Some("stub-display"));
         assert_eq!(success.provider_extra, Some(extra.clone()));
@@ -1947,6 +1952,7 @@ mod tests {
             Some(2),
         );
         assert!(cancelled.validate().is_ok());
+        assert_eq!(cancelled.target.as_deref(), Some("mock target"));
         assert!(!cancelled.display_eligible);
         assert_eq!(cancelled.display_id, None);
         assert_eq!(cancelled.provider_extra, None);
@@ -1964,6 +1970,7 @@ mod tests {
             Some(1),
         );
         assert!(unknown.validate().is_ok());
+        assert_eq!(unknown.target.as_deref(), Some("mock target"));
         assert_eq!(unknown.result, None);
         assert!(!unknown.display_eligible);
         assert_eq!(unknown.display_id, None);
@@ -2228,6 +2235,7 @@ mod tests {
         assert_eq!(report.status, BgTaskStatus::Succeeded);
         assert!(report.display_eligible);
         assert!(report.hook_rewritten);
+        assert_eq!(report.target.as_deref(), Some("mock target"));
         assert_eq!(report.display_id.as_deref(), Some("stub-display"));
         assert_eq!(
             report

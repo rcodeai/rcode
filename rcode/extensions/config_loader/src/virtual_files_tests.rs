@@ -361,19 +361,19 @@ impl Extension for VirtualFilesOwner {
         owner.register_fact(FactDeclaration::new(VF_CREDENTIAL_FACT, context(), [VF_CREDENTIAL_FIELD], [], vf_credential_fact))?;
         owner.register_fact(FactDeclaration::new(VF_HIDDEN_FACT, context(), [VF_HIDDEN_FIELD], [], vf_hidden_fact))?;
         owner.register_presentation(PresentationDeclaration::new(VF_VALUE_KEY, "ordinary public value", [VF_VALUE_FACT.id()], [VF_VALUE_FIELD]).with_syntax(InputSyntax::String))?;
-        owner.register_presentation(PresentationDeclaration::new(VF_OTHER_KEY, "another public value", [VF_OTHER_FACT.id()], [VF_OTHER_FIELD]))?;
+        owner.register_presentation(PresentationDeclaration::new(VF_OTHER_KEY, "another public value", [VF_OTHER_FACT.id()], [VF_OTHER_FIELD]).with_guide(VF_GUIDE))?;
         owner.register_presentation(PresentationDeclaration::new(VF_MODE_KEY, "selector mode", [VF_MODE_FACT.id()], [VF_MODE_FIELD]).with_syntax(InputSyntax::Enum(VF_MODE_VALUES)))?;
         owner.register_presentation(PresentationDeclaration::new(VF_RESTART_KEY, "restart-required value", [VF_RESTART_FACT.id()], [VF_RESTART_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_SECRET_RESTART_KEY, "write-only restart value", [VF_SECRET_RESTART_FACT.id()], [VF_SECRET_RESTART_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_DEFAULTED_KEY, "defaulted public value", [VF_DEFAULTED_DEFAULT.id(), VF_DEFAULTED_VALUE.id()], [VF_DEFAULTED_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_PROJECTED_KEY, "owner projected value", [VF_PROJECTED_FACT.id()], [VF_PROJECTED_FIELD]))?;
-        owner.register_presentation(PresentationDeclaration::new(VF_DOT_KEY, "dotted key value", [VF_DOT_FACT.id()], [VF_DOT_FIELD]))?;
+        owner.register_presentation(PresentationDeclaration::new(VF_DOT_KEY, "dotted key value", [VF_DOT_FACT.id()], [VF_DOT_FIELD]).with_guide(VF_GUIDE))?;
         owner.register_presentation(PresentationDeclaration::new(VF_SPACE_KEY, "spaced key value", [VF_SPACE_FACT.id()], [VF_SPACE_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_SLASH_KEY, "slashed key value", [VF_SLASH_FACT.id()], [VF_SLASH_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_OPTIONAL_KEY, "optional public value", [VF_OPTIONAL_FACT.id()], [VF_OPTIONAL_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_TAINTED_KEY, "tainted public value", [VF_TAINTED_FACT.id()], [VF_TAINTED_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_GROUP_KEY, "enclosing public group", [VF_GROUP_FACT.id()], [VF_GROUP_FIELD]))?;
-        owner.register_presentation(PresentationDeclaration::new(VF_SECRET_KEY, "write-only secret", [VF_SECRET_FACT.id()], [VF_SECRET_FIELD]))?;
+        owner.register_presentation(PresentationDeclaration::new(VF_SECRET_KEY, "write-only secret", [VF_SECRET_FACT.id()], [VF_SECRET_FIELD]).with_guide(VF_GUIDE))?;
         owner.register_presentation(PresentationDeclaration::new(VF_CREDENTIAL_KEY, "write-only credential", [VF_CREDENTIAL_FACT.id()], [VF_CREDENTIAL_FIELD]))?;
         scope.config_store().declare_restart_required_with_comparator(
             ConfigPath::new(["demo", "restart"])?,
@@ -636,13 +636,15 @@ async fn vf_default_action(
     provider.default_action(&vf_request(intent, path)).await
 }
 
+const VF_GUIDE: &str = "# Synthetic usage guide\n\nIllustrative synthetic example only; see the owning definition for syntax.\n";
+
 const VF_DIAG_UNKNOWN_ROUTE: (&str, &str) = (
     "config virtual file route is not supported",
-    "Use config://values/<key>, config://groups/, or config://definitions/<key>.",
+    "Use config://values/<key>, config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const VF_DIAG_MISSING_KEY: (&str, &str) = (
     "config virtual file route is missing a key",
-    "Use config://values/<key>, config://groups/, or config://definitions/<key>.",
+    "Use config://values/<key>, config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const VF_DIAG_GROUPS_SLASH: (&str, &str) = (
     "config groups route requires a trailing slash",
@@ -654,7 +656,7 @@ const VF_DIAG_CANONICAL: (&str, &str) = (
 );
 const VF_DIAG_READ_ONLY: (&str, &str) = (
     "config metadata routes are read-only",
-    "Use Read with config://groups/ or config://definitions/<key>; change settings with config://values/<key>.",
+    "Use Read with config://groups/, config://definitions/<key>, or config://guides/<key>; change settings with config://values/<key>.",
 );
 const VF_DIAG_WRITE_ONLY: (&str, &str) = (
     "config value is write-only and cannot be read",
@@ -686,7 +688,7 @@ const VF_DIAG_REJECTED: (&str, &str) = (
 );
 const VF_DIAG_METADATA: (&str, &str) = (
     "config metadata is unavailable",
-    "Verify the registered public owner declarations and retry config://groups/ or config://definitions/<key>.",
+    "Verify the registered public owner declarations and retry config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const VF_DIAG_PROVIDER: (&str, &str) = (
     "config virtual file provider is unavailable",
@@ -905,6 +907,11 @@ async fn virtual_files_metadata_routes_and_default_actions() {
     let other = vf_read_ok(&provider, FileOperation::Read, "definitions/demo.other").await;
     let other_value: Value = serde_json::from_str(&other.text).expect("other definition");
     assert_eq!(other_value["syntax"], Value::Null);
+    assert_eq!(other_value["guide_uri"], "config://guides/demo.other");
+    assert!(
+        !other.text.contains("Synthetic usage guide"),
+        "definitions never embed the guide body"
+    );
     let watch = vf_read_ok(
         &provider,
         FileOperation::Read,
@@ -913,10 +920,49 @@ async fn virtual_files_metadata_routes_and_default_actions() {
     .await;
     let watch_value: Value = serde_json::from_str(&watch.text).expect("watch definition");
     assert_eq!(watch_value["syntax"], json!({ "kind": "bool" }));
+    assert_eq!(
+        watch_value["guide_uri"],
+        "config://guides/config_loader.watch_enabled"
+    );
+    for key in [
+        "config_loader.path",
+        "config_loader.env_prefix",
+        "config_loader.watch_enabled",
+        "config_loader.debounce_ms",
+    ] {
+        let definition = vf_read_ok(
+            &provider,
+            FileOperation::Read,
+            &format!("definitions/{key}"),
+        )
+        .await;
+        let definition_value: Value =
+            serde_json::from_str(&definition.text).expect("loader definition JSON");
+        assert_eq!(definition_value["guide_uri"], format!("config://guides/{key}"));
+        let guide = vf_read_ok(&provider, FileOperation::Read, &format!("guides/{key}")).await;
+        assert!(!guide.text.trim().is_empty(), "owner guide is nonblank for {key}");
+        assert!(guide.text.chars().count() <= 8000);
+        assert!(guide
+            .text
+            .chars()
+            .all(|character| character == '\n' || character == '\t' || !character.is_control()));
+        assert!(
+            !guide.text.contains("rcode.toml"),
+            "owner guide must not include current configured data for {key}"
+        );
+    }
     let quoted_def = vf_read_ok(&provider, FileOperation::Read, "definitions/demo.\"a.b\"").await;
     let quoted_def_value: Value =
         serde_json::from_str(&quoted_def.text).expect("quoted definition");
     assert_eq!(quoted_def_value["path"], "demo.\"a.b\"");
+    assert_eq!(
+        quoted_def_value["guide_uri"],
+        "config://guides/demo.\"a.b\""
+    );
+    assert!(
+        !definition.text.contains("guide_uri"),
+        "definition without a guide omits guide_uri"
+    );
     assert!(
         vf_read(&provider, FileOperation::Read, "definitions/demo.unknown")
             .await
@@ -937,7 +983,42 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         serde_json::from_str(&secret_definition.text).expect("secret definition JSON");
     assert_eq!(secret_definition_value["path"], "demo.group.secret");
     assert_eq!(secret_definition_value["description"], "write-only secret");
+    assert_eq!(
+        secret_definition_value["guide_uri"],
+        "config://guides/demo.group.secret"
+    );
     assert!(!secret_definition.text.contains("top-secret"));
+
+    let other_guide = vf_read_ok(&provider, FileOperation::Read, "guides/demo.other").await;
+    assert_eq!(other_guide.text, VF_GUIDE);
+    assert!(other_guide.feedback.is_none());
+    assert_ne!(
+        other_guide.version, other.version,
+        "guide and definition routes carry distinct stable tokens"
+    );
+    let repeated_guide = vf_read_ok(&provider, FileOperation::Read, "guides/demo.other").await;
+    assert_eq!(repeated_guide.text, other_guide.text);
+    assert_eq!(repeated_guide.version, other_guide.version);
+    let quoted_guide = vf_read_ok(&provider, FileOperation::Read, "guides/demo.\"a.b\"").await;
+    assert_eq!(quoted_guide.text, VF_GUIDE);
+    let secret_guide = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group.secret").await;
+    assert_eq!(secret_guide.text, VF_GUIDE, "write-only metadata may carry a public guide");
+    assert!(!secret_guide.text.contains("top-secret"));
+    for path in [
+        "guides/demo.value",
+        "guides/demo.unknown",
+        "guides/demo.hidden",
+        "guides/demo.group",
+        "guides/demo",
+    ] {
+        assert!(
+            vf_read(&provider, FileOperation::Read, path)
+                .await
+                .unwrap_or_else(|error| panic!("guide query {path} failed: {error:?}"))
+                .is_none(),
+            "absent, unregistered, nonpublic, or guideless metadata returns no guide: {path}"
+        );
+    }
     for path in [
         "groups/demo.",
         "groups/demo..group",
@@ -953,6 +1034,13 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "definitions/%64emo",
         "definitions/demo.value=1",
         "definitions/demo.value ",
+        "guides/demo.",
+        "guides/demo..other",
+        "guides/demo.'a.b'",
+        "guides/[demo]",
+        "guides/%64emo",
+        "guides/demo.other=1",
+        "guides/demo.other ",
     ] {
         for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
             vf_error_pair(
@@ -962,7 +1050,14 @@ async fn virtual_files_metadata_routes_and_default_actions() {
             );
         }
     }
-    for path in ["values", "values/", "definitions", "definitions/"] {
+    for path in [
+        "values",
+        "values/",
+        "definitions",
+        "definitions/",
+        "guides",
+        "guides/",
+    ] {
         for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
             vf_error_pair(
                 vf_read(&provider, intent, path).await,
@@ -992,6 +1087,8 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "groups/demo.\"\"",
         "definitions/\"\"",
         "definitions/demo.\"\"",
+        "guides/\"\"",
+        "guides/demo.\"\"",
     ] {
         assert_eq!(
             vf_default_action(&provider, FileOperation::Read, path).await,
@@ -1028,6 +1125,10 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "definitions/demo.value",
         "definitions/demo.unknown",
         "definitions/demo.\"a.b\"",
+        "guides/demo.other",
+        "guides/demo.value",
+        "guides/demo.unknown",
+        "guides/demo.\"a.b\"",
     ] {
         assert_eq!(
             vf_default_action(&provider, FileOperation::Read, path).await,
@@ -1053,6 +1154,10 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "definitions",
         "definitions/",
         "definitions/demo.",
+        "guides",
+        "guides/",
+        "guides/demo.",
+        "guides/demo.'a.b'",
         "values/demo..value",
         "values/demo.value.",
         "values/demo.'a.b'",
@@ -1726,7 +1831,12 @@ async fn virtual_files_ordinary_commit_feedback_tokens_cas_and_read_only_routes(
     );
     assert_eq!(vf_demo_raw(harness, &["value"]).unwrap(), json!("!literal"));
 
-    for path in ["groups/", "groups/demo", "definitions/demo.value"] {
+    for path in [
+        "groups/",
+        "groups/demo",
+        "definitions/demo.value",
+        "guides/demo.other",
+    ] {
         for intent in [FileOperation::Write, FileOperation::Edit] {
             vf_error_pair(
                 vf_read(&provider, intent, path).await,
@@ -2280,7 +2390,17 @@ async fn virtual_files_validation_metadata_and_provider_failures_use_fixed_pairs
         FileAction::Allow,
         "default_action stays metadata-safe while content fails closed on graph errors"
     );
-    for path in ["groups/", "definitions/demo.value", "values/demo.value"] {
+    assert_eq!(
+        vf_default_action(&metadata_provider, FileOperation::Read, "guides/demo.other").await,
+        FileAction::Allow,
+        "guides default_action stays metadata-safe while content fails closed on graph errors"
+    );
+    for path in [
+        "groups/",
+        "definitions/demo.value",
+        "guides/demo.other",
+        "values/demo.value",
+    ] {
         vf_error_pair(
             vf_read(&metadata_provider, FileOperation::Read, path).await,
             VF_DIAG_METADATA,

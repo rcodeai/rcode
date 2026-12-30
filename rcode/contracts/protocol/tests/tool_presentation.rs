@@ -143,6 +143,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         call_id: "call-full".to_string(),
         name: "spawn_subagent".to_string(),
         title: "Spawn".to_string(),
+        target: Some("mem://project/docs/…/today.md:10@301-600".to_string()),
         summary: "child started".to_string(),
         is_root: false,
         truncated: true,
@@ -175,6 +176,10 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert_eq!(decoded, full);
     let encoded_value: Value = serde_json::from_str(&encoded).expect("json value");
     assert_eq!(encoded_value["mode"], json!("reference"));
+    assert_eq!(
+        encoded_value["target"],
+        json!("mem://project/docs/…/today.md:10@301-600")
+    );
     assert_eq!(encoded_value["status"], json!("outcome_unknown"));
     assert_eq!(encoded_value["duration_ms"], json!(25));
     assert_eq!(encoded_value["parent_execution_id"], json!("exec-parent"));
@@ -210,9 +215,11 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
             object.remove("result_header_suffix");
             object.remove("hook_rewritten");
             object.remove("consumed_report_execution_ids");
+            object.remove("target");
             value
         })
         .expect("legacy presentation without display fields deserializes");
+    assert_eq!(legacy_without_display_fields.target, None);
     assert_eq!(legacy_without_display_fields.preview, None);
     assert_eq!(legacy_without_display_fields.result_markdown, None);
     assert_eq!(legacy_without_display_fields.result_max_lines, None);
@@ -324,11 +331,13 @@ fn handle_configures_streams_bounded_previews_links_children_and_seals_once() {
     handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Stream,
         title: Some("Read file".to_string()),
+        target: Some("src/main.rs:10@301-600".to_string()),
         summary: Some("reading".to_string()),
     });
     let configured = clone.snapshot();
     assert_eq!(configured.mode, ToolPresentationMode::Stream);
     assert_eq!(configured.title, "Read file");
+    assert_eq!(configured.target.as_deref(), Some("src/main.rs:10@301-600"));
     assert_eq!(configured.summary, "reading");
     assert!(configured.revision > initial.revision);
 
@@ -349,6 +358,7 @@ fn handle_configures_streams_bounded_previews_links_children_and_seals_once() {
     unicode_handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Stream,
         title: None,
+        target: None,
         summary: None,
     });
     let repeated = "é".repeat(3_000);
@@ -398,10 +408,155 @@ fn handle_configures_streams_bounded_previews_links_children_and_seals_once() {
     handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Inline,
         title: Some("Late".to_string()),
+        target: None,
         summary: Some("late".to_string()),
     });
     handle.add_child(AgentId::new("child-late"));
     assert_eq!(handle.snapshot(), finished, "sealed handles ignore later updates");
+}
+
+#[test]
+fn target_is_sanitized_bounded_independent_of_title_and_preserved_across_projections() {
+    let session = session_id();
+    let call = tool_call("call-target", "read_file");
+    let result = result_for("call-target", "read_file", "hidden-target-body", false, false);
+
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-target"));
+    let handle = owner.handle();
+    let oversized = format!(" \u{1b}[31m{}\u{1b}[0m\t\n tail ", "é".repeat(400));
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: Some("Read selected range".to_string()),
+        target: Some(oversized),
+        summary: Some("reading".to_string()),
+    });
+    let live = handle.snapshot();
+    assert_eq!(live.title, "Read selected range");
+    let target = live.target.as_deref().expect("bounded target configured");
+    assert!(target.len() <= TOOL_PRESENTATION_TARGET_MAX_BYTES);
+    assert!(target.starts_with("éé"));
+    assert!(target.ends_with('…'));
+    assert!(target.chars().all(|character| !character.is_control()));
+    assert!(!target.contains('\u{1b}'));
+    assert!(!target.contains('\n'));
+
+    let clear_handle = ToolPresentationHandle::new(running_root(&call, "exec-clear"));
+    clear_handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Collapsible,
+        title: None,
+        target: Some("file.rs".to_string()),
+        summary: None,
+    });
+    assert_eq!(clear_handle.snapshot().target.as_deref(), Some("file.rs"));
+    clear_handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Collapsible,
+        title: None,
+        target: None,
+        summary: None,
+    });
+    assert_eq!(clear_handle.snapshot().target, None);
+    let absent = serde_json::to_value(clear_handle.snapshot()).expect("serialize absent target");
+    assert!(absent.get("target").is_none());
+
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: Some("Read selected range".to_string()),
+        target: Some("file.rs:10@301-600".to_string()),
+        summary: Some("reading".to_string()),
+    });
+    let configured = handle.snapshot();
+    assert_eq!(configured.target.as_deref(), Some("file.rs:10@301-600"));
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("target finish");
+    assert_eq!(finished.target.as_deref(), Some("file.rs:10@301-600"));
+    assert_eq!(finished.title, "Read selected range");
+
+    let mut message = DialogMessage::tool_result(&result, 70);
+    finished.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("target metadata");
+    assert_eq!(metadata["target"], json!("file.rs:10@301-600"));
+
+    let messages = vec![message.clone()];
+    let full = ToolPresentation::history(&session, &messages);
+    let summaries = ToolPresentation::history_summaries(&session, &messages);
+    let indexed = ToolPresentation::history_indexed_summaries(&session, &messages);
+    let detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("target detail")
+    .expect("target row");
+    let page = tool_presentation_page(&full, None, 10).expect("target page");
+    let child = SubagentMessage::from_dialog(&message);
+    assert_eq!(full[0].target.as_deref(), Some("file.rs:10@301-600"));
+    assert_eq!(summaries[0].target.as_deref(), Some("file.rs:10@301-600"));
+    assert_eq!(indexed[&0].target.as_deref(), Some("file.rs:10@301-600"));
+    assert_eq!(detail.presentation.target.as_deref(), Some("file.rs:10@301-600"));
+    assert_eq!(page.items[0].target.as_deref(), Some("file.rs:10@301-600"));
+    assert_eq!(
+        child
+            .presentation
+            .as_ref()
+            .expect("child target presentation")
+            .target
+            .as_deref(),
+        Some("file.rs:10@301-600")
+    );
+    assert!(summaries[0].content.is_none());
+    assert_eq!(detail.presentation.content.as_deref(), Some("hidden-target-body"));
+
+    let legacy = DialogMessage::tool_result(
+        &result_for("call-legacy-target", "read_file", "legacy body", false, false),
+        71,
+    );
+    let legacy_rows = ToolPresentation::history(&session, &[legacy]);
+    assert_eq!(legacy_rows[0].target, None);
+    assert_eq!(legacy_rows[0].title, "tool");
+
+    let mut missing_target = message.clone();
+    let metadata_object = missing_target
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object");
+    metadata_object.remove("target");
+    metadata_object.insert(
+        "title".to_string(),
+        json!("mem://project/docs/archive/notes/today.md"),
+    );
+    let missing_rows = ToolPresentation::history(&session, &[missing_target]);
+    assert_eq!(missing_rows[0].target, None);
+    assert_eq!(
+        missing_rows[0].title,
+        "mem://project/docs/archive/notes/today.md"
+    );
+
+    let mut unsanitized = message;
+    unsanitized
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert(
+            "target".to_string(),
+            json!(format!(" \u{1b}[31m{}\t\n ", "é".repeat(400))),
+        );
+    let sanitized_rows = ToolPresentation::history(&session, &[unsanitized]);
+    let decoded_target = sanitized_rows[0]
+        .target
+        .as_deref()
+        .expect("decoded target");
+    assert!(decoded_target.len() <= TOOL_PRESENTATION_TARGET_MAX_BYTES);
+    assert!(decoded_target.ends_with('…'));
+    assert!(decoded_target.chars().all(|character| !character.is_control()));
+    assert!(!decoded_target.contains('\u{1b}'));
 }
 
 #[test]
@@ -444,6 +599,7 @@ fn reference_and_unknown_settlement_never_copy_or_invent_a_body() {
     handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Reference,
         title: Some("Spawn".to_string()),
+        target: None,
         summary: Some("spawn".to_string()),
     });
     assert_eq!(handle.chunk("bridge streaming body"), None);
@@ -599,6 +755,7 @@ fn metadata_is_versioned_body_free_and_history_restores_full_bodies_except_refer
     handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Stream,
         title: Some("Read body".to_string()),
+        target: Some("mem://project/docs/…/today.md:10@301-600".to_string()),
         summary: Some("reading".to_string()),
     });
     let finished = owner
@@ -646,6 +803,7 @@ fn metadata_is_versioned_body_free_and_history_restores_full_bodies_except_refer
     reference_handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Reference,
         title: Some("Child".to_string()),
+        target: Some("mem://project/docs/archive/notes/today.md".to_string()),
         summary: Some("spawned".to_string()),
     });
     let reference_finished = reference_owner
@@ -982,6 +1140,7 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
         version: BGTASK_RECORD_VERSION,
         task_id: BgTaskId::new("wait-1"),
         description: "wait for jobs".to_string(),
+        target: Some("bgtask_wait:jobs".to_string()),
         policy: BgTaskPolicy::Always,
         status: BgTaskStatus::Succeeded,
         origin: BgTaskOrigin {
@@ -1013,6 +1172,7 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
     let mut presentation =
         ToolPresentation::from_bg_task_report(&report, &session, &agent, None)
             .expect("report presentation");
+    assert_eq!(presentation.target.as_deref(), Some("bgtask_wait:jobs"));
     assert!(presentation.consumed_report_execution_ids.is_empty());
     assert!(presentation
         .set_consumed_report_execution_ids(vec!["bad".to_string()])
@@ -1029,6 +1189,7 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
         metadata["consumed_report_execution_ids"],
         json!(&linked_ids)
     );
+    assert_eq!(metadata["target"], json!("bgtask_wait:jobs"));
     assert!(metadata.get("content").is_none());
     assert!(message.extra.contains_key(BGTASK_REPORT_KEY));
     assert_eq!(message.content, "Background task report body");
@@ -1039,10 +1200,12 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
     assert_eq!(history[0].execution_id, report.presentation_execution_id());
     assert_eq!(history[0].status, ToolPresentationStatus::Succeeded);
     assert_eq!(history[0].title, "wait for jobs");
+    assert_eq!(history[0].target.as_deref(), Some("bgtask_wait:jobs"));
     assert_eq!(history[0].content.as_deref(), Some("wait output"));
 
     let summaries = ToolPresentation::history_summaries(&session, std::slice::from_ref(&message));
     assert_eq!(summaries[0].consumed_report_execution_ids, linked_ids);
+    assert_eq!(summaries[0].target.as_deref(), Some("bgtask_wait:jobs"));
     assert_eq!(summaries[0].content, None);
 
     let detail = ToolPresentation::history_detail(
@@ -1058,9 +1221,19 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
         detail.presentation.consumed_report_execution_ids,
         linked_ids
     );
+    assert_eq!(detail.presentation.target.as_deref(), Some("bgtask_wait:jobs"));
     assert_eq!(detail.presentation.content.as_deref(), Some("wait output"));
 
     let child = SubagentMessage::from_dialog_for(&session, &agent, &message);
+    assert_eq!(
+        child
+            .presentation
+            .as_ref()
+            .expect("report presentation")
+            .target
+            .as_deref(),
+        Some("bgtask_wait:jobs")
+    );
     assert_eq!(
         child
             .presentation
@@ -1093,7 +1266,25 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
     let metadata_history = ToolPresentation::history(&session, &[metadata_only]);
     assert_eq!(metadata_history.len(), 1);
     assert_eq!(metadata_history[0].consumed_report_execution_ids, linked_ids);
+    assert_eq!(metadata_history[0].target.as_deref(), Some("bgtask_wait:jobs"));
     assert_eq!(metadata_history[0].content, None);
+
+    let mut untargeted_report = report.clone();
+    untargeted_report.target = None;
+    untargeted_report.description =
+        "mem://project/docs/archive/notes/today.md".to_string();
+    let untargeted = ToolPresentation::from_bg_task_report(
+        &untargeted_report,
+        &session,
+        &agent,
+        None,
+    )
+    .expect("untargeted report presentation");
+    assert_eq!(untargeted.target, None);
+    assert_eq!(
+        untargeted.title,
+        "mem://project/docs/archive/notes/today.md"
+    );
 
     let mut tampered = message.clone();
     tampered
@@ -1104,6 +1295,7 @@ fn report_compact_metadata_hydrates_validated_consumed_links_without_overriding_
         .insert("title".to_string(), json!("metadata title"));
     let projected = ToolPresentation::history(&session, &[tampered]);
     assert_eq!(projected[0].title, "wait for jobs");
+    assert_eq!(projected[0].target.as_deref(), Some("bgtask_wait:jobs"));
     assert_eq!(projected[0].status, ToolPresentationStatus::Succeeded);
     assert_eq!(projected[0].consumed_report_execution_ids, linked_ids);
 
@@ -1458,6 +1650,7 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
     metadata_handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Stream,
         title: Some("Read".to_string()),
+        target: Some("src/lib.rs:10@301-600".to_string()),
         summary: Some("reading".to_string()),
     });
     let metadata_finished = metadata_owner
@@ -1479,6 +1672,7 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
     reference_handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Reference,
         title: Some("Child".to_string()),
+        target: Some("mem://project/docs/…/today.md".to_string()),
         summary: Some("spawn".to_string()),
     });
     let reference_finished = reference_owner
@@ -1758,6 +1952,7 @@ fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
     handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Reference,
         title: Some("Child".to_string()),
+        target: None,
         summary: Some("spawn".to_string()),
     });
     handle.add_child(AgentId::new("child-failed"));
@@ -1869,6 +2064,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     handle.configure(ToolPresentationHints {
         mode: ToolPresentationMode::Stream,
         title: Some("Read".to_string()),
+        target: Some("hidden/body.txt:10-".to_string()),
         summary: None,
     });
     handle.chunk("preview-body-sentinel").expect("preview chunk");
@@ -1882,6 +2078,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     assert_eq!(sealed.status, ToolPresentationStatus::Backgrounded);
     assert_eq!(sealed.summary, "backgrounded");
     assert_eq!(sealed.content, None);
+    assert_eq!(sealed.target.as_deref(), Some("hidden/body.txt:10-"));
     assert!(!sealed.truncated);
     assert_eq!(sealed.result_markdown, None);
     assert_eq!(sealed.preview, None);
@@ -1908,6 +2105,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
         .expect("ack metadata");
     assert_eq!(metadata["status"], json!("backgrounded"));
     assert_eq!(metadata["display_eligible"], json!(false));
+    assert_eq!(metadata["target"], json!("hidden/body.txt:10-"));
     assert!(metadata.get("content").is_none());
     assert!(metadata.get("result_markdown").is_none());
     assert!(metadata.get("display_id").is_none());
@@ -1923,12 +2121,15 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     let history = ToolPresentation::history(&session, &messages);
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].status, ToolPresentationStatus::Backgrounded);
+    assert_eq!(history[0].target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(history[0].content, None);
     assert_eq!(history[0].result_markdown, None);
     let summaries = ToolPresentation::history_summaries(&session, &messages);
+    assert_eq!(summaries[0].target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(summaries[0].content, None);
     assert_eq!(summaries[0].result_markdown, None);
     let page = tool_presentation_page(&history, None, 10).expect("backgrounded page");
+    assert_eq!(page.items[0].target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(page.items[0].content, None);
     assert_eq!(page.items[0].result_markdown, None);
     let detail = ToolPresentation::history_detail(
@@ -1940,6 +2141,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
     )
     .expect("backgrounded detail")
     .expect("backgrounded row");
+    assert_eq!(detail.presentation.target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(detail.presentation.content, None);
     assert_eq!(detail.presentation.result_markdown, None);
     assert!(ToolPresentation::history_detail(
@@ -1957,6 +2159,7 @@ fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
         .presentation
         .expect("child backgrounded presentation");
     assert_eq!(child_presentation.status, ToolPresentationStatus::Backgrounded);
+    assert_eq!(child_presentation.target.as_deref(), Some("hidden/body.txt:10-"));
     assert_eq!(child_presentation.content, None);
     assert_eq!(child_presentation.result_markdown, None);
 
@@ -2357,6 +2560,7 @@ fn provider_callback_receives_persisted_rewrite_flag_live_replay_and_reports() {
         version: BGTASK_RECORD_VERSION,
         task_id: ack.task_id.clone(),
         description: ack.description.clone(),
+        target: None,
         policy: ack.policy,
         status: BgTaskStatus::Succeeded,
         origin: origin.clone(),
@@ -2507,6 +2711,7 @@ fn report_for_failure(
         version: BGTASK_RECORD_VERSION,
         task_id: BgTaskId::new("failure-probe-1"),
         description: "probe failure".to_string(),
+        target: None,
         policy: BgTaskPolicy::Always,
         status: BgTaskStatus::Failed,
         origin: BgTaskOrigin {

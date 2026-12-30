@@ -3611,6 +3611,7 @@ fn child_tool_message(
     handle.configure(ToolPresentationHints {
         mode,
         title: Some(name.to_string()),
+        target: None,
         summary: Some("display summary".to_string()),
     });
     if let Some(child_agent_id) = child_agent_id {

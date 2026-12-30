@@ -998,6 +998,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: ack.task_id.clone(),
             description: ack.description.clone(),
+            target: None,
             policy: ack.policy,
             status,
             origin: ack.origin.clone(),

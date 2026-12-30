@@ -552,6 +552,7 @@ pub struct PresentationDeclaration {
     syntax: Option<InputSyntax>,
     member_selection: Option<MemberSelection>,
     member_schema: Option<MemberSelection>,
+    guide: Option<&'static str>,
 }
 
 impl PresentationDeclaration {
@@ -569,7 +570,14 @@ impl PresentationDeclaration {
             syntax: None,
             member_selection: None,
             member_schema: None,
+            guide: None,
         }
+    }
+
+    /// Attaches optional static public usage Markdown to this presentation (`CQC-API-02`).
+    pub fn with_guide(mut self, guide: &'static str) -> Self {
+        self.guide = Some(guide);
+        self
     }
 
     /// Attaches a static input syntax hint to this presentation (`CQC-API-02`).
@@ -619,10 +627,12 @@ pub struct PresentationMetadata {
     syntax: Option<InputSyntax>,
     member_selection: Option<MemberSelection>,
     member_schema: Option<MemberSelection>,
+    guide: Option<&'static str>,
 }
 
 impl PresentationMetadata {
     pub const fn key(&self) -> &PresentationKey { &self.key }
+    pub const fn guide(&self) -> Option<&'static str> { self.guide }
     pub const fn description(&self) -> &'static str { self.description }
 
     pub fn fact_closure(&self) -> &[FactId] { &self.fact_closure }
@@ -1505,6 +1515,7 @@ fn verify_owners(
                 syntax: declaration.syntax,
                 member_selection: declaration.member_selection,
                 member_schema: declaration.member_schema,
+                guide: declaration.guide,
             };
             presentations.insert(declaration.key, VerifiedPresentation { owner_index, metadata, fact_roots });
         }
@@ -1666,6 +1677,7 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
             let has_declared_path = declaration.fields.iter().any(|field| field.path == key.path());
             if key.name().is_empty() || !key.path.is_valid()
                 || !presentation_description_is_valid(presentation.description)
+                || presentation.guide.is_some_and(|guide| !presentation_guide_is_valid(guide))
                 || presentation.syntax.is_some_and(|syntax| {
                     !input_syntax_is_valid(syntax)
                         || !syntax_matches_selection(syntax, presentation.member_selection.as_ref())
@@ -3013,6 +3025,244 @@ mod tests {
         assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
         assert!(error.ids().contains(&"description.value".to_string()));
         assert!(!error.ids().contains(&"show hidden setting".to_string()));
+    }
+
+    #[test]
+    fn presentation_guides_are_optional_shared_and_preserved_in_verified_metadata() {
+        // Spec: CQC-API-02
+        const GUIDE_FIELD: FieldKey = FieldKey::new("value");
+        const GUIDE_PATH: FieldPath = FieldPath::new(&["guide_test", "value"]);
+        const GUIDE_FACT: FactKey<usize> = FactKey::new("test.guide.value");
+        const GUIDE_KEY: PresentationKey = PresentationKey::new("guide_test.value", GUIDE_PATH);
+        const OTHER_FIELD: FieldKey = FieldKey::new("other");
+        const OTHER_PATH: FieldPath = FieldPath::new(&["guide_test", "other"]);
+        const OTHER_FACT: FactKey<usize> = FactKey::new("test.guide.other");
+        const OTHER_KEY: PresentationKey = PresentationKey::new("guide_test.other", OTHER_PATH);
+        const PLAIN_FIELD: FieldKey = FieldKey::new("plain");
+        const PLAIN_PATH: FieldPath = FieldPath::new(&["guide_test", "plain"]);
+        const PLAIN_FACT: FactKey<usize> = FactKey::new("test.guide.plain");
+        const PLAIN_KEY: PresentationKey = PresentationKey::new("guide_test.plain", PLAIN_PATH);
+        static SHARED_GUIDE: &str =
+            "# Usage\n\nSet a synthetic TOML value such as `value = 1`.\n\tIndented detail.\n";
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "guide_test",
+            "guide_test",
+            vec![
+                declared_field(GUIDE_FIELD, GUIDE_PATH, GUIDE_FACT.id(), DisclosurePolicy::OwnerSafeProjection),
+                declared_field(OTHER_FIELD, OTHER_PATH, OTHER_FACT.id(), DisclosurePolicy::OwnerSafeProjection),
+                declared_field(PLAIN_FIELD, PLAIN_PATH, PLAIN_FACT.id(), DisclosurePolicy::OwnerSafeProjection),
+            ],
+        ));
+        for fact in [GUIDE_FACT, OTHER_FACT, PLAIN_FACT] {
+            registration
+                .register_fact(FactDeclaration::new(
+                    fact,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+        }
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    GUIDE_KEY,
+                    "show a guided setting",
+                    [GUIDE_FACT.id()],
+                    [GUIDE_FIELD],
+                )
+                .with_guide(SHARED_GUIDE),
+            )
+            .unwrap();
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    OTHER_KEY,
+                    "show another guided setting",
+                    [OTHER_FACT.id()],
+                    [OTHER_FIELD],
+                )
+                .with_guide(SHARED_GUIDE),
+            )
+            .unwrap();
+        registration
+            .register_presentation(PresentationDeclaration::new(
+                PLAIN_KEY,
+                "show a legacy setting without a guide",
+                [PLAIN_FACT.id()],
+                [PLAIN_FIELD],
+            ))
+            .unwrap();
+
+        let graph = registry.verify().unwrap();
+        let guided = graph.presentation_metadata(&GUIDE_KEY).unwrap();
+        assert_eq!(guided.guide(), Some(SHARED_GUIDE));
+        assert!(std::ptr::eq(guided.guide().unwrap().as_ptr(), SHARED_GUIDE.as_ptr()));
+        let other = graph.presentation_metadata(&OTHER_KEY).unwrap();
+        assert_eq!(other.guide(), Some(SHARED_GUIDE));
+        assert!(std::ptr::eq(other.guide().unwrap().as_ptr(), SHARED_GUIDE.as_ptr()));
+        let plain = graph.presentation_metadata(&PLAIN_KEY).unwrap();
+        assert_eq!(plain.guide(), None);
+
+        let selected = graph.select_presentation_metadata(&["guide_test".to_string()]);
+        assert_eq!(selected.len(), 3);
+        assert!(selected.iter().any(|metadata| metadata.key() == &GUIDE_KEY && metadata.guide() == Some(SHARED_GUIDE)));
+        assert!(selected.iter().any(|metadata| metadata.key() == &PLAIN_KEY && metadata.guide().is_none()));
+        assert_eq!(
+            registry
+                .presentation_for_path(&GUIDE_PATH.to_core_path().unwrap())
+                .unwrap()
+                .and_then(|metadata| metadata.guide()),
+            Some(SHARED_GUIDE),
+        );
+        let registry_metadata = registry.presentation_metadata().unwrap();
+        assert_eq!(
+            registry_metadata
+                .iter()
+                .map(|metadata| (metadata.key().name(), metadata.guide()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("guide_test.other", Some(SHARED_GUIDE)),
+                ("guide_test.plain", None),
+                ("guide_test.value", Some(SHARED_GUIDE)),
+            ],
+        );
+    }
+
+    #[test]
+    fn presentation_guides_reject_blank_oversize_and_unsafe_text_without_exposing_it() {
+        // Spec: CQC-API-02
+        const VALUE_FIELD: FieldKey = FieldKey::new("value");
+        const VALUE_PATH: FieldPath = FieldPath::new(&["guide_validation", "value"]);
+        const VALUE_FACT: FactKey<usize> = FactKey::new("test.guide_validation.value");
+        const VALUE_KEY: PresentationKey = PresentationKey::new("guide_validation.value", VALUE_PATH);
+
+        let verify_guide = |guide: &'static str| {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner(
+                "guide_validation",
+                "guide_validation",
+                vec![declared_field(
+                    VALUE_FIELD,
+                    VALUE_PATH,
+                    VALUE_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    VALUE_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration
+                .register_presentation(
+                    PresentationDeclaration::new(
+                        VALUE_KEY,
+                        "show the guided setting",
+                        [VALUE_FACT.id()],
+                        [VALUE_FIELD],
+                    )
+                    .with_guide(guide),
+                )
+                .unwrap();
+            registry.verify()
+        };
+
+        for guide in [
+            "",
+            " \t\n",
+            "\u{2003}",
+            "line one\rprivate-guide",
+            "\0private-guide",
+            "\u{7f}private-guide",
+            "\u{85}private-guide",
+        ] {
+            let error = verify_guide(guide).err().expect("invalid guide must fail");
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+            assert!(error.ids().contains(&"guide_validation".to_string()));
+            assert!(error
+                .ids()
+                .contains(&"guide_validation.value@guide_validation.value".to_string()));
+            assert!(!error.ids().iter().any(|id| id.contains("private-guide")));
+        }
+
+        static OVERSIZED_GUIDE: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| format!("{}private-guide", "a".repeat(8_000)));
+        static MAX_SCALARS_GUIDE: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| "\u{e9}".repeat(8_000));
+
+        let oversized = OVERSIZED_GUIDE.as_str();
+        let error = verify_guide(oversized).err().expect("oversized guide must fail");
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"guide_validation.value@guide_validation.value".to_string()));
+        assert!(!error.ids().iter().any(|id| id.contains("private-guide")));
+
+        let max_scalars = MAX_SCALARS_GUIDE.as_str();
+        assert_eq!(
+            verify_guide(max_scalars)
+                .unwrap()
+                .presentation_metadata(&VALUE_KEY)
+                .unwrap()
+                .guide(),
+            Some(max_scalars),
+        );
+        assert!(verify_guide("# Usage\n\n\tvalue = 1\nline two").is_ok());
+    }
+
+    #[test]
+    fn presentation_guides_do_not_authorize_withheld_fields_or_expose_content() {
+        // Spec: CQC-API-02
+        const HIDDEN_FIELD: FieldKey = FieldKey::new("value");
+        const HIDDEN_PATH: FieldPath = FieldPath::new(&["guide_hidden", "value"]);
+        const HIDDEN_FACT: FactKey<usize> = FactKey::new("test.guide_hidden.value");
+        const HIDDEN_KEY: PresentationKey = PresentationKey::new("guide_hidden.value", HIDDEN_PATH);
+        const GUIDE: &str = "private-guide-body";
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "guide_hidden",
+            "guide_hidden",
+            vec![declared_field(
+                HIDDEN_FIELD,
+                HIDDEN_PATH,
+                HIDDEN_FACT.id(),
+                DisclosurePolicy::Withhold,
+            )],
+        ));
+        registration
+            .register_fact(FactDeclaration::new(
+                HIDDEN_FACT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                pure_compute,
+            ))
+            .unwrap();
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    HIDDEN_KEY,
+                    "show hidden setting",
+                    [HIDDEN_FACT.id()],
+                    [HIDDEN_FIELD],
+                )
+                .with_guide(GUIDE),
+            )
+            .unwrap();
+
+        let error = registry.verify().err().expect("withheld presentation must fail");
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"guide_hidden.value".to_string()));
+        assert!(!error.ids().iter().any(|id| id.contains(GUIDE)));
     }
 
     #[test]
@@ -5958,6 +6208,16 @@ fn presentation_description_is_valid(description: &str) -> bool {
         && !description.chars().any(|character| {
             character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
         })
+}
+
+const PRESENTATION_GUIDE_MAX_SCALARS: usize = 8_000;
+
+fn presentation_guide_is_valid(guide: &str) -> bool {
+    !guide.trim().is_empty()
+        && guide.chars().count() <= PRESENTATION_GUIDE_MAX_SCALARS
+        && !guide
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
 }
 
 fn member_selection_is_valid(selection: MemberSelection) -> bool {

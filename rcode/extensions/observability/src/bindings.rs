@@ -70,6 +70,43 @@ const TRACK_TOOL_LATENCY_PRESENTATION: PresentationKey =
 const TRACK_SUBAGENT_TREE_PRESENTATION: PresentationKey =
     PresentationKey::new("observability.track_subagent_tree", TRACK_SUBAGENT_TREE_PATH);
 
+// Spec: OBS-API-02, OBS-API-04, CQC-API-02
+const LOG_FILTER_GUIDE: &str = r#"Sets the tracing `EnvFilter` directive string for diagnostic log output, for example `info,rcode_core=debug`. Invalid directive syntax is rejected during validation.
+
+`log_filter` is live: a committed change is applied immediately to the installed subscriber without restart. It does not alter the restart-required log format or sink. Omitted uses the built-in default; `null` is rejected.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[observability]
+log_filter = "warn,example_module=debug"
+```
+"#;
+const FORMAT_GUIDE: &str = r#"Chooses the format of the installed diagnostic log subscriber: `compact`, `pretty`, or `json` (exact lowercase values). `json` emits structured JSON records; `compact` and `pretty` are text formats. Omitted uses the built-in default; `null` is rejected.
+
+`format` is restart-required: a valid change is validated and reported as pending, while the active subscriber keeps its current format until restart or until the desired value is equivalent to the active value again. A pending change never swaps the subscriber and is independent of `log_file` and `log_filter`.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[observability]
+format = "json"
+```
+"#;
+const LOG_FILE_GUIDE: &str = r#"Sets an optional file path for diagnostic logs. When omitted or set to `null`, logs go to stderr (never stdout, to avoid corrupting CLI or NDJSON output).
+
+A configured value must be file-shaped rather than directory-shaped: bare `~`, a trailing path separator, and a final `.` or `..` component are rejected. A leading `~` expands through the injected home directory before use; validation is lexical and does not probe the filesystem. Parent directories are created only when the sink opens at startup.
+
+`log_file` is restart-required: a valid change is validated and reported as pending, while the active sink and format stay unchanged until restart. A pending path is never opened, created, truncated, or written, and its parent directories are not created; pending remains until restart or until the desired path is equivalent to the active path again. Omitted and `null` are equivalent, and lexical spellings that resolve to the same path are restart-equivalent.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[observability]
+log_file = "~/example/logs/rcode.log"
+```
+"#;
+
 const FORMAT_RESTART: rcode_config_contract::RestartDeclaration =
     rcode_config_contract::RestartDeclaration {
         path: FORMAT_PATH,
@@ -278,7 +315,7 @@ fn register_facts(
 }
 
 fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
-    for (key, description, syntax, final_value, default_value, field) in [
+    for (key, description, syntax, final_value, default_value, field, guide) in [
         (
             LOG_FILTER_PRESENTATION,
             "filter diagnostic log output",
@@ -286,6 +323,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
             LOG_FILTER.id(),
             DEFAULT_LOG_FILTER.id(),
             LOG_FILTER_FIELD,
+            Some(LOG_FILTER_GUIDE),
         ),
         (
             FORMAT_PRESENTATION,
@@ -294,6 +332,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
             FORMAT.id(),
             DEFAULT_FORMAT.id(),
             FORMAT_FIELD,
+            Some(FORMAT_GUIDE),
         ),
         (
             LOG_FILE_PRESENTATION,
@@ -302,6 +341,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
             LOG_FILE.id(),
             DEFAULT_LOG_FILE.id(),
             LOG_FILE_FIELD,
+            Some(LOG_FILE_GUIDE),
         ),
         (
             TRACK_TOKEN_USAGE_PRESENTATION,
@@ -310,6 +350,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
             TRACK_TOKEN_USAGE.id(),
             DEFAULT_TRACK_TOKEN_USAGE.id(),
             TRACK_TOKEN_USAGE_FIELD,
+            None,
         ),
         (
             TRACK_TOOL_LATENCY_PRESENTATION,
@@ -318,6 +359,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
             TRACK_TOOL_LATENCY.id(),
             DEFAULT_TRACK_TOOL_LATENCY.id(),
             TRACK_TOOL_LATENCY_FIELD,
+            None,
         ),
         (
             TRACK_SUBAGENT_TREE_PRESENTATION,
@@ -326,17 +368,21 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
             TRACK_SUBAGENT_TREE.id(),
             DEFAULT_TRACK_SUBAGENT_TREE.id(),
             TRACK_SUBAGENT_TREE_FIELD,
+            None,
         ),
     ] {
-        owner.register_presentation(
-            PresentationDeclaration::new(
-                key,
-                description,
-                [final_value, default_value],
-                [field],
-            )
-            .with_syntax(syntax),
-        )?;
+        let declaration = PresentationDeclaration::new(
+            key,
+            description,
+            [final_value, default_value],
+            [field],
+        )
+        .with_syntax(syntax);
+        let declaration = match guide {
+            Some(guide) => declaration.with_guide(guide),
+            None => declaration,
+        };
+        owner.register_presentation(declaration)?;
     }
     Ok(())
 }
@@ -744,4 +790,43 @@ fn format_name(format: &LogFormat) -> &'static str {
 
 fn display_path(path: &Path) -> SafeDisplayValue {
     SafeDisplayValue::string(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    #[test]
+    fn recommended_keys_have_verified_usage_guides() {
+        let registry = BindingRegistry::new();
+        let context = ConfigResolutionContext::new(None);
+        register_owner(&registry, &context).expect("register observability owner");
+        let graph = registry.verify().expect("valid observability binding graph");
+
+        for key in [LOG_FILTER_PRESENTATION, FORMAT_PRESENTATION, LOG_FILE_PRESENTATION] {
+            let metadata = graph
+                .presentation_metadata_iter()
+                .find(|metadata| *metadata.key() == key)
+                .expect("presentation metadata");
+            let guide = metadata.guide().expect("recommended key has a usage guide");
+            assert!(!guide.trim().is_empty());
+            assert!(guide.chars().count() <= 8_000);
+            assert!(guide
+                .chars()
+                .all(|character| !character.is_control() || character == '\n' || character == '\t'));
+            assert!(guide.contains("```toml"));
+        }
+
+        for key in [
+            TRACK_TOKEN_USAGE_PRESENTATION,
+            TRACK_TOOL_LATENCY_PRESENTATION,
+            TRACK_SUBAGENT_TREE_PRESENTATION,
+        ] {
+            let metadata = graph
+                .presentation_metadata_iter()
+                .find(|metadata| *metadata.key() == key)
+                .expect("tracking presentation metadata");
+            assert!(metadata.guide().is_none(), "plain tracking toggles do not need guides");
+        }
+    }
 }

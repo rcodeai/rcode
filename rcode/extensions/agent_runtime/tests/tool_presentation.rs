@@ -172,10 +172,11 @@ impl ToolExecutor for SpawnAwareExecutor {
         presentations: Vec<ToolPresentationHandle>,
     ) -> CoreResult<Vec<ToolCallResult>> {
         if calls.len() == 1 && calls[0].name == "spawn_subagent" {
-            let presentation = presentations[0].clone();
+            let presentation = presentation.clone();
             presentation.configure(ToolPresentationHints {
                 mode: ToolPresentationMode::Reference,
                 title: None,
+                target: None,
                 summary: None,
             });
             let spawner = scope.require_service::<dyn SubagentSpawner>()?;
@@ -1224,6 +1225,7 @@ impl ToolExecutor for PresentedSpawnExecutor {
                 presentation.configure(ToolPresentationHints {
                     mode: ToolPresentationMode::Reference,
                     title: None,
+                    target: None,
                     summary: None,
                 });
                 *self.parent_scope_id.lock().unwrap() = Some(scope.id());
@@ -2881,6 +2883,7 @@ impl ToolExecutor for PresentedFailedResumeExecutor {
             presentation.configure(ToolPresentationHints {
                 mode: ToolPresentationMode::Reference,
                 title: None,
+                target: None,
                 summary: None,
             });
             let agent_id = call

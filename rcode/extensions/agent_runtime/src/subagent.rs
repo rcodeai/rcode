@@ -1356,6 +1356,7 @@ impl RuntimeCore {
                         presentation.configure(ToolPresentationHints {
                             mode: launch_snapshot.mode,
                             title: Some(title.to_string()),
+                            target: launch_snapshot.target.clone(),
                             summary: None,
                         });
                     }
@@ -3613,6 +3614,7 @@ mod report_continuation_quota_tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new("bg-1"),
             description: "background job".to_string(),
+            target: None,
             policy: BgTaskPolicy::Always,
             status: BgTaskStatus::Succeeded,
             origin: BgTaskOrigin {

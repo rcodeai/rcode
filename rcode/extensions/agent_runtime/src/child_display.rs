@@ -2072,6 +2072,7 @@ fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
         .saturating_add(presentation.call_id.len())
         .saturating_add(presentation.name.len())
         .saturating_add(presentation.title.len())
+        .saturating_add(presentation.target.as_ref().map_or(0, String::len))
         .saturating_add(presentation.summary.len())
         .saturating_add(
             presentation
@@ -2127,6 +2128,7 @@ fn bounded_presentation(
         call_id: presentation.call_id.clone(),
         name: presentation.name.clone(),
         title: presentation.title.clone(),
+        target: presentation.target.clone(),
         summary: presentation.summary.clone(),
         is_root: presentation.is_root,
         truncated: presentation.truncated,
@@ -2867,6 +2869,7 @@ mod tests {
         handle.configure(ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: Some("Launch child".to_string()),
+            target: None,
             summary: Some("child subagent execution".to_string()),
         });
         let mut started_snapshot = handle.snapshot();
@@ -3072,6 +3075,7 @@ mod tests {
         handle.configure(ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: Some("Launch child".to_string()),
+            target: None,
             summary: Some("child subagent execution".to_string()),
         });
         handle.add_child(nested.clone());
@@ -3194,6 +3198,7 @@ mod tests {
         owner.handle().configure(ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: Some("Launch child".to_string()),
+            target: None,
             summary: Some("child subagent execution".to_string()),
         });
         owner.handle().add_child(nested.clone());
@@ -3841,6 +3846,7 @@ mod tests {
         ref_owner.handle().configure(ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: Some("Child".to_string()),
+            target: None,
             summary: Some("running".to_string()),
         });
         let mut ref_completed = ref_owner.handle().snapshot();
@@ -4739,6 +4745,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new("render-1"),
             description: "live render".to_string(),
+            target: None,
             policy: BgTaskPolicy::Always,
             status: BgTaskStatus::Succeeded,
             origin: BgTaskOrigin {
@@ -5055,6 +5062,7 @@ mod tests {
             failure_reason: None,
         }));
         presentation.hook_rewritten = true;
+        presentation.target = Some("compact target".to_string());
         presentation
     }
 
@@ -5062,9 +5070,19 @@ mod tests {
     fn bounded_child_presentation_keeps_suffix_and_clips_markdown_within_budget() {
         let presentation = hinted_presentation();
         let base = tool_presentation_base_size(&presentation);
+        let mut without_target = presentation.clone();
+        without_target.target = None;
+        assert_eq!(
+            base,
+            tool_presentation_base_size(&without_target)
+                .saturating_add("compact target".len())
+        );
         assert_eq!(
             tool_presentation_size(&presentation),
             base.saturating_add(10)
+        );
+        assert!(
+            bounded_presentation(&presentation, false, base.saturating_sub(1), None).is_none()
         );
 
         let (clipped, changed) =
@@ -5075,6 +5093,7 @@ mod tests {
         assert_eq!(clipped.result_markdown.as_deref(), Some("abcd"));
         assert_eq!(clipped.result_max_lines, std::num::NonZeroU16::new(8));
         assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
+        assert_eq!(clipped.target.as_deref(), Some("compact target"));
         assert!(clipped.hook_rewritten);
 
         let (suffix_only, changed) = bounded_presentation(&presentation, false, base, None)
@@ -5083,6 +5102,7 @@ mod tests {
         assert_eq!(suffix_only.result_markdown, None);
         assert_eq!(suffix_only.result_max_lines, None);
         assert_eq!(suffix_only.result_header_suffix.as_deref(), Some("suffix"));
+        assert_eq!(suffix_only.target.as_deref(), Some("compact target"));
         assert!(suffix_only.hook_rewritten);
 
         let (reference, _) =
@@ -5091,6 +5111,7 @@ mod tests {
         assert_eq!(reference.result_markdown, None);
         assert_eq!(reference.result_max_lines, None);
         assert_eq!(reference.result_header_suffix, None);
+        assert_eq!(reference.target.as_deref(), Some("compact target"));
         assert!(reference.hook_rewritten);
     }
 
@@ -5128,6 +5149,7 @@ mod tests {
         assert_eq!(clipped.result_markdown.as_deref(), Some("abc"));
         assert_eq!(clipped.result_max_lines, std::num::NonZeroU16::new(8));
         assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
+        assert_eq!(clipped.target.as_deref(), Some("compact target"));
 
         let mut suffix_only = SubagentMessage {
             role: Role::Tool,
@@ -5153,5 +5175,6 @@ mod tests {
         assert_eq!(clipped.result_markdown, None);
         assert_eq!(clipped.result_max_lines, None);
         assert_eq!(clipped.result_header_suffix.as_deref(), Some("suffix"));
+        assert_eq!(clipped.target.as_deref(), Some("compact target"));
     }
 }

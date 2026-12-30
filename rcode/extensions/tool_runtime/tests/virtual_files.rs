@@ -470,6 +470,109 @@ async fn explicit_virtual_read_exposes_populated_feedback_and_omits_empty_fields
 }
 
 #[tokio::test]
+async fn virtual_read_selection_reports_totals_compacts_target_and_replays() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path":"mem://project/docs/archive/notes/today.md", "action":"allow"}
+    ])).await;
+    let path = "mem://project/docs/archive/notes/today.md";
+    let content =
+        "αα\r\nββ\r\nγγ\r\nmem://project/docs/archive/notes/raw.txt\r\nδδ\r\nεε\r\n";
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .insert("project/docs/archive/notes/today.md".into(), (content.into(), 1));
+    let scope = caller(&root);
+    let request = call(
+        "virtual-slice",
+        "read",
+        json!({
+            "path": path,
+            "description": "Inspect notes",
+            "start_line": 2,
+            "end_line": 3,
+            "start_char": 1,
+            "end_char": 2
+        }),
+    );
+    let owned = execute_owned(&root, &scope, request.clone()).await;
+    let value = envelope(&owned.result, "success", &[path]);
+    let output = value["results"][0]["output"]
+        .as_str()
+        .expect("selected virtual read text");
+    assert_eq!(output, "ββ");
+    assert!(!owned.result.output.contains("γγ"), "{}", owned.result.output);
+    assert!(!owned.result.output.contains("αα"), "{}", owned.result.output);
+
+    let live = &owned.presentation;
+    assert_eq!(live.title, "Inspect notes");
+    assert_eq!(
+        live.target.as_deref(),
+        Some("mem://project/docs/…/today.md:2-3@1-2")
+    );
+    let live_suffix = live
+        .result_header_suffix
+        .clone()
+        .expect("virtual read information suffix");
+    assert_eq!(live_suffix, "2 of 6 lines");
+
+    let replay = replay_owned_summary(&request, &owned);
+    assert_eq!(replay.title, live.title);
+    assert_eq!(replay.target, live.target);
+    let replay_display = replay_owned_display(&root, &request, &owned).expect("replay display");
+    assert_eq!(
+        replay_display.header_suffix.as_deref(),
+        Some(live_suffix.as_str())
+    );
+
+    // Virtual content is never abbreviated; only the display target is compacted.
+    let raw_request = call(
+        "virtual-raw",
+        "read",
+        json!({
+            "path": path,
+            "start_line": 4,
+            "end_line": 4
+        }),
+    );
+    let raw_owned = execute_owned(&root, &scope, raw_request.clone()).await;
+    let raw_value = envelope(&raw_owned.result, "success", &[path]);
+    assert_eq!(
+        raw_value["results"][0]["output"],
+        "mem://project/docs/archive/notes/raw.txt\r\n"
+    );
+    assert_eq!(
+        raw_owned.presentation.target.as_deref(),
+        Some("mem://project/docs/…/today.md:4")
+    );
+    assert_eq!(raw_owned.presentation.title, "read");
+    let raw_replay = replay_owned_summary(&raw_request, &raw_owned);
+    assert_eq!(raw_replay.target, raw_owned.presentation.target);
+
+    // Legacy metadata without the target field decodes it as absent instead of reconstructing it.
+    let mut legacy = owned.message.clone();
+    legacy
+        .extra
+        .get_mut(rcode_protocol::TOOL_PRESENTATION_KEY)
+        .expect("presentation metadata")
+        .as_object_mut()
+        .expect("metadata object")
+        .remove("target");
+    let messages = vec![
+        DialogMessage::assistant("calling", vec![request], 1),
+        legacy,
+    ];
+    let legacy_summary =
+        ToolPresentation::history_summaries(&SessionId::new("session-1"), &messages)
+            .into_iter()
+            .find(|presentation| presentation.call_id == "virtual-slice")
+            .expect("legacy summary");
+    assert_eq!(legacy_summary.title, "Inspect notes");
+    assert_eq!(legacy_summary.target, None);
+}
+
+#[tokio::test]
 async fn virtual_write_uses_actual_text_byte_count_and_hides_preimage_feedback() {
     let (_temp, root, provider) = fixture(json!([
         {"path":"mem://normalized", "action":"allow"},

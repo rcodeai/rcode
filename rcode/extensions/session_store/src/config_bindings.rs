@@ -36,6 +36,52 @@ const DATA_DIR_PRESENTATION: PresentationKey =
     PresentationKey::new("session_store.data_dir", DATA_DIR_PATH);
 const FSYNC_PRESENTATION: PresentationKey = PresentationKey::new("session_store.fsync_on_append", FSYNC_PATH);
 
+// Spec: CQC-API-02
+const BACKEND_GUIDE: &str = r#"Selects the session store backend. The `session_store` section is required whenever this extension is composed and must supply both `backend` and `fsync_on_append`; neither has a built-in default. A preset default may provide the required section as a lower layer, but TOML and higher configuration layers override it.
+
+- `memory` keeps all session metadata, histories, journals, and session-scoped data in process memory only. Nothing is written to disk and all sessions are lost on restart.
+- `jsonl` persists sessions as append-only JSONL files in a shared multiwriter namespace, using the explicit `data_dir` when configured or the root-derived default layout when omitted; sessions survive restart. `fsync_on_append` controls append syncing.
+
+`backend` is restart-required: a valid change is validated and reported as pending, while the active backend and existing paths stay unchanged until restart. Switching backends never migrates stored sessions, and a rejected or pending reload never replaces the active backend. `backend` and `data_dir` are the only restart-required session-store fields; `fsync_on_append` is live.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[session_store]
+backend = "jsonl"
+fsync_on_append = true
+```
+"#;
+const DATA_DIR_GUIDE: &str = r#"Sets the optional base directory for JSONL session files inside the required `session_store` section. The field is accepted for both backends but ignored by `memory`.
+
+When omitted or set to `null`, JSONL uses the default root-derived layout `<DataRoot>/local/sessions/<session>/data/` for each session. The root is the immutable process `DataRoot` service or its injected-home fallback; no configuration field selects or overrides that root. When a directory is set, it replaces the default layout and sessions are stored under `<resolved data_dir>/sessions/<session>/`. A leading `~` expands through the injected home directory; validation is lexical and does not probe the filesystem. Use a directory path, not a file path.
+
+`data_dir` is restart-required: a valid change is validated and reported as pending, while the active directory, open handles, and stored files stay unchanged until restart. Omitted and explicit `null` are equivalent. Explicit path values compare lexically as platform paths without filesystem access: a trailing separator is equivalent, while changing between a `~/...` spelling and its expanded form is a pending change. A pending change never switches paths, moves files, reads the pending directory, or deletes data.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[session_store]
+backend = "jsonl"
+data_dir = "~/example/session-data"
+fsync_on_append = true
+```
+"#;
+const FSYNC_GUIDE: &str = r#"Controls durability syncing for JSONL session writes. The field is required in the required `session_store` section and accepted for both backends; `memory` ignores it.
+
+When `true`, JSONL writes flush and sync file contents before success is reported: agent history appends and their presence markers, turn and child journals, recovery records, and prompt-cache metadata staging. This adds per-write durability at a cost. When `false`, those file-content syncs are skipped; already committed data is not rewritten. The setting does not guarantee Windows directory-entry persistence or ordering across an OS crash or power loss, and it never weakens the independent durability barrier of the session-data journal.
+
+`fsync_on_append` is live: a committed change applies to subsequent appends without restart and does not retroactively sync existing files. A rejected change leaves the active setting unchanged. `null` is rejected; the field has no built-in default.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[session_store]
+backend = "jsonl"
+fsync_on_append = true
+```
+"#;
+
 #[derive(Clone)]
 pub(crate) struct OwnerBindings {
     registry: Arc<BindingRegistry>,
@@ -86,7 +132,8 @@ impl OwnerBindings {
                 [BACKEND_VALUE.id()],
                 [BACKEND_FIELD],
             )
-            .with_syntax(InputSyntax::Enum(&["memory", "jsonl"])),
+            .with_syntax(InputSyntax::Enum(&["memory", "jsonl"]))
+            .with_guide(BACKEND_GUIDE),
         )?;
         registration.register_presentation(
             PresentationDeclaration::new(
@@ -95,7 +142,8 @@ impl OwnerBindings {
                 [DATA_DIR_VALUE.id(), DATA_DIR_DEFAULT.id()],
                 [DATA_DIR_FIELD],
             )
-            .with_syntax(InputSyntax::ConstrainedString("directory path; expands home")),
+            .with_syntax(InputSyntax::ConstrainedString("directory path; expands home"))
+            .with_guide(DATA_DIR_GUIDE),
         )?;
         registration.register_presentation(
             PresentationDeclaration::new(
@@ -104,7 +152,8 @@ impl OwnerBindings {
                 [FSYNC_VALUE.id()],
                 [FSYNC_FIELD],
             )
-            .with_syntax(InputSyntax::Bool),
+            .with_syntax(InputSyntax::Bool)
+            .with_guide(FSYNC_GUIDE),
         )?;
 
         Ok(Self { registry, registration })

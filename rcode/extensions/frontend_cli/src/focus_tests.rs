@@ -2500,6 +2500,7 @@ async fn active_replay_hydrates_only_projected_live_tool_intervals() {
         result_markdown: None,
         result_max_lines: None,
         result_header_suffix: None,
+        target: None,
         hook_rewritten: false,
         duration_ms: None,
         turn_interval: Some(rcode_protocol::TurnInterval {
@@ -2589,6 +2590,7 @@ async fn tools_detail_keeps_failed_reference_error_and_links_but_hides_succeeded
         result_markdown: None,
         result_max_lines: None,
         result_header_suffix: None,
+        target: None,
         hook_rewritten: false,
         consumed_report_execution_ids: Vec::new(),
         }

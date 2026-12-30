@@ -451,11 +451,7 @@ fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
 
     let actions = complete_config_paths("/config s", &sources).unwrap();
     assert_eq!(
-        completion_candidate(
-            &actions,
-            "show [--source {built-in-default|preset-default|file|preset-override|environment-override|extension-override|temporary-overlay|session-override|agent-override}] [--apply {immediate|next-use|next-turn|new-session|restart|owner-defined}] [--pending {true|false}] [--origin {true|false}] [--default {true|false}] [<path>]"
-        )
-        .description,
+        completion_candidate(&actions, "show [<path>]").description,
         "show safe configuration settings"
     );
     assert_eq!(
@@ -1738,6 +1734,69 @@ fn show_option_invocations_keep_history_and_path_completion_compatible() {
         .find(|candidate| candidate.label == "built-in-default")
         .expect("source value completion");
     assert!(!value.description.trim().is_empty());
+}
+
+#[test]
+fn show_option_completion_waits_for_show_selection_and_survives_path() {
+    let sources = verified_sources();
+    let show_options = [
+        "--source",
+        "--apply",
+        "--pending",
+        "--origin",
+        "--default",
+    ];
+    let offered = |input: &str| -> Vec<String> {
+        complete_config_paths(input, &sources)
+            .map(|result| {
+                result
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.insert_text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    for input in ["/config ", "/config --", "/config sh"] {
+        let candidates = offered(input);
+        for option in show_options {
+            assert!(
+                !candidates.iter().any(|insert| insert == option),
+                "option {option} must wait for show: {input:?}"
+            );
+        }
+    }
+    for input in ["/config ", "/config sh"] {
+        let completion = complete_config_paths(input, &sources).unwrap();
+        assert_eq!(
+            completion_candidate(&completion, "show [<path>]").description,
+            "show safe configuration settings"
+        );
+    }
+
+    for input in [
+        "/config show ",
+        "/config show --",
+        "/config show ui.title ",
+        "/config show ui.title --",
+    ] {
+        let candidates = offered(input);
+        for option in show_options {
+            assert!(
+                candidates.iter().any(|insert| insert == option),
+                "missing option {option} for {input:?}"
+            );
+        }
+    }
+    let leading = offered("/config --source file show --");
+    assert!(!leading.iter().any(|insert| insert == "--source"));
+    for option in ["--apply", "--pending", "--origin", "--default"] {
+        assert!(
+            leading.iter().any(|insert| insert == option),
+            "missing remaining option {option} after leading option and show"
+        );
+    }
 }
 
 fn complete_config_paths(

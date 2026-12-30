@@ -93,6 +93,7 @@ fn presentation(
         result_markdown: None,
         result_max_lines: None,
         result_header_suffix: None,
+        target: None,
         hook_rewritten: false,
     }
 }

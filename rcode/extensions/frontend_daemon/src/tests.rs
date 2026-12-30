@@ -9552,6 +9552,10 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
         json!([{ "kind": "subagent", "child_agent_id": "nested-child-agent" }])
     );
     assert_eq!(
+        messages[1]["presentation"]["target"],
+        json!("compact run target")
+    );
+    assert_eq!(
         messages[1]["presentation"]["preview"],
         json!({
             "title": "Nested child",
@@ -9762,6 +9766,7 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         object.remove("result_max_lines");
         object.remove("result_header_suffix");
         object.remove("hook_rewritten");
+        object.remove("target");
     }
     let legacy_view: SubagentView = serde_json::from_value(json!({
         "summary": serde_json::to_value(&legacy_summary).expect("serialize legacy summary"),
@@ -9786,6 +9791,7 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         .result_header_suffix
         .is_none());
     assert!(!legacy_message_presentation.hook_rewritten);
+    assert!(legacy_message_presentation.target.is_none());
     controller.set_subagent_view(session_id, legacy_child_agent_id, Some(legacy_view.clone()));
 
     scope
@@ -9897,6 +9903,7 @@ async fn session_subagents_view_serializes_preview_and_callback_results() {
         .get("result_header_suffix")
         .is_none());
     assert!(legacy_presentation_json.get("hook_rewritten").is_none());
+    assert!(legacy_presentation_json.get("target").is_none());
     assert!(legacy_presentation_json.get("content").is_none());
     assert_eq!(
         legacy_response["result"]["summary"]["child_agent_id"],
@@ -19934,6 +19941,7 @@ fn api_tool_presentation(
         call_id: format!("call-{execution_id}"),
         name: "execute_command".to_string(),
         title: "Run command".to_string(),
+        target: Some("compact run target".to_string()),
         summary: "running".to_string(),
         is_root: true,
         truncated: false,
@@ -20269,6 +20277,10 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     assert_eq!(
         by_method.get("tool.presentation.started"),
         Some(&serde_json::to_value(&started).expect("serialize started presentation"))
+    );
+    assert_eq!(
+        by_method["tool.presentation.started"]["target"],
+        json!("compact run target")
     );
     assert_eq!(
         by_method.get("tool.presentation.updated"),
@@ -20743,6 +20755,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["execution_id"], json!("exec-live"));
     assert_eq!(items[0]["status"], json!("running"));
+    assert_eq!(items[0]["target"], json!("compact run target"));
     assert_eq!(items[0]["truncated"], json!(true));
     assert!(
         items[0].get("content").is_none(),
@@ -20841,6 +20854,10 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     let detail = &view_response["result"];
     assert_eq!(detail["presentation"]["execution_id"], json!("exec-live"));
     assert_eq!(detail["presentation"]["content"], json!("αβγ"));
+    assert_eq!(
+        detail["presentation"]["target"],
+        json!("compact run target")
+    );
     assert_eq!(
         detail["presentation"]["references"],
         json!([{ "kind": "subagent", "child_agent_id": "child-tool-agent" }])

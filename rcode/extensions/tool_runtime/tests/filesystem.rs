@@ -708,9 +708,10 @@ async fn write_rewritten_request_is_labelled_as_original_request() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert!(completed[0].hook_rewritten);
+    assert_eq!(completed[0].title, "write");
     assert_eq!(
-        completed[0].title,
-        path_display(&["notes", "rewritten.txt"])
+        completed[0].target.as_deref(),
+        Some(path_display(&["notes", "rewritten.txt"]).as_str())
     );
     assert_eq!(completed[0].result_header_suffix, None);
     assert_eq!(completed[0].result_max_lines, NonZeroU16::new(8));
@@ -766,12 +767,12 @@ async fn read_suffix_distinguishes_whole_and_partial_reads() {
     .await;
     assert!(!whole[0].is_error, "{}", whole[0].output);
     assert_eq!(whole[0].output, content);
-    let completed = drain(&mut completed);
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
-    assert_eq!(completed[0].result_markdown, None);
-    assert_eq!(completed[0].result_max_lines, None);
-    assert_eq!(completed[0].result_header_suffix.as_deref(), Some("3 lines, 17 B"));
+    let whole_presentations = drain(&mut completed);
+    assert_eq!(whole_presentations.len(), 1);
+    assert_eq!(whole_presentations[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(whole_presentations[0].result_markdown, None);
+    assert_eq!(whole_presentations[0].result_max_lines, None);
+    assert_eq!(whole_presentations[0].result_header_suffix.as_deref(), Some("3 lines, 17 B"));
 
     let partial_caller = caller_with_policy(
         &root,
@@ -789,14 +790,44 @@ async fn read_suffix_distinguishes_whole_and_partial_reads() {
     assert!(!partial[0].is_error, "{}", partial[0].output);
     assert!(partial[0].truncated);
     assert_eq!(partial[0].output.len(), 8);
-    let partial_completed = drain(&mut partial_completed);
-    assert_eq!(partial_completed.len(), 1);
-    assert_eq!(partial_completed[0].status, ToolPresentationStatus::Succeeded);
-    assert_eq!(partial_completed[0].result_markdown, None);
-    assert_eq!(partial_completed[0].result_max_lines, None);
+    let partial_presentations = drain(&mut partial_completed);
+    assert_eq!(partial_presentations.len(), 1);
+    assert_eq!(partial_presentations[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(partial_presentations[0].result_markdown, None);
+    assert_eq!(partial_presentations[0].result_max_lines, None);
     assert_eq!(
-        partial_completed[0].result_header_suffix.as_deref(),
-        Some("2 lines shown (partial), 17 B file")
+        partial_presentations[0].result_header_suffix.as_deref(),
+        Some("2 of 3 lines (partial), 17 B file")
+    );
+
+    // An explicit selection reports returned versus total lines without calling it truncation.
+    let _ = drain(&mut completed);
+    let selected = execute(
+        &caller,
+        vec![call(
+            "selected",
+            "read",
+            json!({ "path": "info.txt", "start_line": 2, "end_line": 3 }),
+        )],
+    )
+    .await;
+    assert!(!selected[0].is_error, "{}", selected[0].output);
+    assert!(!selected[0].truncated);
+    assert_eq!(selected[0].output, "beta\ngamma\n");
+    let selected_completed = drain(&mut completed);
+    let selected_presentation = selected_completed
+        .iter()
+        .find(|presentation| presentation.call_id == "selected")
+        .expect("selected read presentation");
+    assert_eq!(selected_presentation.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(selected_presentation.title, "read");
+    assert_eq!(
+        selected_presentation.target.as_deref(),
+        Some("info.txt:2-3")
+    );
+    assert_eq!(
+        selected_presentation.result_header_suffix.as_deref(),
+        Some("2 of 3 lines")
     );
 
     // Without the observed file length only the verifiable returned-line count is shown.
@@ -2333,7 +2364,7 @@ async fn file_approvals_forward_supplied_description_with_generic_fallback() {
 }
 
 #[tokio::test]
-async fn read_and_write_provider_titles_are_compact_paths_only() {
+async fn read_and_write_provider_targets_are_compact_paths_only() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
@@ -2350,13 +2381,14 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
         json!({ "path": controlled }),
     ));
     let expected_controlled = format!("dir{separator}line\\nbreak\\t.txt");
+    assert_eq!(controlled_hints.title, None);
     assert_eq!(
-        controlled_hints.title.as_deref(),
+        controlled_hints.target.as_deref(),
         Some(expected_controlled.as_str())
     );
     assert!(
         !controlled_hints
-            .title
+            .target
             .as_deref()
             .unwrap_or_default()
             .chars()
@@ -2366,18 +2398,61 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
     for arguments in [json!({}), json!({ "path": "" }), json!({ "path": "   " })] {
         let hints = read.presentation(&call("missing-target", "read", arguments));
         assert_eq!(hints.title, None);
+        assert_eq!(hints.target, None);
     }
 
-    let content = "raw payload must not become a title";
+    let range_targets = [
+        (
+            json!({
+                "path": "file.rs",
+                "start_line": 10,
+                "end_line": 10,
+                "start_char": 301,
+                "end_char": 600
+            }),
+            "file.rs:10@301-600",
+        ),
+        (
+            json!({ "path": "file.rs", "start_line": 10, "end_line": 20 }),
+            "file.rs:10-20",
+        ),
+        (json!({ "path": "file.rs", "start_line": 10 }), "file.rs:10-"),
+        (json!({ "path": "file.rs", "end_line": 20 }), "file.rs:-20"),
+        (
+            json!({ "path": "file.rs", "start_char": 301, "end_char": 301 }),
+            "file.rs@301",
+        ),
+        (json!({ "path": "file.rs", "start_char": 301 }), "file.rs@301-"),
+        (json!({ "path": "file.rs", "end_char": 600 }), "file.rs@-600"),
+        (
+            json!({ "path": "file.rs", "start_line": 0, "start_char": 2 }),
+            "file.rs@2-",
+        ),
+        (
+            json!({ "path": "file.rs", "start_line": 1.5 }),
+            "file.rs",
+        ),
+    ];
+    for (arguments, expected) in range_targets {
+        let hints = read.presentation(&call("range-target", "read", arguments));
+        assert_eq!(hints.title, None);
+        assert_eq!(hints.target.as_deref(), Some(expected));
+    }
+
+    let content = "raw payload must not become a target";
     let write_hints = write.presentation(&call(
         "path-only",
         "write",
         json!({ "path": "notes/draft.txt", "content": content }),
     ));
     let expected_write = path_display(&["notes", "draft.txt"]);
-    assert_eq!(write_hints.title.as_deref(), Some(expected_write.as_str()));
+    assert_eq!(write_hints.title, None);
+    assert_eq!(
+        write_hints.target.as_deref(),
+        Some(expected_write.as_str())
+    );
     assert!(!write_hints
-        .title
+        .target
         .as_deref()
         .unwrap_or_default()
         .contains(content));
@@ -2385,23 +2460,29 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
     let uri_targets = [
         (
             "mem://project/docs/archive/notes/today.md",
-            "mem://project/…/today.md",
+            "mem://project/docs/…/today.md",
         ),
         (
             "https://example.com/docs/archive/notes/today.md",
-            "https://example.com/…/today.md",
+            "https://example.com/docs/…/today.md",
         ),
         (
             "Mem+Store://Root/Docs/Archive/Notes/Today.md",
-            "Mem+Store://Root/…/Today.md",
+            "Mem+Store://Root/Docs/…/Today.md",
         ),
+        (
+            "https://example.com/docs/archive/new.md",
+            "https://example.com/docs/…/new.md",
+        ),
+        ("mem://one/two/three", "mem://one/two/three"),
         ("mem://project/today.md", "mem://project/today.md"),
         ("mem://today.md", "mem://today.md"),
     ];
     for (target, expected) in uri_targets {
         let read_hints = read.presentation(&call("uri-read", "read", json!({ "path": target })));
+        assert_eq!(read_hints.title, None, "read URI target {target}");
         assert_eq!(
-            read_hints.title.as_deref(),
+            read_hints.target.as_deref(),
             Some(expected),
             "read URI target {target}"
         );
@@ -2410,13 +2491,14 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
             "write",
             json!({ "path": target, "content": content }),
         ));
+        assert_eq!(write_uri_hints.title, None, "write URI target {target}");
         assert_eq!(
-            write_uri_hints.title.as_deref(),
+            write_uri_hints.target.as_deref(),
             Some(expected),
             "write URI target {target}"
         );
         assert!(!write_uri_hints
-            .title
+            .target
             .as_deref()
             .unwrap_or_default()
             .contains(content));
@@ -2429,12 +2511,12 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
         json!({ "path": controlled_uri }),
     ));
     assert_eq!(
-        controlled_uri_hints.title.as_deref(),
-        Some("mem://root/…/line\\nbreak\\t.txt")
+        controlled_uri_hints.target.as_deref(),
+        Some("mem://root/docs/line\\nbreak\\t.txt")
     );
     assert!(
         !controlled_uri_hints
-            .title
+            .target
             .as_deref()
             .unwrap_or_default()
             .chars()
@@ -2448,8 +2530,9 @@ async fn read_and_write_provider_titles_are_compact_paths_only() {
         json!({ "path": "C://project/docs/archive/notes/today.md" }),
     ));
     let expected_drive = elided_display(&["notes", "today.md"]);
+    assert_eq!(drive_hints.title, None);
     assert_eq!(
-        drive_hints.title.as_deref(),
+        drive_hints.target.as_deref(),
         Some(expected_drive.as_str())
     );
 }
@@ -2581,50 +2664,73 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
     }
 
     let presentations = drain(&mut completed);
-    let title_for = |call_id: &str| {
+    let presentation_for = |call_id: &str| {
         presentations
             .iter()
             .find(|presentation| presentation.call_id == call_id)
-            .map(|presentation| presentation.title.clone())
             .unwrap_or_else(|| panic!("missing completed presentation for {call_id}"))
     };
+    let described_deep = presentation_for("described-deep-read");
+    assert_eq!(described_deep.title, "Inspect entry");
     assert_eq!(
-        title_for("described-deep-read"),
-        format!("Inspect entry · {}", elided_display(&["src", "main.rs"]))
+        described_deep.target.as_deref(),
+        Some(elided_display(&["src", "main.rs"]).as_str())
     );
+    let described_absolute = presentation_for("described-absolute-write");
+    assert_eq!(described_absolute.title, "Record draft");
     assert_eq!(
-        title_for("described-absolute-write"),
-        format!("Record draft · {}", elided_display(&["notes", "draft.txt"]))
+        described_absolute.target.as_deref(),
+        Some(elided_display(&["notes", "draft.txt"]).as_str())
     );
+    let undescribed_relative = presentation_for("undescribed-relative-write");
+    assert_eq!(undescribed_relative.title, "write");
     assert_eq!(
-        title_for("undescribed-relative-write"),
-        path_display(&["src", "main.rs"])
+        undescribed_relative.target.as_deref(),
+        Some(path_display(&["src", "main.rs"]).as_str())
     );
-    assert_eq!(title_for("equivalent-description-read"), "main.rs");
+    let equivalent_description = presentation_for("equivalent-description-read");
     assert_eq!(
-        title_for("multibyte-read"),
-        path_display(&["目录", "入口文件.rs"])
+        equivalent_description.title, "read",
+        "a description equal to the separate target is not repeated as the title"
     );
+    assert_eq!(equivalent_description.target.as_deref(), Some("main.rs"));
+    let multibyte = presentation_for("multibyte-read");
+    assert_eq!(multibyte.title, "read");
     assert_eq!(
-        title_for("described-uri-read"),
-        "Inspect entry · mem://project/…/today.md"
+        multibyte.target.as_deref(),
+        Some(path_display(&["目录", "入口文件.rs"]).as_str())
     );
+    let described_uri = presentation_for("described-uri-read");
+    assert_eq!(described_uri.title, "Inspect entry");
     assert_eq!(
-        title_for("described-uri-write"),
-        "Record draft · mem://project/…/draft.md"
+        described_uri.target.as_deref(),
+        Some("mem://project/docs/…/today.md")
     );
+    let described_uri_write = presentation_for("described-uri-write");
+    assert_eq!(described_uri_write.title, "Record draft");
     assert_eq!(
-        title_for("equivalent-description-uri-read"),
+        described_uri_write.target.as_deref(),
+        Some("mem://project/docs/…/draft.md")
+    );
+    let equivalent_description_uri = presentation_for("equivalent-description-uri-read");
+    assert_eq!(
+        equivalent_description_uri.title,
         "mem://project/…/today.md"
     );
+    assert_eq!(
+        equivalent_description_uri.target.as_deref(),
+        Some("mem://project/docs/…/today.md")
+    );
 
-    // Replay reconstructs the same title from persisted presentation metadata.
+    // Replay reconstructs the same title and target from persisted presentation metadata.
     let replay_request = call(
         "replayed-read",
         "read",
         json!({
             "path": "deep/level/src/main.rs",
-            "description": "Inspect entry"
+            "description": "Inspect entry",
+            "start_line": 1,
+            "end_line": 1
         }),
     );
     let replay_results = execute(&caller, vec![replay_request.clone()]).await;
@@ -2634,9 +2740,13 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
         replay_results[0].output
     );
     let replay_snapshot = drain(&mut completed).pop().expect("replay source snapshot");
-    let expected_replay_title =
-        format!("Inspect entry · {}", elided_display(&["src", "main.rs"]));
+    let expected_replay_title = "Inspect entry";
+    let expected_replay_target = format!("{}:1", elided_display(&["src", "main.rs"]));
     assert_eq!(replay_snapshot.title, expected_replay_title);
+    assert_eq!(
+        replay_snapshot.target.as_deref(),
+        Some(expected_replay_target.as_str())
+    );
     let mut tool_message = DialogMessage::tool_result(&replay_results[0], 2);
     replay_snapshot.write_metadata(&mut tool_message);
     let messages = vec![
@@ -2644,9 +2754,11 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
         tool_message,
     ];
     let replay = ToolPresentation::history_indexed(&SessionId::new("session-1"), &messages);
+    let replayed = replay.get(&1).expect("replayed presentation");
+    assert_eq!(replayed.title, expected_replay_title);
     assert_eq!(
-        replay.get(&1).expect("replayed presentation").title,
-        expected_replay_title
+        replayed.target.as_deref(),
+        Some(expected_replay_target.as_str())
     );
 
     let replay_uri_request = call(
@@ -2654,7 +2766,9 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
         "read",
         json!({
             "path": "mem://project/docs/archive/notes/today.md",
-            "description": "Inspect entry"
+            "description": "Inspect entry",
+            "start_line": 1,
+            "end_line": 1
         }),
     );
     let replay_uri_results = execute(&caller, vec![replay_uri_request.clone()]).await;
@@ -2664,8 +2778,13 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
         replay_uri_results[0].output
     );
     let replay_uri_snapshot = drain(&mut completed).pop().expect("uri replay source snapshot");
-    let expected_uri_replay_title = "Inspect entry · mem://project/…/today.md";
+    let expected_uri_replay_title = "Inspect entry";
+    let expected_uri_replay_target = "mem://project/docs/…/today.md:1";
     assert_eq!(replay_uri_snapshot.title, expected_uri_replay_title);
+    assert_eq!(
+        replay_uri_snapshot.target.as_deref(),
+        Some(expected_uri_replay_target)
+    );
     let mut uri_tool_message = DialogMessage::tool_result(&replay_uri_results[0], 2);
     replay_uri_snapshot.write_metadata(&mut uri_tool_message);
     let uri_messages = vec![
@@ -2674,9 +2793,13 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
     ];
     let uri_replay =
         ToolPresentation::history_indexed(&SessionId::new("session-1"), &uri_messages);
+    let replayed_uri = uri_replay
+        .get(&1)
+        .expect("replayed uri presentation");
+    assert_eq!(replayed_uri.title, expected_uri_replay_title);
     assert_eq!(
-        uri_replay.get(&1).expect("replayed uri presentation").title,
-        expected_uri_replay_title
+        replayed_uri.target.as_deref(),
+        Some(expected_uri_replay_target)
     );
 
     // A pre-normalization rejection keeps the normal tool-name fallback title.
@@ -2685,6 +2808,7 @@ async fn read_and_write_titles_compose_description_compact_paths_and_replay() {
     let fallback = drain(&mut completed).pop().expect("fallback snapshot");
     assert_eq!(fallback.call_id, "missing-path");
     assert_eq!(fallback.title, "read");
+    assert_eq!(fallback.target, None);
 }
 
 fn rewrite_write_path<'a>(
@@ -2745,8 +2869,9 @@ async fn rewritten_file_request_keeps_original_description_and_compact_title() {
     let completed = drain(&mut completed);
     assert_eq!(completed.len(), 1);
     assert!(completed[0].hook_rewritten);
+    assert_eq!(completed[0].title, "Save original");
     assert_eq!(
-        completed[0].title,
-        format!("Save original · {}", path_display(&["notes", "original.txt"]))
+        completed[0].target.as_deref(),
+        Some(path_display(&["notes", "original.txt"]).as_str())
     );
 }

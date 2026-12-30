@@ -4254,6 +4254,10 @@ fn tool_header_styled_with_summary(
         rendered.push(" · ", separator_style);
         rendered.push("truncated", subdued_style);
     }
+    if let Some(target) = crate::display::tool_header_target(presentation) {
+        rendered.push(" · ", separator_style);
+        rendered.push(&target, Style::default());
+    }
     if let Some(suffix) = crate::display::tool_header_suffix(presentation) {
         rendered.push(" · ", separator_style);
         rendered.push(&suffix, Style::default());
@@ -12320,6 +12324,7 @@ mod tests {
             result_markdown: None,
             result_max_lines: None,
             result_header_suffix: None,
+            target: None,
             hook_rewritten: false,
             consumed_report_execution_ids: Vec::new(),
             duration_ms: None,
@@ -17615,6 +17620,98 @@ mod tests {
     }
 
     #[test]
+    fn tool_headers_show_target_after_annotations_and_before_result_suffix() {
+        let config = CliConfig::default();
+        let session = SessionId::new("tool-header-target");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+
+        let mut running = tool_presentation_snapshot(
+            &session,
+            "execution-target-running",
+            "call-target-running",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        running.name = "read".to_string();
+        running.title = "Read file".to_string();
+        running.summary = "loading".to_string();
+        running.duration_ms = Some(250);
+        running.target = Some("notes.txt:10@301-600".to_string());
+        running.result_header_suffix = Some("3 lines".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &running, true));
+
+        let mut failed = tool_presentation_snapshot(
+            &session,
+            "execution-target-failed",
+            "call-target-failed",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            None,
+        );
+        failed.name = "read".to_string();
+        failed.title = "Read file".to_string();
+        failed.summary = "permission denied".to_string();
+        failed.duration_ms = Some(333);
+        failed.target = Some("notes.txt:-20".to_string());
+        failed.result_header_suffix = Some("5 lines".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &failed, true));
+
+        let mut succeeded = tool_presentation_snapshot(
+            &session,
+            "execution-target-succeeded",
+            "call-target-succeeded",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        succeeded.name = "read".to_string();
+        succeeded.title = "Read file".to_string();
+        succeeded.summary = "done".to_string();
+        succeeded.duration_ms = Some(400);
+        succeeded.target = Some("notes.txt:10-".to_string());
+        succeeded.result_header_suffix = Some("6 lines".to_string());
+        succeeded.result_markdown = Some("```\nbody\n```".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &succeeded, true));
+
+        let buffer = render_transcript_buffer(&mut model, 140, 24);
+        let row_text = |needle: &str| {
+            (0..buffer.area.height)
+                .map(|row| content_row_text(&buffer, row))
+                .find(|text| text.contains(needle))
+                .unwrap_or_else(|| panic!("missing rendered row containing {needle}"))
+        };
+        assert_eq!(
+            row_text("notes.txt:10@301-600"),
+            "⠋ Read file · read · running · loading · 0.250 s · notes.txt:10@301-600 · 3 lines"
+        );
+        assert_eq!(
+            row_text("notes.txt:-20"),
+            "✗ Read file · read · failed · permission denied · 0.333 s · notes.txt:-20 · 5 lines"
+        );
+        let framed = row_text("notes.txt:10-");
+        assert!(
+            framed.starts_with("┌─ Read file · read · succeeded · done · 0.400 s · notes.txt:10- · 6 lines"),
+            "{framed}"
+        );
+
+        assert!(model.set_tool_result_mode(ToolResultMode::Hidden));
+        let hidden = render_transcript_buffer(&mut model, 140, 24);
+        let hidden_row = (0..hidden.area.height)
+            .map(|row| content_row_text(&hidden, row))
+            .find(|text| text.contains("notes.txt:10-"))
+            .expect("hidden result keeps the target");
+        assert_eq!(
+            hidden_row,
+            "✓ Read file · read · succeeded · done · 0.400 s · notes.txt:10- · 6 lines"
+        );
+    }
+
+    #[test]
     fn tool_header_shows_tool_name_once_for_case_equivalent_title_and_omits_redundant_summary() {
         let config = CliConfig::default();
         let session = SessionId::new("tool-header-equivalent");
@@ -20093,6 +20190,85 @@ mod tests {
                 .text,
             "out 7 ()"
         );
+    }
+
+    #[test]
+    fn guide_sample_templates_render_as_documented() {
+        let status_items = BTreeMap::from([
+            ("session".to_string(), "guide-session".to_string()),
+            ("model".to_string(), "example/model:high".to_string()),
+            ("cache_rate".to_string(), "0.125".to_string()),
+            ("input_tokens".to_string(), "1536".to_string()),
+            (
+                "last_root_turn_completed_at_ms".to_string(),
+                "1700000000000".to_string(),
+            ),
+        ]);
+        let bar_templates: Vec<String> = crate::bindings::STATUS_BAR_GUIDE_EXAMPLE
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect();
+        let mut rendered = Vec::new();
+        format_status_templates(&bar_templates, &status_items, &mut rendered);
+        let texts: Vec<_> = rendered.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "guide-session",
+                "model example/model:high",
+                "cache 12.5%",
+                "tokens 1.5K",
+                "2023-11-14 22:13",
+            ]
+        );
+
+        let zero_rate = BTreeMap::from([("cache_rate".to_string(), "0".to_string())]);
+        let mut zero_rendered = Vec::new();
+        format_status_templates(
+            &["cache {cache_rate|percent}".to_string()],
+            &zero_rate,
+            &mut zero_rendered,
+        );
+        assert_eq!(zero_rendered[0].text, "cache 0.0%");
+
+        let session_id = SessionId::new("guide-sample-session");
+        let agent_id = AgentId::new("guide-sample-agent");
+        let turn_id = TurnId::new("guide-sample-turn");
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "guide-sample-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let count = |known_sum: u64| rcode_protocol::TurnMetricCount {
+            known_sum,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        let mut metrics = footer_metrics(&anchor, 7);
+        metrics.record.duration_ms = 2_345;
+        metrics.record.totals.uncached_input_tokens = count(1_536);
+        metrics.record.totals.cache_read_input_tokens = count(1);
+        metrics.record.totals.cache_usage = Some(rcode_protocol::TurnCacheUsage {
+            input_tokens: 8,
+            cache_read_input_tokens: 1,
+            reported_responses: 1,
+            overflowed: false,
+        });
+        let footer_templates: Vec<String> = crate::bindings::TURN_FOOTER_GUIDE_EXAMPLE
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect();
+        let footer =
+            format_turn_footer(&metrics, &footer_templates).expect("guide footer sample renders");
+        assert_eq!(
+            footer.text,
+            "in 1.5K · cached 1 (12.5%) · took 2.34 s at 2023-11-14 22:13:20"
+        );
+
+        let prompt = parse_prompt(crate::bindings::PROMPT_GUIDE_EXAMPLE, false);
+        assert_eq!(prompt.text, "λ {x} {session} ");
     }
 
     #[test]

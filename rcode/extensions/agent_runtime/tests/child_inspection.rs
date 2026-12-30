@@ -526,6 +526,7 @@ impl ToolExecutor for NestedReferenceExecutor {
         presentation.configure(ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: Some("Launch child".to_string()),
+            target: Some("a-launch target".to_string()),
             summary: Some("child subagent execution".to_string()),
         });
         let started_snapshot = presentation.snapshot();
@@ -824,6 +825,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             .expect("post-launch running presentation in live child view");
         assert_eq!(running_launch.mode, ToolPresentationMode::Reference);
         assert_eq!(running_launch.status, ToolPresentationStatus::Running);
+        assert_eq!(running_launch.target.as_deref(), Some("a-launch target"));
         assert_eq!(running_launch.content, None);
         assert_eq!(
             running_launch.references,
@@ -844,6 +846,10 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
         assert_eq!(
             authoritative_running.status,
             ToolPresentationStatus::Running
+        );
+        assert_eq!(
+            authoritative_running.target.as_deref(),
+            Some("a-launch target")
         );
         assert!(
             authoritative_running.revision > started_revision,
@@ -922,6 +928,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             })
             .expect("nested launch start in live child view");
         assert_eq!(live_started.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(live_started.target.as_deref(), Some("a-launch target"));
         assert!(
             live_started.preview.is_none(),
             "settled grandchild preview must not remain stale: {:?}",

@@ -77,6 +77,7 @@ impl Tool for ShellTool {
         ToolPresentationHints {
             mode: ToolPresentationMode::Stream,
             title: None,
+            target: None,
             summary: None,
         }
     }

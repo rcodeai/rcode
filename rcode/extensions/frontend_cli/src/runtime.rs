@@ -10943,6 +10943,7 @@ mod transcript_isolation_tests {
             result_markdown: None,
             result_max_lines: None,
             result_header_suffix: None,
+            target: None,
             hook_rewritten: false,
             consumed_report_execution_ids: Vec::new(),
             duration_ms: Some(1),
@@ -12168,15 +12169,15 @@ mod transcript_isolation_tests {
         assert!(log
             .writes
             .iter()
-            .any(|(_, _, content, _)| content.contains("[tool] Shell") && content.contains("started")));
+            .any(|(_, _, content, _)| content.contains("[tool] shell") && content.contains("started")));
         assert!(log
             .writes
             .iter()
-            .any(|(_, _, content, _)| content.contains("[tool] Shell ok (1 ms)")));
+            .any(|(_, _, content, _)| content.contains("[tool] shell ok (1 ms)")));
         assert_eq!(
             log.writes
                 .iter()
-                .filter(|(_, _, content, _)| content.contains("[tool] Shell"))
+                .filter(|(_, _, content, _)| content.contains("[tool] shell"))
                 .count(),
             2,
             "stale, duplicate, terminal, child and nested presentations never render"
@@ -12282,7 +12283,7 @@ mod transcript_isolation_tests {
         let tool_writes = log
             .writes
             .iter()
-            .filter(|(_, _, content, _)| content.contains("[tool] Shell"))
+            .filter(|(_, _, content, _)| content.contains("[tool] shell"))
             .map(|(_, _, content, _)| content.as_str())
             .collect::<Vec<_>>();
         assert_eq!(tool_writes.len(), 3, "{tool_writes:?}");
@@ -12376,7 +12377,7 @@ mod transcript_isolation_tests {
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert_eq!(
             writes[0],
-            format!("[tool] Resume subagent error · {reason}"),
+            format!("[tool] Resume subagent · resume_subagent error · {reason}"),
             "failed terminal summary must render once even without a start"
         );
         assert_eq!(writes[0].matches(reason).count(), 1, "{}", writes[0]);
@@ -12673,7 +12674,7 @@ mod transcript_isolation_tests {
             .iter()
             .find(|content| content.contains("exec-inline") && content.contains("exec-reference"))
             .expect("list shows both root executions");
-        assert!(list.contains("Shell · succeeded · inline"));
+        assert!(list.contains("shell · succeeded · inline"));
         assert!(!list.contains("inline detail body"));
         assert!(!list.contains("bridge body stays private"));
         let inline_detail = notices

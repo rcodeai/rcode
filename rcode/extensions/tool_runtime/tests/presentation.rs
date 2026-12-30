@@ -159,6 +159,7 @@ impl Tool for PresentedProbeTool {
             mode: ToolPresentationMode::Inline,
             title: Some("Probe".to_string()),
             summary: Some("probe summary".to_string()),
+            ..Default::default()
         }
     }
 
@@ -360,6 +361,7 @@ impl SubagentSpawner for PresentedSpawner {
             mode: ToolPresentationMode::Reference,
             title: Some("Registered child".to_string()),
             summary: None,
+            ..Default::default()
         });
         presentation.add_child(AgentId::new("actual-child"));
         Ok(SubagentResult {
@@ -1685,6 +1687,7 @@ impl Tool for PushPreviewTool {
             mode: ToolPresentationMode::Inline,
             title: Some("Push".to_string()),
             summary: Some("pushing".to_string()),
+            ..Default::default()
         }
     }
 
@@ -1932,6 +1935,7 @@ impl Tool for ExtraProviderTool {
             mode: ToolPresentationMode::Inline,
             title: Some("Extra".to_string()),
             summary: Some("extra summary".to_string()),
+            ..Default::default()
         }
     }
 
@@ -2118,6 +2122,7 @@ impl Tool for LatePreviewTool {
             mode: ToolPresentationMode::Inline,
             title: Some("Late".to_string()),
             summary: Some("late preview".to_string()),
+            ..Default::default()
         }
     }
 
@@ -2279,6 +2284,7 @@ impl Tool for RejectRenderTool {
             mode: ToolPresentationMode::Inline,
             title: Some("Reject".to_string()),
             summary: Some("reject render".to_string()),
+            ..Default::default()
         }
     }
 

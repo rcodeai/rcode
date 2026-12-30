@@ -40,6 +40,10 @@ pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 16 * 1024;
 pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of one terminal-safe single-line result header suffix.
 pub const TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of one terminal-safe single-line compact presentation target.
+///
+/// Targets are bounded independently from the intent title under the same title budget.
+pub const TOOL_PRESENTATION_TARGET_MAX_BYTES: usize = 256;
 const TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
 const TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_SCALARS: usize = 240;
 
@@ -182,6 +186,14 @@ pub struct ToolPresentation {
     pub call_id: String,
     pub name: String,
     pub title: String,
+    /// Compact display-only operation target, separate from the intent title.
+    ///
+    /// Omitted when absent and independently bounded and sanitized as terminal-safe
+    /// single-line text within the title budget.
+    ///
+    /// Spec: PROTO-API-13
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub summary: String,
     pub is_root: bool,
     pub truncated: bool,
@@ -248,6 +260,7 @@ impl ToolPresentation {
             call_id: call.id.clone(),
             name: call.name.clone(),
             title: fallback_title(&call.name),
+            target: None,
             summary: status.label().to_string(),
             is_root,
             truncated: false,
@@ -363,6 +376,10 @@ impl ToolPresentation {
                         None => self.summary != ToolPresentationStatus::Failed.label(),
                     }
             });
+        let target = self
+            .target
+            .as_deref()
+            .and_then(sanitize_presentation_target);
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -372,6 +389,7 @@ impl ToolPresentation {
             call_id: &self.call_id,
             name: &self.name,
             title: &self.title,
+            target: target.as_deref(),
             summary: &self.summary,
             is_root: self.is_root,
             truncated: self.truncated,
@@ -401,9 +419,10 @@ impl ToolPresentation {
     /// Projects a validated terminal background report into its independent display snapshot.
     ///
     /// The report execution identity is derived from the task ID and original execution, the
-    /// description becomes the title, the true result supplies optional content and the
-    /// verified provider callback renders Markdown only when eligible. Returns `None` when the
-    /// report is invalid or does not belong to the expected session and owning agent.
+    /// description becomes the title, an optional report target is sanitized and preserved, the
+    /// true result supplies optional content and the verified provider callback renders Markdown
+    /// only when eligible. Returns `None` when the report is invalid or does not belong to the
+    /// expected session and owning agent.
     ///
     /// Spec: PROTO-API-13, AGT-API-04
     pub fn from_bg_task_report(
@@ -446,6 +465,10 @@ impl ToolPresentation {
             self.consumed_report_execution_ids.clone()
         };
         let failure_reason_trusted = report_failure_reason_trusted(self, message);
+        let target = self
+            .target
+            .as_deref()
+            .and_then(sanitize_presentation_target);
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -455,6 +478,7 @@ impl ToolPresentation {
             call_id: &self.call_id,
             name: &self.name,
             title: &self.title,
+            target: target.as_deref(),
             summary: &self.summary,
             is_root: self.is_root,
             truncated: self.truncated,
@@ -743,6 +767,14 @@ pub struct ToolPresentationHints {
     pub mode: ToolPresentationMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Compact display-only operation target, separate from the intent title.
+    ///
+    /// Omitted when absent; independently bounded and sanitized as terminal-safe single-line
+    /// text within the title budget.
+    ///
+    /// Spec: PROTO-API-13
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
@@ -808,7 +840,12 @@ impl ToolPresentationHandle {
     /// available through [`ToolPresentationOwner::finish`].
     ///
     /// Spec: PROTO-API-13
-    pub fn new(initial: ToolPresentation) -> Self {
+    pub fn new(mut initial: ToolPresentation) -> Self {
+        let target = initial
+            .target
+            .as_deref()
+            .and_then(sanitize_presentation_target);
+        initial.target = target;
         let sealed = initial.status.is_terminal();
         let hook_rewritten = initial.hook_rewritten;
         Self {
@@ -1061,7 +1098,10 @@ impl ToolPresentationHandle {
         inner.provider = Some(BoundProvider { tool, call });
     }
 
-    /// Applies declared title/mode/summary hints without changing identity or outcome.
+    /// Applies declared title/target/mode/summary hints without changing identity or outcome.
+    ///
+    /// The optional target is sanitized as terminal-safe single-line text under the title budget
+    /// and cleared when absent.
     ///
     /// Spec: PROTO-API-13
     pub fn configure(&self, hints: ToolPresentationHints) {
@@ -1072,11 +1112,15 @@ impl ToolPresentationHandle {
         let ToolPresentationHints {
             mode,
             title,
+            target,
             summary,
         } = hints;
         let new_title = title
             .clone()
             .unwrap_or_else(|| fallback_title(&inner.presentation.name));
+        let new_target = target
+            .as_deref()
+            .and_then(sanitize_presentation_target);
         let new_summary = summary
             .clone()
             .unwrap_or_else(|| inner.presentation.status.label().to_string());
@@ -1087,6 +1131,10 @@ impl ToolPresentationHandle {
         }
         if inner.presentation.title != new_title {
             inner.presentation.title = new_title;
+            changed = true;
+        }
+        if inner.presentation.target != new_target {
+            inner.presentation.target = new_target;
             changed = true;
         }
         if inner.presentation.summary != new_summary {
@@ -1807,6 +1855,7 @@ fn without_body(row: &ToolPresentation) -> ToolPresentation {
         call_id: row.call_id.clone(),
         name: row.name.clone(),
         title: row.title.clone(),
+        target: row.target.clone(),
         summary: row.summary.clone(),
         is_root: row.is_root,
         truncated: row.truncated,
@@ -2198,6 +2247,63 @@ fn sanitize_result_header_suffix(raw: &str) -> Option<String> {
     Some(suffix)
 }
 
+fn sanitize_presentation_target(raw: &str) -> Option<String> {
+    let mut target = String::new();
+    let mut pending_space = false;
+    let mut characters = raw.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            match characters.peek().copied() {
+                Some('[') => {
+                    characters.next();
+                    for next in characters.by_ref() {
+                        if matches!(next, '\u{40}'..='\u{7e}') {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    characters.next();
+                    while let Some(next) = characters.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' {
+                            if characters.peek() == Some(&'\\') {
+                                characters.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if character.is_control() || character.is_whitespace() {
+            pending_space = !target.is_empty();
+        } else {
+            if pending_space {
+                target.push(' ');
+                pending_space = false;
+            }
+            target.push(character);
+        }
+    }
+    if target.is_empty() {
+        return None;
+    }
+    if target.len() > TOOL_PRESENTATION_TARGET_MAX_BYTES {
+        let budget = TOOL_PRESENTATION_TARGET_MAX_BYTES.saturating_sub('…'.len_utf8());
+        truncate_utf8_prefix(&mut target, budget);
+        while target.ends_with(' ') {
+            target.pop();
+        }
+        target.push('…');
+    }
+    Some(target)
+}
+
 fn safe_display_id(tool: &dyn Tool) -> Option<String> {
     match catch_unwind(AssertUnwindSafe(|| tool.display_id().map(str::to_string))) {
         Ok(Some(display_id)) if !display_id.is_empty() => Some(display_id),
@@ -2384,6 +2490,8 @@ struct ToolPresentationMetadataRef<'a> {
     call_id: &'a str,
     name: &'a str,
     title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
     summary: &'a str,
     is_root: bool,
     truncated: bool,
@@ -2421,6 +2529,8 @@ struct ToolPresentationMetadata {
     call_id: String,
     name: String,
     title: String,
+    #[serde(default)]
+    target: Option<String>,
     summary: String,
     is_root: bool,
     truncated: bool,
@@ -2589,6 +2699,10 @@ fn report_presentation_inner(
         &report.request,
     );
     presentation.title = report.description.clone();
+    presentation.target = report
+        .target
+        .as_deref()
+        .and_then(sanitize_presentation_target);
     presentation.status = status;
     presentation.summary = report_summary(report, status, rendered.as_ref());
     presentation.revision = 1;
@@ -2710,6 +2824,10 @@ fn system_report_metadata_presentation(
         call_id: metadata.call_id,
         name: metadata.name,
         title: metadata.title,
+        target: metadata
+            .target
+            .as_deref()
+            .and_then(sanitize_presentation_target),
         summary: metadata.summary,
         is_root: metadata.is_root,
         truncated: metadata.truncated,
@@ -3022,6 +3140,10 @@ fn metadata_details(
         call_id: metadata.call_id,
         name: metadata.name,
         title: metadata.title,
+        target: metadata
+            .target
+            .as_deref()
+            .and_then(sanitize_presentation_target),
         summary: metadata.summary,
         is_root: metadata.is_root,
         truncated: metadata.truncated,
@@ -3115,6 +3237,7 @@ fn legacy_presentation(
         call_id: message.tool_call_id.clone().unwrap_or_default(),
         name: "tool".to_string(),
         title: "tool".to_string(),
+        target: None,
         summary,
         is_root: true,
         truncated: false,
@@ -3379,6 +3502,7 @@ mod tests {
             ToolPresentationHints {
                 mode: self.mode,
                 title: None,
+                target: None,
                 summary: None,
             }
         }
@@ -3691,6 +3815,7 @@ mod tests {
             handle.configure(ToolPresentationHints {
                 mode: case.mode,
                 title: None,
+                target: None,
                 summary: None,
             });
             let calls = Arc::new(AtomicUsize::new(0));
@@ -4032,6 +4157,7 @@ mod tests {
         handle.configure(ToolPresentationHints {
             mode: ToolPresentationMode::Stream,
             title: Some("Read".to_string()),
+            target: Some("src/main.rs:10".to_string()),
             summary: Some("reading".to_string()),
         });
         handle.bind_provider(tool, request.clone());
@@ -5425,6 +5551,7 @@ mod tests {
         handle.configure(ToolPresentationHints {
             mode: ToolPresentationMode::Stream,
             title: Some("Render".to_string()),
+            target: Some("render-target".to_string()),
             summary: None,
         });
         handle
@@ -5674,6 +5801,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: ack.task_id.clone(),
             description: ack.description.clone(),
+            target: Some("report-target".to_string()),
             policy: ack.policy,
             status: BgTaskStatus::Succeeded,
             origin: origin.clone(),

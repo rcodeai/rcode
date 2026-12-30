@@ -1811,6 +1811,213 @@ fn option_completion_does_not_probe_inside_raw_remainders() {
 }
 
 #[test]
+fn branched_option_completion_waits_for_completed_leading_selectors_before_cursor() {
+    let mut spec = command_spec_with_alternatives(
+        "/config",
+        &[],
+        "inspect or edit configuration",
+        vec![
+            Vec::new(),
+            vec![
+                arg(
+                    "action",
+                    literal("show", "show configuration"),
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "path",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Optional,
+                ),
+            ],
+            vec![
+                arg(
+                    "kind",
+                    choice(&[
+                        ("alpha", "select the alpha branch"),
+                        ("beta", "select the beta branch"),
+                    ]),
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "name",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                ),
+            ],
+        ],
+    );
+    let options = vec![
+        value_option(
+            "source",
+            "source",
+            Some('s'),
+            choice(&[("file", "from file"), ("env", "from environment")]),
+            None,
+            false,
+        ),
+        flag_option("apply", "apply", Some('a'), false),
+        value_option(
+            "pending",
+            "pending",
+            None,
+            choice(&[("true", "present"), ("false", "absent")]),
+            None,
+            false,
+        ),
+    ];
+    spec.grammar.alternatives[1].options = options.clone();
+    spec.grammar.alternatives[2].options = options;
+    let commands = [spec];
+    let context = CommandCompletionContext::default();
+    let option_names = ["--source", "-s", "--apply", "-a", "--pending"];
+    let offered = |input: &str| -> Vec<(String, String)> {
+        complete_input(input, input.len(), &commands, &context)
+            .map(|result| {
+                result
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| (candidate.insert_text, candidate.label))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    for input in ["/config ", "/config --", "/config sh"] {
+        let candidates = offered(input);
+        for option in option_names {
+            assert!(
+                candidates.iter().all(|(insert, _)| insert != option),
+                "option {option} must wait for its leading selector: {input:?}"
+            );
+        }
+        for (_, label) in &candidates {
+            assert!(
+                !label.contains("--source") && !label.contains("--apply") && !label.contains("--pending"),
+                "branch label {label:?} must omit locked option syntax: {input:?}"
+            );
+        }
+    }
+    let branches = offered("/config ");
+    assert_eq!(
+        branches
+            .iter()
+            .find(|(insert, _)| insert == "show")
+            .map(|(_, label)| label.as_str()),
+        Some("show [<path>]")
+    );
+    assert_eq!(
+        branches
+            .iter()
+            .find(|(insert, _)| insert == "alpha")
+            .map(|(_, label)| label.as_str()),
+        Some("alpha <name>")
+    );
+
+    let show_options = offered("/config show ");
+    for option in option_names {
+        assert!(
+            show_options.iter().any(|(insert, _)| insert == option),
+            "completed show must unlock option {option}"
+        );
+    }
+    let values = complete_input(
+        "/config show --source ",
+        "/config show --source ".len(),
+        &commands,
+        &context,
+    )
+    .expect("completed show unlocks option values");
+    assert!(values
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "file"));
+    assert!(values
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "env"));
+    for input in ["/config --source ", "/config --source f"] {
+        let candidates = offered(input);
+        assert!(
+            candidates
+                .iter()
+                .all(|(insert, _)| insert != "file" && insert != "env"),
+            "option values must wait for show: {input:?}"
+        );
+    }
+    let choice_options = offered("/config alpha ");
+    assert!(
+        choice_options
+            .iter()
+            .any(|(insert, _)| insert == "--pending"),
+        "a completed leading choice unlocks options without waiting for free text"
+    );
+    assert!(choice_options
+        .iter()
+        .all(|(insert, _)| insert != "alpha" && insert != "beta"));
+
+    let cursor_input = "/config show --source file";
+    let show_start = cursor_input.find("show").expect("input contains selector");
+    let cursor_result = complete_input(cursor_input, show_start, &commands, &context)
+        .expect("branch candidates remain available before an existing selector");
+    let show = cursor_result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "show")
+        .expect("show branch candidate exists");
+    assert_eq!(show.label, "show [<path>]");
+    assert_eq!(
+        cursor_result.replace_range,
+        Some((show_start, show_start + "show".len()))
+    );
+    let (start, end) = cursor_result.replace_range.expect("replacement range");
+    assert_eq!(
+        format!("{}{}{}", &cursor_input[..start], show.insert_text, &cursor_input[end..]),
+        cursor_input,
+        "replacing the existing selector preserves its option suffix"
+    );
+
+    let option_input = "/config --source file show";
+    let option_cursor = option_input.find("--source").expect("input contains option") + "--so".len();
+    let option_result = complete_input(option_input, option_cursor, &commands, &context);
+    assert!(
+        option_result.as_ref().map_or(true, |result| {
+            result
+                .candidates
+                .iter()
+                .all(|candidate| !candidate.insert_text.starts_with("--"))
+        }),
+        "an option before the selector stays locked while editing its prefix"
+    );
+
+    let suffix_input = "/config show --source file";
+    let source_start = suffix_input.find("--source").expect("input contains option");
+    let suffix_result = complete_input(
+        suffix_input,
+        source_start + "--so".len(),
+        &commands,
+        &context,
+    )
+    .expect("completed show unlocks option names inside an existing token");
+    let source = suffix_result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "--source")
+        .expect("source option candidate exists");
+    assert!(!source.trailing_space);
+    assert_eq!(
+        suffix_result.replace_range,
+        Some((source_start, source_start + "--source".len()))
+    );
+    let (start, end) = suffix_result.replace_range.expect("replacement range");
+    assert_eq!(
+        format!("{}{}{}", &suffix_input[..start], source.insert_text, &suffix_input[end..]),
+        suffix_input,
+        "option replacement preserves the suffix after the cursor"
+    );
+}
+
+#[test]
 fn command_completion_matches_canonical_names_aliases_and_known_command_hints() {
     let switch = command_spec("/switch", &["/sw", "/swoop"], "focus another session", vec![arg_with_source(
         "id",

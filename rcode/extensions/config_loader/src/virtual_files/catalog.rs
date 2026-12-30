@@ -192,13 +192,30 @@ pub(super) fn groups_json(graph: &BindingGraph, prefix: &[String]) -> String {
 pub(super) fn definition_json(graph: &BindingGraph, path: &ConfigPath) -> Option<String> {
     let metadata = metadata_at(graph, path)?;
     let syntax = metadata.syntax().map(syntax_json).unwrap_or_else(|| "null".into());
+    let guide_uri = metadata.guide().map(|_| {
+        format!(
+            "config://guides/{}",
+            canonical_dotted(metadata.key().path().segments())
+        )
+    });
+    let guide_field = match guide_uri {
+        Some(uri) => format!(",\"guide_uri\":{}", json_value(&uri)),
+        None => String::new(),
+    };
     Some(format!(
-        "{{\"key\":{},\"path\":{},\"description\":{},\"syntax\":{}}}",
+        "{{\"key\":{},\"path\":{},\"description\":{},\"syntax\":{}{}}}",
         json_value(metadata.key().name()),
         json_value(&canonical_dotted(path.segments())),
         json_value(metadata.description()),
         syntax,
+        guide_field,
     ))
+}
+
+/// Exact static public Markdown guide for one verified public presentation key, or `None` when
+/// the key is absent, unregistered, nonpublic, or has no guide (`CFG-API-11`, `CQC-API-02`).
+pub(super) fn guide_text(graph: &BindingGraph, path: &ConfigPath) -> Option<&'static str> {
+    metadata_at(graph, path)?.guide()
 }
 
 fn json_value<T: serde::Serialize + ?Sized>(value: &T) -> String {

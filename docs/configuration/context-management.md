@@ -7,7 +7,7 @@ description: Inspect usage, compact requests, use context virtual files, and nor
 
 `rcode-context-management` adds usage inspection, reversible request compaction, scoped context virtual files, and image normalization. Chatbot and daemon include it. Without this extension, text-only operation works, no `/context`, `/compact`, or `context://` provider exists, and image-bearing requests fail explicitly.
 
-The optional `context_management` section supports partial fields. Unknown keys, invalid ratios, malformed targets, and invalid trigger lists are rejected.
+The optional `context_management` section supports partial fields. Its seven settings are registered independently beneath the `context_management` grouping prefix with next-use timing; the section itself is not a registered setting. `threshold_tokens` and `summary_target` have no built-in default and stay absent when omitted. Unknown keys, invalid ratios, malformed targets, and invalid trigger lists are rejected. Use `/config show context_management.<field>` (for example `/config show context_management.threshold`) to inspect an individual setting; with the configuration loader composed, `config://values/context_management.<field>` exposes the same exact setting.
 
 <ConfigSectionTable section="context_management" />
 

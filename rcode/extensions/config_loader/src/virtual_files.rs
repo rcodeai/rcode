@@ -30,11 +30,11 @@ type ProviderDiagnostic = (&'static str, &'static str);
 
 const ROUTE_UNKNOWN: ProviderDiagnostic = (
     "config virtual file route is not supported",
-    "Use config://values/<key>, config://groups/, or config://definitions/<key>.",
+    "Use config://values/<key>, config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const ROUTE_MISSING_KEY: ProviderDiagnostic = (
     "config virtual file route is missing a key",
-    "Use config://values/<key>, config://groups/, or config://definitions/<key>.",
+    "Use config://values/<key>, config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const ROUTE_GROUPS_TRAILING_SLASH: ProviderDiagnostic = (
     "config groups route requires a trailing slash",
@@ -46,7 +46,7 @@ const ROUTE_INVALID: ProviderDiagnostic = (
 );
 const ROUTE_READ_ONLY: ProviderDiagnostic = (
     "config metadata routes are read-only",
-    "Use Read with config://groups/ or config://definitions/<key>; change settings with config://values/<key>.",
+    "Use Read with config://groups/, config://definitions/<key>, or config://guides/<key>; change settings with config://values/<key>.",
 );
 const READ_WRITE_ONLY: ProviderDiagnostic = (
     "config value is write-only and cannot be read",
@@ -82,7 +82,7 @@ const COMMIT_FAILED: ProviderDiagnostic = (
 );
 const METADATA_UNAVAILABLE: ProviderDiagnostic = (
     "config metadata is unavailable",
-    "Verify the registered public owner declarations and retry config://groups/ or config://definitions/<key>.",
+    "Verify the registered public owner declarations and retry config://groups/, config://definitions/<key>, or config://guides/<key>.",
 );
 const PROVIDER_UNAVAILABLE: ProviderDiagnostic = (
     "config virtual file provider is unavailable",
@@ -129,6 +129,7 @@ pub(super) enum VirtualFileRouteKind {
     Values,
     Groups,
     Definitions,
+    Guides,
 }
 
 /// Token intent kind component of a stable opaque token key (`CFG-API-11`).
@@ -267,6 +268,7 @@ enum VirtualRoute {
     Values(ConfigPath),
     Groups(Vec<String>),
     Definitions(ConfigPath),
+    Guides(ConfigPath),
 }
 
 /// Parses the exact opaque suffix after `config://` into one canonical route.
@@ -302,6 +304,17 @@ fn parse_route(raw: &str) -> CoreResult<VirtualRoute> {
             .ok_or_else(|| provider_error(ROUTE_INVALID));
     }
     if raw == "definitions" {
+        return Err(provider_error(ROUTE_MISSING_KEY));
+    }
+    if let Some(rest) = raw.strip_prefix("guides/") {
+        if rest.is_empty() {
+            return Err(provider_error(ROUTE_MISSING_KEY));
+        }
+        return catalog::parse_canonical_key(rest)
+            .map(VirtualRoute::Guides)
+            .ok_or_else(|| provider_error(ROUTE_INVALID));
+    }
+    if raw == "guides" {
         return Err(provider_error(ROUTE_MISSING_KEY));
     }
     Err(provider_error(ROUTE_UNKNOWN))
@@ -422,7 +435,38 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
                     }
                 }
             }
-            (VirtualRoute::Groups(_) | VirtualRoute::Definitions(_), _) => {
+            (VirtualRoute::Guides(path), FileOperation::Read) => {
+                let canonical = catalog::render_canonical_segments(path.segments());
+                let registry = Self::registry(&scope);
+                let graph =
+                    catalog::verify_bindings(registry.as_deref()).map_err(map_catalog_error)?;
+                let text = catalog::guide_text(&graph, &path);
+                match text {
+                    Some(text) => {
+                        let version = core.virtual_file_token(
+                            VirtualFileRouteKind::Guides,
+                            &canonical,
+                            VirtualFileTokenKind::Readable,
+                        );
+                        drop(transaction);
+                        Some(VirtualFileSnapshot {
+                            text: text.to_string(),
+                            version,
+                            feedback: None,
+                        })
+                    }
+                    None => {
+                        drop(transaction);
+                        None
+                    }
+                }
+            }
+            (
+                VirtualRoute::Groups(_)
+                | VirtualRoute::Definitions(_)
+                | VirtualRoute::Guides(_),
+                _,
+            ) => {
                 return Err(provider_error(ROUTE_READ_ONLY));
             }
         };
@@ -443,7 +487,7 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
         let route = parse_route(&request.path)?;
         let path = match route {
             VirtualRoute::Values(path) => path,
-            VirtualRoute::Groups(_) | VirtualRoute::Definitions(_) => {
+            VirtualRoute::Groups(_) | VirtualRoute::Definitions(_) | VirtualRoute::Guides(_) => {
                 return Err(provider_error(ROUTE_READ_ONLY));
             }
         };
@@ -551,7 +595,11 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
             return FileAction::Ask;
         }
         match parse_route(&request.path) {
-            Ok(VirtualRoute::Groups(_) | VirtualRoute::Definitions(_)) => FileAction::Allow,
+            Ok(
+                VirtualRoute::Groups(_)
+                | VirtualRoute::Definitions(_)
+                | VirtualRoute::Guides(_),
+            ) => FileAction::Allow,
             _ => FileAction::Ask,
         }
     }
@@ -696,7 +744,14 @@ mod tests {
             parse_route("groups").expect_err("groups without slash is rejected"),
             ROUTE_GROUPS_TRAILING_SLASH,
         );
-        for missing in ["values", "values/", "definitions", "definitions/"] {
+        for missing in [
+            "values",
+            "values/",
+            "definitions",
+            "definitions/",
+            "guides",
+            "guides/",
+        ] {
             assert_diagnostic(
                 parse_route(missing).expect_err("missing route key is rejected"),
                 ROUTE_MISSING_KEY,
@@ -721,6 +776,9 @@ mod tests {
             "groups//",
             "definitions/demo.'a.b'",
             "definitions/demo.value ",
+            "guides/demo.'a.b'",
+            "guides/demo.",
+            "guides/ demo.value",
         ] {
             assert_diagnostic(
                 parse_route(malformed).expect_err("malformed route path is rejected"),
@@ -744,6 +802,13 @@ mod tests {
                 &["demo".to_string(), "value".to_string()]
             ),
             other => panic!("expected canonical definitions route, got {other:?}"),
+        }
+        match parse_route("guides/demo.\"a.b\"") {
+            Ok(VirtualRoute::Guides(path)) => assert_eq!(
+                path.segments(),
+                &["demo".to_string(), "a.b".to_string()]
+            ),
+            other => panic!("expected canonical guides route, got {other:?}"),
         }
     }
 

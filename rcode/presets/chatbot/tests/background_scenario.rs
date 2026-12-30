@@ -140,6 +140,7 @@ impl Tool for ManagedTool {
         ToolPresentationHints {
             mode: ToolPresentationMode::Inline,
             title: Some("Managed Probe".to_string()),
+            target: Some("managed target".to_string()),
             summary: Some("managed probe summary".to_string()),
         }
     }
@@ -848,6 +849,10 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         Some("backgrounded")
     );
     assert_eq!(
+        ack_metadata.get("target").and_then(Value::as_str),
+        Some("managed target")
+    );
+    assert_eq!(
         ack_metadata.get("execution_id").and_then(Value::as_str),
         Some(stored_ack.origin.execution_id.as_str())
     );
@@ -879,6 +884,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .expect("durable System report");
     assert_eq!(stored_report.task_id, BgTaskId::new("auto-job"));
     assert_eq!(stored_report.status, BgTaskStatus::Succeeded);
+    assert_eq!(stored_report.target.as_deref(), Some("managed target"));
     assert_eq!(stored_report.origin, stored_ack.origin);
     assert_eq!(
         stored_report.result.as_ref().map(|result| result.output.as_str()),
@@ -920,6 +926,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         .find(|row| row.execution_id == ack_execution_id)
         .expect("acknowledgement row listed");
     assert_eq!(listed_ack.status, ToolPresentationStatus::Backgrounded);
+    assert_eq!(listed_ack.target.as_deref(), Some("managed target"));
     assert_eq!(listed_ack.result_markdown, None);
     assert_eq!(listed_ack.result_max_lines, None);
     assert_eq!(listed_ack.result_header_suffix, None);
@@ -933,6 +940,7 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert_eq!(listed_report.status, ToolPresentationStatus::Succeeded);
     assert_eq!(listed_report.call_id, "bg-call");
     assert_eq!(listed_report.name, TOOL_NAME);
+    assert_eq!(listed_report.target.as_deref(), Some("managed target"));
     assert_eq!(listed_report.result_markdown, None);
     assert_eq!(listed_report.result_max_lines, None);
     assert_eq!(listed_report.result_header_suffix, None);
@@ -948,6 +956,10 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
         ack_detail.presentation.status,
         ToolPresentationStatus::Backgrounded
     );
+    assert_eq!(
+        ack_detail.presentation.target.as_deref(),
+        Some("managed target")
+    );
     assert_eq!(ack_detail.presentation.result_markdown, None);
     assert_eq!(ack_detail.presentation.result_max_lines, None);
     assert_eq!(ack_detail.presentation.result_header_suffix, None);
@@ -962,6 +974,10 @@ async fn auto_threshold_ack_report_rendering_and_idle_continuation() {
     assert_eq!(
         report_detail.presentation.status,
         ToolPresentationStatus::Succeeded
+    );
+    assert_eq!(
+        report_detail.presentation.target.as_deref(),
+        Some("managed target")
     );
     assert_eq!(
         report_detail.presentation.result_markdown.as_deref(),

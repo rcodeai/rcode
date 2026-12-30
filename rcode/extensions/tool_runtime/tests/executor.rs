@@ -744,6 +744,7 @@ impl Tool for TitledProbeTool {
             mode: ToolPresentationMode::Collapsible,
             title: self.title.map(str::to_string),
             summary: None,
+            ..Default::default()
         }
     }
 

@@ -17,8 +17,9 @@ use crate::policy;
 use crate::tools::{fenced_literal_markdown, parameter, take_edit_mode_argument, CALL_ID_ARGUMENT};
 use crate::EditModeSampler;
 use async_trait::async_trait;
+use super::fs::selection::ReadSelection;
 use omp_edit::modes;
-use omp_edit::modes::hashline::format::{format_numbered_lines, split_addressable_file_lines};
+use omp_edit::modes::hashline::format::format_numbered_line;
 use omp_edit::modes::hashline::input::{
     Patch as HashlinePatch, SplitOptions as HashlineSplitOptions,
 };
@@ -140,7 +141,7 @@ struct PendingRead {
     location: Location,
     text: String,
     rendered: String,
-    displayed: Vec<u32>,
+    complete_rows: Vec<(u32, String)>,
 }
 
 struct PendingEdit {
@@ -273,9 +274,11 @@ impl EditState {
 
     /// Renders a routed read (virtual or forwarded disk final destination) in hashline mode.
     /// Credit binds to the full ordered chain plus final destination version/identity. `display_path`
-    /// is always the original requested target, never a forwarded destination.
+    /// is always the original requested target, never a forwarded destination. Numbering stays
+    /// absolute for the selected source range and only complete selected lines confer credit.
     ///
     /// Spec: TOOL-API-06, TOOL-API-04, PROTO-API-04, PROTO-ACC-25
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_routed_read(
         &self,
         scope: &Scope,
@@ -284,21 +287,17 @@ impl EditState {
         text: String,
         credit_id: &str,
         mode: ConfigEditMode,
+        selection: &ReadSelection,
     ) -> String {
         if !matches!(mode, ConfigEditMode::Hashline) {
             return text;
         }
         let location = self.credit_location(scope, route);
-        let (_, body) = strip_bom(&text);
-        let normalized = normalize_to_lf(body).into_owned();
-        let tag = file_hash(&normalized);
-        let selected = split_addressable_file_lines(&normalized).join("\n");
-        let numbered = format_numbered_lines(&selected, 1);
-        let count = u32::try_from(numbered.split('\n').count()).unwrap_or(u32::MAX);
-        let displayed: Vec<u32> = (1..=count).collect();
-        let rendered = format!("[{display_path}#{tag}]\n{numbered}");
+        let (rendered, normalized, complete_rows) =
+            render_hashline_read(display_path, &text, selection);
         if credit_id.is_empty() {
-            credit_read(&self.store_for(scope), &location, &normalized, &displayed);
+            let complete: Vec<u32> = complete_rows.iter().map(|(line, _)| *line).collect();
+            credit_read(&self.store_for(scope), &location, &normalized, &complete);
         } else {
             self.virtual_pending_reads
                 .lock()
@@ -311,7 +310,7 @@ impl EditState {
                         location,
                         text: normalized,
                         rendered: rendered.clone(),
-                        displayed,
+                        complete_rows,
                     },
                 );
         }
@@ -322,6 +321,7 @@ impl EditState {
     /// display path.
     ///
     /// Spec: TOOL-API-06, PROTO-API-04, PROTO-ACC-25
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_routed_virtual_read(
         &self,
         scope: &Scope,
@@ -330,6 +330,7 @@ impl EditState {
         text: String,
         credit_id: &str,
         mode: ConfigEditMode,
+        selection: &ReadSelection,
     ) -> String {
         let route = route::virtual_credit(chain, version);
         self.render_routed_read(
@@ -339,6 +340,7 @@ impl EditState {
             text,
             credit_id,
             mode,
+            selection,
         )
     }
 
@@ -346,6 +348,7 @@ impl EditState {
     /// the checked canonical path and checked preimage identity token.
     ///
     /// Spec: TOOL-API-06, PROTO-API-04, PROTO-ACC-25
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_routed_disk_read(
         &self,
         scope: &Scope,
@@ -355,6 +358,7 @@ impl EditState {
         text: String,
         credit_id: &str,
         mode: ConfigEditMode,
+        selection: &ReadSelection,
     ) -> String {
         let route = route::disk_credit(chain, path.to_path_buf(), preimage.to_vec());
         self.render_routed_read(
@@ -364,6 +368,7 @@ impl EditState {
             text,
             credit_id,
             mode,
+            selection,
         )
     }
 
@@ -382,15 +387,11 @@ impl EditState {
         let complete = if output == pending.rendered {
             output
         } else if truncated && pending.rendered.starts_with(output) {
-            output.rfind('\n').map_or("", |index| &output[..=index])
+            output
         } else {
             return;
         };
-        let allowed: HashSet<u32> = pending.displayed.iter().copied().collect();
-        let mut credited: Vec<u32> = seen_lines_from_body(complete).into_iter()
-            .filter(|line| allowed.contains(line)).collect();
-        credited.sort_unstable();
-        credited.dedup();
+        let credited = credited_rows(&pending, complete);
         credit_read(&self.store_for(scope), &pending.location, &pending.text, &credited);
     }
 
@@ -438,16 +439,19 @@ impl EditState {
         policy: &WorkspacePolicy,
         path: &Path,
         text: String,
+        selection: &ReadSelection,
         mode: ConfigEditMode,
     ) -> String {
-        self.render_read_call(scope, policy, path, text, "", mode)
+        self.render_read_call(scope, policy, path, text, "", selection, mode)
     }
 
     /// Execution-scoped hashline rendering whose seen-line credit is settled by the executor after
     /// the final bounded hook-accepted result. `credit_id` is the presentation execution ID, not
-    /// the reusable protocol call ID.
+    /// the reusable protocol call ID. Numbering stays absolute for the selected source range and
+    /// only complete selected lines confer credit.
     ///
     /// Spec: TOOL-API-04
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_read_call(
         &self,
         scope: &Scope,
@@ -455,31 +459,28 @@ impl EditState {
         path: &Path,
         text: String,
         credit_id: &str,
+        selection: &ReadSelection,
         mode: ConfigEditMode,
     ) -> String {
         if !matches!(mode, ConfigEditMode::Hashline) {
             return text;
         }
-        let (_, body) = strip_bom(&text);
-        let normalized = normalize_to_lf(body).into_owned();
-        let tag = file_hash(&normalized);
         let display_path = read_display_path(policy, path);
-        let selected = split_addressable_file_lines(&normalized).join("\n");
-        let numbered = format_numbered_lines(&selected, 1);
-        let line_count = u32::try_from(numbered.split('\n').count()).unwrap_or(u32::MAX);
-        let displayed: Vec<u32> = (1..=line_count).collect();
-        let rendered = format!("[{display_path}#{tag}]\n{numbered}");
+        let (rendered, normalized, complete_rows) =
+            render_hashline_read(&display_path, &text, selection);
+        let location = Location::Disk(path.to_path_buf());
         if credit_id.is_empty() {
             // Direct execution has no executor hooks or bounds to wait for.
+            let complete: Vec<u32> = complete_rows.iter().map(|(line, _)| *line).collect();
             let store = self.store_for(scope);
-            credit_read(&store, &Location::Disk(path.to_path_buf()), &normalized, &displayed);
+            credit_read(&store, &location, &normalized, &complete);
             return rendered;
         }
         let pending = PendingRead {
-            location: Location::Disk(path.to_path_buf()),
+            location,
             text: normalized,
             rendered: rendered.clone(),
-            displayed,
+            complete_rows,
         };
         let key = agent_key(scope);
         self.pending_reads
@@ -521,23 +522,14 @@ impl EditState {
         let complete = if output == pending.rendered {
             output
         } else if truncated && pending.rendered.starts_with(output) {
-            // A bounded result cuts on a UTF-8 boundary; only lines terminated by a newline (or the
-            // exact whole output above) are complete.
-            match output.rfind('\n') {
-                Some(index) => &output[..=index],
-                None => "",
-            }
+            // A bounded result cuts on a UTF-8 boundary; only rows present whole in the retained
+            // prefix can confer credit.
+            output
         } else {
             // Hook-rewritten or otherwise replaced output discards pending credit.
             return;
         };
-        let allowed: HashSet<u32> = pending.displayed.iter().copied().collect();
-        let mut credited: Vec<u32> = seen_lines_from_body(complete)
-            .into_iter()
-            .filter(|line| allowed.contains(line))
-            .collect();
-        credited.sort_unstable();
-        credited.dedup();
+        let credited = credited_rows(&pending, complete);
         let store = self.store_for(scope);
         credit_read(&store, &pending.location, &pending.text, &credited);
     }
@@ -569,6 +561,54 @@ impl EditState {
     }
 }
 
+/// Renders a selected hashline read: full normalized preimage tag, absolute 1-based source line
+/// numbers (including partial rows), and the exact rendered rows of complete selected source
+/// lines eligible for credit.
+fn render_hashline_read(
+    display_path: &str,
+    text: &str,
+    selection: &ReadSelection,
+) -> (String, String, Vec<(u32, String)>) {
+    let (_, body) = strip_bom(text);
+    let normalized = normalize_to_lf(body).into_owned();
+    let tag = file_hash(&normalized);
+    let selected = selection.select(body);
+    let mut rows = Vec::with_capacity(selected.lines.len());
+    let mut complete_rows = Vec::new();
+    for line in &selected.lines {
+        let row = format_numbered_line(line.number, &line.text);
+        if line.complete {
+            complete_rows.push((line.number, row.clone()));
+        }
+        rows.push(row);
+    }
+    let mut rendered = if rows.is_empty() {
+        format!("[{display_path}#{tag}]")
+    } else {
+        format!("[{display_path}#{tag}]\n{}", rows.join("\n"))
+    };
+    if let Some(hint) = selected.hint {
+        rendered.push_str(&hint);
+    }
+    (rendered, normalized, complete_rows)
+}
+
+/// Credits only complete selected source lines whose full rendered hashline row still appears
+/// verbatim in the final bounded, hook-accepted body. Omitted rows, partial rows cut by char
+/// bounds/default caps, and rows clipped or rewritten by bounds/hooks confer nothing.
+fn credited_rows(pending: &PendingRead, complete: &str) -> Vec<u32> {
+    let visible: HashSet<&str> = complete.split('\n').collect();
+    let mut credited: Vec<u32> = pending
+        .complete_rows
+        .iter()
+        .filter(|(_, row)| visible.contains(row.as_str()))
+        .map(|(line, _)| *line)
+        .collect();
+    credited.sort_unstable();
+    credited.dedup();
+    credited
+}
+
 fn complete_edit_output<'a>(original: &str, output: &'a str, truncated: bool) -> Option<&'a str> {
     if output == original { Some(output) }
     else if truncated && original.starts_with(output) {
@@ -579,6 +619,113 @@ fn complete_edit_output<'a>(original: &str, output: &'a str, truncated: bool) ->
 fn record_bounded_edit(store: &EditStore, location: &Location, before: &str, after: &str) -> String {
     let tag = store.record_bounded_edit(location, before, after);
     tag
+}
+
+#[cfg(test)]
+mod selection_credit_tests {
+    use super::{credited_rows, inspection_target, render_hashline_read, PendingRead};
+    use crate::tools::fs::selection::ReadSelection;
+    use omp_edit::store::file_hash;
+    use omp_edit::{FileOpIntent, Inspection, Location};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn hashline_selected_range_uses_absolute_numbers_and_full_preimage_tag() {
+        let text = "one\ntwo\nthree\nfour\n";
+        let tag = file_hash(text);
+        let selection =
+            ReadSelection::parse(&json!({ "start_line": 2, "end_line": 3 })).unwrap();
+        let (rendered, normalized, complete) = render_hashline_read("a.txt", text, &selection);
+        assert_eq!(normalized, text);
+        assert_eq!(rendered, format!("[a.txt#{tag}]\n2:two\n3:three"));
+        assert_eq!(
+            complete,
+            vec![
+                (2, "2:two".to_string()),
+                (3, "3:three".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn hashline_partial_lines_render_absolute_numbers_without_credit() {
+        let text = "one\ntwo\nthree\n";
+        let tag = file_hash(text);
+        let selection = ReadSelection::parse(&json!({
+            "start_line": 2,
+            "end_line": 3,
+            "start_char": 2,
+            "end_char": 5
+        }))
+        .unwrap();
+        let (rendered, normalized, complete) = render_hashline_read("a.txt", text, &selection);
+        assert_eq!(normalized, text);
+        assert_eq!(rendered, format!("[a.txt#{tag}]\n2:wo\n3:t"));
+        assert!(complete.is_empty());
+    }
+
+    #[test]
+    fn hashline_default_cap_keeps_full_tag_and_withholds_partial_line_credit() {
+        let text = "a".repeat(8001);
+        let tag = file_hash(&text);
+        let selection = ReadSelection::parse(&json!({})).unwrap();
+        let (rendered, normalized, complete) = render_hashline_read("a.txt", &text, &selection);
+        assert_eq!(normalized, text);
+        assert!(rendered.starts_with(&format!("[a.txt#{tag}]\n1:")));
+        assert!(rendered.contains("[omitted content: file has 1 lines and 8001 characters"));
+        assert!(complete.is_empty());
+    }
+
+    #[test]
+    fn credited_rows_require_whole_visible_complete_rows() {
+        let pending = PendingRead {
+            location: Location::Disk(PathBuf::from("/credit")),
+            text: "a\nb\npartial\n".to_string(),
+            rendered: "[a#TAG]\n1:a\n2:b\n3:part".to_string(),
+            complete_rows: vec![
+                (1, "1:a".to_string()),
+                (2, "2:b".to_string()),
+            ],
+        };
+        assert_eq!(
+            credited_rows(&pending, &pending.rendered),
+            vec![1, 2]
+        );
+        assert_eq!(
+            credited_rows(&pending, "[a#TAG]\n1:a\n2:p"),
+            vec![1]
+        );
+        assert_eq!(
+            credited_rows(&pending, "[a#TAG]\n1:a"),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn edit_target_projects_requested_path_not_title() {
+        let args = json!({ "path": "src/a.rs" });
+        let target = super::edit_target(
+            crate::config::EditMode::Replace,
+            args.as_object().unwrap(),
+        );
+        assert_eq!(target.as_deref(), Some("src/a.rs"));
+    }
+
+    #[test]
+    fn inspection_target_keeps_move_and_multi_target_count() {
+        let inspection = Inspection {
+            paths: vec!["src/from.rs".to_string(), "src/other.rs".to_string()],
+            entries: Vec::new(),
+            file_ops: vec![FileOpIntent::Move {
+                from: "src/from.rs".to_string(),
+                to: "dst/to.rs".to_string(),
+            }],
+        };
+        let target = inspection_target(&inspection).expect("target");
+        assert!(target.contains("src/from.rs → dst/to.rs"), "{target}");
+        assert!(target.ends_with(" +1"), "{target}");
+    }
 }
 
 #[cfg(test)]
@@ -730,8 +877,9 @@ impl EditTool {
             .find_map(|(cached, mode)| (cached == definition).then_some(mode))
     }
 
-    /// Supplies the compact path title for the invocation-pinned mode, matching the mode used by
-    /// definition sampling, argument validation, and execution.
+    /// Supplies the compact requested target for the invocation-pinned mode, matching the mode
+    /// used by definition sampling, argument validation, and execution. The intent title remains
+    /// separate so any invocation description is preserved.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     pub(crate) fn presentation_with_mode(
@@ -740,7 +888,7 @@ impl EditTool {
         call: &ToolCallRequest,
     ) -> ToolPresentationHints {
         ToolPresentationHints {
-            title: edit_target_title(mode, &call.arguments),
+            target: edit_target(mode, &call.arguments),
             ..ToolPresentationHints::default()
         }
     }
@@ -1054,15 +1202,15 @@ enum EditTarget {
     Move { from: String, to: String },
 }
 
-fn edit_target_title(mode: ConfigEditMode, arguments: &Map<String, Value>) -> Option<String> {
+fn edit_target(mode: ConfigEditMode, arguments: &Map<String, Value>) -> Option<String> {
     let mode = omp_mode(mode);
     let snapshot = build_snapshot(mode, arguments).ok()?;
     let engine = modes::engine_for(mode, true, 0.95, mode == OmpEditMode::Hashline, 0);
     let inspection = engine.inspect(&snapshot);
-    inspection_title(&inspection)
+    inspection_target(&inspection)
 }
 
-fn inspection_title(inspection: &Inspection) -> Option<String> {
+fn inspection_target(inspection: &Inspection) -> Option<String> {
     let targets = canonical_edit_targets(inspection);
     let first = targets.first()?;
     let label = match first {
@@ -1181,10 +1329,10 @@ impl Tool for EditTool {
         crate::virtual_output::is_envelope(output)
     }
 
-    /// Supplies the compact path title for the original requested target; the executor combines
-    /// it with any invocation description for bound filesystem providers. Unscoped callers use
-    /// the current owner default; the executor calls [`Self::presentation_with_mode`] with the
-    /// invocation-pinned mode.
+    /// Supplies the compact requested target for the original requested target; the executor
+    /// keeps any invocation description in the title for bound filesystem providers. Unscoped
+    /// callers use the current owner default; the executor calls
+    /// [`Self::presentation_with_mode`] with the invocation-pinned mode.
     ///
     /// Spec: TOOL-API-04, PROTO-API-13
     fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {

@@ -2030,11 +2030,21 @@ mod tests {
                 ),
                 ("user", "Queue the text as a user-role injection"),
                 ("system", "Queue the text as a system-role injection"),
-                (
-                    "--timeout",
-                    "Interrupt the current iteration after the given milliseconds",
-                ),
             ],
+        );
+        let bare = rcode_protocol::complete_input(
+            "/inject ",
+            "/inject ".len(),
+            &commands,
+            &CommandCompletionContext::default(),
+        )
+        .expect("/inject branch candidates complete");
+        assert!(
+            !bare
+                .candidates
+                .iter()
+                .any(|candidate| candidate.insert_text == "--timeout"),
+            "--timeout must wait for an enqueue role or target prefix"
         );
         assert_completion_descriptions(
             &commands,
@@ -2296,6 +2306,57 @@ mod tests {
                 .description
                 .clone()
         };
+
+        let offered = |input: &str| -> Vec<String> {
+            rcode_protocol::complete_input(input, input.len(), &commands, &context)
+                .map(|result| {
+                    result
+                        .candidates
+                        .into_iter()
+                        .map(|candidate| candidate.insert_text)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let show_options = [
+            "--source",
+            "--apply",
+            "--pending",
+            "--origin",
+            "--default",
+        ];
+        for input in ["/config ", "/config --", "/config sh"] {
+            let candidates = offered(input);
+            for option in show_options {
+                assert!(
+                    !candidates.iter().any(|insert| insert == option),
+                    "option {option} must wait for show: {input:?}"
+                );
+            }
+        }
+        for input in ["/config ", "/config sh"] {
+            let label = completion(input)
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.insert_text == "show")
+                .unwrap_or_else(|| panic!("missing show candidate for {input:?}"))
+                .label;
+            assert_eq!(label, "show [<path>]", "{input:?}");
+        }
+        for input in [
+            "/config show ",
+            "/config show --",
+            "/config show ui.title ",
+            "/config show ui.title --",
+        ] {
+            let candidates = offered(input);
+            for option in show_options {
+                assert!(
+                    candidates.iter().any(|insert| insert == option),
+                    "missing option {option} for {input:?}"
+                );
+            }
+        }
 
         for (option, text) in [
             ("--source", "Filter settings by their effective source"),

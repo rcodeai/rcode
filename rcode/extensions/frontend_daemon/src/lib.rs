@@ -17,6 +17,7 @@ mod status_api;
 mod schedule;
 mod transport;
 mod config_bindings;
+mod guides;
 #[cfg(test)]
 mod tests;
 

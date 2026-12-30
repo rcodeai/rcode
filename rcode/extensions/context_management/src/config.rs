@@ -69,34 +69,18 @@ pub(crate) fn parse_section(section: Option<&serde_json::Value>) -> Result<Conte
             if let Some(object) = resolved.as_object_mut() {
                 if let Some(raw) = object.get("threshold_tokens").filter(|v| !v.is_null()) {
                     // Spec: CTX-API-04, CTR-API-05
-                    let tokens = CountResolver::new()
-                        .resolve(raw, "context_management.threshold_tokens")
-                        .map_err(|err| ConfigDiagnostic::new("context_management", "threshold_tokens", err.kind().code(), count_guidance(err.kind())))?;
+                    let tokens = resolve_threshold_tokens(raw)?;
                     object.insert("threshold_tokens".into(), serde_json::Value::from(tokens));
                 }
             }
             serde_json::from_value(resolved).map_err(|_| diagnostic("", "use a context_management table with known fields and valid types"))?
         }
     };
-    if config.triggers.is_empty()
-        || config.triggers.iter().enumerate().any(|(index, trigger)| {
-            !matches!(trigger.as_str(), TRIGGER_USAGE_THRESHOLD | TRIGGER_CONTEXT_OVERFLOW)
-                || config.triggers[..index].contains(trigger)
-        })
-    {
-        return Err(diagnostic(
-            "triggers",
-            "use a nonempty unique list of known trigger names",
-        ));
-    }
-    if config.strategy_order.is_empty() || config.strategy_order.iter().any(|name| name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')) {
-        return Err(diagnostic("strategy_order", "use a nonempty list of lowercase strategy names"));
-    }
-    for (field, value) in [("threshold", config.threshold), ("output_reserve_ratio", config.output_reserve_ratio), ("recovery_target_ratio", config.recovery_target_ratio)] {
-        if !value.is_finite() || value <= 0.0 || value >= 1.0 {
-            return Err(diagnostic(field, "use a finite ratio strictly between zero and one"));
-        }
-    }
+    validate_triggers(&config.triggers)?;
+    validate_strategy_order(&config.strategy_order)?;
+    validate_ratio("threshold", config.threshold)?;
+    validate_ratio("output_reserve_ratio", config.output_reserve_ratio)?;
+    validate_ratio("recovery_target_ratio", config.recovery_target_ratio)?;
     // Spec: CTX-API-04
     if config.threshold_tokens == Some(0) {
         return Err(diagnostic("threshold_tokens", "use a positive integer token count"));
@@ -105,12 +89,102 @@ pub(crate) fn parse_section(section: Option<&serde_json::Value>) -> Result<Conte
         return Err(diagnostic("recovery_target_ratio", "use a ratio below threshold"));
     }
     if let Some(target) = &config.summary_target {
-        let valid = if let Some(alias) = target.strip_prefix('@') {
-            !alias.is_empty() && !alias.chars().any(|c| c.is_whitespace() || c == '@')
-        } else { ModelSpec::parse(target).is_ok() };
-        if !valid { return Err(diagnostic("summary_target", "use a complete physical target or @preset")); }
+        if !valid_summary_target(target) {
+            return Err(diagnostic("summary_target", "use a complete physical target or @preset"));
+        }
     }
     Ok(config)
+}
+
+fn resolve_threshold_tokens(raw: &serde_json::Value) -> Result<u64, ConfigDiagnostic> {
+    CountResolver::new()
+        .resolve(raw, "context_management.threshold_tokens")
+        .map_err(|err| ConfigDiagnostic::new("context_management", "threshold_tokens", err.kind().code(), count_guidance(err.kind())))
+}
+
+fn validate_triggers(triggers: &[String]) -> Result<(), ConfigDiagnostic> {
+    if triggers.is_empty()
+        || triggers.iter().enumerate().any(|(index, trigger)| {
+            !matches!(trigger.as_str(), TRIGGER_USAGE_THRESHOLD | TRIGGER_CONTEXT_OVERFLOW)
+                || triggers[..index].contains(trigger)
+        })
+    {
+        return Err(diagnostic(
+            "triggers",
+            "use a nonempty unique list of known trigger names",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_strategy_order(order: &[String]) -> Result<(), ConfigDiagnostic> {
+    if order.is_empty()
+        || order.iter().any(|name| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    {
+        return Err(diagnostic(
+            "strategy_order",
+            "use a nonempty list of lowercase strategy names",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ratio(field: &'static str, value: f64) -> Result<(), ConfigDiagnostic> {
+    if !value.is_finite() || value <= 0.0 || value >= 1.0 {
+        return Err(diagnostic(field, "use a finite ratio strictly between zero and one"));
+    }
+    Ok(())
+}
+
+fn valid_summary_target(target: &str) -> bool {
+    if let Some(alias) = target.strip_prefix('@') {
+        !alias.is_empty() && !alias.chars().any(|c| c.is_whitespace() || c == '@')
+    } else {
+        ModelSpec::parse(target).is_ok()
+    }
+}
+
+pub(crate) fn parse_triggers_field(raw: &serde_json::Value) -> Result<Vec<String>, ConfigDiagnostic> {
+    let triggers: Vec<String> = serde_json::from_value(raw.clone())
+        .map_err(|_| diagnostic("triggers", "use a nonempty unique list of known trigger names"))?;
+    validate_triggers(&triggers)?;
+    Ok(triggers)
+}
+
+pub(crate) fn parse_strategy_order_field(raw: &serde_json::Value) -> Result<Vec<String>, ConfigDiagnostic> {
+    let order: Vec<String> = serde_json::from_value(raw.clone())
+        .map_err(|_| diagnostic("strategy_order", "use a nonempty list of lowercase strategy names"))?;
+    validate_strategy_order(&order)?;
+    Ok(order)
+}
+
+pub(crate) fn parse_ratio_field(field: &'static str, raw: &serde_json::Value) -> Result<f64, ConfigDiagnostic> {
+    let value: f64 = serde_json::from_value(raw.clone())
+        .map_err(|_| diagnostic(field, "use a finite ratio strictly between zero and one"))?;
+    validate_ratio(field, value)?;
+    Ok(value)
+}
+
+pub(crate) fn parse_threshold_tokens_field(raw: &serde_json::Value) -> Result<u64, ConfigDiagnostic> {
+    let tokens = resolve_threshold_tokens(raw)?;
+    if tokens == 0 {
+        return Err(diagnostic("threshold_tokens", "use a positive integer token count"));
+    }
+    Ok(tokens)
+}
+
+pub(crate) fn parse_summary_target_field(raw: &serde_json::Value) -> Result<String, ConfigDiagnostic> {
+    let target: String = serde_json::from_value(raw.clone())
+        .map_err(|_| diagnostic("summary_target", "use a complete physical target or @preset"))?;
+    if !valid_summary_target(&target) {
+        return Err(diagnostic("summary_target", "use a complete physical target or @preset"));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]

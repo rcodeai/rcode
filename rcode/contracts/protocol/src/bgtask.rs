@@ -599,6 +599,13 @@ pub struct BgTaskReport {
     pub version: u32,
     pub task_id: BgTaskId,
     pub description: String,
+    /// Compact display-only operation target captured from the original invocation presentation.
+    ///
+    /// Omitted when absent and preserved through report projection and replay metadata.
+    ///
+    /// Spec: PROTO-API-13
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub policy: BgTaskPolicy,
     pub status: BgTaskStatus,
     pub origin: BgTaskOrigin,
@@ -1906,6 +1913,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new("job-1"),
             description: "background work".to_string(),
+            target: Some("mem://project/docs/…/today.md:10@301-600".to_string()),
             policy: BgTaskPolicy::Always,
             status: BgTaskStatus::Succeeded,
             origin: origin(),
@@ -1920,6 +1928,10 @@ mod tests {
         report.validate().unwrap();
         let encoded_report = serde_json::to_value(&report).unwrap();
         assert_eq!(encoded_report["hook_rewritten"], serde_json::json!(true));
+        assert_eq!(
+            encoded_report["target"],
+            serde_json::json!("mem://project/docs/…/today.md:10@301-600")
+        );
         let decoded_report: BgTaskReport =
             serde_json::from_value(encoded_report.clone()).unwrap();
         assert_eq!(decoded_report, report);
@@ -1952,6 +1964,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new("job-1"),
             description: "work".to_string(),
+            target: None,
             policy: BgTaskPolicy::Never,
             status: BgTaskStatus::Failed,
             origin: origin(),
@@ -1973,8 +1986,10 @@ mod tests {
         base.validate().unwrap();
         let encoded_base = serde_json::to_value(&base).unwrap();
         assert!(encoded_base.get("hook_rewritten").is_none());
+        assert!(encoded_base.get("target").is_none());
         let legacy_base: BgTaskReport = serde_json::from_value(encoded_base).unwrap();
         assert!(!legacy_base.hook_rewritten);
+        assert_eq!(legacy_base.target, None);
 
         let mut wrong_version = base.clone();
         wrong_version.version = 2;

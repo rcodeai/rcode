@@ -2148,7 +2148,20 @@ mod unix {
                 "base_url = \"https://sentinel-command-url.invalid/v1\"\n",
                 "api_key = \"!printf provider-command-secret-sentinel\"\n",
                 "auto_discover = false\n",
-                "models = [{ id = \"local-manual-model\" }]\n",
+                "models = [{ id = \\\"local-manual-model\\\" }]\\n",
+            ),
+        );
+        append_config(
+            &config,
+            concat!(
+                "\n[context_management]\n",
+                "triggers = [\"usage_threshold\"]\n",
+                "strategy_order = [\"incremental_summary\"]\n",
+                "threshold = 0.8\n",
+                "threshold_tokens = \"120k\"\n",
+                "output_reserve_ratio = 0.2\n",
+                "recovery_target_ratio = 0.5\n",
+                "summary_target = \"@preset\"\n",
             ),
         );
 
@@ -2592,8 +2605,62 @@ mod unix {
             );
         }
 
+        let context_show = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "command.execute",
+                    "params": { "input": "/config show context_management" }
+                }))
+                .expect("encode context management show request"),
+                9,
+            )
+            .await;
+        assert!(context_show["result"].get("operation_id").is_none());
+        assert_eq!(
+            context_show["result"]["presentation"]["target"],
+            json!("popup")
+        );
+        assert_eq!(
+            context_show["result"]["presentation"]["quote_blocks"],
+            json!(true)
+        );
+        let context_content = context_show["result"]["content"]
+            .as_str()
+            .expect("context management show");
+        assert!(
+            !context_content.contains("context_management = "),
+            "context_management must show individual settings, not one section row: {context_content}"
+        );
+        for field in [
+            "triggers",
+            "strategy_order",
+            "threshold",
+            "threshold_tokens",
+            "output_reserve_ratio",
+            "recovery_target_ratio",
+            "summary_target",
+        ] {
+            let prefix = format!("{field} = ");
+            let row = context_content
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| {
+                    panic!("missing context_management.{field} row: {context_content}")
+                });
+            assert!(
+                row.contains("apply: next use"),
+                "context_management.{field} must apply at next use: {row}"
+            );
+            assert!(
+                row.contains("source: file"),
+                "context_management.{field} must report the file source: {row}"
+            );
+        }
+
         let stdout = daemon.terminate("-TERM").await;
-        assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
         for line in &stdout {
             for forbidden in FORBIDDEN {
                 assert!(

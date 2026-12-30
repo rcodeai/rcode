@@ -2295,6 +2295,7 @@ fn tool_presentation_fixture(
         result_markdown: None,
         result_max_lines: None,
         result_header_suffix: None,
+        target: None,
         hook_rewritten: false,
         consumed_report_execution_ids: Vec::new(),
         duration_ms: None,
@@ -4570,10 +4571,10 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     terminal.send_line("/tools").await;
     terminal.wait_for("execution-inspect").await;
     terminal.drain_available();
-    assert!(terminal.output.contains("Read file · succeeded · collapsible"));
+    assert!(terminal.output.contains("Read file · read · succeeded · collapsible"));
     assert!(
         terminal.output.contains(
-            "bgtask-report:task-1@execution-report · Background task · succeeded · collapsible · 12 ms"
+            "bgtask-report:task-1@execution-report · Background task · spawn_subagent · succeeded · collapsible · 12 ms"
         ),
         "the /tools list includes report presentations: {}",
         terminal.output
@@ -4651,19 +4652,23 @@ async fn plain_live_report_presentation_renders_once_without_private_body() {
 
     publish_output_barrier(&scope, &mut terminal, "live-report-barrier").await;
     terminal
-        .wait_for("[tool] Background task ok (12 ms)")
+        .wait_for("[tool] Background task · spawn_subagent ok (12 ms)")
         .await;
     terminal.send_line("/exit").await;
     finish_run(handle).await;
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
     assert_eq!(
-        output.matches("[tool] Background task ok (12 ms)").count(),
+        output
+            .matches("[tool] Background task · spawn_subagent ok (12 ms)")
+            .count(),
         1,
         "live report renders one terminal summary: {output}"
     );
     assert_eq!(
-        output.matches("[tool] Background task started").count(),
+        output
+            .matches("[tool] Background task · spawn_subagent started")
+            .count(),
         0,
         "the terminal report does not replay a start row: {output}"
     );
@@ -4772,11 +4777,11 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
 
     publish_output_barrier(&scope, &mut terminal, "tool-presentation-regression-barrier").await;
     terminal
-        .wait_for("[tool] stream tool ok (12 ms) · stream complete")
+        .wait_for("[tool] stream tool · stream_tool ok (12 ms) · stream complete")
         .await;
     terminal.drain_available();
     assert_eq!(
-        terminal.occurrences("[tool] stream tool started"),
+        terminal.occurrences("[tool] stream tool · stream_tool started"),
         1,
         "repeated Plain starts collapse to one line: {}",
         terminal.output
@@ -6882,7 +6887,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     terminal.wait_for("pre-reload-barrier").await;
     terminal.drain_available();
     assert!(
-        terminal.output.contains("[tool] hidden tool ok"),
+        terminal.output.contains("[tool] hidden tool · hidden_tool ok"),
         "the concise root summary remains visible while previews are hidden: {}",
         terminal.output
     );
@@ -6967,7 +6972,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     )
     .await;
     terminal
-        .wait_for("[tool] post tool ok (5 ms) · post reload summary")
+        .wait_for("[tool] post tool · post_tool ok (5 ms) · post reload summary")
         .await;
 
     terminal.send_line("/help").await;
@@ -6979,7 +6984,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     extension.shutdown(&scope).await.expect("shutdown");
     assert!(!terminal_output.contains("config reloaded: v1 -> v2"), "{terminal_output}");
     assert!(
-        terminal_output.contains("[tool] post tool ok (5 ms) · post reload summary"),
+        terminal_output.contains("[tool] post tool · post_tool ok (5 ms) · post reload summary"),
         "plain summaries stay concise after configuration reload: {terminal_output}"
     );
     for leaked in [

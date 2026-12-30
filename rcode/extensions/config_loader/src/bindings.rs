@@ -52,6 +52,88 @@ const DEBOUNCE_MS_PRESENTATION: PresentationKey =
 const ENV_PREFIX_PRESENTATION: PresentationKey =
     PresentationKey::new("config_loader.env_prefix", ENV_PREFIX_CONFIG_PATH);
 
+const PATH_GUIDE: &str = "\
+# Configuration file selection
+
+`config_loader.path` records the TOML configuration file selected for this process. Startup chooses \
+it before reading TOML, in this order: `RCODE_CONFIG`, the fixed bootstrap `RCODE__CONFIG_LOADER__PATH`, \
+`config_loader.path` in preset initial overrides, `config_loader.path` in `PresetDefaults`, then the \
+default `<DataRoot>/shared/config.toml`. Empty values for the two environment selectors fall through as \
+unset; an empty preset-supplied path is rejected.
+
+A path ending in a directory separator or a final `.` or `..` component is rejected; paths are compared \
+lexically and are not canonicalized. A leading `~` expands under the home directory, while `~user` stays \
+literal. Explicitly selected files are never created; only the default fallback creates a missing file \
+and its parent directories, and continues without a file after a warning when creation fails or no home \
+or data root is available.
+
+This setting is restart-required. A reload may report a different selector path as pending, but the \
+running process keeps reading and watching the active file until restart. A selected TOML file must not \
+contain a `config_loader.path` key, and normal structured environment overrides or extension overrides \
+that target it are rejected. Configure it through the selectors or preset documents, not through the \
+TOML file or temporary overlay; `config://values/config_loader.path` is unavailable.
+
+Illustrative synthetic TOML value literal (not a default and not a real file):
+
+```toml
+\"/synthetic/example/config.toml\"
+```
+";
+
+const ENV_PREFIX_GUIDE: &str = "\
+# Environment override prefix
+
+`config_loader.env_prefix` selects the prefix for structured environment overrides. Variable names \
+starting with this prefix are split on `__` into configuration path segments: the first segment is the \
+top-level section, later segments are keys, and every segment is normalized to ASCII lowercase before \
+merging. Values use the normal scalar and JSON override parsing. An empty prefix disables normal \
+structured environment overrides.
+
+The fixed `RCODE_CONFIG` file selector and the fixed `RCODE__CONFIG_LOADER__PATH` bootstrap selector \
+remain active regardless of the prefix, including a custom or empty prefix. A custom-prefixed variable \
+that normalizes to `config_loader.path` is rejected rather than ignored or applied. The prefix itself \
+cannot be supplied by any environment override or extension override, and \
+`config://values/config_loader.env_prefix` is unavailable; set it in the TOML file or preset \
+configuration.
+
+A changed prefix applies on the next loader source build; already accepted environment overrides are \
+not reinterpreted in place. Plaintext environment variables without the structured prefix are never \
+copied into configuration.
+
+Illustrative synthetic TOML value literal (not a default):
+
+```toml
+\"EXAMPLE__\"
+```
+";
+
+const WATCHER_GUIDE: &str = "\
+# File watching and debounce
+
+`config_loader.watch_enabled` and `config_loader.debounce_ms` are hot settings: a committed change \
+applies to the running loader without restart. The watcher observes the parent directory of the active \
+file, so atomic temp-file rename saves are seen as well as in-place edits.
+
+When `watch_enabled` becomes `false`, the active watcher is dropped and file edits cause no automatic \
+reload. Explicit reloads (`/config reload` and the daemon `config.reload` action) and `SIGHUP` on Unix \
+still work. Setting `watch_enabled` back to `true` starts a fresh watcher but does not replay edits \
+made while disabled; reload explicitly to pick up those contents, and only later edits are observed \
+automatically.
+
+`debounce_ms` coalesces bursts of filesystem events before proposing one reload. Changing it applies \
+to events observed after the change, while an already pending debounce keeps its previous interval and \
+is not rescheduled. Invalid or below-minimum values are rejected by validation instead of being \
+rounded or clamped. The raw representation may change between an integer and an equal-duration unit \
+string; that raw change applies as a hot change and uses the converted interval.
+
+Illustrative synthetic TOML value literals (not defaults):
+
+```toml
+false
+\"2s\"
+```
+";
+
 pub(super) fn register(
     registry: &BindingRegistry,
     context: &ConfigResolutionContext,
@@ -184,7 +266,8 @@ pub(super) fn register(
             [PATH_DEFAULT.id(), PATH_VALUE.id()],
             [PATH_FIELD],
         )
-        .with_syntax(InputSyntax::ConstrainedString("nonempty file path; expands home; no trailing separator or final . or ..")),
+        .with_syntax(InputSyntax::ConstrainedString("nonempty file path; expands home; no trailing separator or final . or .."))
+        .with_guide(PATH_GUIDE),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -193,7 +276,8 @@ pub(super) fn register(
             [WATCH_ENABLED_DEFAULT.id(), WATCH_ENABLED_VALUE.id()],
             [WATCH_ENABLED_FIELD],
         )
-        .with_syntax(InputSyntax::Bool),
+        .with_syntax(InputSyntax::Bool)
+        .with_guide(WATCHER_GUIDE),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -208,7 +292,8 @@ pub(super) fn register(
                 InputSyntax::ConstrainedString("nonnegative decimal integer followed by ms, s, m, h, or d; exact checked conversion to milliseconds"),
             ],
             rule: None,
-        })),
+        }))
+        .with_guide(WATCHER_GUIDE),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -217,7 +302,8 @@ pub(super) fn register(
             [ENV_PREFIX_DEFAULT.id(), ENV_PREFIX_VALUE.id()],
             [ENV_PREFIX_FIELD],
         )
-        .with_syntax(InputSyntax::String),
+        .with_syntax(InputSyntax::String)
+        .with_guide(ENV_PREFIX_GUIDE),
     )?;
 
     Ok(owner)

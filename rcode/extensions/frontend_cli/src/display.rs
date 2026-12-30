@@ -135,7 +135,6 @@ fn display_labels_equivalent(left: &str, right: &str) -> bool {
     }
 }
 
-#[cfg(feature = "tui")]
 pub(crate) fn tool_header_names(presentation: &ToolPresentation) -> (String, Option<String>) {
     let title = single_line_display_text(&presentation.title);
     let name = single_line_display_text(&presentation.name);
@@ -145,6 +144,14 @@ pub(crate) fn tool_header_names(presentation: &ToolPresentation) -> (String, Opt
         (Some(title), None) => (title, None),
         (None, Some(name)) => (name, None),
         (None, None) => ("tool".to_string(), None),
+    }
+}
+
+fn tool_header_identity(presentation: &ToolPresentation) -> String {
+    let (title, name) = tool_header_names(presentation);
+    match name {
+        Some(name) => format!("{title} · {name}"),
+        None => title,
     }
 }
 
@@ -164,6 +171,14 @@ pub(crate) fn tool_display_summary(presentation: &ToolPresentation) -> Option<St
         && name.is_none()
         && display_labels_equivalent(&summary, "tool");
     (!duplicates_identity && !duplicates_fallback).then_some(summary)
+}
+
+/// Terminal-safe single-line compact invocation target (`PROTO-API-13`).
+pub(crate) fn tool_header_target(presentation: &ToolPresentation) -> Option<String> {
+    presentation
+        .target
+        .as_deref()
+        .and_then(single_line_display_text)
 }
 
 /// Terminal-safe single-line provider header suffix (`PROTO-API-13`).
@@ -201,7 +216,7 @@ fn plain_tool_presentation_for(
     if require_root && !presentation.is_root {
         return None;
     }
-    let title = tool_display_title(presentation);
+    let title = tool_header_identity(presentation);
     let mut line = match presentation.status {
         ToolPresentationStatus::Running => format!("[tool] {title} started"),
         ToolPresentationStatus::Succeeded => match presentation.duration_ms {
@@ -218,6 +233,10 @@ fn plain_tool_presentation_for(
     if let Some(summary) = tool_display_summary(presentation) {
         line.push_str(" · ");
         line.push_str(&summary);
+    }
+    if let Some(target) = tool_header_target(presentation) {
+        line.push_str(" · ");
+        line.push_str(&target);
     }
     if let Some(suffix) = tool_header_suffix(presentation) {
         line.push_str(" · ");
@@ -253,7 +272,7 @@ pub(crate) fn tool_presentation_list_line_with_duration(
     let mut parts = vec![
         single_line_display_text(&presentation.execution_id)
             .unwrap_or_else(|| presentation.execution_id.clone()),
-        tool_display_title(presentation),
+        tool_header_identity(presentation),
         tool_status_label(presentation.status).to_string(),
         tool_mode_label(presentation.mode).to_string(),
     ];
@@ -266,6 +285,9 @@ pub(crate) fn tool_presentation_list_line_with_duration(
     let references = tool_reference_ids(presentation);
     if !references.is_empty() {
         parts.push(format!("children: {}", references.join(", ")));
+    }
+    if let Some(target) = tool_header_target(presentation) {
+        parts.push(target);
     }
     if let Some(suffix) = tool_header_suffix(presentation) {
         parts.push(suffix);
@@ -314,7 +336,7 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
     let mut lines = vec![
         format!(
             "{} · {}",
-            tool_display_title(presentation),
+            tool_header_identity(presentation),
             single_line_display_text(&presentation.execution_id)
                 .unwrap_or_else(|| presentation.execution_id.clone())
         ),
@@ -334,6 +356,9 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
         && presentation.mode != ToolPresentationMode::Reference
     {
         lines.push("truncated: yes".to_string());
+    }
+    if let Some(target) = tool_header_target(presentation) {
+        lines.push(format!("target: {target}"));
     }
     if let Some(suffix) = tool_header_suffix(presentation) {
         lines.push(format!("result suffix: {suffix}"));
@@ -733,6 +758,7 @@ mod tests {
             result_markdown: None,
             result_max_lines: None,
             result_header_suffix: None,
+            target: None,
             hook_rewritten: false,
             consumed_report_execution_ids: Vec::new(),
         }
@@ -838,15 +864,19 @@ mod tests {
         );
         presentation.summary = "permission denied".to_string();
         presentation.result_header_suffix = Some("42 lines".to_string());
+        presentation.target = Some("src/main.rs:10@301-600".to_string());
         presentation.hook_rewritten = true;
         let (kind, text) = plain_tool_presentation(&presentation, true)
             .expect("failed presentation with suffix renders");
         assert_eq!(kind, OutputKind::Error);
         let mut lines = text.lines();
         let header = lines.next().expect("header line");
-        assert!(header.ends_with(" · permission denied · 42 lines"), "{text}");
+        assert!(
+            header.ends_with(" · permission denied · src/main.rs:10@301-600 · 42 lines"),
+            "{text}"
+        );
         assert!(!header.contains(TOOL_REWRITE_NOTICE), "{text}");
-        assert_eq!(lines.collect::<Vec<_>>(), vec!["[tool] Shell · rewritten by hook"]);
+        assert_eq!(lines.collect::<Vec<_>>(), vec!["[tool] shell · rewritten by hook"]);
 
         let mut running = presentation.clone();
         running.status = ToolPresentationStatus::Running;
@@ -855,13 +885,76 @@ mod tests {
         assert!(!running_text.contains(TOOL_REWRITE_NOTICE), "{running_text}");
 
         let list = plain_tool_list(std::slice::from_ref(&presentation));
-        assert!(list.ends_with(" · 42 lines"), "{list}");
+        assert!(list.ends_with(" · src/main.rs:10@301-600 · 42 lines"), "{list}");
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation,
             next_offset: None,
         });
-        assert!(detail.contains("result suffix: 42 lines"), "{detail}");
+        let target = detail.find("target: src/main.rs:10@301-600").expect("detail target");
+        let suffix = detail.find("result suffix: 42 lines").expect("detail suffix");
+        assert!(target < suffix, "{detail}");
         assert!(detail.contains(TOOL_REWRITE_NOTICE), "{detail}");
+    }
+
+    #[test]
+    fn plain_tool_rows_place_target_before_suffix_for_running_failed_and_legacy() {
+        let mut running = test_presentation(
+            "exec-target-running",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            0,
+            "body",
+            true,
+        );
+        running.name = "read".to_string();
+        running.title = "Read file".to_string();
+        running.summary = "loading".to_string();
+        running.target = Some("notes.txt:10@301-600".to_string());
+        running.result_header_suffix = Some("3 lines".to_string());
+        running.duration_ms = None;
+        let (kind, line) = plain_tool_presentation(&running, false)
+            .expect("running presentation with target renders");
+        assert_eq!(kind, OutputKind::Content);
+        assert_eq!(
+            line,
+            "[tool] Read file · read started · loading · notes.txt:10@301-600 · 3 lines"
+        );
+        assert_eq!(line.matches("Read file").count(), 1, "{line}");
+        assert_eq!(line.matches("· read").count(), 1, "{line}");
+
+        let mut failed = running.clone();
+        failed.status = ToolPresentationStatus::Failed;
+        failed.summary = "permission denied".to_string();
+        failed.duration_ms = Some(9);
+        let (kind, line) = plain_tool_presentation(&failed, false)
+            .expect("failed presentation with target renders");
+        assert_eq!(kind, OutputKind::Error);
+        assert_eq!(
+            line,
+            "[tool] Read file · read error · permission denied · notes.txt:10@301-600 · 3 lines"
+        );
+
+        let legacy_message = rcode_protocol::DialogMessage {
+            id: None,
+            role: Role::Tool,
+            content: "legacy body".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-legacy".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        let legacy = ToolPresentation::history(
+            &SessionId::new("s-1"),
+            std::slice::from_ref(&legacy_message),
+        )
+        .into_iter()
+        .next()
+        .expect("legacy tool message projects");
+        assert!(legacy.target.is_none());
+        let (_, line) = plain_tool_presentation(&legacy, false)
+            .expect("legacy presentation renders");
+        assert_eq!(line, "[tool] tool ok");
+        assert!(!line.contains("tool · tool"), "{line}");
     }
 
     #[test]
@@ -900,7 +993,7 @@ mod tests {
         let (kind, text) = plain_tool_presentation(&failed_collapsible, true)
             .expect("root failed collapsible presentation renders");
         assert_eq!(kind, OutputKind::Error);
-        assert!(text.contains("[tool] Shell error · permission denied"), "{text}");
+        assert!(text.contains("[tool] shell error · permission denied"), "{text}");
         assert!(!text.contains("collapsible secret body"), "{text}");
 
         let mut failed_inline = test_presentation(
@@ -915,7 +1008,7 @@ mod tests {
         let (_, text) = plain_tool_presentation(&failed_inline, true)
             .expect("root failed inline presentation renders");
         assert!(
-            text.contains("[tool] Shell error · inline failure summary"),
+            text.contains("[tool] shell error · inline failure summary"),
             "{text}"
         );
         assert!(!text.contains("inline failure detail"), "{text}");
@@ -937,7 +1030,7 @@ mod tests {
         succeeded_inline.result_markdown = Some("**result frame body**".to_string());
         let (_, text) = plain_tool_presentation(&succeeded_inline, true)
             .expect("root succeeded inline presentation renders");
-        assert!(text.contains("[tool] Shell ok (4 ms)"), "{text}");
+        assert!(text.contains("[tool] shell ok (4 ms)"), "{text}");
         for leaked in ["raw inline detail", "live preview body", "result frame body"] {
             assert!(!text.contains(leaked), "{leaked} leaked into: {text}");
         }
@@ -957,7 +1050,7 @@ mod tests {
         }];
         let (_, text) = plain_tool_presentation(&reference, true)
             .expect("root reference presentation renders");
-        assert!(text.contains("[tool] Subagent ok (4 ms)"), "{text}");
+        assert!(text.contains("[tool] subagent ok (4 ms)"), "{text}");
         assert!(!text.contains("child-2"), "{text}");
         assert!(!text.contains("inspect with /subagent"), "{text}");
         assert!(!text.contains("presentation bridge body"), "{text}");
@@ -991,7 +1084,10 @@ mod tests {
         let (kind, line) = plain_tool_presentation(&without_links, false)
             .expect("failed reference presentation renders a terminal summary");
         assert_eq!(kind, OutputKind::Error);
-        assert_eq!(line, format!("[tool] Resume subagent error · {reason}"));
+        assert_eq!(
+            line,
+            format!("[tool] Resume subagent · resume_subagent error · {reason}")
+        );
         assert_eq!(line.matches(reason).count(), 1, "{line}");
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation: without_links,
@@ -1068,6 +1164,7 @@ mod tests {
         reference.references = vec![ToolReference::Subagent {
             child_agent_id: AgentId::new("child-2"),
         }];
+        reference.target = Some("child/src.rs:2@1-4".to_string());
         let historical_reference = SubagentMessage {
             role: Role::Tool,
             content: "BRIDGE LEAK BODY".to_string(),
@@ -1173,15 +1270,16 @@ mod tests {
             !output.contains("inspect with /subagent"),
             "transcript tool rows never render inline child IDs: {output}"
         );
-        assert_eq!(output.matches("[tool] Shell started").count(), 1, "{output}");
+        assert_eq!(output.matches("[tool] shell started").count(), 1, "{output}");
         assert_eq!(
             output
-                .matches("[tool] Shell ok (4 ms) · completed summary")
+                .matches("[tool] shell ok (4 ms) · completed summary")
                 .count(),
             1,
             "{output}"
         );
-        assert!(output.contains("[tool] Subagent ok (4 ms)"), "{output}");
+        assert!(output.contains("[tool] subagent ok (4 ms)"), "{output}");
+        assert!(output.contains("child/src.rs:2@1-4"), "{output}");
         assert!(output.contains("[tool] tool ok"), "{output}");
         for leaked in [
             "BRIDGE LEAK BODY",
@@ -1198,11 +1296,12 @@ mod tests {
         }
 
         let hidden = plain_subagent_view(&view, false, false);
-        assert!(hidden.contains("[tool] Shell started"), "{hidden}");
+        assert!(hidden.contains("[tool] shell started"), "{hidden}");
         assert!(
-            hidden.contains("[tool] Shell ok (4 ms) · completed summary"),
+            hidden.contains("[tool] shell ok (4 ms) · completed summary"),
             "{hidden}"
         );
+        assert!(hidden.contains("child/src.rs:2@1-4"), "{hidden}");
         assert!(!hidden.contains("final body"), "{hidden}");
         assert!(!hidden.contains("child-2"), "{hidden}");
     }
@@ -1239,7 +1338,7 @@ mod tests {
         let output = plain_subagent_view(&view, false, true);
         assert_eq!(
             output
-                .matches("[tool] Background task ok (12 ms)")
+                .matches("[tool] Background task · spawn_subagent ok (12 ms)")
                 .count(),
             1,
             "{output}"
@@ -1370,7 +1469,7 @@ mod tests {
         let output = plain_subagent_view(&view, false, true);
         assert_eq!(
             output
-                .matches("[tool] Resume subagent error · permission denied")
+                .matches("[tool] Resume subagent · resume_subagent error · permission denied")
                 .count(),
             1,
             "{output}"

@@ -272,6 +272,7 @@ pub(crate) fn report_presentation(
         &report.request,
     );
     presentation.title = report.description.clone();
+    presentation.target = report.target.clone();
     presentation.status = report.presentation_status();
     presentation.summary =
         crate::child_display::tool_presentation_status_label(presentation.status).to_string();
@@ -750,6 +751,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: ack.task_id.clone(),
             description: ack.description.clone(),
+            target: Some("lookup target".to_string()),
             policy: ack.policy,
             status,
             origin: ack.origin.clone(),
@@ -782,6 +784,7 @@ mod tests {
         );
         assert_ne!(presentation.execution_id, report.origin.execution_id);
         assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(presentation.target.as_deref(), Some("lookup target"));
         assert_eq!(presentation.summary, "succeeded");
         assert_eq!(presentation.content.as_deref(), Some("done"));
         assert_eq!(
@@ -873,6 +876,7 @@ mod tests {
         assert_eq!(stored_report.execution_id, report.presentation_execution_id());
         assert_eq!(stored_report.status, ToolPresentationStatus::Succeeded);
         assert_eq!(stored_report.title, report.description);
+        assert_eq!(stored_report.target.as_deref(), Some("lookup target"));
 
         let registry = Arc::new(ToolRegistry::new());
         registry
@@ -905,6 +909,7 @@ mod tests {
         assert_eq!(replay_report.execution_id, report.presentation_execution_id());
         assert_eq!(replay_report.status, ToolPresentationStatus::Succeeded);
         assert_eq!(replay_report.title, report.description);
+        assert_eq!(replay_report.target.as_deref(), Some("lookup target"));
         assert_eq!(replay_report.content, None);
         assert_eq!(replay_report.result_markdown, None);
         assert_eq!(replay_report.result_max_lines, None);

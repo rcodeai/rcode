@@ -19,7 +19,9 @@ pub(crate) use dynamic::DynamicToolBridge;
 pub(crate) use edit::{EditState, EditTool};
 pub(crate) use shell::{ShellTool, CALL_ID_ARGUMENT};
 pub(crate) use fs::{ReadFileTool, WriteFileTool};
-pub(crate) use render::{additions_only_diff_markdown, fenced_literal_markdown};
+pub(crate) use render::{
+    additions_only_diff_markdown, fenced_literal_markdown, read_extra_clipped,
+};
 pub(crate) use subagent::{
     ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
 };

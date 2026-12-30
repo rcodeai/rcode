@@ -6,7 +6,10 @@ use super::support::{
     disk_forward, first_header, fixture_with, header_tag, provider_with, register_provider,
     set_route, set_route_for, virtual_forward,
 };
-use super::{envelope, execute_owned, execute_with_approval, fixture, run, ApprovalResponse};
+use super::{
+    envelope, execute_owned, execute_with_approval, fixture, replay_owned_summary, run,
+    ApprovalResponse,
+};
 use rcode_protocol::{
     ApprovalBroker, ApprovalOperation, FileOperation, SessionId, VirtualFileChange,
     VirtualFileFeedback, VirtualFileRegistry, VirtualFileRoute,
@@ -1204,4 +1207,109 @@ async fn forwarded_duplicate_endpoints_deduplicate_and_reject_conflicts() {
     assert_eq!(state.files["note"], ("new\n".into(), 2));
     assert_eq!(state.commits.len(), 1, "conflicting destinations must not commit");
     assert_eq!(state.requests.len(), 2, "conflict must be rejected before preimage I/O");
+}
+
+#[tokio::test]
+async fn forwarded_read_selection_keeps_original_target_privacy_and_hint() {
+    let (temp, root, target) = fixture(json!([
+        {"path": "alias://*", "action": "allow"},
+        {"path": "diskalt://*", "action": "allow"},
+        {"path": "mem://*", "action": "allow"}
+    ]))
+    .await;
+    target
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .insert("note".into(), ("zero\none\ntwo\nthree\n".into(), 1));
+    let virtual_source = provider_with(
+        Some(virtual_forward("mem://note")),
+        &[("note", "source-local-fallback\n")],
+    );
+    register_provider(&root, "alias", &virtual_source);
+
+    let workspace = temp.path().canonicalize().unwrap();
+    let disk_target = temp.path().join("forwarded-disk-secret-9f2.txt");
+    std::fs::write(&disk_target, "disk-zero\ndisk-one\ndisk-two\ndisk-three\n").unwrap();
+    let disk_source = provider_with(
+        Some(disk_forward(disk_target.clone(), Some(vec![workspace]))),
+        &[],
+    );
+    register_provider(&root, "diskalt", &disk_source);
+    let scope = caller(&root);
+
+    let virtual_request = call(
+        "forward-virtual-slice",
+        "read",
+        json!({
+            "path": "alias://note",
+            "description": "Inspect virtual slice",
+            "start_line": 2,
+            "end_line": 3
+        }),
+    );
+    let virtual_owned = execute_owned(&root, &scope, virtual_request.clone()).await;
+    let value = envelope(&virtual_owned.result, "success", &["alias://note"]);
+    assert_eq!(value["results"][0]["output"], "one\ntwo\n");
+    for leaked in ["mem://note", "source-local-fallback", "zero", "three"] {
+        assert!(
+            !virtual_owned.result.output.contains(leaked),
+            "forwarded virtual read leaked {leaked:?}: {}",
+            virtual_owned.result.output
+        );
+    }
+    assert_eq!(virtual_owned.presentation.title, "Inspect virtual slice");
+    assert_eq!(
+        virtual_owned.presentation.target.as_deref(),
+        Some("alias://note:2-3")
+    );
+    let virtual_replay = replay_owned_summary(&virtual_request, &virtual_owned);
+    assert_eq!(virtual_replay.title, virtual_owned.presentation.title);
+    assert_eq!(virtual_replay.target, virtual_owned.presentation.target);
+
+    let disk_request = call(
+        "forward-disk-slice",
+        "read",
+        json!({
+            "path": "diskalt://note",
+            "description": "Inspect disk slice",
+            "start_line": 2,
+            "end_line": 3
+        }),
+    );
+    let disk_owned = execute_owned(&root, &scope, disk_request.clone()).await;
+    let value = envelope(&disk_owned.result, "success", &["diskalt://note"]);
+    assert_eq!(value["results"][0]["output"], "disk-one\ndisk-two\n");
+    for leaked in [
+        "forwarded-disk-secret-9f2",
+        "disk-zero",
+        "disk-three",
+    ] {
+        assert!(
+            !disk_owned.result.output.contains(leaked),
+            "forwarded disk read leaked {leaked:?}: {}",
+            disk_owned.result.output
+        );
+    }
+    assert_eq!(disk_owned.presentation.title, "Inspect disk slice");
+    assert_eq!(
+        disk_owned.presentation.target.as_deref(),
+        Some("diskalt://note:2-3")
+    );
+    let disk_replay = replay_owned_summary(&disk_request, &disk_owned);
+    assert_eq!(disk_replay.title, disk_owned.presentation.title);
+    assert_eq!(disk_replay.target, disk_owned.presentation.target);
+
+    assert!(virtual_source.0.lock().unwrap().requests.is_empty());
+    assert!(disk_source.0.lock().unwrap().requests.is_empty());
+    let reads: Vec<_> = target
+        .0
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|request| (request.intent, request.path.clone()))
+        .collect();
+    assert_eq!(reads, vec![(FileOperation::Read, "note".to_string())]);
 }

@@ -385,6 +385,7 @@ fn complete_input_inner(
             prefix: Cow::Borrowed(""),
             range: cursor..cursor,
         };
+        let options_unlocked = leading_selectors_matched(alternative, positional_words.as_ref());
         let raw_probe_active = active.as_ref().unwrap_or(&empty_active);
         let raw_probe_states = complete_sequence(
             input,
@@ -465,7 +466,7 @@ fn complete_input_inner(
             );
         }
 
-        if let Some(pending) = option_value_slot {
+        if let Some(pending) = option_value_slot.filter(|_| options_unlocked) {
             let option = &alternative.options[pending.option_index];
             if let CommandOptionArity::Value {
                 kind,
@@ -598,7 +599,7 @@ fn complete_input_inner(
             }
         }
 
-        if option_name_slot {
+        if option_name_slot && options_unlocked {
             has_viable_match = true;
             let range = active
                 .as_ref()
@@ -1206,6 +1207,20 @@ fn raw_syntax_completion(
     configured_keys: &[String],
 ) -> Option<(Range<usize>, Vec<CompletionCandidate>)> {
     raw_completion::complete(input, cursor, region_start, syntax, configured_keys)
+}
+
+fn leading_selectors_matched(
+    alternative: &CommandAlternative,
+    positional_words: &[Word<'_>],
+) -> bool {
+    super::usage::leading_required_fixed_arguments(alternative)
+        .iter()
+        .enumerate()
+        .all(|(index, argument)| {
+            positional_words
+                .get(index)
+                .is_some_and(|word| parser::matches_kind(&argument.kind, word.decoded.as_ref()))
+        })
 }
 
 fn is_active_option_prefix(input: &str, cursor: usize, token: &ActiveToken<'_>) -> bool {

@@ -172,13 +172,21 @@ Confirmed failures with a matching error result show a bounded, terminal-safe si
 
 Plain prints it once in the terminal summary; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
+Legacy rows without the trusted reason marker use the shared generic failure projection; never recover a direct or virtual failure reason by parsing result text.
+
 `truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix; elapsed time is subdued. In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals. The animation timer advances only while at least one running marker is visible; replay and terminal rows are static.
 
 Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), `↪` (`backgrounded`), and `?` (`outcome_unknown`); non-success statuses retain explicit text.
 
 Each header shows the tool name once: a missing title or one equivalent to the tool name ignoring case adds no separate title, while a distinct nonblank provider title appears immediately after the marker followed by the actual tool name separated by ` · `. Redundant summaries equal to the tool name, title, or status, or duplicating a visible failure reason, are omitted.
 
-Preserve compact target titles from `TOOL-API-04` on tool rows and framed headers, including when result bodies are hidden. For `read`, `write`, and `edit`, the title combines a distinct intent with the compact target path, for example `intent · …/src/main.rs`; a header adds the tool name and status, as in `intent · …/src/main.rs · edit · succeeded`. When no distinct provider title exists, the original invocation description becomes the title.
+Show distinct intent, tool name, status, and existing execution annotations first, then the separate compact `target`, then any result suffix at the very end, omitting missing parts. For example, `Update docs · edit · succeeded · …/src/main.rs` is a valid header. A `read` target includes requested bounds, such as `…/src/main.rs:10@301-600`, `…/src/main.rs:10-`, or `…/src/main.rs:-20`; equal endpoints collapse and omitted endpoints stay open.
+
+For `read`, `write`, and `edit`, the original requested target is separate from the title; a distinct provider title stays before the tool name, and a missing title or one equivalent to the tool name ignoring case adds none. When no distinct provider title exists, the original invocation description becomes the title. Preserve targets for running, failed, completed, and replayed tools even when bodies are hidden; child and background reports keep the same target.
+
+Syntactic `prefix://` targets (including reserved or unregistered schemes, with Windows drive precedence) keep the original `prefix://` and, when more than three slash-separated suffix segments exist, the first two and last with `…` between them. `mem://project/docs/archive/notes/today.md` shows as `mem://project/docs/…/today.md`; at most three segments stay unchanged. Targets are terminal-safe single-line text under the title budget, omitted when absent, and never reconstructed from a legacy title or abbreviated in actual paths or contents.
+
+Moves show `source → destination`, compacting each endpoint by these rules, and multiple targets show the first plus `+N` in request order. Use only parsed path fields, never file contents, and keep the normal fallback when no target is available. Targets convey no execution or authorization authority and use safe plain display values.
 
 The marker, bold title and tool name, and bold status use state colors: accent for running, blue for `backgrounded`, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued.
 
@@ -202,7 +210,7 @@ Built-in `shell` calls use `stream`, push a bounded `tool` preview, and render c
 
 Other built-ins use exact display choices: `read` adds only a success file-information suffix that distinguishes partial counts from whole-file data and omits unverifiable data. In `hashline` mode it also includes snapshot tags and line numbers.
 
-`write` shows the original requested content as additions only on confirmed success, without reading the old file. Only when hooks rewrite it does the fence receive an original-request label; the label is not evidence of actual file contents.
+`write` on disk shows the original requested content as additions only on confirmed success, without reading the old file. On virtual targets it presents only the confirmed value-free status and permitted feedback, never the requested content as a diff; `content_withheld` suppresses content presentation entirely. Only a rewritten disk request receives an original-request label, which is not evidence of actual file contents.
 
 `edit` renders confirmed changes in file order with `-` and `+` lines and nearby context, without per-line numbers or separators between markers and text. Omit file headers and range rows for a single file and single hunk, and separate disjoint hunks by line position. Identify each file once in multi-file results, including both move endpoints. Retain actual target context when rewritten; warnings and partial-failure diagnostics stay distinct, and unapplied changes are never shown.
 
@@ -232,7 +240,9 @@ Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omiss
 
 In TUI builds, `/toolresult [hidden|brief|full]` selects a mode explicitly or cycles hidden → brief → full → hidden; completion and help describe each choice, and invalid arguments change nothing. The choice is temporary for this TUI instance until a newer effective configuration version and is never persisted; Plain CLI and daemon do not use it.
 
-A provider returns `ToolResultDisplay { markdown, max_lines, header_suffix }`; `ToolResultDisplay::markdown(text)` sets only Markdown. `result_max_lines` is an advisory visual-row hint preserved only with Markdown. `result_header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, kept at the very end of the header, and may stand alone with empty Markdown.
+A provider returns `ToolResultDisplay { markdown, max_lines, header_suffix, failure_reason }`; `ToolResultDisplay::markdown(text)` sets only Markdown. `result_max_lines` is an advisory visual-row hint preserved only with Markdown. `result_header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, kept at the very end of the header, and may stand alone with empty Markdown.
+
+`failure_reason` is an optional tool-owned reason honored only for confirmed failures and never rendered as Markdown or the header suffix; affected tools include virtual-aware `read`, `write`, and `edit`.
 
 Clients show a separate rewrite notice once when `hook_rewritten` is true, even when frames are hidden, without replacing failure reasons. Confirmed failures still show their bounded reason once in the block, in the header only when not visible in the rendered result body, and `/tools` detail exposes the full stored error. `hook_rewritten` is retained in compact metadata and background report provenance for replay without extra payload copies.
 

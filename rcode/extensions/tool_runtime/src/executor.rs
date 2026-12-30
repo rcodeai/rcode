@@ -11,8 +11,9 @@ use crate::output;
 use crate::policy;
 use crate::virtual_output;
 use crate::tools::{
-    EditState, EditTool, ReadFileTool, ResumeSubagentTool, SpawnCustomSubagentTool,
-    SpawnSubagentTool, SubagentLimits, CALL_ID_ARGUMENT, EDIT_MODE_ARGUMENT,
+    read_extra_clipped, EditState, EditTool, ReadFileTool, ResumeSubagentTool,
+    SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits, CALL_ID_ARGUMENT,
+    EDIT_MODE_ARGUMENT,
 };
 use crate::{BgtaskTimingSampler, EditModeSampler};
 use futures_util::pin_mut;
@@ -102,23 +103,28 @@ fn insert_description(arguments: &mut Map<String, Value>, description: &str) {
     );
 }
 
-/// Composes the original validated invocation description with the compact target title of a
-/// bound built-in filesystem tool. Equivalent values are not repeated; either present value
-/// stands alone and both absent leaves the normal tool-name fallback.
+/// Selects the display title from an optional provider title and the original invocation
+/// description.
+///
+/// A declared provider title wins; otherwise an invocation description distinct from the
+/// compact operation target stands alone. The target is a separate display field and is never
+/// folded into the title, and an equivalent description is not repeated. An absent title leaves
+/// the normal tool-name fallback.
 ///
 /// Spec: TOOL-API-04, PROTO-API-13
-fn compose_filesystem_title(description: Option<&str>, target: Option<String>) -> Option<String> {
-    match (description, target) {
-        (Some(description), Some(target)) => {
-            if description.trim() == target.trim() {
-                Some(target)
-            } else {
-                Some(format!("{description} · {target}"))
-            }
-        }
-        (Some(description), None) => Some(description.to_string()),
-        (None, target) => target,
+fn resolve_presentation_title(
+    provider_title: Option<String>,
+    description: Option<&str>,
+    target: Option<&str>,
+) -> Option<String> {
+    if let Some(title) = provider_title.filter(|title| !title.trim().is_empty()) {
+        return Some(title);
     }
+    let description = description?;
+    if target.is_some_and(|target| target.trim() == description.trim()) {
+        return None;
+    }
+    Some(description.to_string())
 }
 
 /// Whether a before-execute hook changed the invocation relative to its hook input.
@@ -1591,15 +1597,14 @@ impl ToolRuntimeExecutor {
             .as_deref()
             .filter(|summary| !summary.trim().is_empty())
             .map(str::to_string);
-        let provider_title = hints
-            .title
-            .take()
-            .filter(|title| !title.trim().is_empty());
-        hints.title = if is_bound_fs {
-            compose_filesystem_title(original_description.as_deref(), provider_title)
-        } else {
-            provider_title.or_else(|| original_description.clone())
-        };
+        // The target is a separate display field (PROTO-API-13); the title keeps only a distinct
+        // provider title or the original invocation description, captured before hooks rewrite
+        // arguments so replay and live views agree.
+        let provider_title = hints.title.take();
+        let target = hints.target.as_deref();
+        let title =
+            resolve_presentation_title(provider_title, original_description.as_deref(), target);
+        hints.title = title;
         presentation.configure(hints);
         publish_presentation_start(scope, &presentation).await;
 
@@ -2036,6 +2041,7 @@ impl ToolRuntimeExecutor {
                     resume_limits,
                     work_read_credit_state,
                     work_read_credit_mode,
+                    is_bound_read_file,
                     is_bound_edit,
                 )
                 .await
@@ -2307,6 +2313,9 @@ impl ToolRuntimeExecutor {
         };
 
         let virtual_result = virtual_dispatch.load(Ordering::Relaxed);
+        let read_clipped = is_bound_read_file
+            && !virtual_result
+            && read_extra_clipped(presentation.accepted_extra().as_ref());
         let mut result = ToolCallResult {
             call_id: call.id,
             name: call.name,
@@ -2320,6 +2329,7 @@ impl ToolRuntimeExecutor {
             result.truncated = tool.output_truncated(&result.output);
         } else {
             result = output::cap_result(result, workspace_policy.max_output_bytes);
+            result.truncated |= read_clipped;
         }
         let authoritative_result = result.clone();
 
@@ -2375,6 +2385,7 @@ impl ToolRuntimeExecutor {
         } else {
             (output::cap_result(after.result, workspace_policy.max_output_bytes), false)
         };
+        result.truncated |= read_clipped;
         if bridge_target_name.is_some() {
             result.call_id = settlement_call_id.clone();
             result.name = settlement_call_name.clone();
@@ -2434,6 +2445,7 @@ impl ToolRuntimeExecutor {
         resume_limits: SubagentLimits,
         read_credit_state: Option<Arc<EditState>>,
         read_credit_mode: Option<ConfigEditMode>,
+        is_bound_read_file: bool,
         is_bound_edit: bool,
     ) -> ToolCallResult {
         let max_output_bytes = policy.max_output_bytes;
@@ -2563,6 +2575,9 @@ impl ToolRuntimeExecutor {
             Ok(ExecutionOutcome::Output(output))
             | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => {
                 let virtual_result = virtual_dispatch.load(Ordering::Relaxed);
+                let read_clipped = is_bound_read_file
+                    && !virtual_result
+                    && read_extra_clipped(presentation.accepted_extra().as_ref());
                 let mut result = ToolCallResult {
                     call_id: call_id.clone(),
                     name: tool_name.clone(),
@@ -2576,6 +2591,7 @@ impl ToolRuntimeExecutor {
                     result.truncated = tool.output_truncated(&result.output);
                 } else {
                     result = output::cap_result(result, max_output_bytes);
+                    result.truncated |= read_clipped;
                 }
                 let authoritative_result = result.clone();
                 let mut after = ToolResultHookPayload {
@@ -2633,6 +2649,7 @@ impl ToolRuntimeExecutor {
                     } else {
                         (output::cap_result(after.result, max_output_bytes), false)
                     };
+                    result.truncated |= read_clipped;
                     result.call_id = call_id.clone();
                     result.name = settlement_name.clone();
                     let status = if result.is_error {
@@ -2975,6 +2992,52 @@ async fn trigger_tool_error(
             call_id,
             error = %error.diagnostic(),
             "tool.on_error hook chain failed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_presentation_title;
+
+    #[test]
+    fn presentation_title_separates_target_and_drops_equivalent_description() {
+        assert_eq!(
+            resolve_presentation_title(
+                Some("Read parser".to_string()),
+                Some("inspect the parser"),
+                Some("src/parser.rs")
+            ),
+            Some("Read parser".to_string())
+        );
+        assert_eq!(
+            resolve_presentation_title(
+                None,
+                Some("inspect the parser"),
+                Some("src/parser.rs")
+            ),
+            Some("inspect the parser".to_string())
+        );
+        assert_eq!(
+            resolve_presentation_title(
+                Some("   ".to_string()),
+                Some("src/parser.rs"),
+                Some("src/parser.rs")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_presentation_title(None, Some(" src/parser.rs "), Some("src/parser.rs")),
+            None
+        );
+        assert_eq!(
+            resolve_presentation_title(None, Some("inspect the parser"), None),
+            Some("inspect the parser".to_string())
+        );
+        assert_eq!(resolve_presentation_title(None, None, None), None);
+        assert_eq!(
+            resolve_presentation_title(Some(String::new()), None, Some("src/parser.rs")),
+            None
         );
     }
 }

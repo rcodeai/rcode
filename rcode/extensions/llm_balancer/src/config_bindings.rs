@@ -32,7 +32,50 @@ const GROUPS: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
     ])),
 ]));
 
-// Spec: BAL-API-01, CQC-API-02
+// Spec: BAL-API-01, BAL-API-02, BAL-API-04, CQC-API-02
+const PROVIDERS_GUIDE: &str = r#"Defines virtual provider groups under `llm_balancer.providers`, keyed by group provider ID. A group is a routing provider, not an inference provider; only matching enabled physical provider IDs perform inference. An absent section is an empty map. Group IDs must be nonempty and free of control and wildcard characters, and unknown group or nested fields are rejected.
+
+Membership:
+- `members` is a required nonempty array of nonempty, control-free patterns matched against enabled physical provider IDs by complete, case-sensitive ID; `*` matches zero or more Unicode scalar characters, `?` matches exactly one, and every other character is literal. Duplicate resolved members count once. Virtual providers, including the group itself, are never included, and an explicit non-wildcard virtual member is rejected. Patterns are validated against static declarations, including disabled and unavailable providers, and dynamic provider IDs.
+- `exclude` is an optional array of the same patterns; exclusion wins over every inclusion and overrides `members`.
+- `strategy` accepts only `least_sessions` (the default). Strategy changes affect new allocations only; other field changes take effect on the next unpinned resolution. Reconcile membership when enabled providers change; an empty resolved member set makes the group unavailable instead of routing outside it.
+
+`models` maps a logical alias to nonempty pattern-to-physical-model mappings. For a declared alias, only matching mapped members qualify; an unmapped model name passes through unchanged and keeps its thinking level. Aliases shadow same-named physical catalog entries, and an alias is never inferred from a catalog display name. Pattern precedence for a member: an exact member ID wins, then the pattern with the most literal characters, then the fewest wildcards. Equal-ranked patterns that map the same member to different physical models are rejected for every candidate member before publication; equal-ranked identical targets are allowed.
+
+`context_window` accepts a positive integer token count or a strict base-1000 count string with unit `k`, `m`, `g`, or `t` (decimals allowed, exact positive conversion). It overrides the derived catalog limit for aliases and pass-through models. Without it, a group advertises the minimum known positive window of all eligible mapped physical targets only when every target has a known positive value; any unknown target or no eligible target leaves the window unknown. The window is metadata, not a dispatch allowlist, and physical metadata still governs routing.
+
+`failover` controls failure and quota policy:
+- Triggers apply only to a matching typed failure before visible progress: `http_status` lists HTTP codes in `400..=599` (default `[429]`), `network_error` and `timeout` default `false`, and `cooldown_secs` is a nonnegative default cooldown in seconds (default `60`).
+- A matching failure excludes the failed member for the cooldown and selects another eligible untried member without suspending the request to wait. `respect_retry_after` (default `true`) extends cooldown when a longer valid upstream retry delay is present. Exhaustion hands off to the ordered fallback path; failover never multiplies retries for the same failure. A classified context-overflow response goes to the runtime recovery path before group failover or cooldown even when its status matches; cancellation is never a failover signal.
+- `usage` is an array of quota rules, default empty. Each rule requires `limit` (a pattern over stable limit IDs, with `*` and `?` wildcards) and exactly one of `remaining_ratio_below` (finite, in `[0.0, 1.0]`) or `remaining_below` (finite, nonnegative). Exclude a member on a strict below-threshold match against fresh applicable provider-scoped observations; missing, expired, unsupported, or failed observations never imply exhaustion, and a model-specific exclusion must not penalize unrelated models.
+
+Adding, replacing, and removing groups applies on committed reload without restart; a rejected reload keeps assignments, catalog, and cooldowns unchanged. Removing a group prevents new admissions while already admitted calls may finish.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[llm_balancer.providers.example_group]
+members = ["example-openai-*", "example-backup"]
+exclude = ["example-openai-disabled"]
+strategy = "least_sessions"
+context_window = "64k"
+
+[llm_balancer.providers.example_group.models."example-chat"]
+"example-openai-*" = "upstream-chat"
+"example-backup" = "upstream-backup-chat"
+
+[llm_balancer.providers.example_group.failover]
+http_status = [429, 503]
+network_error = true
+timeout = true
+cooldown_secs = 30
+respect_retry_after = true
+
+[[llm_balancer.providers.example_group.failover.usage]]
+limit = "example-tokens-*"
+remaining_ratio_below = 0.1
+```
+"#;
 const PATTERN: InputSyntax = InputSyntax::ConstrainedString("nonempty pattern without control characters");
 const MAPPINGS: InputSyntax = InputSyntax::Map(&MapSyntax {
     key: MapKeySyntax { non_empty: true, rule: Some("member pattern without control characters") },
@@ -104,7 +147,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<()> {
             None => inputs.get(&DEFAULT).map(|value| value.as_ref().clone()),
         })
     }))?;
-    owner.register_presentation(PresentationDeclaration::new(PRESENTATION, "configure virtual provider groups and routing policy", [], []).with_member_selection(GROUPS).with_syntax(GROUP_SYNTAX))?;
+    owner.register_presentation(PresentationDeclaration::new(PRESENTATION, "configure virtual provider groups and routing policy", [], []).with_member_selection(GROUPS).with_syntax(GROUP_SYNTAX).with_guide(PROVIDERS_GUIDE))?;
     scope.hooks().register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_, batch: &mut PresentationBatch| {
         let owner = owner.clone();
         Box::pin(async move {
@@ -197,5 +240,14 @@ mod syntax_tests {
         assert!(rule.rule.unwrap().contains("exactly one"));
         let InputSyntax::Float(ratio) = rule.fields.iter().find(|field| field.name == "remaining_ratio_below").unwrap().syntax else { panic!("expected ratio") };
         assert_eq!((ratio.min, ratio.max, ratio.finite), (Some("0.0"), Some("1.0"), true));
+
+        let metadata = graph.presentation_metadata_iter()
+            .find(|metadata| *metadata.key() == PRESENTATION)
+            .expect("providers presentation metadata");
+        let guide = metadata.guide().expect("providers usage guide");
+        assert!(!guide.trim().is_empty());
+        assert!(guide.chars().count() <= 8_000);
+        assert!(guide.chars().all(|character| !character.is_control() || character == '\n' || character == '\t'));
+        assert!(guide.contains("```toml"));
     }
 }

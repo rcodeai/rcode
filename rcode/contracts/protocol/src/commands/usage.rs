@@ -300,9 +300,10 @@ pub fn compact_usage_syntax(spec: &CommandSpec, name: &str) -> CommandSyntax {
 ///
 /// Every compatible alternative contributes its remaining argument suffix; shared suffixes
 /// are grouped in declaration order, empty variants make the group optional, and no
-/// compatible alternative is hidden. For example `/session` branch `rm` renders
-/// `rm [{<session_id> confirm|confirm}]`, branch `ls` with a bare alternative renders
-/// `ls [{current|all}]`, and `/model` branch `fallbacks` renders
+/// compatible alternative is hidden. Option lists are omitted until the alternative's
+/// required leading literal or choice selectors are matched by `matched_words`. For example
+/// `/session` branch `rm` renders `rm [{<session_id> confirm|confirm}]`, branch `ls` with a
+/// bare alternative renders `ls [{current|all}]`, and `/model` branch `fallbacks` renders
 /// `fallbacks {clear|reset|<provider/model:level,...>}`.
 ///
 /// Spec: PROTO-API-08
@@ -321,7 +322,12 @@ pub fn compact_branch_label_syntax(
         if !fixed_accepts(&argument.kind, branch_value) {
             continue;
         }
-        suffixes.push(render_suffix(alternative, matched.state.argument_index + 1));
+        let include_options = leading_required_selectors_matched(alternative, matched_words);
+        suffixes.push(render_suffix(
+            alternative,
+            matched.state.argument_index + 1,
+            include_options,
+        ));
     }
     if suffixes.is_empty() {
         return None;
@@ -375,6 +381,7 @@ pub fn compact_hint_syntax(
             render_suffix(
                 &spec.grammar.alternatives[matched.alternative_index],
                 matched.state.argument_index,
+                true,
             )
         })
         .collect();
@@ -382,15 +389,21 @@ pub fn compact_hint_syntax(
     syntax
 }
 
-fn render_suffix(alternative: &CommandAlternative, argument_index: usize) -> CommandSyntax {
+fn render_suffix(
+    alternative: &CommandAlternative,
+    argument_index: usize,
+    include_options: bool,
+) -> CommandSyntax {
     let mut syntax = CommandSyntax::new();
     let mut started = false;
-    for option in &alternative.options {
-        if started {
-            syntax.push_space();
+    if include_options {
+        for option in &alternative.options {
+            if started {
+                syntax.push_space();
+            }
+            render_option(&mut syntax, option);
+            started = true;
         }
-        render_option(&mut syntax, option);
-        started = true;
     }
     for argument in &alternative.arguments[argument_index.min(alternative.arguments.len())..] {
         if started {
@@ -692,6 +705,37 @@ fn fixed_accepts(kind: &CommandArgKind, value: &str) -> bool {
         CommandArgKind::Choice { values } => values.iter().any(|choice| choice.value == value),
         _ => false,
     }
+}
+
+pub(super) fn leading_required_fixed_arguments(
+    alternative: &CommandAlternative,
+) -> &[CommandArgSpec] {
+    let count = alternative
+        .arguments
+        .iter()
+        .take_while(|argument| {
+            argument.cardinality == CommandArgCardinality::Required
+                && matches!(
+                    argument.kind,
+                    CommandArgKind::Literal { .. } | CommandArgKind::Choice { .. }
+                )
+        })
+        .count();
+    &alternative.arguments[..count]
+}
+
+fn leading_required_selectors_matched(
+    alternative: &CommandAlternative,
+    words: &[&str],
+) -> bool {
+    leading_required_fixed_arguments(alternative)
+        .iter()
+        .enumerate()
+        .all(|(index, argument)| {
+            words
+                .get(index)
+                .is_some_and(|word| fixed_accepts(&argument.kind, word))
+        })
 }
 
 fn render_consumed_arguments(

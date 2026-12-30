@@ -249,6 +249,7 @@ impl Tool for SpawnSubagentTool {
         ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: launch_presentation_title(call),
+            target: None,
             summary: None,
         }
     }
@@ -415,6 +416,7 @@ impl Tool for SpawnCustomSubagentTool {
         ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: launch_presentation_title(call),
+            target: None,
             summary: None,
         }
     }
@@ -598,6 +600,7 @@ impl Tool for ResumeSubagentTool {
         ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
             title: None,
+            target: None,
             summary: None,
         }
     }

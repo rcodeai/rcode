@@ -2671,6 +2671,7 @@ mod tests {
             version: BGTASK_RECORD_VERSION,
             task_id: BgTaskId::new(task_id),
             description: "run lookup".to_string(),
+            target: None,
             policy: BgTaskPolicy::Always,
             status,
             origin: BgTaskOrigin {

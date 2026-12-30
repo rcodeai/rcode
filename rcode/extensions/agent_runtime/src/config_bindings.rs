@@ -784,6 +784,247 @@ const SYSTEM_PROMPTS_MEMBER_SCHEMA: MemberSelection = MemberSelection::Array(
     &MemberSelection::Fields(&SYSTEM_PROMPT_RULE_MEMBER_FIELDS),
 );
 
+const DEFAULT_MODEL_SPLIT_GUIDE: &str = r#"# Default model selection
+
+`default_provider`, `default_model`, and `default_thinking_level` jointly define the primary model target used when a new session is created without an explicit model selection. The provider and model must be non-empty and contain no whitespace; the provider must not contain `/`, and the thinking-level token must not contain whitespace, `:`, or `,`.
+
+`default` and `auto` select the provider's default thinking behavior (displayed as `:default`) and explicitly clear inherited thinking; `none` and custom effort suffixes remain explicit and are preserved verbatim.
+
+If `default_model` starts with `@`, it selects an entry from `model_presets` as a whole. In that case `default_provider` and `default_thinking_level` are not used to construct the target, and the selected preset must resolve to an ordered list of complete physical targets. A physical target has the form `provider/model:level`; the colon and level suffix are required.
+
+Source and timing: the effective values are sampled from the layered configuration at session creation (`NewSession`). Later configuration reloads do not change an existing session's captured defaults, and an explicit session model choice wins. A selected main role may override the model and fallbacks for that session.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+default_provider = "provider_a"
+default_model = "model_a"
+default_thinking_level = "high"
+```
+To select a preset as the primary instead, an illustrative synthetic example is:
+```toml
+[agent_runtime]
+default_model = "@example_chain"
+```
+"#;
+
+const FALLBACK_MODELS_GUIDE: &str = r#"# Fallback model list
+
+`fallback_models` is an ordered list of pre-stream fallback selections used when no session-specific fallback list is configured. Each entry is either a complete physical target (`provider/model:level`) or `@preset` referencing `model_presets`; invalid or nested preset targets are rejected during validation.
+
+Expansion order: if `default_model` itself selects a preset, the resolved primary is the first target and the remaining targets of that preset are prepended before entries from `fallback_models`. Each preset expands to its ordered targets. Duplicate physical targets are removed when the primary or any fallback uses a preset; otherwise the configured order is retained.
+
+Source and timing: sampled from the layered configuration at session creation (`NewSession`); reloads do not alter an existing session's captured fallbacks. A role's non-empty `fallback_models` replaces the session-captured fallback list; an omitted or empty role fallback list keeps the captured defaults. Fallback routing applies only to failures before visible progress; once visible output or non-empty thinking progress exists, fallback switching stops. Retries are governed separately by `max_retries`.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+default_model = "@example_primary"
+model_presets = { example_primary = ["provider_a/model_a:high"], example_backup = ["provider_b/model_b:default"] }
+fallback_models = ["@example_backup", "provider_c/model_c:none"]
+```
+"#;
+
+const MODEL_PRESETS_GUIDE: &str = r#"# Model presets
+
+`model_presets` maps a non-empty alias to a non-empty ordered list of complete physical model targets (`provider/model:level`). Alias names must not contain whitespace or `@`; each list entry must be a physical target, not another alias, so presets cannot nest. Duplicate targets within one preset are collapsed while preserving order.
+
+Select a preset with `@alias` in `default_model`, `fallback_models`, role `model` or `fallback_models`, or `context_management.summary_target`. When `default_model` selects a preset, its first target is the session primary and its remaining targets form the initial fallback tail. `default` and `auto` suffixes mean unspecified provider thinking; `none` is explicit.
+
+Source and timing: the map is captured at session creation (`NewSession`) for new sessions; reloads affect future sessions and do not rewrite already captured session presets. Malformed aliases, empty lists, malformed targets, and unknown preset references are rejected rather than treated as literal model names.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+default_model = "@example_chain"
+fallback_models = ["provider_c/model_c:none"]
+model_presets = { example_chain = ["provider_a/model_a:high", "provider_b/model_b:default"] }
+```
+"#;
+
+const ROLES_GUIDE: &str = r#"# Agent roles
+
+`roles` maps a role name to a role table. Names are non-empty ASCII lowercase letters, digits, `_`, or `-`. `description` is required and must be non-blank.
+
+Optional fields: `scope` limits who may select the role (`main`, `subagent`, or `all`); `model` and `fallback_models` select a complete physical target or `@preset`; `system_prompt` supplies the role prompt; `allowed_tools` is an allowlist ceiling intersected with effective permissions (it cannot widen access); `max_iterations` must be at least 1; `temperature` is a sampling temperature override for that role; `max_tokens` is an output-token limit. A non-empty role `fallback_models` replaces captured session fallbacks; an omitted or empty list keeps them.
+
+Source and timing: roles are validated as configuration metadata. When a main role is selected for a session, that exact validated role (including its prompt and tool ceiling) is frozen into session metadata; later role edits affect only future creation and child discovery, and an existing selection is never re-resolved by name. Role data is ordinary persisted metadata and must never contain secrets.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime.roles.example_role]
+scope = "main"
+description = "Illustrative role for the synthetic example."
+model = "provider_a/model_a:high"
+fallback_models = ["provider_b/model_b:default"]
+system_prompt = "Follow the synthetic example conventions."
+allowed_tools = ["example_tool"]
+max_iterations = 4
+temperature = 0.4
+max_tokens = 2048
+```
+"#;
+
+const SYSTEM_PROMPT_GUIDE: &str = r#"# Agent system prompt
+
+`system_prompt` is an optional agent-level instruction composed as a role section in the static prefix when non-blank. It is a prompt, not a secret store: private configuration inspection may display it, but it is classified sensitive for persistence, so saving it as plaintext requires the sensitivity warning and confirmation and config virtual-file reads are write-only. Never place credentials in prompt text.
+
+Precedence: a selected role's `system_prompt` overrides this default for that session, and a subagent override applies to its own execution. Config-defined `[[agent_runtime.system_prompts]]` rules are composed by placement and kind alongside built-in providers; this legacy field does not participate in rule predicates.
+
+Source and timing: `NextTurn`; the effective value is sampled from each turn's pinned snapshot, so an in-flight turn keeps its pinned prompt and reloads affect subsequent turns. Omit the key or set `null` to clear the configured prompt. Prompt text must not contain hidden anti-user secrecy instructions.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+system_prompt = "Follow the project conventions for this session."
+```
+"#;
+
+const SYSTEM_PROMPTS_GUIDE: &str = r#"# Conditional system prompt rules
+
+`system_prompts` is an array of prompt rule tables composed with the built-in system prompt providers on each turn. Each rule requires `id`, `kind`, and `text`; optional fields are `order` (signed 32-bit tie-breaker within placement and kind), `placement` (`static_prefix` or `turn_volatile`), `enabled` (false skips the rule without error), `when` (predicate table), and `enabled_if` (activation gate).
+
+IDs must be unique across config rules and must not collide with built-in provider IDs; they match `[a-z0-9][a-z0-9._-]*` (1..=64 bytes). `kind` is `generic_rules`, `project_rules`, `role`, `skill_usage`, `context`, or a custom lowercase `[a-z0-9][a-z0-9_-]*` kind (1..=64 bytes). `text` must be non-blank UTF-8 and must not contain hidden anti-user secrecy instructions; prompt data is ordinary metadata and must never hold credentials. `placement = "static_prefix"` is part of the stable cached prefix; `placement = "turn_volatile"` is delivered once per iteration in the non-canonical volatile tail, never in `system_prompt` or canonical history.
+
+`when` is a table whose present fields must all match: `role`, `agent_kind` (`main` or `subagent`), `provider`, `model`, `thinking_level`, `tool_enabled`, `has_directory` (boolean), and the combinators `all`, `any` (non-empty arrays) and `not` (table). Combinator nesting is limited to depth 4; unknown keys, empty combinators, or invalid agent kinds fail validation. An omitted `when` matches always. `enabled_if` accepts a boolean, a signed 64-bit integer (`0` is false, non-zero is true), or a strict string `"true"`, `"false"`, or signed decimal integer; absent or `null` means true. A leading `!` command is resolved by the configuration loader at load or reload time, never per turn, and validation never executes a shell.
+
+Source and timing: `NextTurn`; rules are evaluated from each turn's pinned snapshot, so reloads affect subsequent turns and in-flight turns keep their pinned rules. Invalid rules fail candidate validation atomically with the active snapshot unchanged.
+
+Illustrative synthetic example (not a default):
+```toml
+[[agent_runtime.system_prompts]]
+id = "example_rule"
+kind = "context"
+placement = "static_prefix"
+enabled = true
+text = "Use the synthetic example conventions."
+when = { all = [{ agent_kind = "subagent" }, { not = { tool_enabled = "example_tool" } }] }
+enabled_if = true
+```
+"#;
+
+const TIME_CONTEXT_GUIDE: &str = r#"# Time context mode
+
+`time_context` selects whether and where the current date or turn timestamp is added to prompts:
+
+- `date`: adds the current date (`YYYY-MM-DD`) with a timezone label to the stable static prefix. Within a day the prefix stays byte-identical, preserving provider KV prefix caches.
+- `turn`: adds a turn-pinned timestamp to the volatile tail once per iteration. It is excluded from `system_prompt`, canonical history, and the cache-stable prefix, so each turn differs without churning prefix caches.
+- `off`: disables both built-in time providers.
+
+Timestamps are derived strictly from the turn's pinned start time and captured timezone offset; no ambient clock or timezone lookup occurs while rendering.
+
+Source and timing: `NextTurn`; a turn uses the value from its pinned configuration snapshot, so reloads affect subsequent turns only. Unknown or invalid values fail validation.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+time_context = "turn"
+```
+"#;
+
+const REQUEST_TIMEOUT_GUIDE: &str = r#"# Model request timeout
+
+`request_timeout_ms` sets the deadline for one model request call. It accepts either a non-negative whole-millisecond integer or a strict duration string: ASCII digits followed by exactly one case-sensitive unit `ms`, `s`, `m`, `h`, or `d`. Whitespace, signs, fractions, exponents, bare numeric strings, compound expressions, unknown units, and overflow are rejected. The converted value must be at least 100 milliseconds.
+
+When set, this runtime deadline takes precedence over a provider's fallback timeout for the request. It is distinct from `streaming_timeout_ms` (idle gap between streamed chunks) and `tool_batch_timeout_ms` (tool batch deadline).
+
+Source and timing: `NextTurn`; each turn pins the converted millisecond value from its snapshot, so in-flight work keeps its pinned deadline and reloads affect later turns.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+request_timeout_ms = "90s"
+```
+"#;
+
+const STREAMING_TIMEOUT_GUIDE: &str = r#"# Streaming idle timeout
+
+`streaming_timeout_ms` bounds the idle gap between streamed response chunks, not the total duration of the whole stream. It accepts a non-negative whole-millisecond integer or a strict duration string of ASCII digits plus exactly one case-sensitive `ms`, `s`, `m`, `h`, or `d` unit; the converted value must be at least 100 milliseconds. Whitespace, signs, fractions, exponents, bare numeric strings, compound expressions, unknown units, and overflow are rejected.
+
+A timeout is retried automatically only before visible text or non-empty thinking progress exists; cancellation and retry budgets are preserved after progress becomes visible. The stream itself has no whole-stream deadline.
+
+Source and timing: `NextTurn`; each turn pins the converted value from its snapshot, so in-flight work keeps its pinned value and reloads affect later turns.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+streaming_timeout_ms = "45s"
+```
+"#;
+
+const TOOL_BATCH_TIMEOUT_GUIDE: &str = r#"# Tool batch timeout
+
+`tool_batch_timeout_ms` bounds one tool-call batch for an iteration, together with turn cancellation. It is not a per-tool execution timeout and does not cover model-request or streaming waits. It accepts a non-negative whole-millisecond integer or a strict duration string of ASCII digits plus exactly one case-sensitive `ms`, `s`, `m`, `h`, or `d` unit; the converted value must be at least 100 milliseconds. Whitespace, signs, fractions, exponents, bare numeric strings, compound expressions, unknown units, and overflow are rejected.
+
+Expiry keeps the runtime's existing batch continuation or error strategy and does not re-execute tools or repeat side effects. `tool_runtime.default_timeout_ms` separately bounds individual tool calls.
+
+Source and timing: `NextTurn`; a turn pins the converted batch deadline from its snapshot, so reloads affect subsequent turns.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+tool_batch_timeout_ms = "10m"
+```
+"#;
+
+const MAX_RETRIES_GUIDE: &str = r#"# Model request retry budget
+
+`max_retries` is a non-negative integer retry budget after the initial model request attempt. Zero disables retries, including retry after a proven interrupted latest request; the initial attempt still runs.
+
+The budget is distinct from ordered fallback candidates and from context-overflow recovery (which permits at most one compaction and retry). Timeout retries occur automatically only before visible text or non-empty thinking progress; after that, retries do not repeat visible output or executed tools. Retry behavior preserves cancellation and settlement barriers.
+
+Source and timing: `NextTurn`; each turn pins the value from its configuration snapshot, so in-flight turns keep their pinned budget and reloads affect subsequent turns.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+max_retries = 1
+```
+"#;
+
+const MAX_SUBAGENT_DEPTH_GUIDE: &str = r#"# Subagent nesting depth
+
+`max_subagent_depth` is a non-negative integer limiting child subagent nesting below a session's root agent (root depth 0). Spawning a child whose depth would exceed the limit returns a limit-exceeded error. Zero disables child creation entirely; it does not affect existing sessions' ability to run their root turns.
+
+Concurrency is limited separately by `max_concurrent_subagents`; depth and concurrency are independent quotas.
+
+Source and timing: `NextTurn`; the spawning turn uses the limit from its pinned snapshot. In-flight turns keep their pinned limit, while reloads affect later turns and new spawns; existing subagents are not torn down.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+max_subagent_depth = 1
+```
+"#;
+
+const MAILBOX_CAPACITY_GUIDE: &str = r#"# Agent mailbox capacity
+
+`mailbox_capacity` is a positive integer (`>= 1`) limiting how many unread messages one agent's mailbox buffers before its overflow policy drops the oldest message.
+
+Source and timing: the value is sampled when an agent context is created (a new session's main agent and a subagent spawned by a turn that pins the new value). Reloading this setting never resizes, drains, or replaces existing mailboxes: an existing session's main agent and active subagents keep the capacity they were created with. A subagent spawned by an in-flight turn uses that turn's pinned capacity; agents created after the reload use the new effective value. A durable mailbox capacity loaded with a session keeps its recorded creation capacity.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+mailbox_capacity = 16
+```
+"#;
+
+const AUTO_CREATE_SESSION_GUIDE: &str = r#"# Auto-create sessions for unknown IDs
+
+When `auto_create_session = true`, a `session.turn.submitted` event naming an unknown session ID creates a new session instead of failing the turn. When false, the turn fails with an unknown-session outcome. A stored but unattached session is never implicitly attached: it follows the same unknown-session rule, and an auto-create for an already stored ID fails as a duplicate rather than attaching.
+
+Caller-supplied session IDs are used unchanged when auto-created; a generated ID is used only when none was requested. Creation still captures `NewSession` defaults and frozen model or role settings.
+
+Source and timing: `NextTurn`; the submission uses the effective value at admission, while an already admitted turn keeps its pinned configuration.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+auto_create_session = true
+```
+"#;
+
 fn raw_value<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<Option<&'a Value>> {
     let [section, field] = path.segments() else {
         return Err(CoreError::Config("agent_runtime field path is invalid".to_string()));
@@ -1333,6 +1574,42 @@ macro_rules! register_presentation {
             [$field::KEY],
         ))?
     };
+    ($owner:expr, $field:ident, guide: $guide:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_guide($guide),
+        )?
+    };
+    ($owner:expr, $field:ident, guide: $guide:expr, member_schema: $schema:expr, $syntax:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_member_schema($schema)
+            .with_syntax($syntax)
+            .with_guide($guide),
+        )?
+    };
+    ($owner:expr, $field:ident, guide: $guide:expr, $syntax:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_syntax($syntax)
+            .with_guide($guide),
+        )?
+    };
     ($owner:expr, $field:ident, member_schema: $schema:expr, $syntax:expr) => {
         $owner.register_presentation(
             PresentationDeclaration::new(
@@ -1487,28 +1764,28 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
         validate_session_roles,
     )?;
 
-    register_presentation!(owner, default_provider, InputSyntax::ConstrainedString("Use a nonempty provider name without whitespace or slash."));
-    register_presentation!(owner, default_model, InputSyntax::ConstrainedString("Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level."));
-    register_presentation!(owner, default_thinking_level, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
-    register_presentation!(owner, fallback_models, MODEL_TARGETS);
-    register_presentation!(owner, model_presets, member_schema: PRESET_MEMBER_SCHEMA, PRESET_SYNTAX);
-    register_presentation!(owner, roles, member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
-    register_presentation!(owner, system_prompt, InputSyntax::String);
+    register_presentation!(owner, default_provider, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use a nonempty provider name without whitespace or slash."));
+    register_presentation!(owner, default_model, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level."));
+    register_presentation!(owner, default_thinking_level, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
+    register_presentation!(owner, fallback_models, guide: FALLBACK_MODELS_GUIDE, MODEL_TARGETS);
+    register_presentation!(owner, model_presets, guide: MODEL_PRESETS_GUIDE, member_schema: PRESET_MEMBER_SCHEMA, PRESET_SYNTAX);
+    register_presentation!(owner, roles, guide: ROLES_GUIDE, member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
+    register_presentation!(owner, system_prompt, guide: SYSTEM_PROMPT_GUIDE, InputSyntax::String);
     register_presentation!(owner, temperature, TEMPERATURE);
     register_presentation!(owner, max_tokens, U32_NONNEGATIVE);
-    register_presentation!(owner, request_timeout_ms, DURATION);
-    register_presentation!(owner, streaming_timeout_ms, DURATION);
-    register_presentation!(owner, max_retries, U32_NONNEGATIVE);
+    register_presentation!(owner, request_timeout_ms, guide: REQUEST_TIMEOUT_GUIDE, DURATION);
+    register_presentation!(owner, streaming_timeout_ms, guide: STREAMING_TIMEOUT_GUIDE, DURATION);
+    register_presentation!(owner, max_retries, guide: MAX_RETRIES_GUIDE, U32_NONNEGATIVE);
     register_presentation!(owner, stream_responses, InputSyntax::Bool);
     register_presentation!(owner, max_tool_iterations, U32_POSITIVE);
     register_presentation!(owner, max_concurrent_sessions, POSITIVE);
-    register_presentation!(owner, max_subagent_depth, U32_NONNEGATIVE);
+    register_presentation!(owner, max_subagent_depth, guide: MAX_SUBAGENT_DEPTH_GUIDE, U32_NONNEGATIVE);
     register_presentation!(owner, max_concurrent_subagents, POSITIVE);
-    register_presentation!(owner, tool_batch_timeout_ms, DURATION);
-    register_presentation!(owner, auto_create_session, InputSyntax::Bool);
-    register_presentation!(owner, mailbox_capacity, POSITIVE);
-    register_presentation!(owner, system_prompts, member_schema: SYSTEM_PROMPTS_MEMBER_SCHEMA, SYSTEM_PROMPTS_SYNTAX);
-    register_presentation!(owner, time_context, TIME_CONTEXT_SYNTAX);
+    register_presentation!(owner, tool_batch_timeout_ms, guide: TOOL_BATCH_TIMEOUT_GUIDE, DURATION);
+    register_presentation!(owner, auto_create_session, guide: AUTO_CREATE_SESSION_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, mailbox_capacity, guide: MAILBOX_CAPACITY_GUIDE, POSITIVE);
+    register_presentation!(owner, system_prompts, guide: SYSTEM_PROMPTS_GUIDE, member_schema: SYSTEM_PROMPTS_MEMBER_SCHEMA, SYSTEM_PROMPTS_SYNTAX);
+    register_presentation!(owner, time_context, guide: TIME_CONTEXT_GUIDE, TIME_CONTEXT_SYNTAX);
 
     let presentation_owner = owner.clone();
     scope

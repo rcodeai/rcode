@@ -389,7 +389,8 @@ async fn replace_mode_edits_projects_a_bounded_result_and_hint() {
             "new_string": "BETA"
         }),
     ));
-    assert_eq!(hints.title.as_deref(), Some("…/nested/main.rs"));
+    assert_eq!(hints.title, None);
+    assert_eq!(hints.target.as_deref(), Some("…/nested/main.rs"));
     let uri_hints = tool.presentation(&call(
         "edit-uri-title",
         "edit",
@@ -399,7 +400,11 @@ async fn replace_mode_edits_projects_a_bounded_result_and_hint() {
             "new_string": "BETA"
         }),
     ));
-    assert_eq!(uri_hints.title.as_deref(), Some("mem://project/…/today.md"));
+    assert_eq!(uri_hints.title, None);
+    assert_eq!(
+        uri_hints.target.as_deref(),
+        Some("mem://project/docs/…/today.md")
+    );
     let controlled_uri_hints = tool.presentation(&call(
         "edit-controlled-uri-title",
         "edit",
@@ -410,12 +415,12 @@ async fn replace_mode_edits_projects_a_bounded_result_and_hint() {
         }),
     ));
     assert_eq!(
-        controlled_uri_hints.title.as_deref(),
-        Some("mem://root/…/line\\nbreak\\t.md")
+        controlled_uri_hints.target.as_deref(),
+        Some("mem://root/docs/line\\nbreak\\t.md")
     );
     assert!(
         !controlled_uri_hints
-            .title
+            .target
             .as_deref()
             .unwrap_or_default()
             .chars()
@@ -437,7 +442,8 @@ async fn replace_mode_edits_projects_a_bounded_result_and_hint() {
         std::path::MAIN_SEPARATOR,
         "today.md"
     );
-    assert_eq!(drive_hints.title.as_deref(), Some(expected_drive.as_str()));
+    assert_eq!(drive_hints.title, None);
+    assert_eq!(drive_hints.target.as_deref(), Some(expected_drive.as_str()));
     let definition = tool.definition();
     assert_eq!(definition.name, "edit");
     assert!(!definition.description.is_empty());
@@ -2042,7 +2048,8 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
             "input": "*** Begin Patch\n*** Update File: deep/nested/src/main.rs\n@@\n-old\n+new\n*** End Patch\n"
         }),
     ));
-    assert_eq!(single.title.as_deref(), Some("…/src/main.rs"));
+    assert_eq!(single.title, None);
+    assert_eq!(single.target.as_deref(), Some("…/src/main.rs"));
 
     let single_uri = tool.presentation(&call(
         "title-single-uri",
@@ -2052,8 +2059,8 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
         }),
     ));
     assert_eq!(
-        single_uri.title.as_deref(),
-        Some("mem://project/…/today.md")
+        single_uri.target.as_deref(),
+        Some("mem://project/docs/…/today.md")
     );
 
     let short_uri = tool.presentation(&call(
@@ -2064,7 +2071,7 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
         }),
     ));
     assert_eq!(
-        short_uri.title.as_deref(),
+        short_uri.target.as_deref(),
         Some("https://example.com/today.md")
     );
 
@@ -2075,7 +2082,7 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
             "input": "*** Begin Patch\n*** Update File: a.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n*** End Patch\n"
         }),
     ));
-    assert_eq!(moved.title.as_deref(), Some("a.txt → moved.txt"));
+    assert_eq!(moved.target.as_deref(), Some("a.txt → moved.txt"));
 
     let moved_uri = tool.presentation(&call(
         "title-move-uri",
@@ -2085,8 +2092,8 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
         }),
     ));
     assert_eq!(
-        moved_uri.title.as_deref(),
-        Some("mem://project/…/old.md → mem://project/…/new.md")
+        moved_uri.target.as_deref(),
+        Some("mem://project/docs/…/old.md → mem://project/docs/…/new.md")
     );
 
     let moved_mixed = tool.presentation(&call(
@@ -2097,8 +2104,8 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
         }),
     ));
     assert_eq!(
-        moved_mixed.title.as_deref(),
-        Some("…/src/old.md → https://example.com/…/new.md")
+        moved_mixed.target.as_deref(),
+        Some("…/src/old.md → https://example.com/docs/…/new.md")
     );
 
     let multi = tool.presentation(&call(
@@ -2108,7 +2115,7 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
             "input": "*** Begin Patch\n*** Add File: nested/new.txt\n+hello\n*** Update File: a.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n*** Delete File: del.txt\n*** End Patch\n"
         }),
     ));
-    assert_eq!(multi.title.as_deref(), Some("nested/new.txt +2"));
+    assert_eq!(multi.target.as_deref(), Some("nested/new.txt +2"));
 
     let multi_uri = tool.presentation(&call(
         "title-multi-uri",
@@ -2118,8 +2125,8 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
         }),
     ));
     assert_eq!(
-        multi_uri.title.as_deref(),
-        Some("mem://project/…/new.md +2")
+        multi_uri.target.as_deref(),
+        Some("mem://project/docs/…/new.md +2")
     );
 
     let duplicate = tool.presentation(&call(
@@ -2129,10 +2136,10 @@ async fn edit_presentation_titles_cover_paths_moves_and_multiple_targets() {
             "input": "*** Begin Patch\n*** Update File: a.txt\n@@\n-a\n+b\n*** Update File: a.txt\n@@\n-c\n+d\n*** End Patch\n"
         }),
     ));
-    assert_eq!(duplicate.title.as_deref(), Some("a.txt"));
+    assert_eq!(duplicate.target.as_deref(), Some("a.txt"));
 
     let missing = tool.presentation(&call("title-missing", "edit", json!({})));
-    assert_eq!(missing.title, None);
+    assert_eq!(missing.target, None);
 }
 
 #[tokio::test]
@@ -2833,7 +2840,7 @@ async fn edit_hook_rewritten_result_retains_actual_target_path() {
 
     let completed = drain(&mut completed);
     assert!(completed[0].hook_rewritten);
-    assert_eq!(completed[0].title, "a.txt");
+    assert_eq!(completed[0].target.as_deref(), Some("a.txt"));
     let markdown = completed[0]
         .result_markdown
         .as_deref()

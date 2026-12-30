@@ -63,6 +63,40 @@ const STORE_PATH_DESCRIPTION: &str = "set the local encrypted vault database fil
 const KEY_PATH_DESCRIPTION: &str = "set the local fallback vault key file path";
 const PATH_SYNTAX_RULE: &str = "absolute or home-relative ~/ file path; expands home; store and key paths must differ";
 
+// Spec: VEX-API-02, VEX-API-03, VEX-API-05, CQC-API-02
+const SYSTEM_STORAGE_GUIDE: &str = r#"Selects how the vault master key is stored. The `vault` section is optional; every `[vault]` field is restart-required, and omission of `system_storage` is a distinct third state, not a Boolean default.
+
+- Omitted: automatic custody. Prefer the platform credential service and allow the private key file only after verified lack of backend support at first initialization. Omission pins existing custody even when system availability later changes.
+- `true`: requires system credential storage. Do not fall back to a key file; missing or unavailable system support fails explicitly.
+- `false`: selects file custody at `key_path` without probing the system credential service.
+
+Only an explicit mismatch at first use can request custody migration; an unreadable store or existing external credential is never overwritten or silently replaced. Changing between omitted, `true`, and `false` is validated and reported as pending, while the active vault keeps its custody mode until restart. An omitted value is never synthesized into an explicit Boolean for comparison.
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[vault]
+system_storage = true
+```
+"#;
+const PATHS_GUIDE: &str = r#"Configures the absolute or home-relative file paths for the local encrypted vault database (`store_path`) and its file-custody fallback key (`key_path`). Both fields are optional and restart-required.
+
+- Omitted defaults derive from the immutable process `DataRoot`: `<data_root>/local/vault.db` and `<data_root>/local/vault.key` (using the injected-home fallback when no root service is registered). Defaults are not written back into configuration.
+- Explicit values must be absolute file paths or start with `~/`; `~user`, bare `~`, trailing separators, `.` or `..` segments, repeated separators, and NUL characters are rejected. A leading `~` expands through the injected home directory. Validation is lexical and never probes the filesystem.
+- `store_path` and `key_path` must resolve to different targets; identical paths are rejected. Each path is resolved independently.
+
+Changing either value selects a location for the next process; it never moves, migrates, or deletes existing files, and a pending path is not opened or created before restart. Omission is distinct from an explicit path for restart comparison and is never proven equivalent, even when the explicit path names the default location. Two explicit values that normalize to the same lexical path are restart-equivalent. The active vault keeps its current files until restart or until the desired value is equivalent again. `key_path` is used only when file custody is active (explicit `false` or automatic fallback).
+
+Synthetic TOML example (illustrative values, not defaults):
+
+```toml
+[vault]
+system_storage = false
+store_path = "~/example/vault.db"
+key_path = "~/example/vault.key"
+```
+"#;
+
 fn context_copy(context: &ConfigResolutionContext) -> ConfigResolutionContext {
     ConfigResolutionContext::new(context.home_dir().map(Path::to_path_buf))
 }
@@ -182,7 +216,8 @@ pub(crate) fn register(
             [SYSTEM_STORAGE_VALUE.id(), SYSTEM_STORAGE_DEFAULT.id()],
             [SYSTEM_STORAGE_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::Bool),
+        .with_syntax(InputSyntax::Bool)
+        .with_guide(SYSTEM_STORAGE_GUIDE),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -191,7 +226,8 @@ pub(crate) fn register(
             [STORE_PATH_VALUE.id(), STORE_PATH_DEFAULT.id()],
             [STORE_PATH_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE)),
+        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE))
+        .with_guide(PATHS_GUIDE),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -200,7 +236,8 @@ pub(crate) fn register(
             [KEY_PATH_VALUE.id(), KEY_PATH_DEFAULT.id()],
             [KEY_PATH_FIELD_KEY],
         )
-        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE)),
+        .with_syntax(InputSyntax::ConstrainedString(PATH_SYNTAX_RULE))
+        .with_guide(PATHS_GUIDE),
     )?;
 
     Ok(owner)
@@ -912,6 +949,13 @@ mod tests {
                 .expect("presentation metadata exists");
             assert_eq!(metadata.description(), description);
             assert_eq!(metadata.syntax(), Some(syntax));
+            let guide = metadata.guide().expect("recommended key has a usage guide");
+            assert!(!guide.trim().is_empty());
+            assert!(guide.chars().count() <= 8_000);
+            assert!(guide
+                .chars()
+                .all(|character| !character.is_control() || character == '\n' || character == '\t'));
+            assert!(guide.contains("```toml"));
             assert!(metadata
                 .restart_paths()
                 .iter()

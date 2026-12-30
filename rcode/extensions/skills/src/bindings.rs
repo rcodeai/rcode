@@ -201,6 +201,84 @@ static ITEM_SELECTION_FIELDS: &[(&'static str, MemberSelection)] = &[
 static ITEM_SELECTION: MemberSelection = MemberSelection::Fields(ITEM_SELECTION_FIELDS);
 static ITEMS_SELECTION: MemberSelection = MemberSelection::Map(&ITEM_SELECTION);
 
+const DEFAULT_ENABLED_GUIDE: &str = r#"`skills.default_enabled` sets the inherited enabled state for skill items that omit their own `enabled`. An item's explicit `enabled` overrides it. Disabled items are still fully validated, but they are omitted from the skill catalog, `SkillUsage` prompt, and `skill://` reads. A committed change applies on the next turn.
+
+Synthetic example (illustrative only):
+
+```toml
+[skills]
+default_enabled = false
+
+[skills.items.example-notes]
+name = "Example Notes"
+description = "Synthetic skill used to illustrate enablement."
+body = "Synthetic instructions."
+enabled = true
+```"#;
+
+const MAX_DESCRIPTION_GUIDE: &str = r#"`skills.max_description_bytes` bounds the complete rendered UTF-8 output of both the canonical `skill://index` JSON object and the `SkillUsage` prompt. It accepts an integer byte count or a strict byte-size string with one case-sensitive unit (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`; `KB`/`MB`/`GB`/`TB` are powers of 1000 and `KiB`/`MiB`/`GiB`/`TiB` are powers of 1024), and the value must be at least 256 bytes.
+
+The bound counts JSON or prompt escaping, structural framing and separators, and omission diagnostics. Entries that do not fit are omitted whole; descriptions are never truncated. The resolved bound is captured with the accepted catalog generation; a committed change applies on the next turn, and callers may only narrow it.
+
+Synthetic example (illustrative only):
+
+```toml
+[skills]
+max_description_bytes = "8KiB"
+```"#;
+
+const MAX_BODY_GUIDE: &str = r#"`skills.max_body_bytes` bounds each configured inline `body` in bytes and must be at least 256 bytes. It accepts an integer byte count or a strict byte-size string with one case-sensitive unit (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`; decimal units are powers of 1000, binary units powers of 1024). An oversized body rejects the configuration candidate.
+
+This limit covers only inline bodies. Auxiliary files read through a skill's `resources_dir` are bounded by normal disk authorization and `tool_runtime.max_output_bytes`, not by this setting. A committed change applies on the next turn.
+
+Synthetic example (illustrative only):
+
+```toml
+[skills]
+max_body_bytes = "64KiB"
+```"#;
+
+const TRUSTED_ROOTS_GUIDE: &str = r#"`skills.trusted_roots` is an array of explicitly approved parent directories. A skill item's optional `resources_dir` must resolve inside at least one trusted root; when several roots contain it, the most specific (deepest) root is used. If the array is empty, auxiliary `files/<rel>` reads are denied while inline metadata and bodies remain available.
+
+Entries are nonempty path strings without NUL. A leading `~` expands against the configured home before relative-base resolution. Relative entries resolve lexically against the immutable `DataRoot`, never the process working directory; if no `DataRoot` is available, relative entries are rejected. Absolute entries stay absolute.
+
+Approval here is only a containment boundary. Resource reads still go through normal disk authorization, source trust, scope, and generation checks; a `tool_runtime.virtual_files` allow rule or user approval never bypasses them. A committed change applies on the next turn.
+
+Synthetic example (illustrative only):
+
+```toml
+[skills]
+trusted_roots = ["/opt/example/skills", "shared/skills"]
+```"#;
+
+const ITEMS_GUIDE: &str = r#"`skills.items` maps stable lowercase skill ids (`[a-z0-9][a-z0-9_-]*`, 1 to 64 bytes) to inline skill definitions. Each item requires inline `body` (bounded by `skills.max_body_bytes`), `name`, and `description`; unknown or legacy `source`, `path`, and `trusted` fields are rejected.
+
+Optional fields: `resources_dir`, `enabled` (inherits `skills.default_enabled`), `version` (omitted means a deterministic SHA-256 hex digest of canonical metadata and inline body), unique ASCII `tags`, `when_to_use`, `allowed_tools`, non-secret string `metadata`, and `visibility` (`listed` or `hidden`). Hidden skills are omitted from `skill://index` and `SkillUsage` and are not implicitly activated; explicit activation still requires `allow_hidden_activation`.
+
+`allowed_tools` is advisory metadata only: it never widens agent tool permissions, and reading or activating a skill never grants tools. Reading a skill never activates it either. Auxiliary `resources_dir` reads require a matching entry in `skills.trusted_roots` and normal disk authorization.
+
+A decoded body starting with an unescaped `!` is executed by configuration loading. To keep a literal leading `!`, write one extra leading backslash in the decoded value: in a TOML literal string use `body = '\!...'`; in a basic string double the backslash, `body = "\\!..."`.
+
+Synthetic example (illustrative only):
+
+```toml
+[skills]
+trusted_roots = ["shared/skills"]
+
+[skills.items.example-notes]
+name = "Example Notes"
+description = "Synthetic helper for drafting notes."
+body = '\!Synthetic instructions; this line is not a command.'
+resources_dir = "shared/skills/example-notes"
+allowed_tools = ["read"]
+
+[skills.items.example-hidden]
+name = "Example Hidden"
+description = "Synthetic hidden entry."
+body = "Synthetic body."
+visibility = "hidden"
+```"#;
+
 pub(crate) fn register(
     scope: &Scope,
     context: &ConfigResolutionContext,
@@ -306,6 +384,7 @@ pub(crate) fn register(
             [],
             [DEFAULT_ENABLED_FIELD],
         )
+        .with_guide(DEFAULT_ENABLED_GUIDE)
         .with_member_selection(MemberSelection::Scalar)
         .with_syntax(InputSyntax::Bool),
     )?;
@@ -316,6 +395,7 @@ pub(crate) fn register(
             [],
             [MAX_DESCRIPTION_FIELD],
         )
+        .with_guide(MAX_DESCRIPTION_GUIDE)
         .with_member_selection(MemberSelection::Scalar)
         .with_syntax(MAX_BYTES_SYNTAX),
     )?;
@@ -326,6 +406,7 @@ pub(crate) fn register(
             [],
             [MAX_BODY_FIELD],
         )
+        .with_guide(MAX_BODY_GUIDE)
         .with_member_selection(MemberSelection::Scalar)
         .with_syntax(MAX_BYTES_SYNTAX),
     )?;
@@ -336,6 +417,7 @@ pub(crate) fn register(
             [],
             [TRUSTED_ROOTS_FIELD],
         )
+        .with_guide(TRUSTED_ROOTS_GUIDE)
         .with_member_selection(MemberSelection::Array(&MemberSelection::Scalar))
         .with_syntax(InputSyntax::Array(&TRUSTED_ROOTS_ARRAY_SYNTAX)),
     )?;
@@ -346,6 +428,7 @@ pub(crate) fn register(
             [],
             [ITEMS_FIELD],
         )
+        .with_guide(ITEMS_GUIDE)
         .with_member_selection(ITEMS_SELECTION)
         .with_syntax(InputSyntax::Map(&ITEMS_MAP_SYNTAX)),
     )?;
@@ -537,4 +620,37 @@ fn project(payload: &mut ConfigPresentationPayload, owner: &OwnerRegistration) -
     );
     payload.push(owner, row)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::{ConfigDocument, ConfigResolutionContext, Scope};
+
+    #[test]
+    fn all_skills_presentations_expose_verified_guides() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let context = ConfigResolutionContext::new(None);
+        register(&scope, &context, None).expect("skills bindings register");
+        let registry = scope
+            .require_service::<BindingRegistry>()
+            .expect("binding registry service");
+        let metadata = registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        assert_eq!(metadata.len(), 5);
+        for (key, guide) in [
+            (DEFAULT_ENABLED_KEY, DEFAULT_ENABLED_GUIDE),
+            (MAX_DESCRIPTION_KEY, MAX_DESCRIPTION_GUIDE),
+            (MAX_BODY_KEY, MAX_BODY_GUIDE),
+            (TRUSTED_ROOTS_KEY, TRUSTED_ROOTS_GUIDE),
+            (ITEMS_KEY, ITEMS_GUIDE),
+        ] {
+            let presentation = metadata
+                .iter()
+                .find(|item| item.key() == &key)
+                .unwrap_or_else(|| panic!("missing presentation {}", key.name()));
+            assert_eq!(presentation.guide(), Some(guide));
+        }
+    }
 }

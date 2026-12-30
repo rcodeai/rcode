@@ -462,7 +462,7 @@ A `backgrounded` acknowledgement exposes no canonical content or `result_markdow
 
 A `reference` presentation omits canonical bridge body content and `result_markdown`; its typed `child_agent_id` is resolved only through `session.subagents.view`. A live reference may still supply its current `preview`. A confirmed failed reference exposes its full stored error through the existing `content` paging contract, even if it failed before establishing a child link.
 
-Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference.
+Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference. Legacy rows without the trusted reason marker use the shared generic failure projection instead of parsing result text.
 
 Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in `summary` in list and terminal snapshots in every mode, including `reference` and failures before a child link was established. Cancellation, unknown outcomes, and missing results do not invent reasons. Full stored errors and any result frames are absent from lists and require an explicit `session.tools.view` read.
 
@@ -472,11 +472,17 @@ Only snapshots verified as current root-agent invocations are forwarded: `is_roo
 
 These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
 
-A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`. Optional `parent_execution_id`, `content`, `duration_ms`, `preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, `hook_rewritten`, and live-only `turn_interval` are omitted when absent or false.
+A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`. Optional `parent_execution_id`, `target`, `content`, `duration_ms`, `preview`, `result_markdown`, `result_max_lines`, `result_header_suffix`, `hook_rewritten`, and live-only `turn_interval` are omitted when absent or false.
+
+`target` carries the compact requested target (`TOOL-API-04`) separately from `title`; missing targets are absent and never reconstructed from a legacy title. Preserve it through starts, updates, child and background reports, compact metadata, and replay, including when bodies are omitted.
 
 `consumed_report_execution_ids` is an ordered list of report presentation identities from a successfully settled wait, including transferred waits; it is omitted when empty and missing defaults empty. Preserve it in compact presentation metadata on replay. Never accept provider-authored links or use it for model input or request identity.
 
-`title` preserves compact target titles (`TOOL-API-04`): for `read`, `write`, and `edit`, it appends the short target path after a distinct invocation description, separated by ` · `, such as `intent · …/src/main.rs`. Moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only, never file contents.
+`title` preserves the original invocation description or a meaningful provider title; for `read`, `write`, and `edit`, the requested target is the separate optional `target` field, never appended to the title. Disk paths keep the full basename and a short parent hint. Targets are terminal-safe single-line display text under the title budget, omitted when absent, and never reconstructed from a legacy title.
+
+Syntactic `prefix://` targets (including reserved or unregistered schemes, with Windows drive precedence) keep the original `prefix://` and, when more than three suffix segments exist, the first two and last with `…`: `mem://project/docs/archive/notes/today.md` becomes `mem://project/docs/…/today.md`; at most three segments stay unchanged. For `read`, append requested bounds with `:` for lines and `@` for characters, such as `file.rs:10@301-600`, `file.rs:10-`, or `file.rs:-20`; equal endpoints collapse and omitted endpoints stay open.
+
+Moves show `source → destination` and multiple targets show the first plus `+N` in request order, using parsed path fields only, never file contents, with the normal fallback when no target is available. Targets convey no execution or authorization authority.
 
 When a tool declares no distinct provider title, `title` is the original invocation description; meaningful provider titles such as child names are retained, and the normal fallback applies without a target.
 
