@@ -2,10 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::model::{CommandDoc, ProtectedPathDoc, StatusPlaceholderDoc};
+use crate::model::{CommandDoc, GuideSourceDoc, ProtectedPathDoc, StatusPlaceholderDoc};
 use rcode_config_contract::{
-    ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, InputSyntax,
-    MemberSelection, PendingObservation, PresentationBatch, PresentationEvidence,
+    ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, GuideSource,
+    InputSyntax, MemberSelection, PendingObservation, PresentationBatch, PresentationEvidence,
     MapKeyCompletion, PresentationInput, PresentationMetadata, PresentationRequest, PresentationRow,
     PresentationView, ProtectedPathSegment, SourceFlags, UnknownFields,
 };
@@ -13,7 +13,10 @@ use rcode_core::{
     ConfigDocument, ConfigPath, CoreResult, EngineBuilder, ExtensionRegistry,
 };
 use rcode_data_store::DataRoot;
-use rcode_protocol::{status_variable_declarations, CommandHistory, CommandRegistry};
+use rcode_protocol::{
+    CommandHistory, CommandRegistry, StatusBarRegistry, StatusValueDemand, StatusValueKind,
+    StatusVariableDeclaration, ToolRegistry, VirtualFileRegistry,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,9 @@ pub struct RuntimeSnapshot {
     pub protected_entries: Vec<ProtectedPathDoc>,
     pub commands: Vec<CommandDoc>,
     pub status_placeholders: Vec<StatusPlaceholderDoc>,
+    pub guide_sources: Vec<GuideSourceDoc>,
+    pub public_tools: Vec<String>,
+    pub public_virtual_prefixes: Vec<String>,
     pub temp_home: PathBuf,
     pub temp_root: PathBuf,
 }
@@ -360,46 +366,114 @@ async fn collect_from_scope(
         })
         .unwrap_or_default();
 
-    let status_placeholders = status_variable_declarations()
+    let status_registry = root.require_service::<StatusBarRegistry>()?;
+    let status_placeholders = status_registry
+        .declarations()
+        .into_iter()
+        .map(status_declaration_doc)
+        .collect();
+
+    let guide_sources = all_metadata
         .iter()
-        .map(|decl| {
-            let mut demands = Vec::new();
-            if decl.demand.session_metadata {
-                demands.push("session_metadata".to_string());
+        .filter_map(|metadata| {
+            let sources = metadata
+                .guide_sources()
+                .iter()
+                .copied()
+                .map(guide_source_label)
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            if sources.is_empty() {
+                return None;
             }
-            if decl.demand.session_activity {
-                demands.push("session_activity".to_string());
-            }
-            if decl.demand.background_busy_count {
-                demands.push("background_busy_count".to_string());
-            }
-            if decl.demand.primary_model {
-                demands.push("primary_model".to_string());
-            }
-            if decl.demand.config_version {
-                demands.push("config_version".to_string());
-            }
-            if decl.demand.live_session_count {
-                demands.push("live_session_count".to_string());
-            }
-            if decl.demand.turn_metrics_summary {
-                demands.push("turn_metrics_summary".to_string());
-            }
-            StatusPlaceholderDoc {
-                key: decl.key.to_string(),
-                demands,
-            }
+            let path = metadata
+                .key()
+                .path()
+                .segments()
+                .iter()
+                .map(|segment| (*segment).to_string())
+                .collect::<Vec<_>>()
+                .join(".");
+            Some(GuideSourceDoc { path, sources })
         })
         .collect();
+
+    let public_tools = root
+        .service::<ToolRegistry>()
+        .map(|registry| registry.public_names())
+        .unwrap_or_default();
+    let public_virtual_prefixes = root
+        .service::<VirtualFileRegistry>()
+        .map(|registry| registry.prefixes())
+        .unwrap_or_default();
 
     Ok(RuntimeSnapshot {
         presentations,
         protected_entries,
         commands,
         status_placeholders,
+        guide_sources,
+        public_tools,
+        public_virtual_prefixes,
         temp_home: temp_home.to_path_buf(),
         temp_root: temp_root.to_path_buf(),
     })
+}
+
+fn status_declaration_doc(declaration: StatusVariableDeclaration) -> StatusPlaceholderDoc {
+    let kind = match declaration.kind {
+        StatusValueKind::Count => "count",
+        StatusValueKind::Duration => "duration",
+        StatusValueKind::Ratio => "ratio",
+        StatusValueKind::Timestamp => "timestamp",
+        StatusValueKind::Text => "text",
+    };
+    StatusPlaceholderDoc {
+        key: declaration.key.to_string(),
+        description: declaration.description.to_string(),
+        kind: kind.to_string(),
+        demands: status_demand_labels(declaration.demand),
+    }
+}
+
+fn status_demand_labels(demand: StatusValueDemand) -> Vec<String> {
+    let mut labels = Vec::new();
+    if demand.session_metadata {
+        labels.push("session_metadata".to_string());
+    }
+    if demand.session_activity {
+        labels.push("session_activity".to_string());
+    }
+    if demand.background_busy_count {
+        labels.push("background_busy_count".to_string());
+    }
+    if demand.primary_model {
+        labels.push("primary_model".to_string());
+    }
+    if demand.config_version {
+        labels.push("config_version".to_string());
+    }
+    if demand.live_session_count {
+        labels.push("live_session_count".to_string());
+    }
+    if demand.turn_metrics_summary {
+        labels.push("turn_metrics_summary".to_string());
+    }
+    if demand.context {
+        labels.push("context".to_string());
+    }
+    if demand.paths {
+        labels.push("paths".to_string());
+    }
+    labels
+}
+
+fn guide_source_label(source: GuideSource) -> &'static str {
+    match source {
+        GuideSource::StatusVariables => "status_variables",
+        GuideSource::ToolNames => "tool_names",
+        GuideSource::VirtualPrefixes => "virtual_prefixes",
+    }
 }
 
 async fn collect_default_only_rows(

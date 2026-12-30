@@ -18,6 +18,7 @@ mod route_state;
 mod runtime;
 mod runtime_state;
 mod settlement;
+mod status;
 mod subagent;
 mod tool_presentation;
 mod turn;
@@ -35,7 +36,9 @@ use crate::runtime::{
 };
 use crate::util::lock_or_recover;
 use async_trait::async_trait;
-use rcode_core::{CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter};
+use rcode_core::{
+    ConfigResolutionContext, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
+};
 use rcode_protocol::topics;
 use rcode_protocol::{
     AgentMailboxMessage, CommandRegistry, StatusBarRegistry, TurnSubmittedEvent,
@@ -67,6 +70,7 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 /// Extension lifecycle owner for the session manager and agent loop (`AGT-API-01`).
 pub struct AgentRuntimeExtension {
     runtime: runtime_state::RuntimeSlot,
+    resolution: Arc<ConfigResolutionContext>,
 }
 
 /// One wakeup of the `run` ingress loop, handled after the select futures are dropped.
@@ -81,6 +85,7 @@ impl AgentRuntimeExtension {
     pub fn new() -> Self {
         Self {
             runtime: Arc::new(Mutex::new(None)),
+            resolution: Arc::new(ConfigResolutionContext::new(status::system_home())),
         }
     }
 }
@@ -136,7 +141,11 @@ impl Extension for AgentRuntimeExtension {
         let status_registry = scope.get_or_init_service::<StatusBarRegistry, _>(|| {
             Arc::new(StatusBarRegistry::default())
         });
-        crate::runtime::register_status_providers(&status_registry, &runtime)?;
+        let captured_home = self
+            .resolution
+            .home_dir()
+            .map(std::path::Path::to_path_buf);
+        status::register_status_providers(&status_registry, captured_home)?;
 
         // Subscriptions are established before `run` so no submission can be lost. Ownership is
         // handed to the runtime so a quiesce phase can drain them when `run` never started.

@@ -1868,6 +1868,11 @@ fn branched_option_completion_waits_for_completed_leading_selectors_before_curso
     ];
     spec.grammar.alternatives[1].options = options.clone();
     spec.grammar.alternatives[2].options = options;
+    assert_eq!(spec.compact_usage(), "/config [{show|alpha|beta}]");
+    assert!(spec
+        .usage()
+        .lines()
+        .any(|line| line.contains("--source") && line.contains("show [<path>]")));
     let commands = [spec];
     let context = CommandCompletionContext::default();
     let option_names = ["--source", "-s", "--apply", "-a", "--pending"];
@@ -1883,7 +1888,7 @@ fn branched_option_completion_waits_for_completed_leading_selectors_before_curso
             .unwrap_or_default()
     };
 
-    for input in ["/config ", "/config --", "/config sh"] {
+    for input in ["/config", "/config ", "/config --", "/config sh"] {
         let candidates = offered(input);
         for option in option_names {
             assert!(
@@ -2015,6 +2020,106 @@ fn branched_option_completion_waits_for_completed_leading_selectors_before_curso
         suffix_input,
         "option replacement preserves the suffix after the cursor"
     );
+
+    let show_hint = complete_input("/config show ", "/config show ".len(), &commands, &context)
+        .expect("completed show retains its hint")
+        .hint;
+    assert!(show_hint.starts_with("/config show "));
+    assert!(show_hint.contains("--source"));
+    assert!(show_hint.contains("[<path>]"));
+
+    let catalog = ModelCatalogCompletionCandidates::default();
+    let (_, root_syntax) = complete_input_with_syntax_spans(
+        "/config",
+        "/config".len(),
+        &commands,
+        &context,
+        &[],
+        &[],
+        &catalog,
+    )
+    .expect("root completion exposes syntax spans");
+    assert_valid_syntax_spans(&root_syntax.hint);
+    let root_label = root_syntax.candidate_labels[0]
+        .as_ref()
+        .expect("root label carries syntax");
+    assert_eq!(root_label.text, "/config [{show|alpha|beta}]");
+    assert_valid_syntax_spans(root_label);
+
+    let (_, show_syntax) = complete_input_with_syntax_spans(
+        "/config show ",
+        "/config show ".len(),
+        &commands,
+        &context,
+        &[],
+        &[],
+        &catalog,
+    )
+    .expect("selected show exposes option syntax spans");
+    assert_valid_syntax_spans(&show_syntax.hint);
+    assert!(show_syntax.hint.text.contains("--source"));
+    assert!(show_syntax
+        .hint
+        .spans
+        .iter()
+        .any(|span| span.role == CommandSyntaxRole::Option));
+
+    let mut single = command_spec(
+        "/single",
+        &[],
+        "select one branch",
+        vec![arg(
+            "action",
+            literal("go", "run the selected branch"),
+            CommandArgCardinality::Required,
+        )],
+    );
+    single.grammar.alternatives[0].options =
+        vec![flag_option("verbose", "verbose", Some('v'), false)];
+    assert_eq!(single.compact_usage(), "/single go");
+    assert!(single.usage().contains("--verbose"));
+    let single_root = complete_input(
+        "/single ",
+        "/single ".len(),
+        std::slice::from_ref(&single),
+        &context,
+    )
+    .expect("required selector remains completable");
+    assert!(single_root.candidates.iter().any(|candidate| candidate.insert_text == "go"));
+    assert!(single_root
+        .candidates
+        .iter()
+        .all(|candidate| candidate.insert_text != "--verbose"));
+    let single_selected = complete_input(
+        "/single go ",
+        "/single go ".len(),
+        std::slice::from_ref(&single),
+        &context,
+    )
+    .expect("selected required selector unlocks its option");
+    assert!(single_selected
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "--verbose"));
+    assert_eq!(single_selected.hint, "/single go [--verbose|-v] — select one branch");
+
+    let mut unbranched = command_spec(
+        "/unbranched",
+        &[],
+        "keep flags visible",
+        vec![arg(
+            "title",
+            CommandArgKind::FreeTextRemainder,
+            CommandArgCardinality::Optional,
+        )],
+    );
+    unbranched.grammar.alternatives[0].options =
+        vec![flag_option("verbose", "verbose", Some('v'), false)];
+    assert_eq!(
+        unbranched.compact_usage(),
+        "/unbranched [--verbose|-v] [<title>]"
+    );
+    assert!(unbranched.usage().contains("--verbose"));
 }
 
 #[test]

@@ -34,6 +34,8 @@ mod tui;
 pub use config::{CliConfig, NotificationGrouping, ToolResultMode};
 #[cfg(feature = "tui")]
 pub use config::TuiKeybindings;
+#[cfg(feature = "tui")]
+pub use config::TuiPromptConfig;
 pub use io::CliIo;
 
 use crate::bus::EventStreams;

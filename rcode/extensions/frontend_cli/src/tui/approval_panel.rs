@@ -6,7 +6,8 @@
 //! feedback editor is drawn by the caller in the real input area; this module only
 //! owns the approval state and its compact/F2 presentation. Shell and file operations
 //! share one queue and frame; shell requests keep syntax highlighting and dialect
-//! context while file requests show the action, workspace and resolved paths.
+//! context while file requests show the action, workspace, resolved paths and any
+//! display-only file preview.
 
 use super::transcript_reading::horizontal_content_area;
 use super::{
@@ -14,14 +15,16 @@ use super::{
     str_display_width, style_selected_item_row, wrap_str_words, COMPLETION_SELECTED_MARKER,
     COMPLETION_UNSELECTED_MARKER,
 };
-use crate::approval::{display_path, display_text, file_operation_label};
+use crate::approval::{
+    display_path, display_text, file_operation_label, file_preview_text,
+};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
-use rcode_protocol::{ApprovalOperation, ApprovalRequest, ShellOperationKind};
+use rcode_protocol::{ApprovalOperation, ApprovalRequest, FileApprovalPreview, ShellOperationKind};
 
 const MAX_COLLAPSED_DETAIL_ROWS: usize = 8;
 const MIN_BORDERED_HEIGHT: usize = 9;
@@ -29,6 +32,7 @@ const MIN_BORDERED_WIDTH: usize = 5;
 const APPROVE_LABEL: &str = "Approve";
 const ESC_TO_APPROVE_LABEL: &str = "Esc to Approve";
 const REJECT_LABEL: &str = "Reject & Send what to do instead";
+const OVERFLOW_MARKERS: &[&str] = &["… more (F2 details)", "… more", "…"];
 
 /// Display-only source context for the pending request (never raw IDs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +228,106 @@ impl FilePanelInfo {
     }
 }
 
+/// Pre-rendered display-only file preview for compact and full detail views.
+struct PreviewPanel {
+    label: &'static str,
+    body: Vec<Line<'static>>,
+}
+
+impl PreviewPanel {
+    fn from_request(request: &ApprovalRequest, highlight: bool) -> Option<Self> {
+        let preview = request.preview.as_ref()?;
+        let (label, body) = file_preview_text(preview);
+        let token = preview_syntax_token(preview, &request.operation);
+        let body = match preview {
+            FileApprovalPreview::Edit { .. } => {
+                let text = body.as_ref();
+                let (mode_line, changes) = text.split_once('\n').unwrap_or((text, ""));
+                let mut lines = super::markdown::highlight_preview(mode_line, None, false);
+                lines.extend(super::markdown::highlight_preview(
+                    changes,
+                    token.as_deref(),
+                    highlight,
+                ));
+                lines
+            }
+            FileApprovalPreview::Write { .. } => super::markdown::highlight_preview(
+                body.as_ref(),
+                token.as_deref(),
+                highlight,
+            ),
+            FileApprovalPreview::Read { .. } | FileApprovalPreview::EditPreimage => {
+                super::markdown::highlight_preview(body.as_ref(), None, false)
+            }
+        };
+        Some(Self { label, body })
+    }
+}
+
+fn preview_syntax_token(
+    preview: &FileApprovalPreview,
+    operation: &ApprovalOperation,
+) -> Option<String> {
+    match preview {
+        FileApprovalPreview::Write { .. } => preview_path(operation)
+            .and_then(|path| path_language_token(&path)),
+        FileApprovalPreview::Edit { mode, .. } => edit_language_token(mode).map(str::to_string),
+        FileApprovalPreview::Read { .. } | FileApprovalPreview::EditPreimage => None,
+    }
+}
+
+fn preview_path(operation: &ApprovalOperation) -> Option<String> {
+    match operation {
+        ApprovalOperation::File {
+            path, resolved_path, ..
+        } => {
+            let requested = path.to_string_lossy().into_owned();
+            if path_language_token(&requested).is_some() {
+                Some(requested)
+            } else {
+                Some(resolved_path.to_string_lossy().into_owned())
+            }
+        }
+        ApprovalOperation::VirtualFile { path, .. } => Some(path.clone()),
+        ApprovalOperation::Shell { .. } => None,
+    }
+}
+
+fn path_language_token(path: &str) -> Option<String> {
+    if path == "config://batch" {
+        return Some("toml".to_string());
+    }
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (_, extension) = file.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    Some(extension.to_ascii_lowercase())
+}
+
+fn edit_language_token(mode: &str) -> Option<&'static str> {
+    if mode.eq_ignore_ascii_case("replace") || mode.eq_ignore_ascii_case("patch") {
+        Some("json")
+    } else if mode.eq_ignore_ascii_case("apply_patch") {
+        Some("diff")
+    } else {
+        None
+    }
+}
+
+fn overflow_marker_line(width: usize) -> Line<'static> {
+    if width == 0 {
+        return Line::raw("");
+    }
+    let text = OVERFLOW_MARKERS
+        .iter()
+        .copied()
+        .find(|candidate| str_display_width(candidate) <= width)
+        .map(str::to_string)
+        .unwrap_or_else(|| truncate_to_width(OVERFLOW_MARKERS[2], width));
+    Line::from(Span::styled(text, hint_style()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ApprovalAction {
     Approve,
@@ -252,23 +356,27 @@ pub(super) struct TuiApproval {
     pub(super) advice: String,
     pub(super) advice_cursor: usize,
     pub(super) expanded: bool,
-    pub(super) scroll: u16,
-    pub(super) detail_viewport: u16,
-    pub(super) max_scroll: u16,
-    pub(super) popup_scroll: u16,
-    pub(super) popup_viewport: u16,
-    pub(super) popup_max_scroll: u16,
+    pub(super) scroll: usize,
+    pub(super) detail_viewport: usize,
+    pub(super) max_scroll: usize,
+    pub(super) popup_scroll: usize,
+    pub(super) popup_viewport: usize,
+    pub(super) popup_max_scroll: usize,
     pub(super) overflow: bool,
     pub(super) visible: bool,
+    highlight: bool,
     command_lines: Vec<Line<'static>>,
     source: ApprovalSource,
     file: Option<FilePanelInfo>,
+    preview: Option<PreviewPanel>,
     detail_source: Vec<DetailLine>,
     wrapped_width: Option<usize>,
     wrapped_lines: Vec<Line<'static>>,
-    compact_width: Option<usize>,
+    compact_key: Option<(usize, bool)>,
     compact_command: Vec<Line<'static>>,
     compact_operation: Vec<Line<'static>>,
+    compact_preview_body_offset: Option<usize>,
+    pub(super) compact_preview_body_visible: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,7 +391,7 @@ struct DetailLine {
 }
 
 impl TuiApproval {
-    pub(super) fn new(request: ApprovalRequest) -> Self {
+    pub(super) fn new(request: ApprovalRequest, highlight: bool) -> Self {
         let file = FilePanelInfo::from_operation(&request.operation);
         let command_lines = match &request.operation {
             ApprovalOperation::Shell {
@@ -295,8 +403,15 @@ impl TuiApproval {
                     .unwrap_or_default(),
             )],
         };
+        let preview = PreviewPanel::from_request(&request, highlight);
         let source = ApprovalSource::default();
-        let detail_source = build_detail_source(&request, &source, &command_lines, file.as_ref());
+        let detail_source = build_detail_source(
+            &request,
+            &source,
+            &command_lines,
+            file.as_ref(),
+            preview.as_ref(),
+        );
         Self {
             request,
             mode: ApprovalMode::Actions,
@@ -312,16 +427,46 @@ impl TuiApproval {
             popup_max_scroll: 0,
             overflow: false,
             visible: false,
+            highlight,
             command_lines,
             source,
             file,
+            preview,
             detail_source,
             wrapped_width: None,
             wrapped_lines: Vec::new(),
-            compact_width: None,
+            compact_key: None,
             compact_command: Vec::new(),
             compact_operation: Vec::new(),
+            compact_preview_body_offset: None,
+            compact_preview_body_visible: false,
         }
+    }
+
+    pub(super) fn set_highlight(&mut self, highlight: bool) {
+        if self.highlight == highlight {
+            return;
+        }
+        self.highlight = highlight;
+        self.preview = PreviewPanel::from_request(&self.request, highlight);
+        self.rebuild_detail_source();
+        self.wrapped_width = None;
+        self.wrapped_lines.clear();
+        self.compact_key = None;
+        self.compact_command.clear();
+        self.compact_operation.clear();
+        self.compact_preview_body_offset = None;
+        self.compact_preview_body_visible = false;
+    }
+
+    fn rebuild_detail_source(&mut self) {
+        self.detail_source = build_detail_source(
+            &self.request,
+            &self.source,
+            &self.command_lines,
+            self.file.as_ref(),
+            self.preview.as_ref(),
+        );
     }
 
     fn sync_source(&mut self, source: &ApprovalSource) {
@@ -329,12 +474,7 @@ impl TuiApproval {
             return;
         }
         self.source = source.clone();
-        self.detail_source = build_detail_source(
-            &self.request,
-            &self.source,
-            &self.command_lines,
-            self.file.as_ref(),
-        );
+        self.rebuild_detail_source();
         self.wrapped_width = None;
         self.wrapped_lines.clear();
     }
@@ -368,6 +508,7 @@ impl TuiApproval {
         self.popup_viewport = 0;
         self.popup_max_scroll = 0;
         self.overflow = false;
+        self.compact_preview_body_visible = false;
     }
 
     pub(super) fn insert_advice_paste(&mut self, text: &str) -> bool {
@@ -396,8 +537,8 @@ impl TuiApproval {
         self.wrapped_lines = wrap_detail_lines(&self.detail_source, width);
     }
 
-    fn ensure_compact(&mut self, inner_width: usize) {
-        if self.compact_width == Some(inner_width) {
+    fn ensure_compact(&mut self, inner_width: usize, bordered: bool) {
+        if self.compact_key == Some((inner_width, bordered)) {
             return;
         }
         let mut command = Vec::new();
@@ -411,13 +552,28 @@ impl TuiApproval {
             None => vec![blocked_operation_text(&self.request)],
         };
         let mut operation = Vec::new();
+        let mut preview_body_offset = None;
+        if let Some(preview) = &self.preview {
+            let label_text = if bordered {
+                format!("Preview: {}", preview.label)
+            } else {
+                format!("Preview: {} · F2 details", preview.label)
+            };
+            let label = Line::from(Span::styled(label_text, label_style()));
+            operation.extend(wrap_styled_words(&label, inner_width));
+            preview_body_offset = Some(operation.len());
+            for line in &preview.body {
+                operation.extend(wrap_styled_line(line, inner_width));
+            }
+        }
         for text in operation_texts {
             let line = Line::from(Span::styled(text, operation_style()));
             operation.extend(wrap_styled_words(&line, inner_width));
         }
         self.compact_command = command;
         self.compact_operation = operation;
-        self.compact_width = Some(inner_width);
+        self.compact_preview_body_offset = preview_body_offset;
+        self.compact_key = Some((inner_width, bordered));
     }
 
     fn action_lines_for(&self, action: ApprovalAction, inner_width: usize) -> Vec<Line<'static>> {
@@ -540,6 +696,7 @@ fn build_detail_source(
     source: &ApprovalSource,
     command_lines: &[Line<'static>],
     file: Option<&FilePanelInfo>,
+    preview: Option<&PreviewPanel>,
 ) -> Vec<DetailLine> {
     let label = label_style();
     let value = Style::default();
@@ -580,6 +737,10 @@ fn build_detail_source(
         }
         if let Some(destination) = &file.resolved_destination {
             lines.push(words(field("Resolved destination: ", destination)));
+        }
+        if let Some(preview) = preview {
+            lines.push(words(field("Preview: ", preview.label)));
+            lines.extend(preview.body.iter().cloned().map(exact));
         }
     } else if let ApprovalOperation::Shell {
         kind,
@@ -989,10 +1150,11 @@ pub(super) fn render(
 
 struct CollapsedLayout {
     detail_viewport: usize,
+    overflow_marker: bool,
     action_rows: usize,
     header_rows: usize,
     panel_height: usize,
-    scroll: u16,
+    scroll: usize,
     bordered: bool,
     rules: usize,
     middle_rule: bool,
@@ -1026,8 +1188,10 @@ fn collapsed_layout(
         approval.detail_viewport = 0;
         approval.max_scroll = 0;
         approval.overflow = false;
+        approval.compact_preview_body_visible = false;
         return CollapsedLayout {
             detail_viewport: 0,
+            overflow_marker: false,
             action_rows: 0,
             header_rows: 0,
             panel_height: 0,
@@ -1051,7 +1215,7 @@ fn collapsed_layout(
     } else {
         inner_width
     };
-    approval.ensure_compact(text_width);
+    approval.ensure_compact(text_width, bordered);
     let inner_capacity = if bordered {
         panel_limit.saturating_sub(2)
     } else {
@@ -1091,30 +1255,47 @@ fn collapsed_layout(
     let max_detail_limit = body_total
         .min(MAX_COLLAPSED_DETAIL_ROWS)
         .min(half_cap);
-    let detail_viewport = max_detail_limit.min(body_budget);
+    let full_viewport = max_detail_limit.min(body_budget);
+    let preview_body_start = approval.compact_preview_body_offset.map(|offset| {
+        approval
+            .compact_command
+            .len()
+            .saturating_add(usize::from(middle_rule))
+            .saturating_add(offset)
+    });
+    let overflow_marker = approval.preview.is_some()
+        && body_total > full_viewport
+        && preview_body_start
+            .is_some_and(|start| full_viewport > start.saturating_add(1));
+    let detail_viewport = full_viewport.saturating_sub(usize::from(overflow_marker));
+    let compact_preview_body_visible = preview_body_start
+        .is_some_and(|start| detail_viewport > start);
 
     let panel_height = if bordered {
         2usize
             .saturating_add(header_rows)
             .saturating_add(rules)
             .saturating_add(detail_viewport)
+            .saturating_add(usize::from(overflow_marker))
             .saturating_add(action_rows)
     } else {
-        detail_viewport.saturating_add(action_rows)
+        detail_viewport
+            .saturating_add(usize::from(overflow_marker))
+            .saturating_add(action_rows)
     }
     .min(panel_limit);
 
-    let max_scroll = body_total
-        .saturating_sub(detail_viewport)
-        .min(u16::MAX as usize) as u16;
+    let max_scroll = body_total.saturating_sub(detail_viewport);
     let scroll = approval.scroll.min(max_scroll);
     let overflow = body_total > detail_viewport;
     approval.scroll = scroll;
-    approval.detail_viewport = detail_viewport.min(u16::MAX as usize) as u16;
+    approval.detail_viewport = detail_viewport;
     approval.max_scroll = max_scroll;
     approval.overflow = overflow;
+    approval.compact_preview_body_visible = compact_preview_body_visible;
     CollapsedLayout {
         detail_viewport,
+        overflow_marker,
         action_rows,
         header_rows,
         panel_height,
@@ -1208,6 +1389,11 @@ fn render_collapsed(
         );
         y = y.saturating_add(1);
     }
+    let body_x = if layout.bordered {
+        inner_rect.x.saturating_add(1)
+    } else {
+        inner_rect.x
+    };
     if layout.detail_viewport > 0 {
         let command_count = approval.compact_command.len();
         let operation_count = approval.compact_operation.len();
@@ -1215,12 +1401,7 @@ fn render_collapsed(
         let body_total = command_count
             .saturating_add(operation_count)
             .saturating_add(usize::from(middle_rule));
-        let body_x = if layout.bordered {
-            inner_rect.x.saturating_add(1)
-        } else {
-            inner_rect.x
-        };
-        let start = usize::from(layout.scroll);
+        let start = layout.scroll;
         for offset in 0..layout.detail_viewport {
             let index = start.saturating_add(offset);
             if index >= body_total {
@@ -1250,6 +1431,13 @@ fn render_collapsed(
             );
         }
         y = y.saturating_add(layout.detail_viewport as u16);
+    }
+    if layout.overflow_marker {
+        frame.render_widget(
+            Paragraph::new(overflow_marker_line(layout.text_width)),
+            Rect::new(body_x, y, layout.text_width as u16, 1),
+        );
+        y = y.saturating_add(1);
     }
     if layout.rules >= 1 {
         frame.render_widget(
@@ -1339,10 +1527,8 @@ fn render_expanded(
     let footer_lines = wrap_styled_line(&footer_source, width);
     let layout = popup_vertical_layout(height, header_lines.len(), footer_lines.len());
 
-    approval.popup_viewport = layout.body_height.min(u16::MAX as usize) as u16;
-    let max_scroll = total_details
-        .saturating_sub(layout.body_height)
-        .min(u16::MAX as usize) as u16;
+    approval.popup_viewport = layout.body_height;
+    let max_scroll = total_details.saturating_sub(layout.body_height);
     approval.popup_max_scroll = max_scroll;
     let popup_scroll = approval.popup_scroll.min(max_scroll);
     approval.popup_scroll = popup_scroll;
@@ -1387,7 +1573,7 @@ fn render_expanded(
         );
     }
     if layout.body_height > 0 {
-        let start = usize::from(popup_scroll);
+        let start = popup_scroll;
         let visible: Vec<Line<'static>> = approval
             .wrapped_lines
             .iter()
@@ -1421,6 +1607,68 @@ mod virtual_tests {
     use super::*;
     use rcode_protocol::{AgentId, FileOperation, SessionId, TurnId};
 
+    fn preview_request(
+        action: FileOperation,
+        path: &str,
+        preview: Option<FileApprovalPreview>,
+    ) -> ApprovalRequest {
+        let operation = if path.contains("://") {
+            ApprovalOperation::VirtualFile {
+                action,
+                path: path.into(),
+                destination: None,
+            }
+        } else {
+            ApprovalOperation::File {
+                action,
+                workspace_root: "/work".into(),
+                path: path.into(),
+                resolved_path: format!("/work/{path}").into(),
+                destination: None,
+                resolved_destination: None,
+            }
+        };
+        ApprovalRequest {
+            request_id: "request".into(),
+            session_id: SessionId::new("session"),
+            agent_id: AgentId::new("agent"),
+            turn_id: TurnId::new("turn"),
+            call_id: "call".into(),
+            description: "preview".into(),
+            operation,
+            preview,
+        }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn detail_texts(approval: &TuiApproval) -> Vec<String> {
+        approval
+            .detail_source
+            .iter()
+            .map(|detail| line_text(&detail.line))
+            .collect()
+    }
+
+    fn preview_body_rows_after_label(approval: &TuiApproval, label: &str) -> Vec<String> {
+        let rows = detail_texts(approval);
+        let index = rows
+            .iter()
+            .position(|row| row == label)
+            .unwrap_or_else(|| panic!("missing preview label {label:?} in {rows:?}"));
+        let end = rows[index + 1..]
+            .iter()
+            .position(|row| row.starts_with("Source: "))
+            .map(|offset| index + 1 + offset)
+            .unwrap_or(rows.len());
+        rows[index + 1..end].to_vec()
+    }
+
     #[test]
     fn virtual_move_details_are_inert_and_have_no_disk_fields() {
         let request = ApprovalRequest {
@@ -1435,8 +1683,9 @@ mod virtual_tests {
                 path: "notes://source\u{1b}[2J".into(),
                 destination: Some("notes://destination".into()),
             },
+            preview: None,
         };
-        let approval = TuiApproval::new(request);
+        let approval = TuiApproval::new(request, true);
         assert_eq!(approval.header_parts().1, "Virtual target");
         let text = approval.detail_source.iter().flat_map(|line| &line.line.spans)
             .map(|span| span.content.as_ref()).collect::<String>();
@@ -1445,5 +1694,395 @@ mod virtual_tests {
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("Workspace:"));
         assert!(!text.contains("Resolved"));
+    }
+
+    #[test]
+    fn write_preview_is_compact_complete_and_preserves_whitespace() {
+        let long = "x".repeat(200);
+        let content = format!(
+            "[config_loader]\nwatch_enabled = true  \n\n  indented = 1 # note\n{long}\n"
+        );
+        let request = preview_request(
+            FileOperation::Write,
+            "config://batch",
+            Some(FileApprovalPreview::Write {
+                content: content.clone(),
+            }),
+        );
+        let mut approval = TuiApproval::new(request, true);
+        let expected_lines: Vec<String> =
+            content.split('\n').map(str::to_string).collect();
+        assert_eq!(
+            preview_body_rows_after_label(&approval, "Preview: Proposed write"),
+            expected_lines,
+            "full details preserve whitespace, blanks and trailing empty lines"
+        );
+        assert!(
+            approval
+                .preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.style.fg == Some(Color::Yellow)),
+            "config://batch TOML tokens are highlighted when enabled"
+        );
+
+        let mut unhighlighted = TuiApproval::new(
+            preview_request(
+                FileOperation::Write,
+                "config://batch",
+                Some(FileApprovalPreview::Write {
+                    content: content.clone(),
+                }),
+            ),
+            false,
+        );
+        assert!(
+            unhighlighted
+                .preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg.is_none()),
+            "disabled syntax highlighting uses the plain fallback"
+        );
+        unhighlighted.set_highlight(true);
+        assert!(
+            unhighlighted
+                .preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.style.fg == Some(Color::Yellow)),
+            "set_highlight rebuilds preview styles"
+        );
+
+        approval.ensure_compact(24, true);
+        let compact = approval
+            .compact_operation
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        let label_index = compact
+            .iter()
+            .position(|row| row == "Preview: Proposed write")
+            .expect("compact preview label");
+        assert!(
+            compact[label_index + 1..]
+                .iter()
+                .any(|row| row.contains("[config_loader]")),
+            "compact view immediately shows proposed body rows: {compact:?}"
+        );
+
+        approval.ensure_wrapped(20);
+        let wrapped = approval
+            .wrapped_lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            wrapped.iter().map(|row| row.matches('x').count()).sum::<usize>(),
+            200,
+            "very long lines keep their entire content in scrollable details"
+        );
+    }
+
+    #[test]
+    fn write_preview_uses_file_extension_and_raw_fallback() {
+        let json = TuiApproval::new(
+            preview_request(
+                FileOperation::Write,
+                "src/data.json",
+                Some(FileApprovalPreview::Write {
+                    content: "{\"key\": true}".into(),
+                }),
+            ),
+            true,
+        );
+        assert!(
+            json.preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.style.fg == Some(Color::Yellow)),
+            "recognized file extension gets syntax highlighting"
+        );
+        let unknown = TuiApproval::new(
+            preview_request(
+                FileOperation::Write,
+                "src/data.unknownext",
+                Some(FileApprovalPreview::Write {
+                    content: "{\"key\": true}".into(),
+                }),
+            ),
+            true,
+        );
+        assert!(
+            unknown
+                .preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg.is_none()),
+            "unknown file extension uses the raw fallback"
+        );
+    }
+
+    #[test]
+    fn empty_write_preview_keeps_label_and_one_blank_body_row() {
+        let request = preview_request(
+            FileOperation::Write,
+            "empty.txt",
+            Some(FileApprovalPreview::Write {
+                content: String::new(),
+            }),
+        );
+        let mut approval = TuiApproval::new(request, true);
+        assert_eq!(
+            preview_body_rows_after_label(&approval, "Preview: Proposed write"),
+            vec![String::new()]
+        );
+        approval.ensure_compact(40, true);
+        let compact = approval
+            .compact_operation
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        let label_index = compact
+            .iter()
+            .position(|row| row == "Preview: Proposed write")
+            .expect("compact preview label for empty content");
+        assert_eq!(compact.get(label_index + 1).map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn read_edit_and_preimage_previews_keep_distinct_labels_and_modes() {
+        let default_read = TuiApproval::new(
+            preview_request(
+                FileOperation::Read,
+                "src/data.rs",
+                Some(FileApprovalPreview::Read {
+                    start_line: None,
+                    end_line: None,
+                    start_char: None,
+                    end_char: None,
+                }),
+            ),
+            true,
+        );
+        assert_eq!(
+            preview_body_rows_after_label(&default_read, "Preview: Read (default selection)"),
+            vec!["First 8,000 characters".to_string()]
+        );
+
+        let explicit_read = TuiApproval::new(
+            preview_request(
+                FileOperation::Read,
+                "src/data.rs",
+                Some(FileApprovalPreview::Read {
+                    start_line: Some(2),
+                    end_line: Some(5),
+                    start_char: None,
+                    end_char: None,
+                }),
+            ),
+            true,
+        );
+        assert_eq!(
+            preview_body_rows_after_label(&explicit_read, "Preview: Read (explicit range)"),
+            vec!["Inclusive bounds: start_line 2, end_line 5".to_string()]
+        );
+
+        let preimage = TuiApproval::new(
+            preview_request(
+                FileOperation::Edit,
+                "src/data.rs",
+                Some(FileApprovalPreview::EditPreimage),
+            ),
+            true,
+        );
+        assert_eq!(
+            preview_body_rows_after_label(&preimage, "Preview: Edit preimage"),
+            vec!["Full read of the current file before editing".to_string()]
+        );
+
+        let edit = TuiApproval::new(
+            preview_request(
+                FileOperation::Edit,
+                "src/data.json",
+                Some(FileApprovalPreview::Edit {
+                    mode: "replace".into(),
+                    changes: "{\"old\":\"value\",\"new\":true}".into(),
+                }),
+            ),
+            true,
+        );
+        let rows =
+            preview_body_rows_after_label(&edit, "Preview: Proposed edit");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], "Mode: replace");
+        assert!(
+            edit.preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .skip(1)
+                .flat_map(|line| &line.spans)
+                .any(|span| span.style.fg == Some(Color::Yellow)),
+            "JSON edit mode changes use syntax highlighting"
+        );
+
+        let hashline = TuiApproval::new(
+            preview_request(
+                FileOperation::Edit,
+                "src/data.rs",
+                Some(FileApprovalPreview::Edit {
+                    mode: "hashline".into(),
+                    changes: "  raw edit instruction".into(),
+                }),
+            ),
+            true,
+        );
+        assert!(
+            hashline
+                .preview
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg.is_none()),
+            "unrecognized edit formats use the raw fallback"
+        );
+    }
+
+    #[test]
+    fn preview_controls_are_inert_and_markup_stays_literal() {
+        let request = preview_request(
+            FileOperation::Write,
+            "notes.txt",
+            Some(FileApprovalPreview::Write {
+                content: "a\u{1b}[2J {bold}\tindent\r\nline2".into(),
+            }),
+        );
+        let approval = TuiApproval::new(request, true);
+        let rows = preview_body_rows_after_label(&approval, "Preview: Proposed write");
+        assert_eq!(
+            rows,
+            vec![
+                "a\\u{1b}[2J {bold}\\u{9}indent\\u{d}".to_string(),
+                "line2".to_string(),
+            ]
+        );
+        let body = rows.join("\n");
+        assert!(!body.contains('\u{1b}'));
+        assert!(!body.contains('\t'));
+        assert!(!body.contains('\r'));
+        assert!(body.contains("{bold}"));
+
+        let escaped = TuiApproval::new(
+            preview_request(
+                FileOperation::Write,
+                "notes.txt",
+                Some(FileApprovalPreview::Write {
+                    content: "literal \\u{1b} and \\ path".into(),
+                }),
+            ),
+            true,
+        );
+        assert_eq!(
+            preview_body_rows_after_label(&escaped, "Preview: Proposed write"),
+            vec!["literal \\\\u{1b} and \\\\ path".to_string()],
+            "literal backslashes double for reversible escaped output"
+        );
+    }
+
+    #[test]
+    fn compact_preview_reserves_body_row_and_keeps_small_screen_f2_cue() {
+        let content = (1..=30)
+            .map(|index| format!("body-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let request = preview_request(
+            FileOperation::Write,
+            "src/data.json",
+            Some(FileApprovalPreview::Write { content }),
+        );
+        let mut approval = TuiApproval::new(request.clone(), true);
+        let layout = collapsed_layout(&mut approval, 80, 13, 12);
+        let start = approval.compact_command.len()
+            + usize::from(layout.middle_rule)
+            + approval.compact_preview_body_offset.unwrap();
+        assert!(
+            layout.detail_viewport > start,
+            "80x18 compact view keeps at least one preview body row"
+        );
+
+        let mut small = TuiApproval::new(request, true);
+        let layout = collapsed_layout(&mut small, 80, 6, 5);
+        assert!(!layout.bordered);
+        let compact = small
+            .compact_operation
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        assert!(
+            compact.iter().any(|row| row.contains("F2 details")),
+            "unbordered small screen keeps an F2 cue: {compact:?}"
+        );
+        let start = small.compact_command.len()
+            + small.compact_preview_body_offset.unwrap();
+        assert!(
+            layout.detail_viewport > start,
+            "unbordered small screen shows the first preview body row when possible"
+        );
+    }
+
+    #[test]
+    fn compact_preview_overflow_marker_reaches_all_content() {
+        let content = (1..=40)
+            .map(|index| format!("line {index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let request = preview_request(
+            FileOperation::Write,
+            "notes.txt",
+            Some(FileApprovalPreview::Write { content }),
+        );
+        let mut approval = TuiApproval::new(request, true);
+        let layout = collapsed_layout(&mut approval, 60, 24, 23);
+        assert!(layout.overflow_marker);
+        assert!(approval.overflow);
+        assert!(layout.detail_viewport >= 1);
+        assert!(approval.max_scroll > 0);
+        let body_total = approval.compact_command.len()
+            + approval.compact_operation.len()
+            + usize::from(layout.middle_rule);
+        assert_eq!(
+            usize::from(approval.max_scroll) + layout.detail_viewport,
+            body_total
+        );
+        approval.scroll = approval.max_scroll;
+        let layout = collapsed_layout(&mut approval, 60, 24, 23);
+        assert_eq!(
+            usize::from(layout.scroll) + layout.detail_viewport,
+            body_total
+        );
+        assert_eq!(
+            line_text(&overflow_marker_line(80)),
+            "… more (F2 details)"
+        );
+        assert_eq!(line_text(&overflow_marker_line(10)), "… more");
     }
 }

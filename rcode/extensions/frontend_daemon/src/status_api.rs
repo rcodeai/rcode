@@ -1,18 +1,17 @@
 //! Narrow daemon projections for stored-session and status-bar RPCs.
 //!
-//! Spec: `DMN-API-03`, `PROTO-API-09`
+//! Spec: `DMN-API-03`, `PROTO-API-09`, `PROTO-API-11`
 
 use rcode_core::{CoreError, CoreResult, ConfigSnapshot, Scope, ScopeId};
 use rcode_protocol::{
-    project_status_value, project_turn_status_value, safe_status_title, scan_status_template,
-    status_placeholder_key, status_template_from_raw, status_value_demand,
-    turn_status_value_needs_metrics,
-    LiveSessionStatus, SessionController, SessionId, SessionMeta, StatusDisplayInput,
-    StatusTemplateError, StatusTemplateToken, StatusValueDemand, TurnCompletionStatus,
-    TurnMetricsSummary,
+    project_turn_status_value, safe_status_title, scan_status_template, status_template_from_raw,
+    turn_status_value_needs_metrics, SessionController, SessionId, SessionMeta,
+    StatusBarRegistry, StatusDisplayInput, StatusTemplateError, StatusTemplateToken,
+    StatusValueDemand, TurnCompletionStatus,
     DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 const SESSION_CONTROLLER_UNAVAILABLE: &str = "session controller unavailable";
@@ -58,17 +57,40 @@ pub(crate) async fn read(
     session_id: &SessionId,
 ) -> CoreResult<Value> {
     let config = scope.config();
-    let template = selected_template(&config, bar).map_err(|_| fixed_error(STATUS_TEMPLATE_UNAVAILABLE))?;
-    let (selected_keys, demand) = selected_status_values(&template);
+    let template = selected_template(&config, bar)
+        .map_err(|_| fixed_error(STATUS_TEMPLATE_UNAVAILABLE))?;
 
+    let selection = scope.service::<StatusBarRegistry>().map(|registry| {
+        registry.select(template.iter().map(String::as_str))
+    });
+    let demand = selection
+        .as_ref()
+        .map_or_else(|| StatusValueDemand::default(), |selection| selection.demand());
+
+    let async_demanded =
+        demand.turn_metrics_summary || demand.live_session_count || demand.context;
     let controller = scope
         .service::<dyn SessionController>()
         .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
+
+    // Spec: DMN-API-03 / PROTO-API-11. Every bar read validates the live target even when the
+    // selected declarations require no data, while withholding undemanded facts.
     let status = controller
         .read_live_session_status(session_id, demand.background_busy_count)
         .await
         .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))?
         .ok_or_else(|| fixed_error(STATUS_TARGET_NOT_LIVE))?;
+    let live_scope = status.scope_id;
+
+    let mut paths = None;
+    if demand.paths {
+        if let Some(snapshot) = controller.live_status_paths(session_id) {
+            if snapshot.scope_id != live_scope {
+                return Err(fixed_error(STATUS_TARGET_NOT_LIVE));
+            }
+            paths = Some(snapshot);
+        }
+    }
 
     let summary = if demand.turn_metrics_summary {
         controller
@@ -94,39 +116,100 @@ pub(crate) async fn read(
     } else {
         None
     };
-    if demand.turn_metrics_summary || demand.live_session_count || demand.context {
-        ensure_same_scope(&*controller, session_id, status.scope_id).await?;
-    }
-    let live_session_count = active_sessions.as_ref().map(|sessions| sessions.len());
-
-    let input = display_input(
-        session_id,
-        &status,
-        config.version(),
-        summary.as_ref(),
-        live_session_count,
-        context.as_ref(),
-        demand,
-    );
-    let mut values = BTreeMap::new();
-    for key in selected_keys {
-        let value = match active_sessions.as_ref() {
-            Some(active_sessions) => project_status_value(
-                &input,
-                key,
-                active_sessions
-                    .iter()
-                    .map(|session| &session.session_id)
-                    .chain(std::iter::once(session_id)),
-            ),
-            None => project_status_value(&input, key, std::iter::once(session_id)),
-        };
-        if let Some(value) = value {
-            values.insert(key.to_owned(), value.into_owned());
+    if async_demanded {
+        let current = controller
+            .read_live_session_status(session_id, false)
+            .await
+            .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))?;
+        match current {
+            Some(current) if current.scope_id == live_scope => {}
+            Some(_) | None => return Err(fixed_error(STATUS_TARGET_NOT_LIVE)),
         }
     }
 
+    let known_session_ids: Vec<&SessionId> = active_sessions
+        .as_ref()
+        .into_iter()
+        .flat_map(|sessions| sessions.iter().map(|session| &session.session_id))
+        .chain(std::iter::once(session_id))
+        .collect();
+    let safe_title: Option<Cow<'_, str>> = if demand.session_metadata {
+        status.title.as_deref().and_then(|title| {
+            safe_status_title(title, known_session_ids.iter().copied())
+        })
+    } else {
+        None
+    };
+
+    let input = StatusDisplayInput {
+        session_id: Some(session_id),
+        title: safe_title.as_deref(),
+        role: if demand.session_metadata {
+            status.role.as_deref()
+        } else {
+            None
+        },
+        created_at_ms: demand.session_metadata.then_some(status.created_at_ms),
+        busy: demand.session_activity.then_some(status.busy),
+        turn_active: demand.session_activity.then_some(status.turn_active),
+        primary_model: if demand.primary_model {
+            status.primary_model.as_ref()
+        } else {
+            None
+        },
+        config_version: demand.config_version.then_some(config.version()),
+        background_busy_count: if demand.background_busy_count {
+            status.background_busy_count
+        } else {
+            None
+        },
+        summary: if demand.turn_metrics_summary {
+            summary.as_ref()
+        } else {
+            None
+        },
+        live_session_count: if demand.live_session_count {
+            active_sessions.as_ref().map(|sessions| sessions.len())
+        } else {
+            None
+        },
+        context: if demand.context {
+            context.as_ref()
+        } else {
+            None
+        },
+        paths: if demand.paths { paths.as_ref() } else { None },
+    };
+    let values: BTreeMap<String, String> = selection
+        .as_ref()
+        .map(|selection| {
+            selection
+                .values(&input)
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    sanitize_status_output(&value, &known_session_ids)
+                        .map(|value| (key, value))
+                })
+                .collect::<BTreeMap<String, String>>()
+        })
+        .unwrap_or_default();
+
     Ok(json!({"template": template, "values": values}))
+}
+
+fn sanitize_status_output(value: &str, known_session_ids: &[&SessionId]) -> Option<String> {
+    let sanitized: String = value
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    if known_session_ids.iter().any(|session_id| {
+        !session_id.0.is_empty()
+            && (value.contains(session_id.0.as_str())
+                || sanitized.contains(session_id.0.as_str()))
+    }) {
+        return None;
+    }
+    Some(sanitized)
 }
 
 pub(crate) async fn turn_status_get(
@@ -138,7 +221,7 @@ pub(crate) async fn turn_status_get(
     let config = scope.config();
     let template = selected_turn_template(&config)
         .map_err(|_| fixed_error(STATUS_TEMPLATE_UNAVAILABLE))?;
-    let selected_keys = selected_placeholders(&template);
+    let selected_keys = selected_turn_placeholders(&template);
 
     let controller = scope
         .service::<dyn SessionController>()
@@ -200,7 +283,6 @@ pub(crate) async fn list_stored(scope: &Scope) -> CoreResult<Value> {
     Ok(Value::Array(result))
 }
 
-
 pub(crate) fn project_attached_session(session: &SessionMeta) -> Value {
     session_projection(session, std::iter::once(&session.session_id))
 }
@@ -221,25 +303,16 @@ pub(crate) async fn live_scope(
 
 pub(crate) fn mentions_background_busy(scope: &Scope, bar: Bar) -> bool {
     let config = scope.config();
-    let raw = match status_template_raw(&config, bar) {
-        Ok(Some(Value::Array(items))) => items,
-        Ok(None) => {
-            return bar
-                .default_template()
-                .iter()
-                .any(|item| template_mentions_background_busy(item));
-        }
-        Ok(Some(_)) | Err(_) => return false,
+    let Ok(template) = selected_template(&config, bar) else {
+        return false;
     };
-
-    let mut found = false;
-    for item in raw {
-        let Some(template) = item.as_str() else {
-            return false;
-        };
-        found |= template_mentions_background_busy(template);
-    }
-    found
+    let Some(registry) = scope.service::<StatusBarRegistry>() else {
+        return false;
+    };
+    registry
+        .select(template.iter().map(String::as_str))
+        .demand()
+        .background_busy_count
 }
 
 fn selected_template(
@@ -271,90 +344,20 @@ fn status_template_raw<'a>(
     }
 }
 
-fn selected_placeholders(template: &[String]) -> BTreeSet<&str> {
+fn selected_turn_placeholders(template: &[String]) -> BTreeSet<&str> {
     let mut selected = BTreeSet::new();
     for item in template {
         for token in scan_status_template(item) {
-            if let StatusTemplateToken::Placeholder(key) = token {
-                selected.insert(status_placeholder_key(key));
+            if let StatusTemplateToken::Placeholder(expression) = token {
+                let key = match expression.split_once('|') {
+                    Some((base, _)) if turn_status_value_needs_metrics(base) => base,
+                    _ => expression,
+                };
+                selected.insert(key);
             }
         }
     }
     selected
-}
-
-fn selected_status_values(
-    template: &[String],
-) -> (BTreeSet<&str>, StatusValueDemand) {
-    let mut selected = selected_placeholders(template);
-    let mut demand = StatusValueDemand::default();
-    selected.retain(|key| {
-        let Some(key_demand) = status_value_demand(key) else {
-            return false;
-        };
-        demand = demand.union(key_demand);
-        true
-    });
-    (selected, demand)
-}
-
-fn template_mentions_background_busy(template: &str) -> bool {
-    scan_status_template(template).any(|token| {
-        let StatusTemplateToken::Placeholder(key) = token else {
-            return false;
-        };
-        status_value_demand(status_placeholder_key(key))
-            .is_some_and(|demand| demand.background_busy_count)
-    })
-}
-
-fn display_input<'a>(
-    session_id: &'a SessionId,
-    status: &'a LiveSessionStatus,
-    config_version: u64,
-    summary: Option<&'a TurnMetricsSummary>,
-    live_session_count: Option<usize>,
-    context: Option<&'a rcode_protocol::ContextStatus>,
-    demand: StatusValueDemand,
-) -> StatusDisplayInput<'a> {
-    StatusDisplayInput {
-        session_id: Some(session_id),
-        title: if demand.session_metadata {
-            status.title.as_deref()
-        } else {
-            None
-        },
-        role: if demand.session_metadata {
-            status.role.as_deref()
-        } else {
-            None
-        },
-        created_at_ms: demand.session_metadata.then_some(status.created_at_ms),
-        busy: demand.session_activity.then_some(status.busy),
-        turn_active: demand.session_activity.then_some(status.turn_active),
-        primary_model: if demand.primary_model {
-            status.primary_model.as_ref()
-        } else {
-            None
-        },
-        config_version: demand.config_version.then_some(config_version),
-        background_busy_count: if demand.background_busy_count {
-            status.background_busy_count
-        } else {
-            None
-        },
-        summary: if demand.turn_metrics_summary {
-            summary
-        } else {
-            None
-        },
-        live_session_count: if demand.live_session_count {
-            live_session_count
-        } else {
-            None
-        },
-        context,
-    }
 }
 
 fn session_projection<'a>(

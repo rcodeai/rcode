@@ -41,7 +41,7 @@ Derived projections and notes persist in the session's opaque per-agent `context
 
 Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage disables this trigger, not manual operations or `context_overflow`.
 
-When `threshold_tokens` is set, `usage_threshold` triggers at or above that fixed token count, taking precedence over the ratio calculation even when the route window is unknown. It accepts a positive integer or a base-1000 decimal string using `k`, `m`, `g`, or `t` (case-insensitive, e.g., `"120k"`, `"1.5m"`). `/context` and `{context}` continue displaying the real route window. When omitted, triggering uses `threshold` of input budget; an unknown window then disables only this trigger.
+When `threshold_tokens` is set, `usage_threshold` triggers at or above that fixed token count, taking precedence over the ratio calculation even when the route window is unknown. It accepts a positive integer or a base-1000 decimal string using `k`, `m`, `g`, or `t` (case-insensitive, e.g., `"120k"`, `"1.5m"`). `/context` and the context status keys continue displaying the real route window. When omitted, triggering uses `threshold` of input budget; an unknown window then disables only this trigger.
 
 `context_overflow` is enabled by default alongside `usage_threshold`. It handles any provider-reported context-too-long response, including HTTP failures and structured mid-stream or progress errors, regardless of meter data, known window, or streaming progress. It runs before ordinary retry or failover and shares the at-most-one compaction and retry budget per logical request.
 
@@ -80,7 +80,9 @@ Failure `<public reason>` values are closed human explanations, never internal e
 
 References are opaque, scoped to the caller's session and agent, and never positional. Source references bind stable message identities with content-validation digests; replacement references bind stable derived IDs. Legacy references and messages without stable IDs are unavailable, with no positional compatibility. A stale, foreign, or unavailable reference fails without mutation. Completion offers static actions and registered strategy names only; references and query text are never completed.
 
-In `[frontend]` templates, `{context}` displays measured used tokens against the effective total window as `used/total`. It is omitted when either value is unknown. Active turns read the live observation; idle reads use the last committed observation.
+The extension registers five independent `[frontend]` bar keys: `context_used_tokens`, `context_window_tokens`, `context_input_tokens`, `context_output_tokens`, and `context_input_budget_tokens`. Each exposes a raw measured or effective value from `ContextStatus`; unknown stays unavailable, never zero. Active turns read the live observation and idle reads use the last committed observation.
+
+The removed `{context}` name has no alias. Compose templates from the independent keys, for example `{context_used_tokens}/{context_window_tokens}`; the default shared status bar does not include them. Without `rcode-context-management`, all five keys remain unregistered and unavailable.
 
 ## Virtual files
 

@@ -5,7 +5,7 @@
 use rcode_core::CoreError;
 use rcode_protocol::{
     AgentId, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalOwner, ApprovalRequest,
-    ApprovalUnavailable, FileOperation, SessionId, ShellOperationKind, TurnId,
+    ApprovalUnavailable, FileApprovalPreview, FileOperation, SessionId, ShellOperationKind, TurnId,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -1891,3 +1891,212 @@ fn non_utf8_file_operation_fails_delivery_without_disturbing_the_queue() {
         .expect("allow next request");
     assert_eq!(block_on(next), ApprovalDecision::Allow);
 }
+
+#[test]
+fn legacy_approval_request_without_preview_decodes_as_none_and_serializes_absent() {
+    let legacy = serde_json::json!({
+        "request_id": "approval-0000000000000001",
+        "session_id": "session-legacy",
+        "agent_id": "session-legacy.agent-0",
+        "turn_id": "turn-1",
+        "call_id": "call-legacy",
+        "description": "echo original",
+        "operation": {
+            "type": "shell",
+            "kind": "external",
+            "target": "/bin/echo",
+            "args": ["hello"],
+            "cwd": "/workspace",
+            "command": "echo hello",
+            "shell_type": "bash"
+        }
+    });
+    let decoded: ApprovalRequest =
+        serde_json::from_value(legacy).expect("legacy request without preview must decode");
+    assert_eq!(decoded.preview, None, "legacy sender carries no preview");
+
+    let encoded = serde_json::to_value(&decoded).expect("serialize legacy-shaped request");
+    assert!(
+        encoded.get("preview").is_none(),
+        "absent preview is omitted from the wire"
+    );
+}
+
+#[test]
+fn file_approval_preview_round_trips_kind_tagged_variants() {
+    let cases = [
+        (
+            FileApprovalPreview::Read {
+                start_line: Some(2),
+                end_line: Some(5),
+                start_char: None,
+                end_char: Some(100),
+            },
+            serde_json::json!({
+                "kind": "read",
+                "start_line": 2,
+                "end_line": 5,
+                "end_char": 100
+            }),
+        ),
+        (
+            FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+            },
+            serde_json::json!({ "kind": "read" }),
+        ),
+        (
+            FileApprovalPreview::EditPreimage,
+            serde_json::json!({ "kind": "edit_preimage" }),
+        ),
+        (
+            FileApprovalPreview::Write {
+                content: "line one\nline two\n".to_string(),
+            },
+            serde_json::json!({
+                "kind": "write",
+                "content": "line one\nline two\n"
+            }),
+        ),
+        (
+            FileApprovalPreview::Edit {
+                mode: "replace".to_string(),
+                changes: "{\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}".to_string(),
+            },
+            serde_json::json!({
+                "kind": "edit",
+                "mode": "replace",
+                "changes": "{\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}"
+            }),
+        ),
+    ];
+    for (preview, expected) in cases {
+        let encoded = serde_json::to_value(&preview).expect("serialize preview");
+        assert_eq!(encoded, expected);
+        let decoded: FileApprovalPreview =
+            serde_json::from_value(expected).expect("deserialize preview");
+        assert_eq!(decoded, preview);
+    }
+}
+
+#[test]
+fn file_approval_preview_debug_redacts_preview_data() {
+    let previews: [(FileApprovalPreview, &[&str]); 4] = [
+        (
+            FileApprovalPreview::Read {
+                start_line: Some(7),
+                end_line: Some(9),
+                start_char: Some(11),
+                end_char: Some(13),
+            },
+            &["7", "9", "11", "13"],
+        ),
+        (
+            FileApprovalPreview::EditPreimage,
+            &["secret-preimage-content"],
+        ),
+        (
+            FileApprovalPreview::Write {
+                content: "secret-write-content".to_string(),
+            },
+            &["secret-write-content"],
+        ),
+        (
+            FileApprovalPreview::Edit {
+                mode: "secret-edit-mode".to_string(),
+                changes: "secret-edit-changes".to_string(),
+            },
+            &["secret-edit-mode", "secret-edit-changes"],
+        ),
+    ];
+    for (preview, forbidden) in previews {
+        let debug = format!("{preview:?}");
+        for &value in forbidden {
+            assert!(
+                !debug.contains(value),
+                "Debug output must not expose preview data: {debug}"
+            );
+        }
+    }
+}
+
+#[test]
+fn owner_receives_request_preview_and_decision_binding_is_unchanged() {
+    let broker = ApprovalBroker::new();
+    let owner = broker
+        .subscribe_session(SessionId::new("session-preview"))
+        .expect("session owner");
+    let operation = ApprovalOperation::File {
+        action: FileOperation::Edit,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("source.txt"),
+        resolved_path: PathBuf::from("/workspace/source.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+    let preview = FileApprovalPreview::Edit {
+        mode: "replace".to_string(),
+        changes: "secret-change-instructions".to_string(),
+    };
+    let pending = broker.request_with_preview(
+        SessionId::new("session-preview"),
+        AgentId::new("session-preview.agent-0"),
+        TurnId::new("turn-1"),
+        "call-preview".to_string(),
+        "Edit source.txt",
+        operation.clone(),
+        preview.clone(),
+    );
+    let request = only_request(&owner);
+    assert_eq!(request.operation, operation);
+    assert_eq!(request.preview, Some(preview.clone()));
+    let debug = format!("{request:?}");
+    assert!(
+        !debug.contains("secret-change-instructions"),
+        "request Debug output must redact preview data"
+    );
+    let json = serde_json::to_value(&request).expect("serialize preview request");
+    assert_eq!(json["preview"]["kind"], "edit");
+    assert_eq!(json["preview"]["mode"], "replace");
+    assert_eq!(json["preview"]["changes"], "secret-change-instructions");
+    let decoded: ApprovalRequest =
+        serde_json::from_value(json).expect("deserialize preview request");
+    assert_eq!(decoded, request);
+
+    owner
+        .respond(&request.request_id, true, None)
+        .expect("allow preview request");
+    assert_eq!(block_on(pending), ApprovalDecision::Allow);
+    assert!(owner.snapshot().is_empty());
+
+    let ordinary = broker.request(
+        SessionId::new("session-preview"),
+        AgentId::new("session-preview.agent-0"),
+        TurnId::new("turn-2"),
+        "call-plain".to_string(),
+        "Read source.txt",
+        ApprovalOperation::File {
+            action: FileOperation::Read,
+            workspace_root: PathBuf::from("/workspace"),
+            path: PathBuf::from("source.txt"),
+            resolved_path: PathBuf::from("/workspace/source.txt"),
+            destination: None,
+            resolved_destination: None,
+        },
+    );
+    let request = only_request(&owner);
+    assert_eq!(request.preview, None);
+    let json = serde_json::to_value(&request).expect("serialize ordinary request");
+    assert!(json.get("preview").is_none());
+    owner
+        .respond(&request.request_id, false, Some("Do not read it".to_string()))
+        .expect("deny ordinary request");
+    assert_eq!(
+        block_on(ordinary),
+        deny_with("Do not read it")
+    );
+}
+

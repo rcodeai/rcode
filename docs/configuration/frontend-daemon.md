@@ -136,13 +136,17 @@ Shell and file approvals are separate from command confirmations and daemon even
 
 A connection explicitly opts in for one live session with `approval.subscribe` and its `session_id`. Only the owning connection can read pending requests with `approval.list` and answer one with `approval.respond`. `approval.unsubscribe` or disconnect ends ownership.
 
-`approval.list` requires `session_id` and returns the owning connection's outstanding `ApprovalRequest` objects in arrival order. Each carries `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `description`, and nested `operation`; the response is complete and is not truncated for display.
+`approval.list` requires `session_id` and returns the owning connection's outstanding `ApprovalRequest` objects in arrival order. Each carries `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `description`, and nested `operation`, plus `preview` when a file preview is attached. If the encoded reply including its JSON-RPC ID and trailing newline would exceed the outbound frame bound, each present `preview` is omitted and sibling `preview_paged: true` is set on those requests only. Every request and all operation fields are retained; the existing oversized-reply rule still applies if the remainder alone exceeds the bound.
+
+`preview` is a display-only object tagged by `kind`: `read` with optional positive inclusive `start_line`, `end_line`, `start_char`, and `end_char`; `edit_preimage` for a full internal read; `write` with the complete submitted `content`; or `edit` with `mode` and the complete effective `changes`. It never replaces the operation paths or changes authority.
+
+`approval.preview.read` takes `{session_id, request_id, offset?, limit?}` under the same live session and subscription ownership as `approval.list`. Only a currently pending request with a preview is eligible. It returns `{content, next_offset?}` slices of that request's complete serialized preview JSON string. `offset` is a UTF-8 byte offset defaulting to `0` and must be a valid character boundary; `limit` is `1`–`16384` Unicode scalar values, defaulting to `16384`. `next_offset` is included only while more content remains, and concatenating the pages reconstructs the serialized preview exactly. Foreign, retired, unavailable, or preview-less requests are rejected without content, and live session ownership is revalidated for every page.
 
 `operation` is tagged by `type`. A `shell` operation carries `kind`, `target`, `args`, `cwd`, `command`, and `shell_type`; a `file` operation carries `action`, `workspace_root`, `path`, and `resolved_path`, plus `destination` and `resolved_destination` for moves when present. Absent destinations are omitted.
 
 `command` is the complete original shell source submitted before expansion, preserving whitespace and line breaks. `shell_type` is the executing dialect (`bash` for managed Rubash). `description` is the call's short single-line intent phrase. These fields and file targets are display context only, never substitute for the operation, and authorize nothing else. Clients render all request values as inert data and ask for an explicit allow-once or deny decision.
 
-`approval.respond` requires `request_id` and boolean `allow`. It accepts an optional nonblank `what_to_do_instead` string only when `allow` is `false`; blank strings, `null`, and advice with an allow decision are rejected. Responses are single-use, and unknown, stale, or foreign responses fail without changing pending state.
+`approval.respond` requires `request_id` and boolean `allow`. It accepts an optional nonblank `what_to_do_instead` string only when `allow` is `false`; blank strings, `null`, and advice with an allow decision are rejected. Responses are single-use, and unknown, stale, or foreign requests fail without changing pending state.
 
 Approval uses reliable RPC replies, independent of lossy events, so the owning connection can answer while its turn is pending, including background and child work. `approval.unsubscribe` or disconnect ends ownership and automatically refuses its pending requests as unavailable, preserving the specific cause rather than treating them as manual denials. Missing subscribers, closed sessions, shutdown, and delivery failures also refuse automatically; approvals never appear as conversation messages or model input.
 
@@ -158,7 +162,7 @@ It can reach a configured custom endpoint, so expose the daemon only to trusted 
 
 `session.create` accepts an optional main `role`; unknown or subagent-only roles are rejected before creation, and omission creates an unroled session. The selected role name and validated configuration, including prompt, are frozen as Ordinary metadata at `agent_runtime.roles` in `SessionMeta.extra["session_settings_v1"]` (null when unroled). Full `SessionMeta` RPC shapes are unchanged, so this metadata, including the prompt, is stored and visible in responses such as `session.create` and `session.list`; never put secrets in role fields.
 
-`session.stored.list` and `session.attach` retain their narrow safe projections. `status.get` includes the runtime `role` provider, and typed bar reads support `{role}`, both reporting the frozen selected main role name or empty when unroled.
+`session.stored.list` and `session.attach` retain their narrow safe projections. Typed bar reads support the registered `role` key, reporting the frozen selected main role name or empty when unroled.
 
 ## Session model updates
 
@@ -176,7 +180,7 @@ Every live handle requires both reserved model keys with valid complete targets;
 
 The connection's frame limit applies before JSON parsing, so large image submissions may require a larger `frontend.daemon.max_frame_bytes`. With `rcode-context-management`, the runtime validates real formats, rejects animation and malformed payloads atomically, and enforces submitted images' size, count, and pixel limits. Without it, image submissions fail explicitly.
 
-With `rcode-context-management`, `/context` and `/compact` are available through the shared `command.execute`, and `{context}` participates in daemon status reads when used tokens and the effective total window are measured. Without the extension, those commands are absent and `{context}` is unavailable.
+With `rcode-context-management`, `/context` and `/compact` are available through the shared `command.execute`, and the five registered `context_*` keys participate in daemon status reads when their values are measured. Without the extension, those commands are absent and the context keys are unavailable.
 
 ## Turn injection
 

@@ -19,6 +19,7 @@ mod prompt;
 mod shell_bindings;
 mod shell_config;
 mod shell_worker;
+mod status;
 mod tools;
 mod virtual_access;
 mod virtual_output;
@@ -36,8 +37,8 @@ use rcode_core::{
     TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
-    keys, ApprovalBroker, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation,
-    ToolVisibility, VirtualFileRegistry,
+    keys, ApprovalBroker, StatusBarRegistry, SubagentSpawner, Tool, ToolExecutor, ToolRegistry,
+    ToolReservation, ToolVisibility, VirtualFileRegistry,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -206,27 +207,22 @@ pub struct ToolRuntimeExtension {
     builtins: Mutex<Option<BuiltinBindings>>,
     config_bindings: Mutex<Option<ConfigurationOwners>>,
     resolution: Arc<ConfigResolutionContext>,
+    /// Captured process cwd (injected by deterministic tests; otherwise sampled once in `init`).
+    status_cwd: Mutex<Option<std::path::PathBuf>>,
 }
 
 /// Static factory used by `rcode-build` discovery.
 ///
 /// Spec: TOOL-API-01, BLD-API-01
 pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
-    Ok(Arc::new(ToolRuntimeExtension {
-        max_parallel_calls: Arc::new(AtomicUsize::new(1)),
-        bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
-        edit_mode_default: Arc::new(EditModeSampler::default()),
-        builtins: Mutex::new(None),
-        config_bindings: Mutex::new(None),
-        resolution: Arc::new(ConfigResolutionContext::new(system_home())),
-    }))
+    Ok(Arc::new(ToolRuntimeExtension::new(system_home(), None)))
 }
 
 impl ToolRuntimeExtension {
-    /// Test-only constructor with an explicitly sampled home instead of the process
-    /// environment (`CTR-INV-07`).
-    #[cfg(test)]
-    fn with_home(home: Option<std::path::PathBuf>) -> Self {
+    fn new(
+        home: Option<std::path::PathBuf>,
+        status_cwd: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             max_parallel_calls: Arc::new(AtomicUsize::new(1)),
             bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
@@ -234,7 +230,24 @@ impl ToolRuntimeExtension {
             builtins: Mutex::new(None),
             config_bindings: Mutex::new(None),
             resolution: Arc::new(ConfigResolutionContext::new(home)),
+            status_cwd: Mutex::new(status_cwd),
         }
+    }
+
+    /// Test-only constructor with an explicitly sampled home instead of the process
+    /// environment (`CTR-INV-07`).
+    #[cfg(test)]
+    fn with_home(home: Option<std::path::PathBuf>) -> Self {
+        Self::new(home, None)
+    }
+
+    /// Test-only constructor with explicitly sampled home and process cwd (`TOOL-ACC-18`).
+    #[cfg(test)]
+    fn with_home_and_cwd(
+        home: Option<std::path::PathBuf>,
+        cwd: std::path::PathBuf,
+    ) -> Self {
+        Self::new(home, Some(cwd))
     }
     fn config_owners(&self) -> CoreResult<ConfigurationOwners> {
         self.config_bindings
@@ -304,6 +317,23 @@ impl Extension for ToolRuntimeExtension {
                 &self.edit_mode_default,
             )));
         prompt_registry.register(workspace_context)?;
+
+        let status_registry = scope.get_or_init_service::<StatusBarRegistry, _>(|| {
+            Arc::new(StatusBarRegistry::default())
+        });
+        let captured_cwd = self
+            .status_cwd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        status::register_providers(
+            &status_registry,
+            self.resolution
+                .home_dir()
+                .map(std::path::Path::to_path_buf),
+            captured_cwd,
+        )?;
 
         // Reserve every built-in name unconditionally for the registry lifetime, even when the
         // tool is disabled or the spawner turns out to be unavailable at `post_init`.
@@ -1182,5 +1212,148 @@ mod tests {
             .expect("candidate keeping edit_mode unchanged hot-reloads");
         assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
         assert!(outcome.pending_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_status_providers_use_live_paths_over_root_configuration() {
+        use rcode_protocol::{
+            SessionId, StatusDisplayInput, StatusPaths, StatusValueDemand, StatusValueKind,
+        };
+
+        fn absolute(parts: &[&str]) -> std::path::PathBuf {
+            #[cfg(windows)]
+            let mut path = std::path::PathBuf::from("C:\\");
+            #[cfg(not(windows))]
+            let mut path = std::path::PathBuf::from("/");
+            for part in parts {
+                path.push(part);
+            }
+            path
+        }
+
+        let home = absolute(&["home", "user"]);
+        let cwd = absolute(&["captured", "cwd"]);
+        let scope = Scope::new_root(document(json!(absolute(&["configured", "root"]))));
+        let extension =
+            ToolRuntimeExtension::with_home_and_cwd(Some(home.clone()), cwd.clone());
+        extension
+            .init(&scope)
+            .await
+            .expect("init registers workspace status providers");
+        let registry = scope
+            .require_service::<StatusBarRegistry>()
+            .expect("status registry service");
+        let declarations = registry.declarations();
+        assert_eq!(
+            declarations
+                .iter()
+                .map(|declaration| declaration.key)
+                .collect::<Vec<_>>(),
+            vec!["tool_workspace_dir", "tool_workspace_dir_name"]
+        );
+        let only_paths = StatusValueDemand {
+            paths: true,
+            ..StatusValueDemand::default()
+        };
+        assert!(declarations.iter().all(|declaration| {
+            declaration.kind == StatusValueKind::Text
+                && declaration.demand == only_paths
+                && !declaration.description.is_empty()
+        }));
+        let selection =
+            registry.select(["{tool_workspace_dir}", "{tool_workspace_dir_name|raw}"]);
+        assert_eq!(selection.demand(), only_paths);
+        assert_eq!(
+            selection
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.key)
+                .collect::<Vec<_>>(),
+            vec!["tool_workspace_dir", "tool_workspace_dir_name"]
+        );
+
+        let session = SessionId::new("session-1");
+        let project = |paths: Option<&StatusPaths>, session_id: Option<&SessionId>| {
+            let input = StatusDisplayInput {
+                session_id,
+                paths,
+                ..StatusDisplayInput::default()
+            };
+            selection.values(&input)
+        };
+
+        let live = StatusPaths {
+            scope_id: scope.id(),
+            directory: Some(absolute(&["session", "dir"])),
+            workspace_root: Some(std::path::PathBuf::from("inherited")),
+            base_directory: Some(absolute(&["policy", "base"])),
+        };
+        let values = project(Some(&live), Some(&session));
+        let expected = absolute(&["policy", "base", "inherited"])
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            values.get("tool_workspace_dir").map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            values.get("tool_workspace_dir_name").map(String::as_str),
+            Some("inherited")
+        );
+
+        let narrowed = StatusPaths {
+            scope_id: scope.id(),
+            directory: Some(absolute(&["session", "dir"])),
+            workspace_root: Some(std::path::PathBuf::from("narrow").join("ws")),
+            base_directory: None,
+        };
+        let values = project(Some(&narrowed), Some(&session));
+        let expected = absolute(&["session", "dir", "narrow", "ws"])
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            values.get("tool_workspace_dir").map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            values.get("tool_workspace_dir_name").map(String::as_str),
+            Some("ws")
+        );
+
+        let cwd_only = StatusPaths {
+            scope_id: scope.id(),
+            directory: None,
+            workspace_root: Some(std::path::PathBuf::from("from-cwd")),
+            base_directory: None,
+        };
+        let values = project(Some(&cwd_only), Some(&session));
+        let expected = cwd.join("from-cwd").to_string_lossy().into_owned();
+        assert_eq!(
+            values.get("tool_workspace_dir").map(String::as_str),
+            Some(expected.as_str())
+        );
+
+        let under_home = StatusPaths {
+            scope_id: scope.id(),
+            directory: None,
+            workspace_root: Some(home.join("project")),
+            base_directory: None,
+        };
+        let values = project(Some(&under_home), Some(&session));
+        let expected = std::path::PathBuf::from("~")
+            .join("project")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            values.get("tool_workspace_dir").map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            values.get("tool_workspace_dir_name").map(String::as_str),
+            Some("project")
+        );
+
+        assert!(project(Some(&live), None).is_empty());
+        assert!(project(None, Some(&session)).is_empty());
     }
 }

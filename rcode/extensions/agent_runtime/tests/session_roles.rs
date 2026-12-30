@@ -13,8 +13,8 @@ use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, session_metadata_keys, topics, AgentContextState, CommandContext, CommandRegistry,
     LlmRequest, LlmResponse, ModelFieldPatch, ModelSpec, Role, SessionId, SessionMeta,
-    SessionModelPatch, SessionStore, StatusBarRegistry, ToolCallRequest, ToolCallResult,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    SessionModelPatch, SessionStore, StatusBarRegistry, StatusDisplayInput, ToolCallRequest,
+    ToolCallResult, TurnCompletedEvent, TurnCompletionStatus, TurnId,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -128,13 +128,36 @@ async fn run_turn(
     Harness::next_completion(&mut completed, &TurnId::new(turn)).await
 }
 
-fn status_role(harness: &Harness, session_id: &SessionId) -> String {
+async fn status_role(harness: &Harness, session_id: &SessionId) -> String {
     let statuses = harness
         .root
         .require_service::<StatusBarRegistry>()
         .expect("shared status registry");
-    statuses
-        .items(&harness.root, Some(session_id))
+    let selection = statuses.select(["{role}"]);
+    let status = harness
+        .controller
+        .read_live_session_status(session_id, false)
+        .await
+        .expect("live session status");
+    let paths = harness.controller.live_status_paths(session_id);
+    let input = StatusDisplayInput {
+        session_id: Some(session_id),
+        title: status.as_ref().and_then(|status| status.title.as_deref()),
+        role: status.as_ref().and_then(|status| status.role.as_deref()),
+        created_at_ms: status.as_ref().map(|status| status.created_at_ms),
+        busy: status.as_ref().map(|status| status.busy),
+        turn_active: status.as_ref().map(|status| status.turn_active),
+        primary_model: status
+            .as_ref()
+            .and_then(|status| status.primary_model.as_ref()),
+        background_busy_count: status
+            .as_ref()
+            .and_then(|status| status.background_busy_count),
+        paths: paths.as_ref(),
+        ..StatusDisplayInput::default()
+    };
+    selection
+        .values(&input)
         .get("role")
         .cloned()
         .unwrap_or_default()
@@ -282,7 +305,7 @@ async fn new_command_accepts_role_options_and_rejects_ineligible_roles() {
         );
         assert_eq!(role_setting(&first_meta), selected_role_value("reviewer", &reviewer));
         assert_eq!(first_meta.main_role(), Some("reviewer"));
-        assert_eq!(status_role(&harness, &first_id), "reviewer");
+        assert_eq!(status_role(&harness, &first_id).await, "reviewer");
         let live_status = harness
             .controller
             .read_live_session_status(&first_id, false)
@@ -390,7 +413,7 @@ async fn new_command_accepts_role_options_and_rejects_ineligible_roles() {
         let unroled = active_session(&harness, &unroled_id).await;
         assert_eq!(role_setting(&unroled), Value::Null);
         assert_eq!(unroled.main_role(), None);
-        assert_eq!(status_role(&harness, &unroled_id), "");
+        assert_eq!(status_role(&harness, &unroled_id).await, "");
         assert_eq!(
             harness
                 .controller
@@ -747,7 +770,10 @@ async fn main_role_freezes_prompt_limits_and_tool_ceiling_across_reload() {
             .available_main_roles()
             .iter()
             .any(|role| role.name == "reviewer"));
-        assert_eq!(status_role(&harness, &reviewer_session.session_id), "reviewer");
+        assert_eq!(
+            status_role(&harness, &reviewer_session.session_id).await,
+            "reviewer"
+        );
 
         let after_removal_turn = run_turn(
             &harness,
@@ -1248,7 +1274,10 @@ async fn attach_restores_frozen_role_and_rejects_malformed_stored_role() {
         );
         assert_eq!(role_setting(&attached), selected_role_value("reviewer", &stored_role));
         assert_eq!(attached.main_role(), Some("reviewer"));
-        assert_eq!(status_role(&harness, &attached.session_id), "reviewer");
+        assert_eq!(
+            status_role(&harness, &attached.session_id).await,
+            "reviewer"
+        );
         assert_eq!(
             harness
                 .controller

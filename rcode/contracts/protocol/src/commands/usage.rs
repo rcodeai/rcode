@@ -222,7 +222,16 @@ pub fn compact_usage_syntax(spec: &CommandSpec, name: &str) -> CommandSyntax {
         return syntax;
     }
     if spec.grammar.alternatives.len() == 1 {
-        render_alternative(&mut syntax, name, &spec.grammar.alternatives[0]);
+        let alternative = &spec.grammar.alternatives[0];
+        if leading_required_selectors_matched(alternative, &[]) {
+            render_alternative(&mut syntax, name, alternative);
+        } else {
+            syntax.push(name, CommandSyntaxRole::Command);
+            for argument in &alternative.arguments {
+                syntax.push_space();
+                render_argument(&mut syntax, argument);
+            }
+        }
         return syntax;
     }
 
@@ -230,6 +239,9 @@ pub fn compact_usage_syntax(spec: &CommandSpec, name: &str) -> CommandSyntax {
 
     let mut options: Vec<CommandSyntax> = Vec::new();
     for alternative in &spec.grammar.alternatives {
+        if !leading_required_selectors_matched(alternative, &[]) {
+            continue;
+        }
         for option in &alternative.options {
             let mut rendered = CommandSyntax::new();
             render_option(&mut rendered, option);
@@ -378,10 +390,11 @@ pub fn compact_hint_syntax(
     let suffixes = representatives
         .iter()
         .map(|matched| {
+            let alternative = &spec.grammar.alternatives[matched.alternative_index];
             render_suffix(
-                &spec.grammar.alternatives[matched.alternative_index],
+                alternative,
                 matched.state.argument_index,
-                true,
+                leading_required_selectors_matched(alternative, matched_words),
             )
         })
         .collect();

@@ -4,6 +4,7 @@
 //! and pinned as one ordered chain before any content, preimage or commit I/O.
 
 use super::{malformed_target_error, CanonicalRegistry};
+use crate::tools::fs::FileApprovalPreviewSource;
 use crate::{events, policy};
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
@@ -296,6 +297,7 @@ pub(crate) async fn authorize_route(
     path: &str,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
 ) -> CoreResult<RouteChain> {
     let (raw_prefix, suffix) = parse_endpoint(scope, path, "invalid virtual file target")?;
     let (agent, turn) = trusted_identity(scope)?;
@@ -337,6 +339,7 @@ pub(crate) async fn authorize_route(
             &current.handle,
             call_id,
             description,
+            preview,
         )
         .await
         .map_err(|error| redactor.redact(error))?;
@@ -400,6 +403,7 @@ pub(crate) async fn authorize_route(
                             within.as_deref(),
                             call_id,
                             description,
+                            preview,
                         )
                         .await
                         .map_err(|error| redactor.redact_disk_auth(error))?;
@@ -503,6 +507,7 @@ pub(crate) async fn authorize_route(
 /// Returns the pinned source chain plus one pinned chain per destination in input order.
 ///
 /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, TOOL-ACC-17, PROTO-ACC-25
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_virtual_move(
     scope: &Scope,
     policy: &WorkspacePolicy,
@@ -511,6 +516,7 @@ pub(crate) async fn authorize_virtual_move(
     destinations: &[&str],
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
 ) -> CoreResult<(RouteChain, Vec<RouteChain>)> {
     let (source_prefix, source_suffix) =
         parse_endpoint(scope, source, "invalid virtual file target")?;
@@ -605,6 +611,7 @@ pub(crate) async fn authorize_virtual_move(
                 None,
                 call_id,
                 description,
+                preview,
             )
             .await?;
             revalidate_identity(scope, &source_request)?;
@@ -621,6 +628,7 @@ pub(crate) async fn authorize_virtual_move(
                 Some(destination_uris[0].as_str()),
                 call_id,
                 description,
+                preview,
             )
             .await?;
             revalidate_identity(scope, &source_request)?;
@@ -638,6 +646,7 @@ pub(crate) async fn authorize_virtual_move(
                 Some(uri.as_str()),
                 call_id,
                 description,
+                preview,
             )
             .await?;
             revalidate_identity(scope, &source_request)?;
@@ -650,6 +659,7 @@ pub(crate) async fn authorize_virtual_move(
                 None,
                 call_id,
                 description,
+                preview,
             )
             .await?;
             revalidate_identity(scope, &source_request)?;
@@ -663,6 +673,7 @@ pub(crate) async fn authorize_virtual_move(
                 Some(uri.as_str()),
                 call_id,
                 description,
+                preview,
             )
             .await?;
             revalidate_identity(scope, &source_request)?;
@@ -677,6 +688,7 @@ pub(crate) async fn authorize_virtual_move(
                 Some(uri.as_str()),
                 call_id,
                 description,
+                preview,
             )
             .await?;
             revalidate_identity(scope, &source_request)?;
@@ -803,6 +815,7 @@ async fn authorize_virtual_hop(
     handle: &VirtualFileProviderHandle,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
 ) -> CoreResult<()> {
     let explicit = policy.virtual_files.action(uri, action);
     if explicit == Some(FileAction::Deny) {
@@ -817,7 +830,7 @@ async fn authorize_virtual_hop(
         ));
     }
     if decision == FileAction::Ask {
-        approve_virtual(scope, request, action, uri, None, call_id, description).await?;
+        approve_virtual(scope, request, action, uri, None, call_id, description, preview).await?;
     }
     revalidate_identity(scope, request)?;
     Ok(())
@@ -847,6 +860,7 @@ async fn resolve_decision(
     Ok(decision)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn approve_virtual(
     scope: &Scope,
     origin: &VirtualFileRequest,
@@ -855,6 +869,7 @@ async fn approve_virtual(
     destination: Option<&str>,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
 ) -> CoreResult<()> {
     if scope.cancellation().is_cancelled() {
         return Err(CoreError::Cancelled);
@@ -870,13 +885,15 @@ async fn approve_virtual(
     let description = description
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("Access virtual file");
-    let pending = broker.request(
+    let preview = preview.materialize()?;
+    let pending = broker.request_with_preview(
         origin.agent.session_id.clone(),
         origin.agent.agent_id.clone(),
         origin.turn.turn_id.clone(),
         call_id.to_string(),
         description,
         operation,
+        preview,
     );
     let decision = tokio::select! {
         decision = pending => decision,

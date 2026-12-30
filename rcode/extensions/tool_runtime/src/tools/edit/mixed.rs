@@ -2,7 +2,7 @@
 
 use super::route::{self, FinalEndpointIdentity};
 use super::{apply, disk_unit, display::EditDisplay, policy, virtual_edit, EditState};
-use crate::tools::fs::{self, AuthorizedFile};
+use crate::tools::fs::{self, AuthorizedFile, FileApprovalPreviewSource};
 use crate::virtual_access::{self, RouteChain};
 use crate::virtual_output::{envelope, mark_virtual_dispatch, TargetResult};
 use omp_edit::modes::apply_patch::{parse_apply_patch, parse_apply_patch_streaming};
@@ -420,6 +420,7 @@ fn enrich_malformed_results(scope: &Scope, mut results: Vec<TargetResult>) -> Ve
     results
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     state: &EditState,
     scope: &Scope,
@@ -431,6 +432,7 @@ pub(super) async fn execute(
     inspection: &Inspection,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
     presentation: Option<&ToolPresentationHandle>,
 ) -> CoreResult<String> {
     mark_virtual_dispatch();
@@ -490,6 +492,7 @@ pub(super) async fn execute(
                         &unit.path,
                         call_id,
                         description,
+                        preview,
                     )
                     .await
                     .map(|source| PreAuthorization::Route {
@@ -506,6 +509,7 @@ pub(super) async fn execute(
                         &references,
                         call_id,
                         description,
+                        preview,
                     )
                     .await
                     .map(|(source, chains)| PreAuthorization::Route {
@@ -528,6 +532,7 @@ pub(super) async fn execute(
                             destination.as_deref(),
                             call_id,
                             description,
+                            preview,
                             Some(&mut observed),
                         )
                         .await;
@@ -653,10 +658,13 @@ pub(super) async fn execute(
         let validation = virtual_edit::validate_duplicate(
             state,
             scope,
+            workspace,
             &unit.path,
             unit.move_to.as_deref(),
             unit,
             unit_conditions[index].1.as_deref(),
+            call_id,
+            description,
             auth,
         )
         .await;
@@ -855,6 +863,7 @@ pub(super) async fn execute(
                         description,
                         mode,
                         input,
+                        preview,
                         display.as_mut(),
                         Some(auth),
                         &failed_disk,

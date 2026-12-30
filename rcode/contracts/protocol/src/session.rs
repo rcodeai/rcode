@@ -5,10 +5,10 @@
 use crate::{
     child_history_prefix, AgentId, AgentMailboxMessage, AgentRecovery, ContextMode, DataEntry,
     DataExpectation, DataMutationOutcome, DataNamespace, DialogMessage, MailboxPushOutcome,
-    ModelSpec, SessionDataOwner, SessionId, SessionMeta, SessionPromptCache, ThinkingLevel,
-    TokenMeasurements, TokenUsage, ToolPresentationDetail, ToolPresentationPage, ToolResultDisplay,
-    TurnCompletionStatus, TurnId, SubagentSummary, SubagentView, TurnDisplayAnchor,
-    WorkspacePolicy,
+    ModelSpec, SessionDataOwner, SessionId, SessionMeta, SessionPromptCache, StatusPaths,
+    ThinkingLevel, TokenMeasurements, TokenUsage, ToolPresentationDetail, ToolPresentationPage,
+    ToolResultDisplay, TurnCompletionStatus, TurnId, SubagentSummary, SubagentView,
+    TurnDisplayAnchor, WorkspacePolicy,
 };
 use crate::{OperationContext, OperationResult, TurnCompletedEvent};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
@@ -1306,6 +1306,13 @@ pub trait SessionController: Send + Sync {
             extension: "session_controller".to_string(),
             message: "read_live_session_status is unsupported".to_string(),
         })
+    }
+    /// Synchronous live-only capture from the same authoritative live session's inherited current
+    /// `WORKSPACE_POLICY` with no I/O; non-live target is `None`. Default: `None`.
+    ///
+    /// Spec: PROTO-API-06
+    fn live_status_paths(&self, _id: &SessionId) -> Option<StatusPaths> {
+        None
     }
 
     /// Admits an already-stored session into this process's live set. Its committed-metadata read

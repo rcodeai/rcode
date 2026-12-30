@@ -14,7 +14,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-const MAX_FRAME_BYTES: usize = 1_048_576;
+pub(crate) const MAX_FRAME_BYTES: usize = 1_048_576;
 const REPLY_CAPACITY: usize = 64;
 const REPLY_BYTES: usize = 8_388_608;
 const NOTIFICATION_CAPACITY: usize = 128;

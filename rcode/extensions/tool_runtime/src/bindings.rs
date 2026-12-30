@@ -2,7 +2,7 @@ use crate::config::{self, EditMode, EditRule, ToolRuntimeConfig, NAMESPACE};
 use rcode_config_contract::{
     ApplyTiming, ArraySyntax, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
-    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, GuideSource, InputSyntax,
     InputDeclaration, IntegerSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration,
     OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
@@ -220,6 +220,7 @@ const VIRTUAL_FILES_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     }),
     min_items: None, max_items: None, unique: false, rule: None,
 });
+static VIRTUAL_FILES_GUIDE_SOURCES: &[GuideSource] = &[GuideSource::VirtualPrefixes];
 
 const WORKSPACE_ROOT_GUIDE: &str = r#"`workspace_root` sets the boundary for built-in file tools and shell working directories.
 
@@ -273,6 +274,7 @@ const EDIT_SELECTION_GUIDE: &str = r#"`edit_mode` selects the default edit gramm
 - `agent` must be exactly `main` or `subagent`. For the other selectors, `*` matches zero or more characters; matching is case-sensitive against the whole value.
 - A missing attribute never satisfies a selector. The first rule whose present selectors all match wins; otherwise `edit_mode` applies.
 - `thinking_level` uses canonical thinking tokens; `default` means no explicit level and is distinct from `none`.
+- Selector values are open, not a closed inventory. `role` matches role names configured under `agent_runtime.roles`; discover the configured roles and their scopes through the public definition and guide at `config://definitions/agent_runtime.roles` and `config://guides/agent_runtime.roles`. `provider`, `model`, and `thinking_level` match the execution's reported provider and model identifiers and advertised thinking levels from the live model catalog (`/model ls` and `/model` completion). A rule may name any syntactically valid selector value even when it is currently unknown, and it matches only when an execution reports that exact value; no fixed built-in list is authoritative.
 
 Synthetic example (illustrative only):
 
@@ -314,6 +316,8 @@ Each rule accepts only `path` (required virtual target match text), optional `op
 
 The first matching rule wins over a provider's default action. A matched `deny` rejects before provider callbacks or approval; a matched `ask` requests approval; a matched `allow` authorizes only what the provider still permits, so read-only providers cannot be made writable and explicit rules or approval never bypass trust, scope, or generation checks.
 
+Registered virtual-file prefixes may be listed in the public appendix of this guide from current public registry metadata when available. That list is discovery information only and never closes the selector: any valid unreserved scheme is accepted in a rule whether or not a provider is registered for it, rules for currently unregistered or later-registered prefixes remain valid, and registration changes do not require a configuration reload.
+
 Synthetic example (illustrative only):
 
 ```toml
@@ -337,6 +341,8 @@ enable_builtin_fs = false
 const SUBAGENT_TOOLS_GUIDE: &str = r#"`enable_builtin_subagent_tool` exposes `spawn_subagent` and lets that child be resumed; `enable_custom_subagent` exposes `spawn_custom_subagent` for custom model, prompt, or iteration overrides and lets that child be resumed. `resume_subagent` is exposed while either switch is enabled.
 
 The bridges are bound once after startup validation only when a subagent spawner service is present. If no spawner was available then, later enabling these switches cannot create the missing bridge. Changes affect future tool lookups; a call that already resolved its tool keeps it. Both spawn tools describe `allowed_tools` as optional: omit it to inherit parent and role permissions, pass a subset to narrow them, or pass `[]` to disable all tools.
+
+Configured role names and descriptions are open configuration data, not a closed inventory: discover them through the public definition and guide at `config://definitions/agent_runtime.roles` and `config://guides/agent_runtime.roles`, or the runtime's current role discovery, and remember that an existing session keeps its frozen main role after later role edits.
 
 Synthetic example (illustrative only):
 
@@ -875,11 +881,12 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         FILE_POLICY_DEFAULT,
         FILE_POLICY_FINAL,
     )?;
-    register_presentation(
+    register_presentation_with_guide_sources(
         registration,
         VIRTUAL_FILES_PRESENTATION,
         "allow, deny, or ask virtual file operations by ordered rule",
         Some(VIRTUAL_FILES_GUIDE),
+        VIRTUAL_FILES_GUIDE_SOURCES,
         Some(VIRTUAL_FILES_SYNTAX),
         VIRTUAL_FILES_FIELD,
         VIRTUAL_FILES_DEFAULT,
@@ -917,6 +924,30 @@ pub(crate) fn register_presentation<T>(
     default_fact: FactKey<T>,
     final_fact: FactKey<T>,
 ) -> CoreResult<()> {
+    register_presentation_with_guide_sources(
+        registration,
+        key,
+        description,
+        guide,
+        &[],
+        syntax,
+        field,
+        default_fact,
+        final_fact,
+    )
+}
+
+fn register_presentation_with_guide_sources<T>(
+    registration: &OwnerRegistration,
+    key: PresentationKey,
+    description: &'static str,
+    guide: Option<&'static str>,
+    guide_sources: &'static [GuideSource],
+    syntax: Option<InputSyntax>,
+    field: FieldKey,
+    default_fact: FactKey<T>,
+    final_fact: FactKey<T>,
+) -> CoreResult<()> {
     let declaration = PresentationDeclaration::new(
         key,
         description,
@@ -926,6 +957,11 @@ pub(crate) fn register_presentation<T>(
     let declaration = match guide {
         Some(guide) => declaration.with_guide(guide),
         None => declaration,
+    };
+    let declaration = if guide_sources.is_empty() {
+        declaration
+    } else {
+        declaration.with_guide_sources(guide_sources)
     };
     let declaration = match syntax {
         Some(syntax) => declaration.with_syntax(syntax),
@@ -1872,6 +1908,39 @@ mod tests {
         let Some(InputSyntax::OneOf(one_of)) = syntax else { panic!("expected alternatives"); };
         assert!(matches!(one_of.alternatives[0], InputSyntax::Integer(IntegerSyntax { min: Some(50), .. })));
         assert!(matches!(one_of.alternatives[1], InputSyntax::ConstrainedString(_)));
+    }
+
+    #[test]
+    fn dynamic_guides_declare_public_metadata_and_open_selectors() {
+        // Spec: TOOL-API-06, CQC-API-02
+        let scope = scope(None);
+        let owner = owner(&scope);
+        let metadata = owner
+            .registry
+            .presentation_metadata()
+            .expect("verified metadata");
+        let virtual_files = metadata
+            .iter()
+            .find(|item| item.key().name() == "tool_runtime.virtual_files")
+            .expect("virtual files metadata");
+        assert_eq!(
+            virtual_files.guide_sources(),
+            VIRTUAL_FILES_GUIDE_SOURCES
+        );
+        static EXPECTED: &[GuideSource] = &[GuideSource::VirtualPrefixes];
+        assert_eq!(VIRTUAL_FILES_GUIDE_SOURCES, EXPECTED);
+        assert!(virtual_files
+            .guide()
+            .is_some_and(|guide| guide.contains("public appendix")));
+        let edit_rules = metadata
+            .iter()
+            .find(|item| item.key().name() == "tool_runtime.edit_rules")
+            .expect("edit rules metadata");
+        assert!(edit_rules.guide_sources().is_empty());
+        let guide = edit_rules.guide().expect("edit rules guide");
+        assert!(guide.contains("agent_runtime.roles"));
+        assert!(guide.contains("/model ls"));
+        assert!(guide.contains("open"));
     }
 
     #[test]

@@ -126,6 +126,31 @@ pub mod operation_message_kinds {
     pub const PROVIDER_AUTH_RESULT: &'static str = "provider.auth.result";
     pub const VAULT_KEY_FILE_FALLBACK: &'static str = "vault.key_file_fallback";
     pub const VAULT_KEY_MIGRATED: &'static str = "vault.key_migrated";
+
+    /// Every canonical operation-message kind constant in declaration order.
+    pub const ALL: &[&str] = &[
+        SESSION_CREATE,
+        SESSION_CLOSE,
+        SESSION_DELETE,
+        SESSION_MODEL_UPDATE,
+        CONFIG_RELOAD,
+        CONFIG_SET,
+        CONFIG_UNSET,
+        CONFIG_SAVE,
+        CONFIG_EXTENSION_CONFLICT,
+        CONFIG_EXTENSION_RESTART_REJECTED,
+        SUBAGENT_FAILED,
+        SUBAGENT_CANCELLED,
+        SUBAGENT_MAX_ITERATIONS,
+        MODEL_CATALOG_REFRESH,
+        BALANCE_REBALANCE,
+        CONTEXT_COMPACT,
+        PROVIDER_AUTH_ACTION,
+        PROVIDER_AUTH_CHALLENGE,
+        PROVIDER_AUTH_RESULT,
+        VAULT_KEY_FILE_FALLBACK,
+        VAULT_KEY_MIGRATED,
+    ];
 }
 
 /// A concise user-facing outcome for an operation or background trigger.
@@ -442,4 +467,40 @@ pub trait OperationReloader: Send + Sync {
         &self,
         operation: OperationContext,
     ) -> CoreResult<OperationResult<rcode_core::ConfigReloadOutcome>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operation_message_kinds;
+
+    #[test]
+    fn all_message_kinds_cover_the_canonical_constants_once() {
+        let canonical = [
+            operation_message_kinds::SESSION_CREATE,
+            operation_message_kinds::SESSION_CLOSE,
+            operation_message_kinds::SESSION_DELETE,
+            operation_message_kinds::SESSION_MODEL_UPDATE,
+            operation_message_kinds::CONFIG_RELOAD,
+            operation_message_kinds::CONFIG_SET,
+            operation_message_kinds::CONFIG_UNSET,
+            operation_message_kinds::CONFIG_SAVE,
+            operation_message_kinds::CONFIG_EXTENSION_CONFLICT,
+            operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED,
+            operation_message_kinds::SUBAGENT_FAILED,
+            operation_message_kinds::SUBAGENT_CANCELLED,
+            operation_message_kinds::SUBAGENT_MAX_ITERATIONS,
+            operation_message_kinds::MODEL_CATALOG_REFRESH,
+            operation_message_kinds::BALANCE_REBALANCE,
+            operation_message_kinds::CONTEXT_COMPACT,
+            operation_message_kinds::PROVIDER_AUTH_ACTION,
+            operation_message_kinds::PROVIDER_AUTH_CHALLENGE,
+            operation_message_kinds::PROVIDER_AUTH_RESULT,
+            operation_message_kinds::VAULT_KEY_FILE_FALLBACK,
+            operation_message_kinds::VAULT_KEY_MIGRATED,
+        ];
+        assert_eq!(operation_message_kinds::ALL, canonical.as_slice());
+        let unique: std::collections::HashSet<_> =
+            operation_message_kinds::ALL.iter().copied().collect();
+        assert_eq!(unique.len(), operation_message_kinds::ALL.len());
+    }
 }

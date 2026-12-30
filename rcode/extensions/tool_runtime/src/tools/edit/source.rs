@@ -5,7 +5,7 @@
 //! recorded out-of-band so the caller can authorize them and rerun staging on a probe store.
 
 use crate::policy;
-use crate::tools::fs::{self, AuthorizedFile};
+use crate::tools::fs::{self, AuthorizedFile, FileApprovalPreviewSource};
 use omp_edit::error::{EditError, EditResult, Rejection};
 use omp_edit::files::{FileRead, FileSource};
 use omp_edit::notebook;
@@ -148,12 +148,14 @@ impl AuthorizedSet {
 
     /// Authorizes every edit-effect target (including both ends of moves) first, then authorizes
     /// reads for existing targets before any file contents are read.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn load_initial(
         scope: &Scope,
         workspace_policy: &WorkspacePolicy,
         path_policy: PathPolicy,
         call_id: &str,
         description: Option<&str>,
+        preview: FileApprovalPreviewSource<'_>,
         inspection: &Inspection,
         mut mixed: Option<(&HashSet<PathBuf>, &mut Vec<(PathBuf, PathBuf)>)>,
     ) -> CoreResult<Self> {
@@ -221,6 +223,7 @@ impl AuthorizedSet {
                 Some(&to),
                 call_id,
                 description.as_deref(),
+                preview,
                 mixed.as_mut().map(|(_, resolved)| &mut **resolved),
             )
             .await?;
@@ -246,6 +249,7 @@ impl AuthorizedSet {
                 None,
                 call_id,
                 description.as_deref(),
+                preview,
                 mixed.as_mut().map(|(_, resolved)| &mut **resolved),
             )
             .await?;
@@ -264,12 +268,14 @@ impl AuthorizedSet {
 
     /// Authorizes newly discovered target paths (for example hashline tag-recovered paths or
     /// staged move destinations), loading contents only after their authorization succeeds.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn authorize_pending(
         &mut self,
         scope: &Scope,
         workspace_policy: &WorkspacePolicy,
         pending: Vec<PathBuf>,
         call_id: &str,
+        preview: FileApprovalPreviewSource<'_>,
         mut mixed: Option<(&HashSet<PathBuf>, &mut Vec<(PathBuf, PathBuf)>)>,
     ) -> CoreResult<bool> {
         let start = self.targets.len();
@@ -297,6 +303,7 @@ impl AuthorizedSet {
                 None,
                 call_id,
                 description.as_deref(),
+                preview,
                 mixed.as_mut().map(|(_, resolved)| &mut **resolved),
             )
             .await?;
@@ -368,6 +375,7 @@ impl AuthorizedSet {
                     None,
                     call_id,
                     description.as_deref(),
+                    FileApprovalPreviewSource::EditPreimage,
                 )
                 .await?;
                 let authorized = Arc::new(authorized);

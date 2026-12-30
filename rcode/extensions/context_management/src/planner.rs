@@ -27,9 +27,38 @@ mod native;
 pub(crate) const NATIVE_STRATEGY: &str = "native";
 pub(crate) const SUMMARY_STRATEGY: &str = "incremental_summary";
 
+/// One compact strategy registered by this build.
+#[derive(Clone, Copy)]
+pub(crate) struct StrategyDeclaration {
+    pub(crate) name: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) guide: &'static str,
+}
+
+pub(crate) const STRATEGY_DECLARATIONS: &[StrategyDeclaration] = &[
+    StrategyDeclaration {
+        name: NATIVE_STRATEGY,
+        label: "native compaction",
+        guide: "attempted only when the bound provider and model support it and it is compatible with the confirmed prefix.",
+    },
+    StrategyDeclaration {
+        name: SUMMARY_STRATEGY,
+        label: "incremental summary",
+        guide: "replaces only settled source windows with incremental summaries, extending the previous validated summary.",
+    },
+];
+
+/// Actual registered compaction strategy declarations in deterministic registry order.
+pub(crate) fn strategy_declarations() -> &'static [StrategyDeclaration] {
+    STRATEGY_DECLARATIONS
+}
+
 /// Actual registered compaction strategy names in deterministic registry order.
 pub(crate) fn strategy_names() -> Vec<String> {
-    vec![NATIVE_STRATEGY.to_string(), SUMMARY_STRATEGY.to_string()]
+    STRATEGY_DECLARATIONS
+        .iter()
+        .map(|declaration| declaration.name.to_string())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -123,12 +152,15 @@ fn manual_map(public_reason: &'static str) -> impl FnOnce(CoreError) -> ManualEr
     }
 }
 
+fn declared_strategy_label(name: &str) -> Option<&'static str> {
+    STRATEGY_DECLARATIONS
+        .iter()
+        .find(|declaration| declaration.name == name)
+        .map(|declaration| declaration.label)
+}
+
 fn strategy_label(name: &str) -> &'static str {
-    match name {
-        NATIVE_STRATEGY => "native compaction",
-        SUMMARY_STRATEGY => "incremental summary",
-        _ => "compaction strategy",
-    }
+    declared_strategy_label(name).unwrap_or("compaction strategy")
 }
 
 fn check_cancel(execution: &dyn ContextExecution) -> CoreResult<()> {
@@ -828,11 +860,7 @@ async fn manual_chain(
     loaded.effective_messages = effective.messages;
     loaded.native = native;
     loaded.dirty = false;
-    let strategy_name = match applied.as_str() {
-        NATIVE_STRATEGY => "native compaction",
-        SUMMARY_STRATEGY => "incremental summary",
-        _ => "the selected strategy",
-    };
+    let strategy_name = declared_strategy_label(&applied).unwrap_or("the selected strategy");
     Ok(format!("Compacted context using {strategy_name}"))
 }
 

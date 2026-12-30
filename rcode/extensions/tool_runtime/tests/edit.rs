@@ -12,8 +12,8 @@ use common::{
 use rcode_core::{BoxFuture, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
     hooks, keys, topics, AgentContextState, AgentId, ApprovalBroker, ApprovalOperation,
-    ApprovalOwner, ApprovalRequest, ContextMode, DialogMessage, FileAction, FileOperation,
-    FilePolicy, FileRule, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolPresentation,
+    ApprovalOwner, ApprovalRequest, ContextMode, DialogMessage, FileAction, FileApprovalPreview,
+    FileOperation, FilePolicy, FileRule, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolPresentation,
     ToolExecuteHookPayload, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
     ToolRegistry, ToolResultDisplay, ToolResultHookPayload, TurnId, TurnState,
 };
@@ -2849,4 +2849,353 @@ async fn edit_hook_rewritten_result_retains_actual_target_path() {
         markdown,
         "```diff\nb.txt\n-beta\n+BETA\n```"
     );
+}
+
+#[tokio::test]
+async fn approval_preview_edit_modes_and_internal_preimage_read() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace_dir(&temp);
+    let rules = json!([
+        {"path": "target.txt", "operation": "edit", "action": "ask"},
+        {"path": "target.txt", "operation": "read", "action": "ask"}
+    ]);
+    let target = workspace.join("target.txt");
+
+    write(&target, "alpha\nbeta\ngamma\n");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "replace", "file_policy": rules.clone() }),
+    ))
+    .await;
+    let owner = session_approval_owner(&root);
+    let scope = caller(&root);
+    let (results, requests) = execute_with_responses(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-replace",
+            "edit",
+            json!({
+                "path": "target.txt",
+                "old_string": "beta",
+                "new_string": "BETA"
+            }),
+        )],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(requests.len(), 2, "expected edit effect and internal preimage read");
+    match requests[0].preview.as_ref().expect("replace edit preview") {
+        FileApprovalPreview::Edit { mode, changes } => {
+            assert_eq!(mode, "replace");
+            let value: Value = serde_json::from_str(changes).expect("structured changes JSON");
+            assert_eq!(value["path"], "target.txt");
+            assert_eq!(value["old_string"], "beta");
+            assert_eq!(value["new_string"], "BETA");
+            assert_eq!(value["replace_all"], false);
+            for key in ["__rcode_call_id", "description", "edit_mode", "bgtask"] {
+                assert!(value.get(key).is_none(), "metadata leaked into changes: {changes}");
+            }
+        }
+        other => panic!("unexpected replace preview: {other:?}"),
+    }
+    assert_eq!(requests[1].preview, Some(FileApprovalPreview::EditPreimage));
+    assert!(
+        matches!(
+            &requests[1].operation,
+            ApprovalOperation::File { action, .. } if *action == FileOperation::Read
+        ),
+        "{:?}",
+        requests[1].operation
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("replace result"),
+        "alpha\nBETA\ngamma\n"
+    );
+
+    write(&target, "alpha\nbeta\ngamma\n");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "patch", "file_policy": rules.clone() }),
+    ))
+    .await;
+    let owner = session_approval_owner(&root);
+    let scope = caller(&root);
+    let (results, requests) = execute_with_responses(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-patch",
+            "edit",
+            json!({
+                "path": "target.txt",
+                "edits": [{ "op": "update", "diff": "@@\n-beta\n+BETA" }]
+            }),
+        )],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(requests.len(), 2);
+    match requests[0].preview.as_ref().expect("patch edit preview") {
+        FileApprovalPreview::Edit { mode, changes } => {
+            assert_eq!(mode, "patch");
+            let value: Value = serde_json::from_str(changes).expect("patch changes JSON");
+            assert_eq!(value["path"], "target.txt");
+            assert_eq!(
+                value["edits"],
+                json!([{ "op": "update", "diff": "@@\n-beta\n+BETA" }])
+            );
+        }
+        other => panic!("unexpected patch preview: {other:?}"),
+    }
+    assert_eq!(requests[1].preview, Some(FileApprovalPreview::EditPreimage));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("patch result"),
+        "alpha\nBETA\ngamma\n"
+    );
+
+    write(&target, "old\n");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "apply_patch", "file_policy": rules.clone() }),
+    ))
+    .await;
+    let owner = session_approval_owner(&root);
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: target.txt\n@@\n-old\n+new\n*** End Patch\n";
+    let (results, requests) = execute_with_responses(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-apply-patch",
+            "edit",
+            json!({ "input": input }),
+        )],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(requests.len(), 2);
+    match requests[0].preview.as_ref().expect("apply_patch edit preview") {
+        FileApprovalPreview::Edit { mode, changes } => {
+            assert_eq!(mode, "apply_patch");
+            assert_eq!(changes, input);
+        }
+        other => panic!("unexpected apply_patch preview: {other:?}"),
+    }
+    assert_eq!(requests[1].preview, Some(FileApprovalPreview::EditPreimage));
+    assert!(
+        matches!(
+            &requests[1].operation,
+            ApprovalOperation::File { action, .. } if *action == FileOperation::Read
+        ),
+        "{:?}",
+        requests[1].operation
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("apply_patch result"),
+        "new\n"
+    );
+
+    write(&target, "old\n");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "sloppy", "file_policy": rules.clone() }),
+    ))
+    .await;
+    let owner = session_approval_owner(&root);
+    let scope = caller(&root);
+    let sloppy_input = "@@:open target.txt\n@@:find\nold\n@@:rep\nnew\n";
+    let (results, requests) = execute_with_responses(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-sloppy",
+            "edit",
+            json!({ "_input": sloppy_input }),
+        )],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(requests.len(), 2);
+    match requests[0].preview.as_ref().expect("sloppy edit preview") {
+        FileApprovalPreview::Edit { mode, changes } => {
+            assert_eq!(mode, "sloppy");
+            assert_eq!(changes, sloppy_input);
+        }
+        other => panic!("unexpected sloppy preview: {other:?}"),
+    }
+    assert_eq!(requests[1].preview, Some(FileApprovalPreview::EditPreimage));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("sloppy result"),
+        "new\n"
+    );
+
+    write(&target, "one\ntwo\nthree\n");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "edit_mode": "hashline", "file_policy": rules }),
+    ))
+    .await;
+    let owner = session_approval_owner(&root);
+    let scope = caller(&root);
+    let (read_results, read_requests) = execute_with_responses(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-hashline-read",
+            "read",
+            json!({ "path": "target.txt" }),
+        )],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(!read_results[0].is_error, "{}", read_results[0].output);
+    assert_eq!(read_requests.len(), 1);
+    assert_eq!(
+        read_requests[0].preview,
+        Some(FileApprovalPreview::Read {
+            start_line: None,
+            end_line: None,
+            start_char: None,
+            end_char: None,
+        })
+    );
+    let tag = hashline_tag(&read_results[0].output);
+    let hashline_input = format!("[target.txt#{tag}]\nPUT 2.=2:\n+TWO\n");
+    let (results, requests) = execute_with_responses(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-hashline-edit",
+            "edit",
+            json!({ "input": hashline_input.clone() }),
+        )],
+        |_| ApprovalResponse::Allow,
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(requests.len(), 2);
+    match requests[0].preview.as_ref().expect("hashline edit preview") {
+        FileApprovalPreview::Edit { mode, changes } => {
+            assert_eq!(mode, "hashline");
+            assert_eq!(changes, &hashline_input);
+        }
+        other => panic!("unexpected hashline preview: {other:?}"),
+    }
+    assert_eq!(requests[1].preview, Some(FileApprovalPreview::EditPreimage));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("hashline result"),
+        "one\nTWO\nthree\n"
+    );
+}
+
+#[tokio::test]
+async fn approval_preview_edit_move_and_delete_paths_defer_effects() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace_dir(&temp);
+    let move_source = workspace.join("move-src.txt");
+    let move_destination = workspace.join("move-dst.txt");
+    let delete_target = workspace.join("delete-me.txt");
+    write(&move_source, "old\n");
+    write(&delete_target, "remove me\n");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({
+            "edit_mode": "apply_patch",
+            "file_policy": [
+                {"path": "move-src.txt", "operation": "edit", "action": "ask"},
+                {"path": "move-dst.txt", "operation": "edit", "action": "ask"},
+                {"path": "delete-me.txt", "operation": "edit", "action": "ask"}
+            ]
+        }),
+    ))
+    .await;
+    let owner = session_approval_owner(&root);
+    let caller = caller(&root);
+    let input = "*** Begin Patch\n\
+        *** Update File: move-src.txt\n\
+        *** Move to: move-dst.txt\n\
+        @@\n\
+        -old\n\
+        +new\n\
+        *** Delete File: delete-me.txt\n\
+        *** End Patch\n";
+    let (results, requests) = execute_with_responses(
+        &caller,
+        &owner,
+        vec![call(
+            "preview-move-delete",
+            "edit",
+            json!({ "input": input }),
+        )],
+        |request| {
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Edit {
+                    mode: "apply_patch".to_string(),
+                    changes: input.to_string(),
+                })
+            );
+            assert_eq!(
+                std::fs::read_to_string(&move_source).expect("move source intact"),
+                "old\n"
+            );
+            assert!(!move_destination.exists(), "move destination created before approval");
+            assert_eq!(
+                std::fs::read_to_string(&delete_target).expect("delete target intact"),
+                "remove me\n"
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(requests.len(), 2, "expected move and delete edit approvals");
+    match &requests[0].operation {
+        ApprovalOperation::File {
+            action,
+            path,
+            resolved_path,
+            destination,
+            resolved_destination,
+            ..
+        } => {
+            assert_eq!(*action, FileOperation::Edit);
+            assert_eq!(path, &move_source);
+            assert_eq!(resolved_path, &move_source);
+            assert_eq!(destination.as_deref(), Some(move_destination.as_path()));
+            assert_eq!(
+                resolved_destination.as_deref(),
+                Some(move_destination.as_path())
+            );
+        }
+        other => panic!("unexpected move approval operation: {other:?}"),
+    }
+    match &requests[1].operation {
+        ApprovalOperation::File {
+            action,
+            path,
+            resolved_path,
+            destination,
+            resolved_destination,
+            ..
+        } => {
+            assert_eq!(*action, FileOperation::Edit);
+            assert_eq!(path, &delete_target);
+            assert_eq!(resolved_path, &delete_target);
+            assert!(destination.is_none());
+            assert!(resolved_destination.is_none());
+        }
+        other => panic!("unexpected delete approval operation: {other:?}"),
+    }
+    assert!(!move_source.exists(), "move source remained after approval");
+    assert_eq!(
+        std::fs::read_to_string(&move_destination).expect("moved destination"),
+        "new\n"
+    );
+    assert!(!delete_target.exists(), "delete target remained after approval");
 }

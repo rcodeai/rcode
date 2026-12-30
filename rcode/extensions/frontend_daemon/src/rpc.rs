@@ -5,6 +5,7 @@
 use crate::codec::{read_frame, FrameRead, FrameReader};
 use crate::outbound::{
     OutboundQueue, ReliableNotificationWriteGate, ReliableNotificationWritePoll,
+    MAX_FRAME_BYTES as OUTBOUND_MAX_FRAME_BYTES,
 };
 use crate::status_api::{self, Bar};
 use crate::{
@@ -28,8 +29,8 @@ use rcode_protocol::{
     OperationContext, OperationId, OperationIdIssuer, OperationMessage, OperationReloader,
     OperationResult, OperationSource, ProviderModelInfo, ProviderRegistry,
     RegisteredCommand, AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent,
-    SessionId, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
-    ApprovalBroker, ApprovalOwner,
+    SessionId, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore,
+    ApprovalBroker, ApprovalOperation, ApprovalOwner, ApprovalRequest,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, is_root_tool_presentation, ToolPresentation, TurnCompletedEvent, TurnId,
     SystemInjectionCommittedEvent, TurnInjectionUpdatedEvent, TurnStartedEvent,
@@ -56,6 +57,8 @@ const FORWARD_CONTROL_CAPACITY: usize = 64;
 const STATUS_WATCH_CAPACITY: usize = 64;
 const MAX_TURN_METRICS_PAGE_BYTES: usize = 128 * 1024;
 const MAX_TURN_STATUS_RESPONSE_BYTES: usize = 128 * 1024;
+const APPROVAL_PREVIEW_MAX_LIMIT: usize = 16_384;
+const APPROVAL_PREVIEW_DEFAULT_LIMIT: usize = 16_384;
 const EVENT_DEDUP_CAPACITY: usize = 256;
 
 /// Private marker establishes a monotonic cutoff in the connection's one ordered event stream.
@@ -902,7 +905,7 @@ struct RpcRequest {
 }
 
 #[derive(Serialize)]
-struct ResultFrame<'a> { jsonrpc: &'static str, id: &'a Value, result: &'a Value }
+struct ResultFrame<'a, T: Serialize> { jsonrpc: &'static str, id: &'a Value, result: &'a T }
 #[derive(Serialize)]
 struct ErrorFrame<'a> { jsonrpc: &'static str, id: &'a Value, error: &'a RpcError }
 #[derive(Serialize)]
@@ -1264,6 +1267,16 @@ struct ApprovalResponseParams {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ApprovalPreviewReadParams {
+    session_id: SessionId,
+    request_id: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    offset: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    limit: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SubagentViewParams { session_id: SessionId, child_agent_id: AgentId }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1562,34 +1575,50 @@ async fn dispatch(
         }
         "approval.list" => {
             let SessionParams { session_id } = fixed_params(params)?;
-            let local_scope = lock_or_recover(&state.approvals)
-                .owners
-                .get(&session_id)
-                .map(|entry| entry.scope_id);
-            let controller = session_controller(scope)?;
-            let Some(status) = controller
-                .read_live_session_status(&session_id, false)
-                .await
-                .map_err(|_| fixed_value_error())?
-            else {
-                if let Some(scope_id) = local_scope {
-                    close_session_approval(state, &session_id, scope_id);
-                }
-                return Err(fixed_value_error());
+            let requests = approval_snapshot(state, scope, &session_id).await?;
+            let Some(id) = id.as_ref() else {
+                return Ok(Value::Null);
             };
-            let approvals = lock_or_recover(&state.approvals);
-            let entry = approvals.owners.get(&session_id).ok_or_else(fixed_value_error)?;
-            if entry.scope_id != status.scope_id {
-                return Err(fixed_value_error());
+            if !result_frame_fits(id, &requests) {
+                let paged: Vec<PagedApprovalRequest<'_>> = requests
+                    .iter()
+                    .map(|request| PagedApprovalRequest {
+                        request_id: &request.request_id,
+                        session_id: &request.session_id,
+                        agent_id: &request.agent_id,
+                        turn_id: &request.turn_id,
+                        call_id: &request.call_id,
+                        description: &request.description,
+                        operation: &request.operation,
+                        preview_paged: request.preview.is_some().then_some(true),
+                    })
+                    .collect();
+                return serde_json::to_value(paged).map_err(|_| RpcError::internal());
             }
-            serde_json::to_value(entry.owner.snapshot()).map_err(|_| RpcError::internal())
+            serde_json::to_value(&requests).map_err(|_| RpcError::internal())
+        }
+        "approval.preview.read" => {
+            let ApprovalPreviewReadParams {
+                session_id,
+                request_id,
+                offset,
+                limit,
+            } = fixed_params(params)?;
+            let limit = limit.unwrap_or(APPROVAL_PREVIEW_DEFAULT_LIMIT);
+            if !(1..=APPROVAL_PREVIEW_MAX_LIMIT).contains(&limit) {
+                return Err(RpcError::invalid_params());
+            }
+            let preview_json =
+                approval_preview_json(state, scope, &session_id, &request_id).await?;
+            let page = preview_page(preview_json.as_ref(), offset.unwrap_or(0), limit)?;
+            serde_json::to_value(page).map_err(|_| RpcError::internal())
         }
         "approval.respond" => {
             let ApprovalResponseParams { request_id, allow, what_to_do_instead } = fixed_params(params)?;
             let (session_id, owner_scope) = {
                 let approvals = lock_or_recover(&state.approvals);
                 approvals.owners.iter()
-                    .find(|(_, entry)| entry.owner.snapshot().iter().any(|request| request.request_id == request_id))
+                    .find(|(_, entry)| entry.owner.contains_request(&request_id))
                     .map(|(session_id, entry)| (session_id.clone(), entry.scope_id))
                     .ok_or_else(fixed_value_error)?
             };
@@ -1626,16 +1655,6 @@ async fn dispatch(
             let metrics = scope.service::<dyn MetricsReader>().map(|reader| reader.global_snapshot());
             serde_json::to_value(json!({"status":"ok","config_version":scope.config().version(),"metrics":metrics}))
                 .map_err(|_| RpcError::internal())
-        }
-        "status.get" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Params { #[serde(default)] session_id: Option<SessionId> }
-            let Params { session_id } = fixed_params(params)?;
-            let items = scope.service::<StatusBarRegistry>()
-                .map_or_else(BTreeMap::new, |registry| registry.items(scope, session_id.as_ref()));
-            let rendered: Vec<String> = items.values().filter(|value| !value.is_empty()).cloned().collect();
-            serde_json::to_value(json!({"items":items,"rendered":rendered})).map_err(|_| RpcError::internal())
         }
         "session.create" => {
             let params: CreateParams = fixed_params(params)?;
@@ -1994,6 +2013,125 @@ async fn dispatch(
         }
         _ => Err(RpcError::method_not_found()),
     }
+}
+
+#[derive(Serialize)]
+struct PagedApprovalRequest<'a> {
+    request_id: &'a str,
+    session_id: &'a SessionId,
+    agent_id: &'a AgentId,
+    turn_id: &'a TurnId,
+    call_id: &'a str,
+    description: &'a str,
+    operation: &'a ApprovalOperation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_paged: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ApprovalPreviewPage {
+    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+}
+
+async fn approval_snapshot(
+    state: &ConnectionState,
+    scope: &Scope,
+    session_id: &SessionId,
+) -> Result<Vec<ApprovalRequest>, RpcError> {
+    let local_scope = lock_or_recover(&state.approvals)
+        .owners
+        .get(session_id)
+        .map(|entry| entry.scope_id);
+    let controller = session_controller(scope)?;
+    let Some(status) = controller
+        .read_live_session_status(session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?
+    else {
+        if let Some(scope_id) = local_scope {
+            close_session_approval(state, session_id, scope_id);
+        }
+        return Err(fixed_value_error());
+    };
+    let approvals = lock_or_recover(&state.approvals);
+    let entry = approvals.owners.get(session_id).ok_or_else(fixed_value_error)?;
+    if entry.scope_id != status.scope_id {
+        return Err(fixed_value_error());
+    }
+    Ok(entry.owner.snapshot())
+}
+
+fn result_frame_fits<T: Serialize>(id: &Value, result: &T) -> bool {
+    let frame = ResultFrame {
+        jsonrpc: JSONRPC_VERSION,
+        id,
+        result,
+    };
+    let mut counter = SerializedSizeCounter {
+        bytes: 0,
+        limit: OUTBOUND_MAX_FRAME_BYTES.saturating_sub(1),
+    };
+    serde_json::to_writer(&mut counter, &frame).is_ok()
+}
+
+async fn approval_preview_json(
+    state: &ConnectionState,
+    scope: &Scope,
+    session_id: &SessionId,
+    request_id: &str,
+) -> Result<Arc<str>, RpcError> {
+    let local_scope = lock_or_recover(&state.approvals)
+        .owners
+        .get(session_id)
+        .map(|entry| entry.scope_id);
+    let controller = session_controller(scope)?;
+    let Some(status) = controller
+        .read_live_session_status(session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?
+    else {
+        if let Some(scope_id) = local_scope {
+            close_session_approval(state, session_id, scope_id);
+        }
+        return Err(fixed_value_error());
+    };
+    let approvals = lock_or_recover(&state.approvals);
+    let entry = approvals.owners.get(session_id).ok_or_else(fixed_value_error)?;
+    if entry.scope_id != status.scope_id {
+        return Err(fixed_value_error());
+    }
+    entry
+        .owner
+        .preview_json(request_id)
+        .ok_or_else(fixed_value_error)
+}
+
+fn preview_page(
+    json: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<ApprovalPreviewPage, RpcError> {
+    if offset > json.len() || !json.is_char_boundary(offset) {
+        return Err(RpcError::invalid_params());
+    }
+    let source = &json[offset..];
+    let mut end = offset;
+    let mut collected = 0usize;
+    let mut next_offset = None;
+    for (relative, character) in source.char_indices() {
+        if collected == limit {
+            next_offset = Some(offset + relative);
+            break;
+        }
+        end = offset + relative + character.len_utf8();
+        collected += 1;
+    }
+    Ok(ApprovalPreviewPage {
+        content: json[offset..end].to_owned(),
+        next_offset,
+    })
 }
 
 async fn state_control(

@@ -61,6 +61,7 @@ fn apply_tui_test_view_with_roles(
     let active_turns = std::collections::HashMap::new();
     let busy = std::collections::HashSet::new();
     let status_items = std::collections::BTreeMap::new();
+    let status_kinds = std::collections::BTreeMap::new();
     let view = crate::surface::UiView {
         provider_registry: None,
         config: &resolved,
@@ -78,6 +79,7 @@ fn apply_tui_test_view_with_roles(
         tool_result_mode: resolved.cli.tool_result_mode,
         prompt_explicit: false,
         status_items: &status_items,
+        status_kinds,
         tool_summaries: &[],
         active_turns: &active_turns,
         busy: &busy,

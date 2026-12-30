@@ -2751,8 +2751,59 @@ fn load_babel_syntax() -> Option<SyntaxDefinition> {
     Some(syntax)
 }
 
-static DEFAULT_SYNTAX_SET: LazyLock<SyntaxSet> =
-    LazyLock::new(SyntaxSet::load_defaults_newlines);
+/// Minimal original TOML grammar for approval previews (`CLI-API-03`).
+///
+/// Syntect's default set has no TOML grammar; this small subset covers table headers, keys,
+/// strings, comments, booleans and numbers without adding an external asset dependency.
+const TOML_SYNTAX: &str = r#"%YAML 1.2
+---
+name: TOML
+file_extensions:
+  - toml
+scope: source.toml
+contexts:
+  main:
+    - match: '#.*$'
+      scope: comment.line.number-sign.toml
+    - match: '^\s*(\[\[?[^]]+\]\]?)'
+      captures:
+        1: entity.name.tag.toml
+    - match: '^\s*([A-Za-z0-9_.-]+)(?=\s*=)'
+      captures:
+        1: variable.other.key.toml
+    - match: '"'
+      scope: punctuation.definition.string.begin.toml
+      push:
+        - meta_scope: string.quoted.double.toml
+        - match: '\\.'
+          scope: constant.character.escape.toml
+        - match: '"'
+          scope: punctuation.definition.string.end.toml
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.toml
+      push:
+        - meta_scope: string.quoted.single.toml
+        - match: "'"
+          scope: punctuation.definition.string.end.toml
+          pop: true
+    - match: '\b(true|false)\b'
+      scope: constant.language.boolean.toml
+    - match: '\b[+-]?[0-9][0-9_]*(\.[0-9_]+)?([eE][+-]?[0-9]+)?\b'
+      scope: constant.numeric.toml
+"#;
+
+fn load_toml_syntax() -> Option<SyntaxDefinition> {
+    SyntaxDefinition::load_from_str(TOML_SYNTAX, true, None).ok()
+}
+
+static DEFAULT_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
+    if let Some(toml) = load_toml_syntax() {
+        builder.add(toml);
+    }
+    builder.build()
+});
 
 static EXTENDED_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
     let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
@@ -2920,6 +2971,7 @@ static LANGUAGE_ALIASES: &[LanguageAlias] = &[
     LanguageAlias { label: "py", set: SyntaxSetKind::Default, target: LanguageTarget::Token("python") },
     LanguageAlias { label: "python3", set: SyntaxSetKind::Default, target: LanguageTarget::Token("python") },
     LanguageAlias { label: "golang", set: SyntaxSetKind::Default, target: LanguageTarget::Token("go") },
+    LanguageAlias { label: "toml", set: SyntaxSetKind::Default, target: LanguageTarget::Name("TOML") },
 ];
 
 fn syntax_set(kind: SyntaxSetKind) -> &'static SyntaxSet {
@@ -3116,6 +3168,71 @@ pub(crate) fn highlight_shell(command: &str, shell_type: &str) -> Vec<Line<'stat
             line_from_row(&row)
         })
         .collect()
+}
+
+/// Highlights untrusted file preview content for an approval display without interpreting
+/// controls (`CLI-API-03`).
+///
+/// `token` is a language alias, syntax token or file extension; `None`, an unknown token or
+/// disabled highlighting uses the plain fallback. Content first receives the shared reversible
+/// preview encoding (LF preserved, other controls as `\u{..}`, literal `\` doubled); every `\n`
+/// segment (including empty and trailing lines) becomes one row so whitespace and empty content
+/// stay visible.
+pub(crate) fn highlight_preview(
+    content: &str,
+    token: Option<&str>,
+    highlight: bool,
+) -> Vec<Line<'static>> {
+    let encoded = crate::approval::display_preview_text(content);
+    let code_style = Style::default().fg(CODE_COLOR);
+    let selected = if highlight {
+        token
+            .and_then(syntax_for_info)
+            .filter(|selected| selected.syntax.name != "Plain Text")
+    } else {
+        None
+    };
+    if let Some(selected) = selected {
+        if let Some(lines) = highlight_preview_with_syntax(&encoded, selected, code_style) {
+            return lines;
+        }
+    }
+    encoded
+        .split('\n')
+        .map(|raw| Line::raw(raw.to_string()))
+        .collect()
+}
+
+fn highlight_preview_with_syntax(
+    content: &str,
+    selected: SelectedSyntax,
+    base: Style,
+) -> Option<Vec<Line<'static>>> {
+    let set_kind = selected.set;
+    let mut parse_state = ParseState::new(selected.syntax);
+    let mut stack = ScopeStack::new();
+    let mut rows = Vec::new();
+    for raw in content.split('\n') {
+        let line = format!("{raw}\n");
+        let ops = parse_state.parse_line(&line, syntax_set(set_kind)).ok()?;
+        let mut row = Row::new(true);
+        let mut position = 0usize;
+        for (offset, op) in ops {
+            let end = offset.min(raw.len());
+            if end > position {
+                let style = token_style(base, scope_style(&stack));
+                row.push_span(&raw[position..end], base, Some(style));
+            }
+            let _ = stack.apply(&op);
+            position = end;
+        }
+        if position < raw.len() {
+            let style = token_style(base, scope_style(&stack));
+            row.push_span(&raw[position..], base, Some(style));
+        }
+        rows.push(line_from_row(&row));
+    }
+    Some(rows)
 }
 
 fn line_from_row(row: &Row) -> Line<'static> {

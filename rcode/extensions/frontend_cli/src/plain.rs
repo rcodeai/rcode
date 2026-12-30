@@ -781,6 +781,72 @@ mod tests {
         assert_eq!(decision.await, ApprovalDecision::Deny(None));
     }
 
+    #[tokio::test]
+    async fn plain_prints_complete_file_preview_inertly() {
+        use rcode_protocol::{
+            AgentId, ApprovalBroker, ApprovalOperation, FileApprovalPreview, FileOperation,
+            SessionId, TurnId,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let broker = ApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let content = format!("first line\n{}second\u{1b}[31m tail\n", "x".repeat(400));
+        let _decision = broker.request_with_preview(
+            SessionId::new("session"),
+            AgentId::new("agent"),
+            TurnId::new("turn"),
+            "call".into(),
+            "write the note",
+            ApprovalOperation::File {
+                action: FileOperation::Write,
+                workspace_root: "/workspace".into(),
+                path: "notes.txt".into(),
+                resolved_path: "/workspace/notes.txt".into(),
+                destination: None,
+                resolved_destination: None,
+            },
+            FileApprovalPreview::Write {
+                content: content.clone(),
+            },
+        );
+        let request = owner.snapshot().remove(0);
+        let (input, _input_writer) = tokio::io::duplex(64);
+        let (output, mut output_reader) = tokio::io::duplex(8192);
+        let mut surface = PlainSurface::new(
+            Box::new(tokio::io::BufReader::new(input)),
+            Box::new(output),
+        );
+        surface.interactive = true;
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let mut rendered = String::new();
+        let mut bytes = [0; 1024];
+        loop {
+            let count = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                output_reader.read(&mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_ne!(count, 0);
+            rendered.push_str(&String::from_utf8_lossy(&bytes[..count]));
+            if rendered.contains("Deny with feedback: ") {
+                break;
+            }
+        }
+        let expected = format!(
+            "Preview: Proposed write\nfirst line\n{}second\\u{{1b}}[31m tail\n",
+            "x".repeat(400)
+        );
+        assert!(rendered.contains(&expected));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains("..."));
+    }
+
     #[test]
     fn allow_code_requires_exact_request_code() {
         assert!(line_is_allow("allow 4821", "4821"));

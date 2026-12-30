@@ -10,20 +10,24 @@ mod catalog;
 mod transaction;
 
 use crate::editor;
-use crate::{lock, LoaderCore};
-use rcode_config_contract::{BindingRegistry, EditorError};
+use crate::{lock, LoaderCore, ReloadPermit};
+use rcode_config_contract::{BindingGraph, BindingRegistry, EditorError, GuideSource};
 use rcode_core::{ConfigPath, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    FileAction, FileOperation, VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult,
-    VirtualFileExpected, VirtualFileFeedback, VirtualFileProvider, VirtualFileRegistration,
-    VirtualFileRegistry, VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion,
+    FileAction, FileOperation, StatusBarRegistry, ToolRegistry, VirtualFileChange,
+    VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected, VirtualFileFeedback,
+    VirtualFileProvider, VirtualFileRegistration, VirtualFileRegistry, VirtualFileRequest,
+    VirtualFileSnapshot, VirtualFileVersion,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::OwnedMutexGuard;
 
 /// URI prefix registered by this extension (`CFG-API-11`).
 const PREFIX: &str = "config";
+
+/// Token cache key component for the keyless `batch` route (`CFG-API-11`).
+pub(super) const BATCH_TOKEN_KEY: &str = "batch";
 
 /// Fixed `(reason, remediation)` line pair for one provider failure category (`CFG-API-11`).
 type ProviderDiagnostic = (&'static str, &'static str);
@@ -47,6 +51,14 @@ const ROUTE_INVALID: ProviderDiagnostic = (
 const ROUTE_READ_ONLY: ProviderDiagnostic = (
     "config metadata routes are read-only",
     "Use Read with config://groups/, config://definitions/<key>, or config://guides/<key>; change settings with config://values/<key>.",
+);
+const BATCH_WRITE_ONLY: ProviderDiagnostic = (
+    "config batch is write-only",
+    "Use Write with config://batch and a TOML document of registered settings.",
+);
+const BATCH_INPUT_INVALID: ProviderDiagnostic = (
+    "config batch must contain registered nonexecutable settings",
+    "Submit a nonempty TOML document using exact keys from config://groups/ and no executable strings.",
 );
 const READ_WRITE_ONLY: ProviderDiagnostic = (
     "config value is write-only and cannot be read",
@@ -126,10 +138,10 @@ fn map_editor_error(error: EditorError) -> CoreError {
 /// Route kind component of a stable opaque token key (`CFG-API-11`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum VirtualFileRouteKind {
+    Batch,
     Values,
     Groups,
     Definitions,
-    Guides,
 }
 
 /// Token intent kind component of a stable opaque token key (`CFG-API-11`).
@@ -137,6 +149,7 @@ pub(super) enum VirtualFileRouteKind {
 pub(super) enum VirtualFileTokenKind {
     Readable,
     BlindWrite,
+    BlindBatch,
 }
 
 struct VirtualFileTokenEntry {
@@ -144,14 +157,21 @@ struct VirtualFileTokenEntry {
     readable_authorized: bool,
 }
 
+struct GuideTokenEntry {
+    version: VirtualFileVersion,
+    body: String,
+}
+
 /// Process-local, value-free token cache stable per accepted loader epoch (`CFG-API-11`).
 ///
 /// Tokens are opaque allocation identities and never derive from configuration values,
 /// secrets, or existence. Repeated calls in the same epoch reuse one token per
-/// `(route, canonical key/prefix, kind)`; advancing the epoch clears the maps and assigns
-/// fresh monotonic ids so stale tokens can never validate again. Readable tokens also track a
-/// separate proof flag, set only after a safe released projection is observed for that exact
-/// token in the current epoch; Edit CAS requires it.
+/// `(route, canonical key/prefix, kind)`; advancing the epoch clears the value/commit CAS
+/// entries and assigns fresh monotonic ids so stale tokens can never validate again. Readable
+/// tokens also track a separate proof flag, set only after a safe released projection is
+/// observed for that exact token in the current epoch; Edit CAS requires it. Guide tokens live
+/// in a separate cache keyed per canonical public key and change only when the exact composed
+/// public body changes, surviving unrelated configuration epoch advances.
 #[derive(Default)]
 pub(super) struct VirtualFileTokenCache {
     epoch: u64,
@@ -160,6 +180,7 @@ pub(super) struct VirtualFileTokenCache {
         (VirtualFileRouteKind, VirtualFileTokenKind),
         HashMap<String, VirtualFileTokenEntry>,
     >,
+    guides: HashMap<String, GuideTokenEntry>,
 }
 
 impl VirtualFileTokenCache {
@@ -176,8 +197,7 @@ impl VirtualFileTokenCache {
         {
             return existing.version.clone();
         }
-        self.next_id = self.next_id.wrapping_add(1);
-        let token = VirtualFileVersion(format!("config-{}", self.next_id));
+        let token = self.next_token();
         self.entries.entry((route, kind)).or_default().insert(
             canonical.to_string(),
             VirtualFileTokenEntry {
@@ -186,6 +206,39 @@ impl VirtualFileTokenCache {
             },
         );
         token
+    }
+
+    /// Issues or reuses the one stable opaque token for a `guides` read bound to the exact
+    /// composed public body (`CFG-API-11`). A changed body replaces the single per-key entry
+    /// with a fresh token instead of accumulating entries per read; unrelated configuration
+    /// epoch advances leave unchanged public guide bodies untouched.
+    pub(super) fn issue_guide(&mut self, canonical: &str, body: &str) -> VirtualFileVersion {
+        if let Some(existing) = self.guides.get(canonical) {
+            if existing.body == body {
+                return existing.version.clone();
+            }
+        }
+        let token = self.next_token();
+        self.guides.insert(
+            canonical.to_string(),
+            GuideTokenEntry {
+                version: token.clone(),
+                body: body.to_string(),
+            },
+        );
+        token
+    }
+
+    /// Prunes guide cache entries that no longer correspond to current verified public guide
+    /// metadata (`CFG-API-11`), keeping one bounded entry per public key.
+    pub(super) fn prune_guides(&mut self, active: &[String]) {
+        let active: HashSet<&str> = active.iter().map(String::as_str).collect();
+        self.guides.retain(|canonical, _| active.contains(canonical.as_str()));
+    }
+
+    fn next_token(&mut self) -> VirtualFileVersion {
+        self.next_id = self.next_id.wrapping_add(1);
+        VirtualFileVersion(format!("config-{}", self.next_id))
     }
 
     /// Stable token identity for the current epoch, independent of projection proof.
@@ -212,7 +265,9 @@ impl VirtualFileTokenCache {
         kind: VirtualFileTokenKind,
     ) -> bool {
         match kind {
-            VirtualFileTokenKind::BlindWrite => self.verify(version, route, canonical, kind),
+            VirtualFileTokenKind::BlindWrite | VirtualFileTokenKind::BlindBatch => {
+                self.verify(version, route, canonical, kind)
+            }
             VirtualFileTokenKind::Readable => {
                 route == VirtualFileRouteKind::Values
                     && self
@@ -260,11 +315,17 @@ impl VirtualFileTokenCache {
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
     }
+
+    #[cfg(test)]
+    pub(super) fn guide_entry_count(&self) -> usize {
+        self.guides.len()
+    }
 }
 
 /// One parsed `config://` suffix route (`CFG-API-11`).
 #[derive(Clone, Debug)]
 enum VirtualRoute {
+    Batch,
     Values(ConfigPath),
     Groups(Vec<String>),
     Definitions(ConfigPath),
@@ -273,6 +334,9 @@ enum VirtualRoute {
 
 /// Parses the exact opaque suffix after `config://` into one canonical route.
 fn parse_route(raw: &str) -> CoreResult<VirtualRoute> {
+    if raw == "batch" {
+        return Ok(VirtualRoute::Batch);
+    }
     if raw == "groups" {
         return Err(provider_error(ROUTE_GROUPS_TRAILING_SLASH));
     }
@@ -361,6 +425,50 @@ impl ConfigVirtualFileProvider {
     }
 }
 
+/// Resolves only declared closed `GuideSource` variants from current public Protocol registry
+/// metadata (`CFG-API-11`, `CFG-ACC-43`). Never invokes definition/presentation callbacks,
+/// reads configuration values, or performs I/O.
+fn resolve_public_guide_sources(
+    scope: &Scope,
+    sources: &[GuideSource],
+) -> catalog::PublicGuideSources {
+    let wants_status = sources
+        .iter()
+        .any(|source| matches!(*source, GuideSource::StatusVariables));
+    let wants_tools = sources
+        .iter()
+        .any(|source| matches!(*source, GuideSource::ToolNames));
+    let wants_prefixes = sources
+        .iter()
+        .any(|source| matches!(*source, GuideSource::VirtualPrefixes));
+    catalog::PublicGuideSources {
+        status_variables: if wants_status {
+            scope
+                .service::<StatusBarRegistry>()
+                .map(|registry| registry.declarations())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        tool_names: if wants_tools {
+            scope
+                .service::<ToolRegistry>()
+                .map(|registry| registry.public_names())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        virtual_prefixes: if wants_prefixes {
+            scope
+                .service::<VirtualFileRegistry>()
+                .map(|registry| registry.prefixes())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 #[async_trait::async_trait]
 impl VirtualFileProvider for ConfigVirtualFileProvider {
     async fn read(&self, _scope: &Scope, request: &VirtualFileRequest) -> CoreResult<Option<VirtualFileSnapshot>> {
@@ -370,6 +478,23 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
             .map_err(map_editor_error)?;
         let route = parse_route(&request.path)?;
         let snapshot = match (route, request.intent) {
+            (VirtualRoute::Batch, FileOperation::Write) => {
+                // Blind metadata-only batch preimage: no document, value, or existence read.
+                let version = core.virtual_file_token(
+                    VirtualFileRouteKind::Batch,
+                    BATCH_TOKEN_KEY,
+                    VirtualFileTokenKind::BlindBatch,
+                );
+                drop(transaction);
+                Some(VirtualFileSnapshot {
+                    text: String::new(),
+                    version,
+                    feedback: None,
+                })
+            }
+            (VirtualRoute::Batch, FileOperation::Read | FileOperation::Edit) => {
+                return Err(provider_error(BATCH_WRITE_ONLY));
+            }
             (VirtualRoute::Values(path), FileOperation::Write) => {
                 if !crate::transaction::valid_overlay_path(path.segments()) {
                     return Err(provider_error(PATH_FORBIDDEN));
@@ -440,17 +565,18 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
                 let registry = Self::registry(&scope);
                 let graph =
                     catalog::verify_bindings(registry.as_deref()).map_err(map_catalog_error)?;
-                let text = catalog::guide_text(&graph, &path);
-                match text {
+                let active_guides = catalog::guide_keys(&graph);
+                core.prune_guide_tokens(&active_guides);
+                let guide = catalog::guide_spec(&graph, &path).map(|spec| {
+                    let public = resolve_public_guide_sources(&scope, spec.sources);
+                    catalog::compose_guide(&spec, &public)
+                });
+                match guide {
                     Some(text) => {
-                        let version = core.virtual_file_token(
-                            VirtualFileRouteKind::Guides,
-                            &canonical,
-                            VirtualFileTokenKind::Readable,
-                        );
+                        let version = core.virtual_file_guide_token(&canonical, &text);
                         drop(transaction);
                         Some(VirtualFileSnapshot {
-                            text: text.to_string(),
+                            text,
                             version,
                             feedback: None,
                         })
@@ -485,109 +611,130 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
             .await
             .map_err(map_editor_error)?;
         let route = parse_route(&request.path)?;
-        let path = match route {
-            VirtualRoute::Values(path) => path,
+        match route {
+            VirtualRoute::Batch => {
+                commit_batch(&core, &scope, request.intent, commit, permit, transaction).await
+            }
             VirtualRoute::Groups(_) | VirtualRoute::Definitions(_) | VirtualRoute::Guides(_) => {
-                return Err(provider_error(ROUTE_READ_ONLY));
+                Err(provider_error(ROUTE_READ_ONLY))
             }
-        };
-        if !matches!(request.intent, FileOperation::Write | FileOperation::Edit) {
-            return Err(provider_error(COMMIT_CHANGE_UNSUPPORTED));
-        }
-        let VirtualFileCommit { expected, change } = commit;
-        let VirtualFileChange::Put { text } = change else {
-            return Err(provider_error(COMMIT_CHANGE_UNSUPPORTED));
-        };
-        let expected_version = match expected {
-            VirtualFileExpected::Version(version) => version,
-            VirtualFileExpected::Missing => return Err(provider_error(COMMIT_CONFLICT)),
-        };
-        let canonical = catalog::render_canonical_segments(path.segments());
-        let intent = request.intent;
-        if !commit_token_valid(&core, &canonical, intent, &expected_version) {
-            return Err(provider_error(COMMIT_CONFLICT));
-        }
-        let expected = VirtualFileExpected::Version(expected_version);
-        let value = editor::parse_toml_value(&text).map_err(|error| match error {
-            EditorError::InvalidPath | EditorError::InvalidInput => {
-                provider_error(COMMIT_INPUT_INVALID)
-            }
-            other => map_editor_error(other),
-        })?;
-        let conflicts = Arc::new(Mutex::new(Vec::new()));
-        let worker_conflicts = Arc::clone(&conflicts);
-        let worker_core = Arc::clone(&core);
-        let worker_scope = scope.clone();
-        let worker_path = path;
-        let worker_canonical = canonical;
-        let work = move |guard: OwnedMutexGuard<()>| {
-            async move {
-                if let Err(error) = editor::preflight_terminal(&worker_scope) {
-                    return Err(map_editor_error(error));
-                }
-                let acceptance = match worker_core
-                    .commit_virtual_file_put(
-                        &worker_scope,
-                        VirtualFileRouteKind::Values,
-                        &worker_canonical,
-                        worker_path.clone(),
-                        intent,
-                        expected,
-                        value,
-                        worker_conflicts,
-                    )
-                    .await
-                {
-                    Ok(acceptance) => acceptance,
-                    Err(error) => return Err(map_editor_error(error)),
-                };
-                let accepted_epoch = lock(&worker_core.state).virtual_files.epoch();
-                // Capture the accepted proof identity and post-acceptance released projection
-                // while still holding the transaction guard, then drop every loader lock before
-                // running owner presentation/feedback work.
-                let registry = ConfigVirtualFileProvider::registry(&worker_scope);
-                let graph = catalog::verify_bindings(registry.as_deref());
-                let captured = match &graph {
-                    Ok(graph) => worker_core
-                        .capture_value(&worker_scope, graph, &worker_path)
-                        .ok()
-                        .flatten(),
-                    Err(_) => None,
-                };
-                drop(guard);
-                let paths = std::mem::take(&mut *lock(conflicts.as_ref()));
-                crate::override_warning::publish(&worker_scope, paths).await;
-                let rendered = match (graph, captured) {
-                    (Ok(graph), Some(captured)) => {
-                        captured
-                            .render(&worker_scope, graph, registry.as_deref())
-                            .await
+            VirtualRoute::Values(path) => {
+                let intent = request.intent;
+                let token_kind = match intent {
+                    FileOperation::Write => VirtualFileTokenKind::BlindWrite,
+                    FileOperation::Edit => VirtualFileTokenKind::Readable,
+                    FileOperation::Read => {
+                        return Err(provider_error(COMMIT_CHANGE_UNSUPPORTED));
                     }
-                    _ => catalog::RenderedValue {
-                        value: None,
-                        pending: None,
-                        sensitivity: catalog::SensitivityClass::Unknown,
-                    },
                 };
-                let visible_projection = rendered.sensitivity == catalog::SensitivityClass::Ordinary
-                    && rendered.value.is_some()
-                    && rendered.pending.is_some();
-                if visible_projection {
-                    authorize_readable_projection(
-                        &worker_core,
-                        accepted_epoch,
-                        &acceptance.version,
-                        &worker_canonical,
-                    );
+                let VirtualFileCommit { expected, change } = commit;
+                let VirtualFileChange::Put { text } = change else {
+                    return Err(provider_error(COMMIT_CHANGE_UNSUPPORTED));
+                };
+                let expected_version = match expected {
+                    VirtualFileExpected::Version(version) => version,
+                    VirtualFileExpected::Missing => {
+                        return Err(provider_error(COMMIT_CONFLICT));
+                    }
+                };
+                let canonical = catalog::render_canonical_segments(path.segments());
+                if !commit_token_valid(
+                    &core,
+                    VirtualFileRouteKind::Values,
+                    &canonical,
+                    token_kind,
+                    &expected_version,
+                ) {
+                    return Err(provider_error(COMMIT_CONFLICT));
                 }
-                Ok(build_commit_result(acceptance.version, acceptance.outcome, rendered))
+                let expected = VirtualFileExpected::Version(expected_version);
+                let value = editor::parse_toml_value(&text).map_err(|error| match error {
+                    EditorError::InvalidPath | EditorError::InvalidInput => {
+                        provider_error(COMMIT_INPUT_INVALID)
+                    }
+                    other => map_editor_error(other),
+                })?;
+                let conflicts = Arc::new(Mutex::new(Vec::new()));
+                let worker_conflicts = Arc::clone(&conflicts);
+                let worker_core = Arc::clone(&core);
+                let worker_scope = scope.clone();
+                let worker_path = path;
+                let worker_canonical = canonical;
+                let work = move |guard: OwnedMutexGuard<()>| {
+                    async move {
+                        if let Err(error) = editor::preflight_terminal(&worker_scope) {
+                            return Err(map_editor_error(error));
+                        }
+                        let acceptance = match worker_core
+                            .commit_virtual_file_put(
+                                &worker_scope,
+                                VirtualFileRouteKind::Values,
+                                &worker_canonical,
+                                worker_path.clone(),
+                                intent,
+                                expected,
+                                value,
+                                worker_conflicts,
+                            )
+                            .await
+                        {
+                            Ok(acceptance) => acceptance,
+                            Err(error) => return Err(map_editor_error(error)),
+                        };
+                        let accepted_epoch =
+                            lock(&worker_core.state).virtual_files.epoch();
+                        // Capture the accepted proof identity and post-acceptance released
+                        // projection while still holding the transaction guard, then drop every
+                        // loader lock before running owner presentation/feedback work.
+                        let registry = ConfigVirtualFileProvider::registry(&worker_scope);
+                        let graph = catalog::verify_bindings(registry.as_deref());
+                        let captured = match &graph {
+                            Ok(graph) => worker_core
+                                .capture_value(&worker_scope, graph, &worker_path)
+                                .ok()
+                                .flatten(),
+                            Err(_) => None,
+                        };
+                        drop(guard);
+                        let paths = std::mem::take(&mut *lock(conflicts.as_ref()));
+                        crate::override_warning::publish(&worker_scope, paths).await;
+                        let rendered = match (graph, captured) {
+                            (Ok(graph), Some(captured)) => {
+                                captured
+                                    .render(&worker_scope, graph, registry.as_deref())
+                                    .await
+                            }
+                            _ => catalog::RenderedValue {
+                                value: None,
+                                pending: None,
+                                sensitivity: catalog::SensitivityClass::Unknown,
+                            },
+                        };
+                        let visible_projection = rendered.sensitivity
+                            == catalog::SensitivityClass::Ordinary
+                            && rendered.value.is_some()
+                            && rendered.pending.is_some();
+                        if visible_projection {
+                            authorize_readable_projection(
+                                &worker_core,
+                                accepted_epoch,
+                                &acceptance.version,
+                                &worker_canonical,
+                            );
+                        }
+                        Ok(build_commit_result(
+                            acceptance.version,
+                            acceptance.outcome,
+                            rendered,
+                        ))
+                    }
+                };
+                match editor::detached_task(permit, transaction, work).await {
+                    Ok(result) => result,
+                    Err(error) => Err(map_editor_error(error)),
+                }
             }
-        };
-        let result = match editor::detached_task(permit, transaction, work).await {
-            Ok(result) => result,
-            Err(error) => Err(map_editor_error(error)),
-        };
-        result
+        }
     }
 
     async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
@@ -605,23 +752,160 @@ impl VirtualFileProvider for ConfigVirtualFileProvider {
     }
 }
 
+/// Runs one `config://batch` blind `Put` through the shared locked CAS and detached
+/// settlement path (`CFG-API-11`). Success returns only the post-acceptance blind batch token.
+async fn commit_batch(
+    core: &Arc<LoaderCore>,
+    scope: &Scope,
+    intent: FileOperation,
+    commit: VirtualFileCommit,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+) -> CoreResult<VirtualFileCommitResult> {
+    if intent != FileOperation::Write {
+        return Err(provider_error(BATCH_WRITE_ONLY));
+    }
+    let VirtualFileCommit { expected, change } = commit;
+    let VirtualFileChange::Put { text } = change else {
+        return Err(provider_error(BATCH_WRITE_ONLY));
+    };
+    let expected_version = match expected {
+        VirtualFileExpected::Version(version) => version,
+        VirtualFileExpected::Missing => return Err(provider_error(COMMIT_CONFLICT)),
+    };
+    if !commit_token_valid(
+        core,
+        VirtualFileRouteKind::Batch,
+        BATCH_TOKEN_KEY,
+        VirtualFileTokenKind::BlindBatch,
+        &expected_version,
+    ) {
+        return Err(provider_error(COMMIT_CONFLICT));
+    }
+    let registry = ConfigVirtualFileProvider::registry(scope);
+    let graph = catalog::verify_bindings(registry.as_deref()).map_err(map_catalog_error)?;
+    let entries = parse_batch_document(&graph, &text)?;
+    let expected = VirtualFileExpected::Version(expected_version);
+    let conflicts = Arc::new(Mutex::new(Vec::new()));
+    let worker_conflicts = Arc::clone(&conflicts);
+    let worker_core = Arc::clone(core);
+    let worker_scope = scope.clone();
+    let work = move |guard: OwnedMutexGuard<()>| {
+        async move {
+            if let Err(error) = editor::preflight_terminal(&worker_scope) {
+                return Err(map_editor_error(error));
+            }
+            let result = worker_core
+                .commit_virtual_file_batch(
+                    &worker_scope,
+                    BATCH_TOKEN_KEY,
+                    intent,
+                    expected,
+                    entries,
+                    worker_conflicts,
+                )
+                .await;
+            drop(guard);
+            let paths = std::mem::take(&mut *lock(conflicts.as_ref()));
+            crate::override_warning::publish(&worker_scope, paths).await;
+            let version = result.map_err(map_editor_error)?;
+            Ok(VirtualFileCommitResult {
+                version: Some(version),
+                actual_text: None,
+                content_withheld: true,
+                feedback: None,
+            })
+        }
+    };
+    match editor::detached_task(permit, transaction, work).await {
+        Ok(result) => result,
+        Err(error) => Err(map_editor_error(error)),
+    }
+}
+
+/// Parses one nonempty batch TOML document into exact registered public key replacements
+/// (`CFG-API-11`). Tables descend only through unregistered grouping segments; an exact
+/// registered key consumes its whole value, including tables and arrays.
+fn parse_batch_document(
+    graph: &BindingGraph,
+    text: &str,
+) -> CoreResult<Vec<(ConfigPath, toml::Value)>> {
+    let document = toml::from_str::<toml::Value>(text)
+        .map_err(|_| provider_error(BATCH_INPUT_INVALID))?;
+    let toml::Value::Table(table) = &document else {
+        return Err(provider_error(BATCH_INPUT_INVALID));
+    };
+    if table.is_empty() {
+        return Err(provider_error(BATCH_INPUT_INVALID));
+    }
+    let mut entries = Vec::new();
+    let mut path = Vec::new();
+    for (segment, value) in table {
+        path.push(segment.clone());
+        let result = collect_batch_entry(graph, value, &mut path, &mut entries);
+        path.pop();
+        result?;
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(entries)
+}
+
+fn collect_batch_entry(
+    graph: &BindingGraph,
+    value: &toml::Value,
+    path: &mut Vec<String>,
+    entries: &mut Vec<(ConfigPath, toml::Value)>,
+) -> CoreResult<()> {
+    let Some(segment) = path.last() else {
+        return Err(provider_error(BATCH_INPUT_INVALID));
+    };
+    if !catalog::valid_public_segment(segment) {
+        return Err(provider_error(BATCH_INPUT_INVALID));
+    }
+    if catalog::has_exact_public_key(graph, path.as_slice()) {
+        if !crate::transaction::valid_overlay_path(path.as_slice()) {
+            return Err(provider_error(PATH_FORBIDDEN));
+        }
+        if editor::contains_executable_string(value) {
+            return Err(provider_error(BATCH_INPUT_INVALID));
+        }
+        let config_path = ConfigPath::new(path.iter().map(String::as_str))
+            .map_err(|_| provider_error(BATCH_INPUT_INVALID))?;
+        entries.push((config_path, value.clone()));
+        return Ok(());
+    }
+    match value {
+        toml::Value::Table(children) if !children.is_empty() => {
+            for (segment, child) in children {
+                path.push(segment.clone());
+                let result = collect_batch_entry(graph, child, path, entries);
+                path.pop();
+                result?;
+            }
+            Ok(())
+        }
+        _ => {
+            if !crate::transaction::valid_overlay_path(path.as_slice()) {
+                return Err(provider_error(PATH_FORBIDDEN));
+            }
+            Err(provider_error(BATCH_INPUT_INVALID))
+        }
+    }
+}
+
 /// Verifies the expected opaque token against the current accepted epoch under the held
 /// transaction guard before decoding submitted input (`CFG-API-11`).
 fn commit_token_valid(
     core: &LoaderCore,
+    route: VirtualFileRouteKind,
     canonical: &str,
-    intent: FileOperation,
+    kind: VirtualFileTokenKind,
     expected: &VirtualFileVersion,
 ) -> bool {
-    let kind = match intent {
-        FileOperation::Write => VirtualFileTokenKind::BlindWrite,
-        FileOperation::Edit => VirtualFileTokenKind::Readable,
-        FileOperation::Read => return false,
-    };
     let state = lock(&core.state);
     state
         .virtual_files
-        .verify_commit(expected, VirtualFileRouteKind::Values, canonical, kind)
+        .verify_commit(expected, route, canonical, kind)
 }
 
 /// Captures the stable readable token and its accepted epoch atomically under the held

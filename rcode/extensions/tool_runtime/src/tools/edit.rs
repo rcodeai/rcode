@@ -18,6 +18,7 @@ use crate::tools::{fenced_literal_markdown, parameter, take_edit_mode_argument, 
 use crate::EditModeSampler;
 use async_trait::async_trait;
 use super::fs::selection::ReadSelection;
+use super::fs::{EditInstructionSource, FileApprovalPreviewSource};
 use omp_edit::modes;
 use omp_edit::modes::hashline::format::format_numbered_line;
 use omp_edit::modes::hashline::input::{
@@ -923,6 +924,7 @@ impl EditTool {
         if !snapshot.complete {
             return Err(policy::tool_error("Edit arguments were incomplete"));
         }
+        let preview = edit_preview_source(mode, &snapshot, &arguments);
         let engine = modes::engine_for(mode, true, 0.95, mode == OmpEditMode::Hashline, 0);
         let inspection = engine.inspect(&snapshot);
         let base = match &workspace_policy.base_directory {
@@ -949,7 +951,7 @@ impl EditTool {
         if dispatch_virtual {
             return mixed::execute(
                 &self.state, scope, workspace_policy, mode, &snapshot, plan, &planning_policy, &inspection,
-                &call_id, description.as_deref(), presentation,
+                &call_id, description.as_deref(), preview, presentation,
             ).await;
         }
         let planned_inspection = plan.as_ref().ok().map(|units| {
@@ -973,6 +975,7 @@ impl EditTool {
             path_policy,
             &call_id,
             description.as_deref(),
+            preview,
             planned_inspection.as_ref().unwrap_or(&inspection),
             None,
         )
@@ -1003,7 +1006,7 @@ impl EditTool {
             };
             if !pending.is_empty() {
                 let progressed = auth
-                    .authorize_pending(scope, workspace_policy, pending, &call_id, None)
+                    .authorize_pending(scope, workspace_policy, pending, &call_id, preview, None)
                     .await?;
                 if !progressed {
                     return Err(policy::tool_error(
@@ -1016,7 +1019,7 @@ impl EditTool {
                 let missing = auth.missing_staged_targets(staged);
                 if !missing.is_empty() {
                     let progressed = auth
-                        .authorize_pending(scope, workspace_policy, missing, &call_id, None)
+                        .authorize_pending(scope, workspace_policy, missing, &call_id, preview, None)
                         .await?;
                     if progressed {
                         continue;
@@ -1058,7 +1061,7 @@ impl EditTool {
             if !pending.is_empty() {
                 drop(settle_guard);
                 let progressed = auth
-                    .authorize_pending(scope, workspace_policy, pending, &call_id, None)
+                    .authorize_pending(scope, workspace_policy, pending, &call_id, preview, None)
                     .await?;
                 if !progressed {
                     return Err(policy::tool_error(
@@ -1073,7 +1076,7 @@ impl EditTool {
                     if !missing.is_empty() {
                         drop(settle_guard);
                         let progressed = auth
-                            .authorize_pending(scope, workspace_policy, missing, &call_id, None)
+                            .authorize_pending(scope, workspace_policy, missing, &call_id, preview, None)
                             .await?;
                         if progressed {
                             continue;
@@ -1163,6 +1166,25 @@ async fn path_policy_for(workspace_policy: &WorkspacePolicy) -> CoreResult<PathP
         plan_active: false,
         block_auto_generated: false,
     })
+}
+
+fn edit_preview_source<'a>(
+    mode: OmpEditMode,
+    snapshot: &'a ArgSnapshot,
+    arguments: &'a Map<String, Value>,
+) -> FileApprovalPreviewSource<'a> {
+    let changes = match mode {
+        OmpEditMode::Replace | OmpEditMode::Patch => {
+            EditInstructionSource::Structured(arguments)
+        }
+        OmpEditMode::ApplyPatch | OmpEditMode::Hashline | OmpEditMode::Sloppy => {
+            EditInstructionSource::Text(snapshot.input.as_deref().unwrap_or_default())
+        }
+    };
+    FileApprovalPreviewSource::Edit {
+        mode: mode.as_str(),
+        changes,
+    }
 }
 
 fn build_snapshot(mode: OmpEditMode, arguments: &Map<String, Value>) -> CoreResult<ArgSnapshot> {

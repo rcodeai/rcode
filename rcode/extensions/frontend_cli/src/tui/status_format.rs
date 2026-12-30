@@ -1,7 +1,8 @@
 //! TUI-only status display formatting (`PROTO-API-09`, `CLI-API-07`).
 //!
-//! Raw values are projected by the protocol; this module applies the client-side display
-//! formats to individual placeholder occurrences without rescanning substituted text.
+//! Raw values are projected by selected registered providers; this module applies the
+//! client-side display formats from each selected declaration's kind to individual placeholder
+//! occurrences without rescanning substituted text.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -29,13 +30,12 @@ pub(super) fn seconds(ms: u64) -> String {
 ///
 /// `key` is the protocol base key; `expression` is the complete scanned placeholder body,
 /// including any `|format` or `|format|zone` suffix.
-pub(super) fn format_value<'a>(key: &str, expression: &str, raw: &'a str) -> Cow<'a, str> {
-    let is_builtin = rcode_protocol::status_value_demand(key).is_some()
-        || rcode_protocol::turn_status_value_needs_metrics(key);
-    if !is_builtin {
-        return Cow::Borrowed(raw);
-    }
-
+pub(super) fn format_value<'a>(
+    key: &str,
+    kind: rcode_protocol::StatusValueKind,
+    expression: &str,
+    raw: &'a str,
+) -> Cow<'a, str> {
     let suffix = expression
         .strip_prefix(key)
         .and_then(|rest| rest.strip_prefix('|'));
@@ -55,57 +55,27 @@ pub(super) fn format_value<'a>(key: &str, expression: &str, raw: &'a str) -> Cow
         return Cow::Borrowed(raw);
     }
 
-    match value_kind(key) {
-        ValueKind::Count => {
+    match kind {
+        rcode_protocol::StatusValueKind::Count => {
             if zone.is_some() {
                 return Cow::Borrowed(raw);
             }
             format_count(raw, format)
         }
-        ValueKind::Duration => {
+        rcode_protocol::StatusValueKind::Duration => {
             if zone.is_some() {
                 return Cow::Borrowed(raw);
             }
             format_duration(raw, format)
         }
-        ValueKind::Ratio => {
+        rcode_protocol::StatusValueKind::Ratio => {
             if zone.is_some() {
                 return Cow::Borrowed(raw);
             }
             format_ratio(raw, format)
         }
-        ValueKind::Timestamp => format_timestamp(raw, format, zone),
-        ValueKind::Text => Cow::Borrowed(raw),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueKind {
-    Count,
-    Duration,
-    Ratio,
-    Timestamp,
-    Text,
-}
-
-fn value_kind(key: &str) -> ValueKind {
-    if key == "cache_rate" || key == "turn_cache_rate" {
-        ValueKind::Ratio
-    } else if key.ends_with("_duration_ms") || key.ends_with("_duration_seconds") {
-        ValueKind::Duration
-    } else if key.ends_with("_at_ms") {
-        ValueKind::Timestamp
-    } else if key == "config_version"
-        || key == "live_session_count"
-        || key.ends_with("_tokens")
-        || key.ends_with("_successes")
-        || key.ends_with("_failures")
-        || key.ends_with("_responses")
-        || key.ends_with("_turns")
-    {
-        ValueKind::Count
-    } else {
-        ValueKind::Text
+        rcode_protocol::StatusValueKind::Timestamp => format_timestamp(raw, format, zone),
+        rcode_protocol::StatusValueKind::Text => Cow::Borrowed(raw),
     }
 }
 
@@ -132,6 +102,13 @@ fn format_count<'a>(raw: &'a str, format: Option<&str>) -> Cow<'a, str> {
                 return Cow::Borrowed(raw);
             }
             Cow::Owned(compact_count(lower_bound, value))
+        }
+        "hide_zero" => {
+            if !lower_bound && digits.bytes().all(|byte| byte == b'0') {
+                Cow::Owned(String::new())
+            } else {
+                Cow::Borrowed(raw)
+            }
         }
         _ => Cow::Borrowed(raw),
     }
@@ -648,8 +625,25 @@ fn parse_fixed_offset(zone: &str) -> Option<TimeZone> {
 mod tests {
     use super::*;
 
+    fn test_kind(key: &str) -> Option<rcode_protocol::StatusValueKind> {
+        use rcode_protocol::StatusValueKind::{
+            Count, Duration, Ratio, Text, Timestamp,
+        };
+        Some(match key {
+            "input_tokens" | "output_tokens" | "live_session_count" => Count,
+            "cache_rate" | "turn_cache_rate" => Ratio,
+            "turn_duration_ms" | "turn_duration_seconds" => Duration,
+            "last_root_turn_completed_at_ms" | "turn_completed_at_ms" => Timestamp,
+            "session" => Text,
+            _ => return None,
+        })
+    }
+
     fn format(key: &str, expression: &str, raw: &str) -> String {
-        format_value(key, expression, raw).into_owned()
+        let Some(kind) = test_kind(key) else {
+            return raw.to_string();
+        };
+        format_value(key, kind, expression, raw).into_owned()
     }
 
     #[test]
@@ -736,6 +730,49 @@ mod tests {
             format("input_tokens", "input_tokens|raw", "≥1234"),
             "≥1234"
         );
+        assert_eq!(format("input_tokens", "input_tokens|hide_zero", "0"), "");
+        assert_eq!(
+            format("input_tokens", "input_tokens|hide_zero", "000"),
+            ""
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|hide_zero", "7"),
+            "7"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|hide_zero", "≥100"),
+            "≥100"
+        );
+        assert_eq!(format("input_tokens", "input_tokens|hide_zero", "≥0"), "≥0");
+        assert_eq!(
+            format("input_tokens", "input_tokens|hide_zero", "not-a-count"),
+            "not-a-count"
+        );
+    }
+
+    #[test]
+    fn registered_kind_controls_formatting_instead_of_key_spelling() {
+        let count = format_value(
+            "session",
+            rcode_protocol::StatusValueKind::Count,
+            "session|grouped",
+            "1234",
+        );
+        assert_eq!(count.as_ref(), "1,234");
+        let text = format_value(
+            "input_tokens",
+            rcode_protocol::StatusValueKind::Text,
+            "input_tokens|compact",
+            "1234",
+        );
+        assert_eq!(text.as_ref(), "1234");
+        let ratio = format_value(
+            "input_tokens",
+            rcode_protocol::StatusValueKind::Ratio,
+            "input_tokens|percent",
+            "0.5",
+        );
+        assert_eq!(ratio.as_ref(), "50.0%");
     }
 
     #[test]

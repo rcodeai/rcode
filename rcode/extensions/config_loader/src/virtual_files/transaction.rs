@@ -7,6 +7,7 @@
 
 use super::{VirtualFileRouteKind, VirtualFileTokenKind};
 use crate::provenance::AcceptedProof;
+use crate::transaction::OverlayEdit;
 use crate::{lock, LoaderCore, Scope};
 use rcode_config_contract::{EditOutcome, EditorError};
 use rcode_core::{ConfigPath, ConfigSnapshot, CoreError};
@@ -41,6 +42,19 @@ impl LoaderCore {
     ) -> VirtualFileVersion {
         let mut state = lock(&self.state);
         state.virtual_files.issue(route, canonical, kind)
+    }
+
+    /// Issues or reuses the stable opaque `guides` read token bound to the exact composed public
+    /// guide body, independent of unrelated configuration epoch advances (`CFG-API-11`).
+    pub(crate) fn virtual_file_guide_token(&self, canonical: &str, body: &str) -> VirtualFileVersion {
+        let mut state = lock(&self.state);
+        state.virtual_files.issue_guide(canonical, body)
+    }
+
+    /// Prunes cached guide tokens to current verified public guide metadata keys (`CFG-API-11`).
+    pub(crate) fn prune_guide_tokens(&self, active: &[String]) {
+        let mut state = lock(&self.state);
+        state.virtual_files.prune_guides(active);
     }
 
     /// Captures the selected accepted snapshot, Core-admitted pending set, and matching proof
@@ -135,6 +149,47 @@ impl LoaderCore {
         );
         Ok(VirtualCommitAcceptance { outcome, version })
     }
+
+    /// Runs one conditional `batch` blind `Put` under the caller's already-held transaction
+    /// guard. All decoded entries stage on one overlay copy and produce one proposal; the
+    /// post-acceptance blind batch token is issued at the new accepted epoch.
+    pub(super) async fn commit_virtual_file_batch(
+        &self,
+        scope: &Scope,
+        canonical: &str,
+        intent: FileOperation,
+        expected: VirtualFileExpected,
+        entries: Vec<(ConfigPath, toml::Value)>,
+        conflicts: Arc<Mutex<Vec<String>>>,
+    ) -> Result<VirtualFileVersion, EditorError> {
+        if intent != FileOperation::Write {
+            return Err(EditorError::InvalidPath);
+        }
+        let VirtualFileExpected::Version(expected_version) = expected else {
+            return Err(EditorError::Conflict);
+        };
+        {
+            let state = lock(&self.state);
+            if !state.virtual_files.verify_commit(
+                &expected_version,
+                VirtualFileRouteKind::Batch,
+                canonical,
+                VirtualFileTokenKind::BlindBatch,
+            ) {
+                return Err(EditorError::Conflict);
+            }
+        }
+        let edits = entries
+            .into_iter()
+            .map(|(path, value)| OverlayEdit::set(path, value))
+            .collect();
+        self.apply_overlay_edits(scope, edits, conflicts).await?;
+        Ok(self.virtual_file_token(
+            VirtualFileRouteKind::Batch,
+            canonical,
+            VirtualFileTokenKind::BlindBatch,
+        ))
+    }
 }
 
 fn map_capture_error(error: CoreError) -> EditorError {
@@ -196,6 +251,50 @@ mod tests {
         );
         assert_ne!(readable, next);
         assert_ne!(blind, next);
+    }
+
+    #[test]
+    fn virtual_files_guide_tokens_follow_body_and_stay_bounded() {
+        let core = LoaderCore::new();
+        let first = core.virtual_file_guide_token("demo.guide", "composed body one");
+        let repeated = core.virtual_file_guide_token("demo.guide", "composed body one");
+        assert_eq!(first, repeated, "identical body reuses the guide token");
+        let changed = core.virtual_file_guide_token("demo.guide", "composed body two");
+        assert_ne!(first, changed, "changed public body invalidates the guide token");
+        for index in 0..8 {
+            let _ = core.virtual_file_guide_token("demo.guide", &format!("composed body {index}"));
+        }
+        let last = core.virtual_file_guide_token("demo.guide", "composed body 7");
+        let repeated_last = core.virtual_file_guide_token("demo.guide", "composed body 7");
+        assert_eq!(last, repeated_last);
+        let entries = lock(&core.state).virtual_files.guide_entry_count();
+        assert_eq!(entries, 1, "one bounded guide cache entry per canonical key");
+        let other = core.virtual_file_guide_token("demo.other", "composed body 7");
+        assert_ne!(last, other);
+        let entries = lock(&core.state).virtual_files.guide_entry_count();
+        assert_eq!(entries, 2);
+        core.prune_guide_tokens(&["demo.guide".to_string()]);
+        let entries = lock(&core.state).virtual_files.guide_entry_count();
+        assert_eq!(entries, 1, "metadata pruning removes absent public guide keys");
+    }
+
+    #[test]
+    fn virtual_files_guide_tokens_survive_epoch_advance_until_body_changes() {
+        let core = LoaderCore::new();
+        let token = core.virtual_file_guide_token("demo.guide", "composed public body");
+        lock(&core.state).virtual_files.advance_epoch();
+        let after_epoch = core.virtual_file_guide_token("demo.guide", "composed public body");
+        assert_eq!(
+            token, after_epoch,
+            "unrelated configuration epoch advance keeps an unchanged guide body token"
+        );
+        let changed = core.virtual_file_guide_token("demo.guide", "composed public body v2");
+        assert_ne!(
+            after_epoch, changed,
+            "changed public guide body still invalidates its token across epochs"
+        );
+        let entries = lock(&core.state).virtual_files.guide_entry_count();
+        assert_eq!(entries, 1, "guide cache remains one bounded entry per public key");
     }
 
     #[tokio::test]

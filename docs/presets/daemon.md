@@ -179,7 +179,6 @@ Read methods return their listed result shape directly. Business actions return 
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | `{ status: "ok", config_version, metrics }`; `metrics` is an `AgentMetrics` object or `null`. |
-| `status.get` | Optional `session_id` (string). | `{ items: map, rendered: string[] }` from registered providers, or empty fields when no registry is registered. Empty values remain in `items` and are omitted from `rendered`. |
 | `session.create` | Optional `title` (string), `metadata` (string-to-string object), `directory` (string), and `role` (string, a configured main-eligible role; unknown or subagent-only roles are rejected before creation). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. Full `SessionMeta` includes `extra[\"session_settings_v1\"]`, including captured `model_presets`, any selected role, and its prompt as Ordinary metadata; omitted `role` creates an unroled session. |
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories, metadata, and `extra` are included when present, including any selected main role. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
@@ -208,7 +207,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `turn.injection.remove` | Strict flat target plus `id`. | `OperationResult<PendingInjection \| null>`; withdraws only the matching pending entry; a claimed or unknown entry returns `null`. |
 | `turn.metrics.list` | Required `session_id`; optional `after_record_id` (string) and `limit` (integer, default `32`). | Append-ordered `TurnMetricsPage`; `limit` must be in `1..=64`. Totals preserve the additive `cache_usage` field wherever exposed. |
 | `status.turn.get` | Strict `{ session_id: string, record_id: string, interval_index?: integer }`; `interval_index` is zero-based and omitted selects the latest interval. | `{ template: string[], values: map<string, string> }` for the latest or selected interval of the exact execution; the template is unchanged, values are raw per base key (both duration keys in milliseconds), and legacy whole-execution projection applies only to legacy records without intervals when `interval_index` is omitted. `turn_cache_rate` is a raw decimal fraction string when available. |
-| `status.top.get`, `status.bottom.get` | Required `session_id` (string). | `{ template: string[], values: map<string, string> }` for the selected bar; the template is unchanged and values are raw per base key, including `cache_rate` as a raw decimal fraction string when available. |
+| `status.top.get`, `status.bottom.get` | Required `session_id` (string). | `{ template: string[], values: map<string, string> }` for the selected bar; the template is unchanged and values are raw for selected registered declarations keyed once per resolved key, including extension keys and `cache_rate` as a raw decimal fraction string when available. |
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing a connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
 | `config.reload` | None; use `{}` or omit `params`. | Direct reload RPC, unchanged: `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. The shared `/config reload` command uses the same operation-aware reload facade; `/reload` is not an alias or command. |
@@ -216,7 +215,8 @@ Read methods return their listed result shape directly. Business actions return 
 | `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution.<br>For `/config`, completion offers only verified static path metadata plus owner-approved `set` syntax hints (booleans, quotes, quoted enum choices, and array brackets/elements), never actual configured values or dynamically enumerated collection members; a candidate may carry `cursor_offset` to place the cursor inside its insertion.<br>`/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O.<br>Completion labels and hints use compact grammar-generated syntax with descriptor descriptions and no ANSI styling. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation or `/config reload` returns an operation result with the exact Loader-issued ID. Confirmation is ordinary command input and uses no client-supplied proof. |
 | `approval.subscribe` | Required `session_id` (string) for a live session. | `{}` acknowledgement. The calling connection becomes the sole approval owner for that session. |
-| `approval.list` | Required `session_id` (string). | `ApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `description`, and nested `operation`, complete and untruncated. |
+| `approval.list` | Required `session_id` (string). | `ApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `description`, nested `operation`, and optional `preview`. When the full encoded reply including its ID and newline would exceed the outbound frame bound, present previews are omitted and sibling `preview_paged: true` is set on those requests only; all requests and operation fields remain. |
+| `approval.preview.read` | `{ session_id, request_id, offset?, limit? }` under the same live session and subscription ownership as `approval.list`. `offset` is a UTF-8 byte boundary defaulting to `0`; `limit` is `1`–`16384` Unicode scalar values, defaulting to `16384`. | `{ content, next_offset? }` slice of the complete serialized preview JSON string for a currently pending request with a preview; `next_offset` is present only while more remains. Foreign, retired, unavailable, or preview-less requests fail without content. |
 | `approval.respond` | `request_id` (string), `allow` (boolean), and optional nonblank `what_to_do_instead` (string, only with `allow: false`). | `{}` acknowledgement. Unknown, stale, and foreign responses fail without changing pending state. |
 | `approval.unsubscribe` | Required `session_id` (string). | `{}` acknowledgement. Closes ownership and denies pending requests for that session. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
@@ -278,7 +278,7 @@ A daemon connection must subscribe to a live session before it can receive or an
 {"jsonrpc":"2.0","id":2,"method":"approval.list","params":{"session_id":"sess-1"}}
 ```
 
-`approval.list` returns pending requests owned by that connection without truncating them for display. Each request identifies the session, agent, turn, call, description, and nested `operation` tagged by `type`: `shell` or `file`:
+`approval.list` returns pending requests owned by that connection. Each request identifies the session, agent, turn, call, description, and nested `operation` tagged by `type`: `shell`, `file`, or `virtual_file`. Requests with a file preview also carry a display-only `preview` object tagged by `kind` (`read`, `edit_preimage`, `write`, or `edit`). If the encoded reply including its ID and newline would exceed the outbound frame bound, each present preview is omitted and a sibling `preview_paged: true` is set on those requests only; every request and operation field is retained. Read a paged preview's complete serialized JSON string through `approval.preview.read` with UTF-8 byte `offset` and scalar `limit` (1–16384, default 16384) to receive `{content, next_offset?}` slices; ownership and live session state are rechecked on every page.
 
 ```json
 [{"request_id":"req-1","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-1","description":"Push current branch","operation":{"type":"shell","kind":"external","target":"/usr/bin/git","args":["push"],"cwd":"/repo","command":"git push origin main","shell_type":"bash"}}]
@@ -652,7 +652,7 @@ Failed session action `operation.message` wire `content` is unlabelled `<existin
 
 `/session` is CLI-local and is not a daemon shared command. Direct session JSON-RPC methods, including `session.close` and `session.delete`, remain the daemon lifecycle interface; slash-command changes do not replace them.
 
-`session.list` retains its existing source selection and result shape. Legacy `status.get` queries registered status providers for its optional `session_id`; it is separate from the typed bar methods.
+`session.list` retains its existing source selection and result shape. The removed `status.get` method has no replacement beyond the typed bar reads; migrate to `status.top.get`, `status.bottom.get`, or `status.turn.get`.
 
 `session.stored.list` passively discovers stored sessions and returns only `session_id` and a safe `title` (`null` when absent). It does not acquire a session lease, attach a session, create lifecycle events, or write data.
 
@@ -662,21 +662,21 @@ Titles have control characters replaced, and a title exposing the full session I
 
 Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it.
 
-`get` returns the current effective `frontend.top_status_bar` or `frontend.status_bar` template unchanged, including format and zone directives, and returns only recognized safe projection values selected by that template in `values`. Values are resolved once per base placeholder key (`PROTO-API-09`); directives are not applied and are not part of a key.
+`get` returns the current effective `frontend.top_status_bar` or `frontend.status_bar` template unchanged, including format and zone directives. It returns raw values for selected registered declarations in `values`, including extension keys; unregistered or unknown expressions remain absent. Selection resolves a registered base key before `|format`, and repeated formats share one raw value (`PROTO-API-09`); directives are not applied and are not part of a key.
 
-The daemon returns raw unformatted strings—Unix milliseconds for timestamps and elapsed milliseconds for durations—and all display formats and timezone choices belong to the receiving client. Unsupported or unavailable values are omitted rather than guessed as zero.
+The daemon returns raw unformatted strings—Unix milliseconds for timestamps and elapsed milliseconds for durations—and all display formats and timezone choices belong to the receiving client. Unsupported or unavailable values are omitted rather than guessed as zero; measured zero remains present.
 
 `cache_rate` is returned as a raw decimal fraction string such as `"0.125"` (paired cache-read tokens divided by paired input tokens from the focused session's committed `totals`, including nested children), never as a preformatted percentage.
 
-Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow omit the value; measured zero hits with positive paired input yield `"0"`. Eligibility, exclusions, and legacy fallback follow [built-in top and bottom bar placeholders](/configuration/frontend#built-in-top-and-bottom-bar-placeholders).
+Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow omit the value; measured zero hits with positive paired input yield `"0"`. Eligibility, exclusions, and legacy fallback follow [registered top and bottom bar keys](/configuration/frontend#registered-top-and-bottom-bar-keys).
 
-The default bottom bar ends with `cache rate {cache_rate|percent}`; because its only placeholder is then unavailable, the rendering client hides that item entirely. For each item containing placeholders, the client hides the whole item when none resolves to nonempty text, including unknown names; literal-only items and items with any nonempty value, including zero, remain.
+The default bottom bar renders `{background_busy_count|hide_zero} background busy` and ends with `cache rate {cache_rate|percent}`; a zero background count suppresses that placeholder, and an unavailable only placeholder hides its item entirely. For each item containing placeholders, the client hides the whole item when none resolves to nonempty text, including unknown names; literal-only items and items with any nonempty value, including zero, remain.
 
-`role` is a recognized bar placeholder returning the frozen selected main role name; it is empty for an unroled session, so an item containing only it is hidden.
+`role` is a registered bar key returning the frozen selected main role name; it is empty for an unroled session, so an item containing only it is hidden.
 
-Within a retained item, the client omits parentheses directly enclosing one unavailable built-in placeholder and at most one preceding ASCII space; the daemon returns the template unchanged and omits unavailable keys from `values`.
+Within a retained item, the client omits parentheses directly enclosing one unavailable registered placeholder and at most one preceding ASCII space; the daemon returns the template unchanged and omits unavailable keys from `values`.
 
-Data is requested on demand: `background_busy` is included only when selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger summary reads.
+Data is requested on demand: `background_busy_count` is included only when selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger summary reads. When selected declarations demand `paths`, the daemon reads `StatusPaths` once for the live session, fences it by scope, and applies home abbreviation to directory keys; names use original basenames.
 
 These methods do not create turns, write configuration, or subscribe to conversation events.
 
@@ -1060,11 +1060,11 @@ Reset both selections to the session reset defaults (current global defaults for
 **Get status for a session**
 
 ```json
-{"jsonrpc":"2.0","id":7,"method":"status.get","params":{"session_id":"sess-1"}}
-{"jsonrpc":"2.0","id":7,"result":{"items":{"background_busy":"1 background session(s) busy","config_version":"7","model":"openai/gpt-4o:default","role":"","session":"Notes","turn_status":""},"rendered":["1 background session(s) busy","7","openai/gpt-4o:default","Notes"]}}
+{"jsonrpc":"2.0","id":7,"method":"status.bottom.get","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":7,"result":{"template":["{turn_status}","{background_busy_count|hide_zero} background busy","{model}","config v{config_version}","cache rate {cache_rate|percent}"],"values":{"background_busy_count":"1","cache_rate":"0.125","config_version":"7","model":"openai/gpt-4o:default","turn_status":""}}}
 ```
 
-The sample provider values are illustrative; `items` includes empty values while `rendered` omits them. The runtime `role` provider returns the frozen selected main-role name or an empty string when unroled or without an applicable session.
+Values are illustrative raw projections; empty strings and measured zero remain in `values`, while unavailable or unregistered keys are omitted. The removed `status.get` method has no alias.
 
 **Discover and refresh a bar status**
 
@@ -1100,9 +1100,9 @@ The default `turn_footer` template is returned unchanged; it supplies labels, un
 
 `values` contains raw unformatted projection strings only, with `≥` for lower bounds; `turn_duration_seconds` and `turn_duration_ms` both carry raw elapsed milliseconds, and the daemon leaves format and timezone directives to the client.
 
-The daemon omits unavailable built-in keys from `values` and keeps the template unchanged. A rendering client hides any item whose placeholders all resolve to unavailable or empty text, including unknown names; literal-only items and items with a value, including zero, remain.
+The daemon omits unavailable recognized footer keys from `values` and keeps the template unchanged. A rendering client hides any item whose placeholders all resolve to unavailable or empty text, including unknown names; literal-only items and items with a value, including zero, remain.
 
-Within a retained item, the client omits parentheses directly enclosing one unavailable built-in placeholder and at most one preceding ASCII space, including the default cached item's `({turn_cache_rate|percent})` when the rate is absent. For brevity the metrics example omits the additive `intervals` array; when present, an omitted `interval_index` selects its latest interval:
+Within a retained item, the client omits parentheses directly enclosing one unavailable recognized footer placeholder and at most one preceding ASCII space, including the default cached item's `({turn_cache_rate|percent})` when the rate is absent. For brevity the metrics example omits the additive `intervals` array; when present, an omitted `interval_index` selects its latest interval:
 
 ```json
 {"jsonrpc":"2.0","id":13,"method":"status.turn.get","params":{"session_id":"sess-1","record_id":"record-1"}}
@@ -1236,7 +1236,7 @@ See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) fo
 
 Daemon defaults to JSONL session storage under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root), including `session_data.jsonl` for session-scoped small data. `rcode-data-store` provides the root `DataStore` service over the bootstrap-selected root and its fixed `shared` and `local` subtrees; there is no `[data_store]` TOML section. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
 
-Context management adds `/context` and `/compact` through `command.execute`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. `{context}` participates in `status.get` and status-bar reads when the extension is available and both used tokens and the effective total window are measured; it is unavailable otherwise. The default shared status bar does not include `{context}`.
+Context management adds `/context` and `/compact` through `command.execute`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. It registers five independent context status keys for bar reads; the removed `{context}` has no alias, and the default shared status bar does not include them. Each key is unavailable when its measurement is unknown, never zero.
 
 `/context` is a query with no `operation.message`; `/compact` is an action whose owner emits one `CONTEXT_COMPACT` (`context.compact`) `operation.message` with unlabelled `content` (`CTX-API-05`, `PROTO-API-12`, `DMN-API-03`). On `/compact` failure, wire `content` and RPC direct error text carry the clean public summary `Failed to compact context: <public reason>` (or `PROTO-API-12` action variants), never `diagnostic()` wrappers, `context planner:` prefixes, or `strategy: unavailable (...)` debug details (`CTX-API-05`, `DMN-API-03`).
 

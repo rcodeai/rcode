@@ -4,11 +4,11 @@ use crate::config::{
     CLI_OWNER, SHARED_OWNER,
 };
 #[cfg(feature = "tui")]
-use crate::config::TuiKeybindings;
+use crate::config::{TuiKeybindings, TuiPromptConfig};
 use rcode_config_contract::{
     ApplyTiming, ArraySyntax, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent,
-    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, InputSyntax,
+    FieldDeclaration, FieldKey, FieldNull, FieldPath, GuideSource, InputDeclaration, InputSyntax,
     OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
     SectionNull, SourceFlags, UnknownFields,
@@ -19,8 +19,8 @@ use rcode_core::{
     Scope,
 };
 use rcode_protocol::{
-    status_template_from_raw, DataRoot, DEFAULT_BOTTOM_STATUS_TEMPLATE,
-    DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
+    status_template_from_raw, turn_status_keys, DataRoot, StatusValueKind,
+    DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -39,6 +39,20 @@ const KEY_CHORD_SYNTAX: InputSyntax =
 const PATH_SYNTAX: InputSyntax = InputSyntax::ConstrainedString("Non-empty path; a leading home marker is expanded");
 const COLOR_SYNTAX: InputSyntax =
     InputSyntax::ConstrainedString("Supported named color or #RRGGBB");
+#[cfg(feature = "tui")]
+const TUI_PROMPT_ROWS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
+    items: InputSyntax::ConstrainedString(
+        "Single-line row template without {input} and with at most one fill slot",
+    ),
+    min_items: None,
+    max_items: None,
+    unique: false,
+    rule: None,
+});
+#[cfg(feature = "tui")]
+const TUI_PROMPT_EDITOR_SYNTAX: InputSyntax = InputSyntax::ConstrainedString(
+    "Single-line editor template with exactly one {input} slot",
+);
 
 pub(crate) const STATUS_BAR_GUIDE_EXAMPLE: [&str; 5] = [
     "{session}",
@@ -55,18 +69,20 @@ pub(crate) const TURN_FOOTER_GUIDE_EXAMPLE: [&str; 3] = [
 pub(crate) const PROMPT_GUIDE_EXAMPLE: &str =
     "{bold}{rust}λ{reset} {{x}} {session} ";
 
-const TEMPLATE_STYLES_GUIDE: &str = "Styles are `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (`#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{`/`}}` render literal braces, while an unmatched brace or empty `{}` stays literal. Substitution is single-pass and inert: inserted text is never reparsed, and control characters become spaces. Formats apply only to declared built-in keys; provider/extension keys and unknown expressions are inserted verbatim, so do not append `|format`. Invalid or unsupported directives fall back to the raw value. The TUI formats client-side; stored templates and raw projections stay unchanged.";
+const TEMPLATE_STYLES_GUIDE: &str = "Styles are `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (`#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{`/`}}` render literal braces, while an unmatched brace or empty `{}` stays literal. Substitution is single-pass and inert: inserted text is never reparsed, and control characters become spaces. Formats apply only to registered keys according to their declared kinds (Count, Duration, Ratio, Timestamp, Text); unknown expressions stay unavailable, and Text values ignore format directives, so do not append `|format` to text keys. Invalid or unsupported directives fall back to the raw value. The TUI formats client-side; stored templates and raw projections stay unchanged.";
 
 fn build_prompt_guide() -> String {
     let mut guide = String::new();
     guide.push_str(
         r##"### Purpose and scope
-`frontend.cli.prompt` is the text shown before the interactive input in the TUI input bar and command echoes. It is a plain string; changes are hot-reloadable and require no restart. Plain mode writes the configured text literally without interpreting style tags.
+`frontend.cli.prompt` is the literal single-line prompt used by Plain and TUI command echoes and as the TUI editor fallback. It is a plain string; changes are hot-reloadable and require no restart. Plain mode and command echoes write the configured text literally without interpreting style tags. CR and LF are rejected.
 
-### Prompt formatting
-The TUI parses the prompt with the shared status-template scanner in style-only mode: `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{` and `}}` render one literal brace; an unmatched brace or empty `{}` stays literal. The prompt has no variable environment: any other complete braced expression, such as `{session}`, remains literal text with its braces, unlike status-bar substitution.
+### TUI prompt templates
+In TUI builds, configure the independent `frontend.cli.tui_prompt` leaves (`header`, `footer`, `line`, `single`, `first`, `middle`, `last`) to render fixed rows and editor rows. When no editor template applies, the editor uses `prompt` as its fallback, retaining bold and the implicit `{rust}` foreground only for the unconfigured default; an explicitly configured prompt never receives that implicit tag.
 
-The base prompt style is bold; tags apply until `{reset}` (which returns to unstyled default). When `prompt` is not explicitly configured, the default prompt receives an implicit rust foreground; an explicitly configured prompt never receives that implicit tag, even if its text equals the default. Styling ends before typed command text, and wrapped continuation lines align to the visible width of the formatted prefix.
+Only TUI prompt templates interpret the shared status style tags and doubled brace escapes, without status substitutions: `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{` and `}}` render one literal brace; an unmatched brace or empty `{}` stays literal. The prompt has no variable environment: any other complete braced expression, such as `{session}`, remains literal text with its braces, unlike status-bar substitution. Row templates forbid `{input}` and allow at most one `{fill}`/`{fill:c}`; editor templates require exactly one `{input}` and forbid fill. Follow `config://guides/frontend.cli.tui_prompt.header` and `config://guides/frontend.cli.tui_prompt.line` for the full grammar and resolution order.
+
+Styles start independently on every row; style does not bleed into typed input or command text, and wrapped continuation lines align to the input column.
 
 Synthetic example (illustrative, not a default): `prompt = ""##,
     );
@@ -107,11 +123,29 @@ Accepted values are the exact lowercase names `dark_gray`, `gray`, `black`, `whi
 Synthetic example (illustrative, not a default): `divider_color = "#4F8FE6"`.
 "##;
 
-const HIDDEN_NOTIFICATIONS_GUIDE: &str = r##"### Patterns
+fn build_hidden_notifications_guide() -> String {
+    let mut guide = String::from(
+        r##"### Patterns
 TUI-only list of patterns hiding matching global operation-message notices from the transcript. An empty array hides nothing. Each entry must be non-empty: either an exact, case-sensitive operation-message kind ID (for example `config.reload`) or a prefix followed by exactly one trailing `*` (`config.*`; bare `*` matches every kind). Embedded or repeated `*` and empty strings reject startup and reload candidates. Hidden messages remain retained, and subscription, producer delivery, Plain output, and daemon delivery are unchanged. Changes are hot-reloadable and immediately reproject retained TUI chat without deleting or re-emitting messages or moving the reading position.
 
-Synthetic example (illustrative, not a default): `hidden_notifications = ["model.catalog.refresh", "config.*"]`.
-"##;
+### Canonical operation-message kinds
+"##,
+    );
+    for kind in rcode_protocol::operation_message_kinds::ALL.iter().copied() {
+        guide.push_str("- `");
+        guide.push_str(kind);
+        guide.push_str("`\n");
+    }
+    guide.push_str(
+        "\nSynthetic example (illustrative, not a default): `hidden_notifications = [\"model.catalog.refresh\", \"config.*\"]`.\n",
+    );
+    guide
+}
+static HIDDEN_NOTIFICATIONS_GUIDE: LazyLock<String> = LazyLock::new(build_hidden_notifications_guide);
+
+fn hidden_notifications_guide() -> &'static str {
+    &HIDDEN_NOTIFICATIONS_GUIDE
+}
 
 const NOTIFICATION_VIEW_GUIDE: &str = r##"### Grouping
 `frontend.cli.notification_grouping` is a TUI transcript spacing policy for adjacent notifications after `hidden_notifications` filtering. Each visible `operation.message` is a global notification; other notice and error blocks are normal notifications. `global` groups adjacent global notifications; `normal` groups adjacent normal notifications; `all` groups any adjacent notifications including mixed categories; `none` puts every notification in its own group. Ineligible content breaks a group. Group members have no blank line between them, with one blank at group boundaries and none synthetically before the first content. Any value other than `global`, `normal`, `all`, or `none` rejects the candidate.
@@ -151,6 +185,26 @@ Synthetic example (illustrative, not a default): `show_thinking = true`.
 "##;
 
 #[cfg(feature = "tui")]
+const TUI_PROMPT_ROW_GUIDE: &str = r##"### Fixed rows
+`frontend.cli.tui_prompt.header` and `frontend.cli.tui_prompt.footer` are independent arrays of single-line row templates rendered as fixed rows outside the scrolling editor. Omitted arrays are empty. Each row starts with a fresh style and never bleeds into input or command text. Plain output and command echoes never use these rows.
+
+### Row grammar
+Rows use the shared status style tags and doubled brace escapes without status substitutions. A row forbids `{input}` and permits at most one unescaped `{fill}` (spaces) or `{fill:c}` (one printable character of display width one), repeating in place with the active style to consume remaining columns. An empty or multi-character `{fill:...}` payload, wide or control characters, a second slot, malformed layout tags, and embedded CR or LF reject startup and reload; escaped braces are literal. Changes are hot-reloadable, and reload reflows without changing the draft or cursor.
+
+Synthetic example (illustrative, not a default): `header = ["{bold}{rust}rcode{reset}"]` and `footer = ["{dim}{fill:#4F8FE6}{reset}"]`.
+"##;
+
+#[cfg(feature = "tui")]
+const TUI_PROMPT_EDITOR_GUIDE: &str = r##"### Editor templates
+`frontend.cli.tui_prompt.line`, `single`, `first`, `middle`, and `last` are independent optional single-line editor templates; an omitted or `null` leaf is absent. Each template requires exactly one unescaped `{input}` slot and forbids `{fill}` or `{fill:c}`. Text before `{input}` is the prefix; text after it is a right-aligned suffix. The slot expands to the editable input area, and each row starts with a fresh style that never bleeds into input or command text.
+
+### Resolution and reload
+Resolution by visual row, including soft wraps, is `single` then `first` then `line` then the literal `frontend.cli.prompt` fallback for one row; `first`, `line`, then fallback for the first row; `middle`, `line`, then indent for middle rows; and `last`, `middle`, `line`, then indent for the last row. Indentation aligns to the first input column. Malformed layout tags, missing or duplicate `{input}` slots, fill slots, and embedded CR or LF reject startup and reload. Changes are hot-reloadable, and reload reflows without changing the draft or cursor.
+
+Synthetic example (illustrative, not a default): `single = "{bold}{rust}> {reset}{input}"` and `first = "{bold}{rust}> {reset}{input}"`.
+"##;
+
+#[cfg(feature = "tui")]
 const KEYBINDING_GUIDE: &str = r##"### Key chords
 A chord string is trimmed and split on `+`: zero or more modifiers `ctrl`/`control`, `alt`/`option`/`opt`, or `shift` before a final key token. Modifier and key names are case-insensitive. Supported keys are `enter`/`return`, `esc`/`escape`, `tab`, `backspace`, `delete`/`del`, `insert`/`ins`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`/`page-up`, `pagedown`/`page-down`, `space`, `f1` through `f12`, or a single character (ASCII letters normalize to lowercase, or uppercase when `shift` is present). Empty or unsupported chords are rejected; a rejected candidate leaves the active bindings unchanged.
 
@@ -160,125 +214,17 @@ Bindings are TUI-only (the opt-in `tui` build feature) and hot-reloadable. `clea
 Synthetic example (illustrative, not a default): `[frontend.cli.keybindings]` with `submit = "ctrl+enter"`, `newline = "enter"`, and `clear_input = "ctrl+u"`.
 "##;
 
-const TURN_FOOTER_KEYS: [&str; 11] = [
-    "turn_input_tokens",
-    "turn_uncached_input_tokens",
-    "turn_output_tokens",
-    "turn_cache_rate",
-    "turn_cache_read_input_tokens",
-    "turn_cache_write_input_tokens",
-    "turn_total_tokens",
-    "turn_completed_at_ms",
-    "turn_duration_ms",
-    "turn_duration_seconds",
-    "turn_estimated_output_tokens_per_second",
-];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StatusFormatKind {
-    Count,
-    Ratio,
-    Duration,
-    Timestamp,
-    Text,
-}
-
-fn status_format_kind(key: &str) -> StatusFormatKind {
-    if key == "cache_rate" || key == "turn_cache_rate" {
-        StatusFormatKind::Ratio
-    } else if key.ends_with("_duration_ms") || key.ends_with("_duration_seconds") {
-        StatusFormatKind::Duration
-    } else if key.ends_with("_at_ms") {
-        StatusFormatKind::Timestamp
-    } else if key == "config_version"
-        || key == "live_session_count"
-        || key.ends_with("_tokens")
-        || key.ends_with("_successes")
-        || key.ends_with("_failures")
-        || key.ends_with("_responses")
-        || key.ends_with("_turns")
-    {
-        StatusFormatKind::Count
-    } else {
-        StatusFormatKind::Text
+/// Canonical footer value kind for one registered per-turn footer key.
+pub(crate) fn turn_footer_value_kind(key: &str) -> Option<StatusValueKind> {
+    if !turn_status_keys().iter().any(|candidate| *candidate == key) {
+        return None;
     }
-}
-
-fn bar_variable_guide(key: &str) -> &'static str {
-    match key {
-        "background_busy" => {
-            "`N background session(s) busy` for other live sessions when positive; empty at zero; unavailable without the count."
-        }
-        "busy" => "`true`/`false` from focused session activity; unavailable without activity.",
-        "cache_rate" => {
-            "paired cache-read tokens over paired input tokens in focused session totals (includes children); unpaired responses excluded; unavailable if pairs are missing, paired input is zero, counts invalid, or overflowed; measured zero with positive input is `0`."
-        }
-        "cache_read_input_tokens" => {
-            "cache-read input tokens in focused session totals (includes children)."
-        }
-        "cache_write_input_tokens" => {
-            "cache-write input tokens in focused session totals (includes children)."
-        }
-        "config_version" => "effective configuration version; global, no focus.",
-        "context" => {
-            "`used/total` measured tokens over the effective routed model window; unavailable if either is unknown or no focus; never turn usage."
-        }
-        "input_tokens" => "input tokens in focused session totals (includes children).",
-        "last_root_turn_completed_at_ms" => {
-            "Unix milliseconds of the last root turn's completion; unavailable without a last-root record."
-        }
-        "last_root_turn_duration_ms" => {
-            "elapsed milliseconds of the last root turn; unavailable without a last-root record."
-        }
-        "last_root_turn_status" => {
-            "`completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`; unavailable without a last-root record."
-        }
-        "live_session_count" => {
-            "live active sessions in this process (global, excludes stored-only); empty list is `0`; unavailable on query failure."
-        }
-        "model" => {
-            "focused primary model display text; unavailable without focus or model."
-        }
-        "output_tokens" => "output tokens in focused session totals (includes children).",
-        "provider_completed_responses" => {
-            "completed provider responses in focused session totals."
-        }
-        "recorded_root_turns" => "recorded root turns.",
-        "recorded_subagent_turns" => "recorded subagent turns.",
-        "role" => "selected main role name; empty when absent; unavailable without focus.",
-        "session" => {
-            "focused title if nonblank and free of every complete known session ID, else `session`; empty without focus."
-        }
-        "session_created_at_ms" => {
-            "Unix milliseconds of session creation; unavailable without focus or time."
-        }
-        "session_state" => {
-            "`busy` if busy or active, `idle` if focused metadata exists and both facts are false, else `unknown` (including no focus)."
-        }
-        "subagent_cache_read_input_tokens" => {
-            "child-only cache-read input tokens."
-        }
-        "subagent_cache_write_input_tokens" => {
-            "child-only cache-write input tokens."
-        }
-        "subagent_input_tokens" => "child-only input tokens.",
-        "subagent_output_tokens" => "child-only output tokens.",
-        "subagent_provider_completed_responses" => {
-            "completed provider responses in child-only totals; unavailable if child totals are unsupported."
-        }
-        "subagent_tool_failures" => {
-            "tool failures in child-only totals; unavailable if child totals are unsupported."
-        }
-        "subagent_tool_successes" => {
-            "tool successes in child-only totals; unavailable if child totals are unsupported."
-        }
-        "tool_failures" => "tool failures in focused session totals (includes children).",
-        "tool_successes" => "tool successes in focused session totals (includes children).",
-        "turn_status" => {
-            "`turn running` while active or busy; empty when idle; unavailable if activity is unknown or no focus."
-        }
-        _ => "built-in status value.",
-    }
+    Some(match key {
+        "turn_cache_rate" => StatusValueKind::Ratio,
+        "turn_duration_ms" | "turn_duration_seconds" => StatusValueKind::Duration,
+        "turn_completed_at_ms" => StatusValueKind::Timestamp,
+        _ => StatusValueKind::Count,
+    })
 }
 
 fn footer_variable_guide(key: &str) -> &'static str {
@@ -329,9 +275,11 @@ fn push_count_formats(guide: &mut String, sample_key: &str) {
     guide.push_str(sample_key);
     guide.push_str("|raw}`, `{");
     guide.push_str(sample_key);
-    guide.push_str("|grouped}` (comma groups), and `{");
+    guide.push_str("|grouped}` (comma groups), `{");
     guide.push_str(sample_key);
-    guide.push_str("|compact}` (under 1000 unchanged; else K/M/B/T/P/E with one decimal digit, nearest rounding, ties up, with suffix carry; lower bounds truncate).\n\n");
+    guide.push_str("|compact}` (under 1000 unchanged; else K/M/B/T/P/E with one decimal digit, nearest rounding, ties up, with suffix carry; lower bounds truncate), and `{");
+    guide.push_str(sample_key);
+    guide.push_str("|hide_zero}` (suppresses only a zero value for that occurrence; the item hides if no other placeholder resolves).\n\n");
 }
 
 fn push_ratio_formats(guide: &mut String, sample_key: &str) {
@@ -360,22 +308,9 @@ fn push_text_format(guide: &mut String) {
     guide.push_str("### Text formats\nText values ignore format and zone suffixes and render as projected; unsupported formats fall back to raw.\n\n");
 }
 
-fn push_bar_variables(guide: &mut String, kind: StatusFormatKind) {
-    for declaration in rcode_protocol::status_variable_declarations() {
-        if status_format_kind(declaration.key) == kind {
-            guide.push_str("- `");
-            guide.push_str(declaration.key);
-            guide.push_str("` — ");
-            guide.push_str(bar_variable_guide(declaration.key));
-            guide.push('\n');
-        }
-    }
-    guide.push('\n');
-}
-
-fn push_footer_variables(guide: &mut String, kind: StatusFormatKind) {
-    for key in TURN_FOOTER_KEYS {
-        if status_format_kind(key) == kind {
+fn push_footer_variables(guide: &mut String, kind: StatusValueKind) {
+    for key in turn_status_keys().iter().copied() {
+        if turn_footer_value_kind(key) == Some(kind) {
             guide.push_str("- `");
             guide.push_str(key);
             guide.push_str("` — ");
@@ -405,24 +340,19 @@ fn build_bar_template_guide() -> String {
     guide.push_str("Public usage guide for `frontend.top_status_bar` and `frontend.status_bar`.\n\n");
     guide.push_str("`top_status_bar` renders the top bar and divider (both hide when empty); `status_bar` renders the bottom bar. Both are independent template arrays in `[frontend]`: omitted uses the Protocol default; a present `[]` hides that bar; a non-array or non-string item is rejected. Changes are hot and never require restart.\n\n");
     push_template_grammar(&mut guide, "session");
-    guide.push_str("Items render separately and join with ` · `. An item with placeholders is hidden when none resolves to nonempty text; literal-only items stay, and `0` is a value. If a template directly wraps one unavailable built-in placeholder in `(...)`, that pair and at most one preceding ASCII space are omitted; measured zero, unknown keys, and parentheses around other text stay.\n\n");
-    guide.push_str("Values use the focused session except global `config_version` and `live_session_count`. Summary keys need a focused session and committed summary, fetched on demand when a template names one; `live_session_count` queries independently on demand. Missing summaries, last-root records, child totals, or unreported dimensions are unavailable (empty), never zero; saturated counters show `≥<value>`; token dimensions are exact only with complete non-overflow coverage, else `≥<known_sum>`. Child-only keys use child-only totals, never subtraction. Plain output ignores these templates; the daemon reads the shared fields independently and returns raw templates/values.\n\n");
+    guide.push_str("Items render separately and join with ` · `. An item with placeholders is hidden when none resolves to nonempty text; literal-only items stay, and `0` is a value. If a template directly wraps one unavailable registered placeholder in `(...)`, that pair and at most one preceding ASCII space are omitted; measured zero, unknown names, and parentheses around other text stay. Registered keys use their declared kinds for formatting; Count `hide_zero` suppresses only a zero occurrence for that item.\n\n");
+    guide.push_str("Every bar key is registered by an extension; the appended public declaration index lists each currently registered key with its kind, demand, and description. Values use the focused session except global `config_version` and `live_session_count`. Summary keys need a focused session and committed summary, fetched on demand when a template names one; `live_session_count` queries independently on demand. Missing summaries, last-root records, child totals, or unreported dimensions are unavailable (empty), never zero; saturated counters show `≥<value>`; token dimensions are exact only with complete non-overflow coverage, else `≥<known_sum>`. Child-only keys use child-only totals, never subtraction. Plain output ignores these templates; the daemon reads the shared fields independently and returns raw templates/values.\n\n");
 
-    guide.push_str("## Count variables\n");
+    guide.push_str("## Count format\n");
     push_count_formats(&mut guide, "input_tokens");
-    push_bar_variables(&mut guide, StatusFormatKind::Count);
-    guide.push_str("## Ratio variables\n");
+    guide.push_str("## Ratio format\n");
     push_ratio_formats(&mut guide, "cache_rate");
-    push_bar_variables(&mut guide, StatusFormatKind::Ratio);
-    guide.push_str("## Duration variables\n");
+    guide.push_str("## Duration format\n");
     push_duration_formats(&mut guide, "last_root_turn_duration_ms");
-    push_bar_variables(&mut guide, StatusFormatKind::Duration);
-    guide.push_str("## Timestamp variables\n");
+    guide.push_str("## Timestamp format\n");
     push_timestamp_formats(&mut guide, "last_root_turn_completed_at_ms");
-    push_bar_variables(&mut guide, StatusFormatKind::Timestamp);
-    guide.push_str("## Text variables\n");
+    guide.push_str("## Text format\n");
     push_text_format(&mut guide);
-    push_bar_variables(&mut guide, StatusFormatKind::Text);
 
     guide.push_str("## Synthetic example (illustrative, not a default)\n`status_bar = ");
     guide.push_str(&toml_string_array(&STATUS_BAR_GUIDE_EXAMPLE));
@@ -435,24 +365,24 @@ fn build_turn_footer_guide() -> String {
     guide.push_str("Public usage guide for `frontend.turn_footer`.\n\n");
     guide.push_str("`turn_footer` is an independent array of per-turn footer template strings in `[frontend]`. An omitted field uses its Protocol default; a present `[]` is valid and disables the footer. A present non-array or any non-string item is rejected. Changes are hot-reloadable and never require a restart.\n\n");
     push_template_grammar(&mut guide, "turn_output_tokens");
-    guide.push_str("Items are evaluated independently and joined with ` · `. An item containing placeholders is hidden when none resolves to nonempty text; literal-only items are kept, and measured `0` is a value. If a template directly wraps one unavailable built-in placeholder in `(...)`, those parentheses and at most one immediately preceding ASCII space are omitted; measured zero, unknown keys, and parentheses around other text are preserved. The TUI hides a footer with no known metric and shows a visible footer with one layout blank row before and after, wrapped across the viewport; unstyled footer text is muted blue-gray (ANSI 103) unless template styles override. Plain output does not render the footer.\n\n");
+    guide.push_str("Items are evaluated independently and joined with ` · `. An item containing placeholders is hidden when none resolves to nonempty text; literal-only items are kept, and measured `0` is a value. Count `hide_zero` suppresses only a zero occurrence for that item. If a template directly wraps one unavailable registered placeholder in `(...)`, those parentheses and at most one immediately preceding ASCII space are omitted; measured zero, unknown names, and parentheses around other text are preserved. The TUI hides a footer with no known metric and shows a visible footer with one layout blank row before and after, wrapped across the viewport; unstyled footer text is muted blue-gray (ANSI 103) unless template styles override. Plain output does not render the footer.\n\n");
     guide.push_str("All values come from one exact per-turn metrics record for the selected response interval (or legacy whole-execution record), not from session summaries; missing records, mismatched reply or interval anchors, and unreported dimensions make only the affected placeholder empty. Token dimensions are exact only when every completed response reported them without overflow, otherwise a `≥` lower bound; measured zero is `0`. Retained footers, including parked sessions, reproject on hot changes.\n\n");
 
     guide.push_str("## Count variables\n");
     push_count_formats(&mut guide, "turn_output_tokens");
-    push_footer_variables(&mut guide, StatusFormatKind::Count);
+    push_footer_variables(&mut guide, StatusValueKind::Count);
     guide.push_str("## Ratio variables\n");
     push_ratio_formats(&mut guide, "turn_cache_rate");
-    push_footer_variables(&mut guide, StatusFormatKind::Ratio);
+    push_footer_variables(&mut guide, StatusValueKind::Ratio);
     guide.push_str("## Duration variables\n");
     push_duration_formats(&mut guide, "turn_duration_ms");
-    push_footer_variables(&mut guide, StatusFormatKind::Duration);
+    push_footer_variables(&mut guide, StatusValueKind::Duration);
     guide.push_str("## Timestamp variables\n");
     push_timestamp_formats(&mut guide, "turn_completed_at_ms");
-    push_footer_variables(&mut guide, StatusFormatKind::Timestamp);
+    push_footer_variables(&mut guide, StatusValueKind::Timestamp);
     guide.push_str("## Text variables\n");
     push_text_format(&mut guide);
-    push_footer_variables(&mut guide, StatusFormatKind::Text);
+    push_footer_variables(&mut guide, StatusValueKind::Text);
 
     guide.push_str("## Synthetic example (illustrative, not a default)\n`turn_footer = ");
     guide.push_str(&toml_string_array(&TURN_FOOTER_GUIDE_EXAMPLE));
@@ -462,6 +392,7 @@ fn build_turn_footer_guide() -> String {
 
 static BAR_TEMPLATE_GUIDE: LazyLock<String> = LazyLock::new(build_bar_template_guide);
 static TURN_FOOTER_TEMPLATE_GUIDE: LazyLock<String> = LazyLock::new(build_turn_footer_guide);
+const STATUS_VARIABLE_GUIDE_SOURCES: &[GuideSource] = &[GuideSource::StatusVariables];
 
 fn bar_template_guide() -> &'static str {
     &BAR_TEMPLATE_GUIDE
@@ -765,6 +696,99 @@ const KEYBINDING_SCROLL_DOWN_PRESENTATION: PresentationKey = PresentationKey::ne
 const KEYBINDING_QUIT_PRESENTATION: PresentationKey =
     PresentationKey::new("frontend.cli.keybindings.quit", PATH_KEYBINDING_QUIT);
 
+#[cfg(feature = "tui")]
+macro_rules! tui_prompt_field {
+    ($field:ident, $path:ident, $default:ident, $final:ident, $presentation:ident, $name:literal, $ty:ty) => {
+        const $field: FieldKey = FieldKey::new(concat!("frontend.cli.tui_prompt.", $name));
+        const $path: FieldPath = FieldPath::new(&["frontend", "cli", "tui_prompt", $name]);
+        const $default: FactKey<$ty> = FactKey::new(concat!(
+            "frontend.cli.tui_prompt.",
+            $name,
+            ".default"
+        ));
+        const $final: FactKey<$ty> = FactKey::new(concat!(
+            "frontend.cli.tui_prompt.",
+            $name,
+            ".final"
+        ));
+        const $presentation: PresentationKey = PresentationKey::new(
+            concat!("frontend.cli.tui_prompt.", $name),
+            $path,
+        );
+    };
+}
+
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_HEADER,
+    PATH_TUI_PROMPT_HEADER,
+    TUI_PROMPT_HEADER_DEFAULT,
+    TUI_PROMPT_HEADER_FINAL,
+    TUI_PROMPT_HEADER_PRESENTATION,
+    "header",
+    Vec<String>
+);
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_FOOTER,
+    PATH_TUI_PROMPT_FOOTER,
+    TUI_PROMPT_FOOTER_DEFAULT,
+    TUI_PROMPT_FOOTER_FINAL,
+    TUI_PROMPT_FOOTER_PRESENTATION,
+    "footer",
+    Vec<String>
+);
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_LINE,
+    PATH_TUI_PROMPT_LINE,
+    TUI_PROMPT_LINE_DEFAULT,
+    TUI_PROMPT_LINE_FINAL,
+    TUI_PROMPT_LINE_PRESENTATION,
+    "line",
+    Option<String>
+);
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_SINGLE,
+    PATH_TUI_PROMPT_SINGLE,
+    TUI_PROMPT_SINGLE_DEFAULT,
+    TUI_PROMPT_SINGLE_FINAL,
+    TUI_PROMPT_SINGLE_PRESENTATION,
+    "single",
+    Option<String>
+);
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_FIRST,
+    PATH_TUI_PROMPT_FIRST,
+    TUI_PROMPT_FIRST_DEFAULT,
+    TUI_PROMPT_FIRST_FINAL,
+    TUI_PROMPT_FIRST_PRESENTATION,
+    "first",
+    Option<String>
+);
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_MIDDLE,
+    PATH_TUI_PROMPT_MIDDLE,
+    TUI_PROMPT_MIDDLE_DEFAULT,
+    TUI_PROMPT_MIDDLE_FINAL,
+    TUI_PROMPT_MIDDLE_PRESENTATION,
+    "middle",
+    Option<String>
+);
+#[cfg(feature = "tui")]
+tui_prompt_field!(
+    FIELD_TUI_PROMPT_LAST,
+    PATH_TUI_PROMPT_LAST,
+    TUI_PROMPT_LAST_DEFAULT,
+    TUI_PROMPT_LAST_FINAL,
+    TUI_PROMPT_LAST_PRESENTATION,
+    "last",
+    Option<String>
+);
+
 pub(crate) struct CliBindings {
     registry: Arc<BindingRegistry>,
     cli_owner: OwnerRegistration,
@@ -855,6 +879,16 @@ impl CliBindings {
         Ok(ResolvedFrontendConfig {
             cli: CliConfig {
                 prompt: (*cli.get(&PROMPT_FINAL)?).clone(),
+                #[cfg(feature = "tui")]
+                tui_prompt: TuiPromptConfig {
+                    header: (*cli.get(&TUI_PROMPT_HEADER_FINAL)?).clone(),
+                    footer: (*cli.get(&TUI_PROMPT_FOOTER_FINAL)?).clone(),
+                    line: (*cli.get(&TUI_PROMPT_LINE_FINAL)?).clone(),
+                    single: (*cli.get(&TUI_PROMPT_SINGLE_FINAL)?).clone(),
+                    first: (*cli.get(&TUI_PROMPT_FIRST_FINAL)?).clone(),
+                    middle: (*cli.get(&TUI_PROMPT_MIDDLE_FINAL)?).clone(),
+                    last: (*cli.get(&TUI_PROMPT_LAST_FINAL)?).clone(),
+                },
                 history_file: (*cli.get(&HISTORY_FILE_FINAL)?).clone(),
                 local_state_dir: (*cli.get(&LOCAL_STATE_DIR_FINAL)?).clone(),
                 enable_syntax_highlighting: *cli.get(&SYNTAX_HIGHLIGHTING_FINAL)?,
@@ -1018,6 +1052,69 @@ fn cli_declaration() -> OwnerDeclaration {
     let fields = {
         let mut fields = fields;
         fields.extend([
+            declared_field(
+                FIELD_TUI_PROMPT_HEADER,
+                PATH_TUI_PROMPT_HEADER,
+                TUI_PROMPT_HEADER_DEFAULT.id(),
+                TUI_PROMPT_HEADER_FINAL.id(),
+                FieldNull::Reject,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_TUI_PROMPT_FOOTER,
+                PATH_TUI_PROMPT_FOOTER,
+                TUI_PROMPT_FOOTER_DEFAULT.id(),
+                TUI_PROMPT_FOOTER_FINAL.id(),
+                FieldNull::Reject,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_TUI_PROMPT_LINE,
+                PATH_TUI_PROMPT_LINE,
+                TUI_PROMPT_LINE_DEFAULT.id(),
+                TUI_PROMPT_LINE_FINAL.id(),
+                FieldNull::TreatAsAbsent,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_TUI_PROMPT_SINGLE,
+                PATH_TUI_PROMPT_SINGLE,
+                TUI_PROMPT_SINGLE_DEFAULT.id(),
+                TUI_PROMPT_SINGLE_FINAL.id(),
+                FieldNull::TreatAsAbsent,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_TUI_PROMPT_FIRST,
+                PATH_TUI_PROMPT_FIRST,
+                TUI_PROMPT_FIRST_DEFAULT.id(),
+                TUI_PROMPT_FIRST_FINAL.id(),
+                FieldNull::TreatAsAbsent,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_TUI_PROMPT_MIDDLE,
+                PATH_TUI_PROMPT_MIDDLE,
+                TUI_PROMPT_MIDDLE_DEFAULT.id(),
+                TUI_PROMPT_MIDDLE_FINAL.id(),
+                FieldNull::TreatAsAbsent,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_TUI_PROMPT_LAST,
+                PATH_TUI_PROMPT_LAST,
+                TUI_PROMPT_LAST_DEFAULT.id(),
+                TUI_PROMPT_LAST_FINAL.id(),
+                FieldNull::TreatAsAbsent,
+                safe,
+                ordinary,
+            ),
             declared_field(
                 FIELD_KEYBINDING_SUBMIT,
                 PATH_KEYBINDING_SUBMIT,
@@ -1237,6 +1334,56 @@ macro_rules! declare_keybinding_facts {
             inputs: &DeclaredInputs<'_>,
         ) -> CoreResult<String> {
             resolve_keybinding(candidate, inputs, &$field, &$default_key, $path)
+        }
+    };
+}
+
+#[cfg(feature = "tui")]
+macro_rules! declare_tui_prompt_row_facts {
+    ($default_fn:ident, $final_fn:ident, $default_key:ident, $field:ident, $path:literal, $member:ident) => {
+        fn $default_fn(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<String>> {
+            Ok(TuiPromptConfig::default().$member)
+        }
+
+        fn $final_fn(
+            candidate: &Candidate<'_>,
+            inputs: &DeclaredInputs<'_>,
+        ) -> CoreResult<Vec<String>> {
+            let default = inputs.get(&$default_key)?;
+            with_raw_field(candidate, &$field, |raw, _| match raw {
+                None => Ok((*default).clone()),
+                Some(Value::Array(values)) => values
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid_field($path))
+                    })
+                    .collect(),
+                Some(_) => Err(invalid_field($path)),
+            })
+        }
+    };
+}
+
+#[cfg(feature = "tui")]
+macro_rules! declare_tui_prompt_editor_facts {
+    ($default_fn:ident, $final_fn:ident, $default_key:ident, $field:ident, $path:literal, $member:ident) => {
+        fn $default_fn(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Option<String>> {
+            Ok(TuiPromptConfig::default().$member)
+        }
+
+        fn $final_fn(
+            candidate: &Candidate<'_>,
+            inputs: &DeclaredInputs<'_>,
+        ) -> CoreResult<Option<String>> {
+            let default = inputs.get(&$default_key)?;
+            with_raw_field(candidate, &$field, |raw, _| match raw {
+                None | Some(Value::Null) => Ok((*default).clone()),
+                Some(Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(invalid_field($path)),
+            })
         }
     };
 }
@@ -1602,6 +1749,70 @@ declare_keybinding_facts!(
     quit
 );
 
+#[cfg(feature = "tui")]
+declare_tui_prompt_row_facts!(
+    default_tui_prompt_header,
+    final_tui_prompt_header,
+    TUI_PROMPT_HEADER_DEFAULT,
+    FIELD_TUI_PROMPT_HEADER,
+    "frontend.cli.tui_prompt.header",
+    header
+);
+#[cfg(feature = "tui")]
+declare_tui_prompt_row_facts!(
+    default_tui_prompt_footer,
+    final_tui_prompt_footer,
+    TUI_PROMPT_FOOTER_DEFAULT,
+    FIELD_TUI_PROMPT_FOOTER,
+    "frontend.cli.tui_prompt.footer",
+    footer
+);
+#[cfg(feature = "tui")]
+declare_tui_prompt_editor_facts!(
+    default_tui_prompt_line,
+    final_tui_prompt_line,
+    TUI_PROMPT_LINE_DEFAULT,
+    FIELD_TUI_PROMPT_LINE,
+    "frontend.cli.tui_prompt.line",
+    line
+);
+#[cfg(feature = "tui")]
+declare_tui_prompt_editor_facts!(
+    default_tui_prompt_single,
+    final_tui_prompt_single,
+    TUI_PROMPT_SINGLE_DEFAULT,
+    FIELD_TUI_PROMPT_SINGLE,
+    "frontend.cli.tui_prompt.single",
+    single
+);
+#[cfg(feature = "tui")]
+declare_tui_prompt_editor_facts!(
+    default_tui_prompt_first,
+    final_tui_prompt_first,
+    TUI_PROMPT_FIRST_DEFAULT,
+    FIELD_TUI_PROMPT_FIRST,
+    "frontend.cli.tui_prompt.first",
+    first
+);
+#[cfg(feature = "tui")]
+declare_tui_prompt_editor_facts!(
+    default_tui_prompt_middle,
+    final_tui_prompt_middle,
+    TUI_PROMPT_MIDDLE_DEFAULT,
+    FIELD_TUI_PROMPT_MIDDLE,
+    "frontend.cli.tui_prompt.middle",
+    middle
+);
+#[cfg(feature = "tui")]
+declare_tui_prompt_editor_facts!(
+    default_tui_prompt_last,
+    final_tui_prompt_last,
+    TUI_PROMPT_LAST_DEFAULT,
+    FIELD_TUI_PROMPT_LAST,
+    "frontend.cli.tui_prompt.last",
+    last
+);
+
 macro_rules! register_string_or_bool_pair {
     ($owner:ident, $context:ident, $default:ident, $final:ident, $field:ident, $default_fn:ident, $final_fn:ident) => {
         register_fact_pair!(
@@ -1796,6 +2007,69 @@ fn register_cli_facts(
         register_fact_pair!(
             owner,
             context,
+            TUI_PROMPT_HEADER_DEFAULT,
+            TUI_PROMPT_HEADER_FINAL,
+            FIELD_TUI_PROMPT_HEADER,
+            default_tui_prompt_header,
+            final_tui_prompt_header
+        );
+        register_fact_pair!(
+            owner,
+            context,
+            TUI_PROMPT_FOOTER_DEFAULT,
+            TUI_PROMPT_FOOTER_FINAL,
+            FIELD_TUI_PROMPT_FOOTER,
+            default_tui_prompt_footer,
+            final_tui_prompt_footer
+        );
+        register_fact_pair!(
+            owner,
+            context,
+            TUI_PROMPT_LINE_DEFAULT,
+            TUI_PROMPT_LINE_FINAL,
+            FIELD_TUI_PROMPT_LINE,
+            default_tui_prompt_line,
+            final_tui_prompt_line
+        );
+        register_fact_pair!(
+            owner,
+            context,
+            TUI_PROMPT_SINGLE_DEFAULT,
+            TUI_PROMPT_SINGLE_FINAL,
+            FIELD_TUI_PROMPT_SINGLE,
+            default_tui_prompt_single,
+            final_tui_prompt_single
+        );
+        register_fact_pair!(
+            owner,
+            context,
+            TUI_PROMPT_FIRST_DEFAULT,
+            TUI_PROMPT_FIRST_FINAL,
+            FIELD_TUI_PROMPT_FIRST,
+            default_tui_prompt_first,
+            final_tui_prompt_first
+        );
+        register_fact_pair!(
+            owner,
+            context,
+            TUI_PROMPT_MIDDLE_DEFAULT,
+            TUI_PROMPT_MIDDLE_FINAL,
+            FIELD_TUI_PROMPT_MIDDLE,
+            default_tui_prompt_middle,
+            final_tui_prompt_middle
+        );
+        register_fact_pair!(
+            owner,
+            context,
+            TUI_PROMPT_LAST_DEFAULT,
+            TUI_PROMPT_LAST_FINAL,
+            FIELD_TUI_PROMPT_LAST,
+            default_tui_prompt_last,
+            final_tui_prompt_last
+        );
+        register_fact_pair!(
+            owner,
+            context,
             KEYBINDING_SUBMIT_DEFAULT,
             KEYBINDING_SUBMIT_FINAL,
             FIELD_KEYBINDING_SUBMIT,
@@ -1907,6 +2181,19 @@ macro_rules! register_presentation {
             .with_guide($guide),
         )?;
     };
+    ($owner:ident, $key:ident, $description:literal, $syntax:expr, $default:ident, $final:ident, $field:ident, $guide:expr, $sources:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $key,
+                $description,
+                [$default.id(), $final.id()],
+                [$field],
+            )
+            .with_syntax($syntax)
+            .with_guide($guide)
+            .with_guide_sources($sources),
+        )?;
+    };
 }
 
 fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
@@ -1918,7 +2205,8 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         TOP_STATUS_DEFAULT,
         TOP_STATUS_FINAL,
         FIELD_TOP_STATUS,
-        bar_template_guide()
+        bar_template_guide(),
+        STATUS_VARIABLE_GUIDE_SOURCES
     );
     register_presentation!(
         owner,
@@ -1928,7 +2216,8 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         STATUS_DEFAULT,
         STATUS_FINAL,
         FIELD_STATUS,
-        bar_template_guide()
+        bar_template_guide(),
+        STATUS_VARIABLE_GUIDE_SOURCES
     );
     register_presentation!(
         owner,
@@ -1952,7 +2241,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         HIDDEN_NOTIFICATIONS_DEFAULT,
         HIDDEN_NOTIFICATIONS_FINAL,
         FIELD_HIDDEN_NOTIFICATIONS,
-        HIDDEN_NOTIFICATIONS_GUIDE
+        hidden_notifications_guide()
     );
     register_presentation!(
         owner,
@@ -2073,6 +2362,76 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
     );
     #[cfg(feature = "tui")]
     {
+        register_presentation!(
+            owner,
+            TUI_PROMPT_HEADER_PRESENTATION,
+            "configure fixed TUI prompt header rows",
+            TUI_PROMPT_ROWS_SYNTAX,
+            TUI_PROMPT_HEADER_DEFAULT,
+            TUI_PROMPT_HEADER_FINAL,
+            FIELD_TUI_PROMPT_HEADER,
+            TUI_PROMPT_ROW_GUIDE
+        );
+        register_presentation!(
+            owner,
+            TUI_PROMPT_FOOTER_PRESENTATION,
+            "configure fixed TUI prompt footer rows",
+            TUI_PROMPT_ROWS_SYNTAX,
+            TUI_PROMPT_FOOTER_DEFAULT,
+            TUI_PROMPT_FOOTER_FINAL,
+            FIELD_TUI_PROMPT_FOOTER,
+            TUI_PROMPT_ROW_GUIDE
+        );
+        register_presentation!(
+            owner,
+            TUI_PROMPT_LINE_PRESENTATION,
+            "format every TUI prompt editor row",
+            TUI_PROMPT_EDITOR_SYNTAX,
+            TUI_PROMPT_LINE_DEFAULT,
+            TUI_PROMPT_LINE_FINAL,
+            FIELD_TUI_PROMPT_LINE,
+            TUI_PROMPT_EDITOR_GUIDE
+        );
+        register_presentation!(
+            owner,
+            TUI_PROMPT_SINGLE_PRESENTATION,
+            "format the single-row TUI prompt editor",
+            TUI_PROMPT_EDITOR_SYNTAX,
+            TUI_PROMPT_SINGLE_DEFAULT,
+            TUI_PROMPT_SINGLE_FINAL,
+            FIELD_TUI_PROMPT_SINGLE,
+            TUI_PROMPT_EDITOR_GUIDE
+        );
+        register_presentation!(
+            owner,
+            TUI_PROMPT_FIRST_PRESENTATION,
+            "format the first TUI prompt editor row",
+            TUI_PROMPT_EDITOR_SYNTAX,
+            TUI_PROMPT_FIRST_DEFAULT,
+            TUI_PROMPT_FIRST_FINAL,
+            FIELD_TUI_PROMPT_FIRST,
+            TUI_PROMPT_EDITOR_GUIDE
+        );
+        register_presentation!(
+            owner,
+            TUI_PROMPT_MIDDLE_PRESENTATION,
+            "format a middle TUI prompt editor row",
+            TUI_PROMPT_EDITOR_SYNTAX,
+            TUI_PROMPT_MIDDLE_DEFAULT,
+            TUI_PROMPT_MIDDLE_FINAL,
+            FIELD_TUI_PROMPT_MIDDLE,
+            TUI_PROMPT_EDITOR_GUIDE
+        );
+        register_presentation!(
+            owner,
+            TUI_PROMPT_LAST_PRESENTATION,
+            "format the last TUI prompt editor row",
+            TUI_PROMPT_EDITOR_SYNTAX,
+            TUI_PROMPT_LAST_DEFAULT,
+            TUI_PROMPT_LAST_FINAL,
+            FIELD_TUI_PROMPT_LAST,
+            TUI_PROMPT_EDITOR_GUIDE
+        );
         register_presentation!(
             owner,
             KEYBINDING_SUBMIT_PRESENTATION,
@@ -2300,6 +2659,13 @@ fn render_tool_result_mode(value: &ToolResultMode) -> SafeDisplayValue {
 fn render_string(value: &String) -> SafeDisplayValue {
     SafeDisplayValue::string(value.clone())
 }
+#[cfg(feature = "tui")]
+fn render_optional_string(value: &Option<String>) -> SafeDisplayValue {
+    value
+        .as_ref()
+        .map(render_string)
+        .unwrap_or_else(SafeDisplayValue::absent)
+}
 fn render_bool(value: &bool) -> SafeDisplayValue {
     SafeDisplayValue::boolean(*value)
 }
@@ -2517,7 +2883,90 @@ fn present_cli_config(
         )?;
     } else {
         #[cfg(feature = "tui")]
-        present_keybindings(payload, owner, key)?;
+        {
+            present_tui_prompt(payload, owner, key)?;
+            present_keybindings(payload, owner, key)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tui")]
+fn present_tui_prompt(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+    key: PresentationKey,
+) -> CoreResult<()> {
+    if key == TUI_PROMPT_HEADER_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_HEADER_DEFAULT,
+            &TUI_PROMPT_HEADER_FINAL,
+            PATH_TUI_PROMPT_HEADER,
+            render_string_array,
+        )?;
+    } else if key == TUI_PROMPT_FOOTER_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_FOOTER_DEFAULT,
+            &TUI_PROMPT_FOOTER_FINAL,
+            PATH_TUI_PROMPT_FOOTER,
+            render_string_array,
+        )?;
+    } else if key == TUI_PROMPT_LINE_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_LINE_DEFAULT,
+            &TUI_PROMPT_LINE_FINAL,
+            PATH_TUI_PROMPT_LINE,
+            render_optional_string,
+        )?;
+    } else if key == TUI_PROMPT_SINGLE_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_SINGLE_DEFAULT,
+            &TUI_PROMPT_SINGLE_FINAL,
+            PATH_TUI_PROMPT_SINGLE,
+            render_optional_string,
+        )?;
+    } else if key == TUI_PROMPT_FIRST_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_FIRST_DEFAULT,
+            &TUI_PROMPT_FIRST_FINAL,
+            PATH_TUI_PROMPT_FIRST,
+            render_optional_string,
+        )?;
+    } else if key == TUI_PROMPT_MIDDLE_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_MIDDLE_DEFAULT,
+            &TUI_PROMPT_MIDDLE_FINAL,
+            PATH_TUI_PROMPT_MIDDLE,
+            render_optional_string,
+        )?;
+    } else if key == TUI_PROMPT_LAST_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &TUI_PROMPT_LAST_DEFAULT,
+            &TUI_PROMPT_LAST_FINAL,
+            PATH_TUI_PROMPT_LAST,
+            render_optional_string,
+        )?;
     }
     Ok(())
 }
@@ -2583,8 +3032,32 @@ mod tests {
         assert_eq!(find("frontend.cli.history_file").syntax(), Some(PATH_SYNTAX));
         #[cfg(feature = "tui")]
         assert_eq!(find("frontend.cli.keybindings.submit").syntax(), Some(KEY_CHORD_SYNTAX));
+        #[cfg(feature = "tui")]
+        {
+            assert_eq!(
+                find("frontend.cli.tui_prompt.header").syntax(),
+                Some(TUI_PROMPT_ROWS_SYNTAX)
+            );
+            assert_eq!(
+                find("frontend.cli.tui_prompt.footer").syntax(),
+                Some(TUI_PROMPT_ROWS_SYNTAX)
+            );
+            for key in [
+                "frontend.cli.tui_prompt.line",
+                "frontend.cli.tui_prompt.single",
+                "frontend.cli.tui_prompt.first",
+                "frontend.cli.tui_prompt.middle",
+                "frontend.cli.tui_prompt.last",
+            ] {
+                assert_eq!(find(key).syntax(), Some(TUI_PROMPT_EDITOR_SYNTAX));
+            }
+        }
         #[cfg(not(feature = "tui"))]
         assert!(metadata.iter().all(|item| !item.key().name().starts_with("frontend.cli.keybindings.")));
+        #[cfg(not(feature = "tui"))]
+        assert!(metadata
+            .iter()
+            .all(|item| !item.key().name().starts_with("frontend.cli.tui_prompt.")));
     }
 
     #[test]
@@ -2618,32 +3091,30 @@ mod tests {
         let top = find("frontend.top_status_bar").guide().expect("top bar guide");
         let bottom = find("frontend.status_bar").guide().expect("bottom bar guide");
         assert!(std::ptr::eq(top.as_ptr(), bottom.as_ptr()));
-        for declaration in rcode_protocol::status_variable_declarations() {
-            assert!(
-                top.contains(&format!("`{}`", declaration.key)),
-                "bar guide documents {}",
-                declaration.key
-            );
-        }
-        for token in rcode_protocol::scan_status_template(top) {
-            if let rcode_protocol::StatusTemplateToken::Placeholder(expression) = token {
-                let base = rcode_protocol::status_placeholder_key(expression);
-                assert!(
-                    rcode_protocol::status_value_demand(base).is_some(),
-                    "bar guide placeholder {expression} is a declared bar key"
-                );
-            }
-        }
+        assert_eq!(
+            find("frontend.top_status_bar").guide_sources(),
+            STATUS_VARIABLE_GUIDE_SOURCES
+        );
+        assert_eq!(
+            find("frontend.status_bar").guide_sources(),
+            STATUS_VARIABLE_GUIDE_SOURCES
+        );
+        assert!(top.contains("registered"));
+        assert!(top.contains("hide_zero"));
 
         let footer = find("frontend.turn_footer").guide().expect("footer guide");
         assert!(!std::ptr::eq(footer.as_ptr(), top.as_ptr()));
-        for key in TURN_FOOTER_KEYS {
+        assert!(find("frontend.turn_footer").guide_sources().is_empty());
+        for key in rcode_protocol::turn_status_keys().iter().copied() {
             assert!(rcode_protocol::turn_status_value_needs_metrics(key));
             assert!(footer.contains(&format!("`{key}`")), "footer guide documents {key}");
         }
         for token in rcode_protocol::scan_status_template(footer) {
             if let rcode_protocol::StatusTemplateToken::Placeholder(expression) = token {
-                let base = rcode_protocol::status_placeholder_key(expression);
+                let base = expression
+                    .split_once('|')
+                    .map(|(base, _)| base)
+                    .unwrap_or(expression);
                 assert!(
                     rcode_protocol::turn_status_value_needs_metrics(base),
                     "footer guide placeholder {expression} is a valid turn key"
@@ -2651,9 +3122,20 @@ mod tests {
             }
         }
 
+        let hidden = find("frontend.cli.hidden_notifications")
+            .guide()
+            .expect("hidden notifications guide");
+        for kind in rcode_protocol::operation_message_kinds::ALL.iter().copied() {
+            assert!(
+                hidden.contains(&format!("`{kind}`")),
+                "hidden notifications guide documents {kind}"
+            );
+        }
+
         let prompt = find("frontend.cli.prompt").guide().expect("prompt guide");
         assert!(prompt.contains("remains literal"));
         assert!(prompt.contains("{rust}"));
+        assert!(prompt.contains("tui_prompt"));
         assert!(!std::ptr::eq(prompt.as_ptr(), top.as_ptr()));
 
         for key in [
@@ -2697,6 +3179,27 @@ mod tests {
         ] {
             let guide = find(key).guide().expect("keybinding guide");
             assert_eq!(guide, KEYBINDING_GUIDE);
+        }
+        #[cfg(feature = "tui")]
+        for key in [
+            "frontend.cli.tui_prompt.header",
+            "frontend.cli.tui_prompt.footer",
+        ] {
+            let guide = find(key).guide().expect("row prompt guide");
+            assert_eq!(guide, TUI_PROMPT_ROW_GUIDE);
+            assert!(guide.contains("Synthetic example"));
+        }
+        #[cfg(feature = "tui")]
+        for key in [
+            "frontend.cli.tui_prompt.line",
+            "frontend.cli.tui_prompt.single",
+            "frontend.cli.tui_prompt.first",
+            "frontend.cli.tui_prompt.middle",
+            "frontend.cli.tui_prompt.last",
+        ] {
+            let guide = find(key).guide().expect("editor prompt guide");
+            assert_eq!(guide, TUI_PROMPT_EDITOR_GUIDE);
+            assert!(guide.contains("Synthetic example"));
         }
     }
 
@@ -3651,6 +4154,54 @@ mod tests {
             assert_eq!(row.effective, Disclosure::Withheld);
             assert_eq!(row.source, Disclosure::Withheld);
         }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_prompt_bindings_resolve_independent_defaults_and_overrides() {
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&owner_scope, &test_context())
+            .expect("CLI bindings register");
+        let defaults = bindings
+            .resolve(owner_scope.config())
+            .expect("default TUI prompt resolves");
+        assert_eq!(defaults.cli.tui_prompt, TuiPromptConfig::default());
+
+        let candidate = scope_with_frontend(json!({
+            "cli": {
+                "tui_prompt": {
+                    "header": ["{bold}top{reset}"],
+                    "line": "{bold}λ {input}{reset}",
+                    "middle": null
+                }
+            }
+        }));
+        let snapshot = candidate.config();
+        let resolved = bindings
+            .resolve(Arc::clone(&snapshot))
+            .expect("configured TUI prompt resolves");
+        let parsed = crate::config::read_section(
+            snapshot.raw_section("frontend"),
+            &test_context(),
+        )
+        .expect("existing parser accepts candidate");
+        assert_eq!(resolved, parsed);
+        assert_eq!(resolved.cli.tui_prompt.header, vec!["{bold}top{reset}"]);
+        assert!(resolved.cli.tui_prompt.footer.is_empty());
+        assert_eq!(
+            resolved.cli.tui_prompt.line.as_deref(),
+            Some("{bold}λ {input}{reset}")
+        );
+        assert_eq!(resolved.cli.tui_prompt.single, None);
+        assert_eq!(resolved.cli.tui_prompt.first, None);
+        assert_eq!(resolved.cli.tui_prompt.middle, None);
+        assert_eq!(resolved.cli.tui_prompt.last, None);
+
+        let invalid = scope_with_frontend(json!({
+            "cli": { "tui_prompt": { "header": "not rows" } }
+        }))
+        .config();
+        assert!(bindings.resolve(invalid).is_err());
     }
 
 }

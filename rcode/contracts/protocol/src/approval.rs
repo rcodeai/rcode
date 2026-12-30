@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 /// Operation covered by one approval request, tagged by `type` (`shell` or `file`).
@@ -90,11 +90,58 @@ impl ApprovalOperation {
     }
 }
 
+/// Display-only file preview attached to one live approval request (`PROTO-API-04`).
+///
+/// The preview shows proposed or observed file content to authorized reviewers without replacing
+/// the operation's paths, changing its authority, or denoting a committed result. Preview data is
+/// excluded from logs and events and redacted from `Debug` output.
+///
+/// Spec: PROTO-API-04
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileApprovalPreview {
+    /// Read preview with optional positive inclusive selection bounds; all absent means the
+    /// default selection.
+    Read {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_line: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_line: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_char: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_char: Option<u64>,
+    },
+    /// Full internal read for an edit preimage.
+    EditPreimage,
+    /// Complete submitted UTF-8 content for a write.
+    Write {
+        content: String,
+    },
+    /// Selected edit mode and complete effective change instructions.
+    Edit {
+        mode: String,
+        changes: String,
+    },
+}
+
+impl std::fmt::Debug for FileApprovalPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { .. } => f.debug_struct("Read").finish_non_exhaustive(),
+            Self::EditPreimage => f.write_str("EditPreimage"),
+            Self::Write { .. } => f.debug_struct("Write").finish_non_exhaustive(),
+            Self::Edit { .. } => f.debug_struct("Edit").finish_non_exhaustive(),
+        }
+    }
+}
+
 /// One pending interactive approval request shown to its owning frontend.
 ///
 /// The broker mints a fresh single-use `request_id` when a request is enqueued. The remaining
 /// fields identify the caller, the operation the responder grants or denies, and the short intent
 /// phrase of the call. `description` never substitutes for the source or expanded operation.
+/// `preview` carries optional display-only file content and is omitted when absent.
 ///
 /// Spec: PROTO-API-04
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +156,9 @@ pub struct ApprovalRequest {
     pub description: String,
     /// The exact operation the responder grants or denies.
     pub operation: ApprovalOperation,
+    /// Optional display-only file preview; absent on ordinary requests and legacy senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<FileApprovalPreview>,
 }
 
 /// Concrete cause of an automatic approval refusal (`PROTO-API-04`).
@@ -258,14 +308,50 @@ impl ApprovalBroker {
         description: &str,
         operation: ApprovalOperation,
     ) -> impl Future<Output = ApprovalDecision> + Send + 'static {
-        match self.enqueue(
+        self.into_request_wait(self.enqueue(
             session_id,
             agent_id,
             turn_id,
             call_id,
             description,
             operation,
-        ) {
+            None,
+        ))
+    }
+
+    /// Enqueues one pending approval request carrying a display-only file preview.
+    ///
+    /// Accepts the same arguments as [`ApprovalBroker::request`] plus the proposed file preview.
+    /// The preview is delivered to the eligible owner inside the live request only; it never
+    /// changes the operation's paths or authority and is excluded from `Debug` output.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn request_with_preview(
+        &self,
+        session_id: SessionId,
+        agent_id: AgentId,
+        turn_id: TurnId,
+        call_id: String,
+        description: &str,
+        operation: ApprovalOperation,
+        preview: FileApprovalPreview,
+    ) -> impl Future<Output = ApprovalDecision> + Send + 'static {
+        self.into_request_wait(self.enqueue(
+            session_id,
+            agent_id,
+            turn_id,
+            call_id,
+            description,
+            operation,
+            Some(preview),
+        ))
+    }
+
+    fn into_request_wait(
+        &self,
+        result: Result<PendingRequestFuture, ApprovalUnavailable>,
+    ) -> RequestWait {
+        match result {
             Ok(pending) => RequestWait::Pending(pending),
             Err(cause) => RequestWait::Immediate(ApprovalDecision::Unavailable(cause)),
         }
@@ -342,6 +428,7 @@ impl ApprovalBroker {
         call_id: String,
         description: &str,
         operation: ApprovalOperation,
+        preview: Option<FileApprovalPreview>,
     ) -> Result<PendingRequestFuture, ApprovalUnavailable> {
         if !operation.is_deliverable() {
             return Err(ApprovalUnavailable::DeliveryFailed);
@@ -367,6 +454,7 @@ impl ApprovalBroker {
             call_id,
             description: description.to_owned(),
             operation,
+            preview,
         };
         let decision = Arc::new(RequestDecision::default());
         state.pending.insert(
@@ -376,6 +464,7 @@ impl ApprovalBroker {
                 owner_id,
                 sequence,
                 decision: Arc::clone(&decision),
+                preview_json: Arc::new(OnceLock::new()),
             },
         );
         let waiters = state.bump_owner(owner_id);
@@ -439,6 +528,64 @@ impl ApprovalOwner {
             .into_iter()
             .map(|entry| entry.request.clone())
             .collect()
+    }
+
+    /// Reports whether this owner currently has the pending request `request_id`.
+    ///
+    /// Foreign, retired, inactive-owner and closed-broker requests report `false`.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn contains_request(&self, request_id: &str) -> bool {
+        let state = self.inner.lock();
+        if state.closed {
+            return false;
+        }
+        let active = state
+            .owners
+            .get(&self.owner_id)
+            .is_some_and(|owner| owner.active);
+        if !active {
+            return false;
+        }
+        state
+            .pending
+            .get(request_id)
+            .is_some_and(|entry| entry.owner_id == self.owner_id)
+    }
+
+    /// Returns the exact serialized preview JSON for one pending owner-scoped request.
+    ///
+    /// The preview JSON is serialized lazily at most once per pending request and cached as
+    /// immutable shared bytes; serialization never runs while holding the broker lock. Requests
+    /// owned by another frontend, retired requests, requests without a preview, and inactive or
+    /// closed owners yield `None`.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn preview_json(&self, request_id: &str) -> Option<Arc<str>> {
+        let state = self.inner.lock();
+        if state.closed {
+            return None;
+        }
+        let active = state
+            .owners
+            .get(&self.owner_id)
+            .is_some_and(|owner| owner.active);
+        if !active {
+            return None;
+        }
+        let entry = state.pending.get(request_id)?;
+        if entry.owner_id != self.owner_id {
+            return None;
+        }
+        if let Some(cached) = entry.preview_json.get() {
+            return cached.as_ref().cloned();
+        }
+        let preview = entry.request.preview.clone()?;
+        let cache = Arc::clone(&entry.preview_json);
+        drop(state);
+        let cached =
+            cache.get_or_init(|| serde_json::to_string(&preview).ok().map(Arc::<str>::from));
+        cached.as_ref().cloned()
     }
 
     /// Returns the monotonic revision of this owner's outstanding-request set.
@@ -778,6 +925,7 @@ struct PendingEntry {
     owner_id: u64,
     sequence: u64,
     decision: Arc<RequestDecision>,
+    preview_json: Arc<OnceLock<Option<Arc<str>>>>,
 }
 
 #[derive(Default)]

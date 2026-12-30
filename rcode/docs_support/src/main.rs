@@ -183,6 +183,7 @@ fn apply_output(args: &CliArgs, rendered: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use tempfile::TempDir;
 
     #[test]
@@ -320,7 +321,184 @@ mod tests {
         assert_eq!(groups_field.input_syntax.as_ref().unwrap()["value"]["kind"], "object");
 
         assert!(!doc.commands.is_empty());
-        assert!(!doc.status_placeholders.is_empty());
+
+        // Spec: DOC-ACC-01, PROTO-API-09/11 — status declarations come from the composed registry.
+        const REQUIRED_STATUS_KEYS: &[&str] = &[
+            "session",
+            "role",
+            "session_created_at_ms",
+            "turn_status",
+            "session_state",
+            "busy",
+            "model",
+            "background_busy_count",
+            "live_session_count",
+            "session_dir",
+            "session_dir_name",
+            "last_root_turn_status",
+            "last_root_turn_completed_at_ms",
+            "last_root_turn_duration_ms",
+            "recorded_root_turns",
+            "recorded_subagent_turns",
+            "provider_completed_responses",
+            "tool_successes",
+            "tool_failures",
+            "input_tokens",
+            "output_tokens",
+            "cache_rate",
+            "cache_read_input_tokens",
+            "cache_write_input_tokens",
+            "subagent_provider_completed_responses",
+            "subagent_tool_successes",
+            "subagent_tool_failures",
+            "subagent_input_tokens",
+            "subagent_output_tokens",
+            "subagent_cache_read_input_tokens",
+            "subagent_cache_write_input_tokens",
+            "config_version",
+            "context_used_tokens",
+            "context_window_tokens",
+            "context_input_tokens",
+            "context_output_tokens",
+            "context_input_budget_tokens",
+            "tool_workspace_dir",
+            "tool_workspace_dir_name",
+        ];
+        let declarations: BTreeMap<&str, &model::StatusPlaceholderDoc> = doc
+            .status_placeholders
+            .iter()
+            .map(|declaration| (declaration.key.as_str(), declaration))
+            .collect();
+        let keys: Vec<&str> = doc
+            .status_placeholders
+            .iter()
+            .map(|declaration| declaration.key.as_str())
+            .collect();
+        let mut sorted_keys = keys.clone();
+        sorted_keys.sort();
+        assert_eq!(keys, sorted_keys, "status declarations must be key-sorted");
+        for key in REQUIRED_STATUS_KEYS {
+            assert!(declarations.contains_key(key), "missing registered status key {key}");
+        }
+        assert!(!declarations.contains_key("background_busy"), "legacy background_busy has no alias");
+        assert!(!declarations.contains_key("context"), "legacy context has no alias");
+        for declaration in &doc.status_placeholders {
+            assert!(
+                !declaration.description.trim().is_empty(),
+                "status key {} must expose a public description",
+                declaration.key
+            );
+            assert!(
+                matches!(
+                    declaration.kind.as_str(),
+                    "count" | "duration" | "ratio" | "timestamp" | "text"
+                ),
+                "status key {} has unknown kind {}",
+                declaration.key,
+                declaration.kind
+            );
+            for demand in &declaration.demands {
+                assert!(
+                    matches!(
+                        demand.as_str(),
+                        "session_metadata"
+                            | "session_activity"
+                            | "background_busy_count"
+                            | "primary_model"
+                            | "config_version"
+                            | "live_session_count"
+                            | "turn_metrics_summary"
+                            | "context"
+                            | "paths"
+                    ),
+                    "status key {} has unknown demand {demand}",
+                    declaration.key
+                );
+            }
+        }
+        let expected_kinds = [
+            ("background_busy_count", "count"),
+            ("config_version", "count"),
+            ("cache_rate", "ratio"),
+            ("last_root_turn_duration_ms", "duration"),
+            ("session_created_at_ms", "timestamp"),
+            ("session", "text"),
+            ("session_dir", "text"),
+            ("tool_workspace_dir_name", "text"),
+        ];
+        for (key, kind) in expected_kinds {
+            assert_eq!(declarations[key].kind, kind, "unexpected kind for {key}");
+        }
+        assert!(declarations["background_busy_count"]
+            .demands
+            .iter()
+            .any(|demand| demand == "background_busy_count"));
+        for key in [
+            "session_dir",
+            "session_dir_name",
+            "tool_workspace_dir",
+            "tool_workspace_dir_name",
+        ] {
+            assert!(
+                declarations[key].demands.iter().any(|demand| demand == "paths"),
+                "path key {key} must demand paths"
+            );
+        }
+        for key in [
+            "context_used_tokens",
+            "context_window_tokens",
+            "context_input_tokens",
+            "context_output_tokens",
+            "context_input_budget_tokens",
+        ] {
+            assert!(
+                declarations[key].demands.iter().any(|demand| demand == "context"),
+                "context key {key} must demand context"
+            );
+        }
+
+        // Spec: DOC-ACC-01, CQC-API-02 — public guide metadata and inventories without callbacks.
+        let guide_paths: Vec<&str> = doc
+            .guide_sources
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let sorted_guide_paths = {
+            let mut sorted = guide_paths.clone();
+            sorted.sort();
+            sorted
+        };
+        assert_eq!(guide_paths, sorted_guide_paths);
+        for entry in &doc.guide_sources {
+            assert!(!entry.path.is_empty());
+            assert!(!entry.sources.is_empty());
+            for source in &entry.sources {
+                assert!(
+                    matches!(
+                        source.as_str(),
+                        "status_variables" | "tool_names" | "virtual_prefixes"
+                    ),
+                    "unknown guide source {source}"
+                );
+            }
+        }
+        let has_guide_source = |path: &str, source: &str| {
+            doc.guide_sources
+                .iter()
+                .any(|entry| entry.path == path && entry.sources.iter().any(|name| name == source))
+        };
+        assert!(has_guide_source("frontend.status_bar", "status_variables"));
+        assert!(has_guide_source("tool_runtime.virtual_files", "virtual_prefixes"));
+        let mut sorted_tools = doc.public_tools.clone();
+        sorted_tools.sort();
+        assert_eq!(doc.public_tools, sorted_tools);
+        assert!(doc.public_tools.iter().any(|name| name == "read"));
+        let mut sorted_prefixes = doc.public_virtual_prefixes.clone();
+        sorted_prefixes.sort();
+        assert_eq!(doc.public_virtual_prefixes, sorted_prefixes);
+        assert!(doc.public_virtual_prefixes.iter().any(|prefix| prefix == "config"));
+        assert!(doc.public_virtual_prefixes.iter().any(|prefix| prefix == "context"));
+
         assert!(!doc.operation_message_kinds.is_empty());
     }
 }

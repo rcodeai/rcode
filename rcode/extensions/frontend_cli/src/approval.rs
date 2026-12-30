@@ -1,8 +1,9 @@
 //! Private, terminal-safe approval presentation shared by the plain and TUI surfaces.
 
 use rcode_protocol::{
-    ApprovalOperation, ApprovalRequest, FileOperation, ShellOperationKind,
+    ApprovalOperation, ApprovalRequest, FileApprovalPreview, FileOperation, ShellOperationKind,
 };
+use std::borrow::Cow;
 use std::path::Path;
 
 pub(crate) fn quoted(value: &str) -> String {
@@ -49,6 +50,70 @@ pub(crate) fn display_path(path: &Path) -> String {
     display_text(&path.to_string_lossy())
 }
 
+/// Reversibly escapes preview text: preserves `\n`, escapes other controls as Rust Unicode escapes
+/// (for example `\u{1b}`, `\u{9}`, `\u{d}`), and doubles literal backslashes so escapes stay
+/// unambiguous. Printable Unicode stays verbatim.
+pub(crate) fn display_preview_text(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\n' => result.push('\n'),
+            '\\' => result.push_str("\\\\"),
+            ch if ch.is_control() => result.extend(ch.escape_unicode()),
+            ch => result.push(ch),
+        }
+    }
+    result
+}
+
+/// Descriptive label and raw preview body for one display-only file approval preview.
+///
+/// `Read` distinguishes the default selection from explicit inclusive bounds, `EditPreimage`
+/// identifies the pre-edit read, and `Write`/`Edit` describe submitted content or instructions
+/// rather than an applied result. Callers escape the returned body inertly and preserve line
+/// breaks.
+pub(crate) fn file_preview_text(preview: &FileApprovalPreview) -> (&'static str, Cow<'_, str>) {
+    match preview {
+        FileApprovalPreview::Read {
+            start_line,
+            end_line,
+            start_char,
+            end_char,
+        } => {
+            let bounds = [
+                ("start_line", *start_line),
+                ("end_line", *end_line),
+                ("start_char", *start_char),
+                ("end_char", *end_char),
+            ];
+            let present: Vec<String> = bounds
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|value| format!("{name} {value}")))
+                .collect();
+            if present.is_empty() {
+                (
+                    "Read (default selection)",
+                    Cow::Borrowed("First 8,000 characters"),
+                )
+            } else {
+                (
+                    "Read (explicit range)",
+                    Cow::Owned(format!("Inclusive bounds: {}", present.join(", "))),
+                )
+            }
+        }
+        FileApprovalPreview::EditPreimage => (
+            "Edit preimage",
+            Cow::Borrowed("Full read of the current file before editing"),
+        ),
+        FileApprovalPreview::Write { content } => ("Proposed write", Cow::Borrowed(content.as_str())),
+        FileApprovalPreview::Edit { mode, changes } => (
+            "Proposed edit",
+            Cow::Owned(format!("Mode: {mode}\n{changes}")),
+        ),
+    }
+}
+
 /// English label for the action awaiting file approval.
 pub(crate) fn file_operation_label(action: FileOperation) -> &'static str {
     match action {
@@ -59,7 +124,7 @@ pub(crate) fn file_operation_label(action: FileOperation) -> &'static str {
 }
 
 pub(crate) fn describe(request: &ApprovalRequest) -> String {
-    match &request.operation {
+    let mut text = match &request.operation {
         ApprovalOperation::Shell {
             kind,
             target,
@@ -103,7 +168,15 @@ pub(crate) fn describe(request: &ApprovalRequest) -> String {
             }
             text
         }
+    };
+    if let Some(preview) = &request.preview {
+        let (label, body) = file_preview_text(preview);
+        text.push_str("\nPreview: ");
+        text.push_str(label);
+        text.push('\n');
+        text.push_str(&display_preview_text(&body));
     }
+    text
 }
 
 fn describe_shell(
@@ -190,12 +263,108 @@ mod tests {
                 path: "notes://source\u{1b}[2J".into(),
                 destination: Some("notes://destination".into()),
             },
+            preview: Some(FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+            }),
         };
         let rendered = describe(&request);
         assert!(rendered.contains("Virtual path: \"notes://source\\u{1b}[2J\""));
         assert!(rendered.contains("Virtual destination: \"notes://destination\""));
+        assert!(rendered.contains("Preview: Read (default selection)\nFirst 8,000 characters"));
         assert!(!rendered.contains('\u{1b}'));
         assert!(!rendered.contains("Workspace:"));
         assert!(!rendered.contains("Resolved"));
+    }
+
+    fn file_request(preview: Option<FileApprovalPreview>) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "request".into(),
+            session_id: SessionId::new("session"),
+            agent_id: AgentId::new("agent"),
+            turn_id: TurnId::new("turn"),
+            call_id: "call".into(),
+            description: "change a file".into(),
+            operation: ApprovalOperation::File {
+                action: FileOperation::Edit,
+                workspace_root: "/workspace".into(),
+                path: "notes.txt".into(),
+                resolved_path: "/workspace/notes.txt".into(),
+                destination: None,
+                resolved_destination: None,
+            },
+            preview,
+        }
+    }
+
+    #[test]
+    fn preview_labels_distinguish_read_ranges_preimage_and_submitted_edits() {
+        assert_eq!(
+            file_preview_text(&FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+            }),
+            ("Read (default selection)", Cow::Borrowed("First 8,000 characters"))
+        );
+        let read = FileApprovalPreview::Read {
+            start_line: Some(2),
+            end_line: Some(5),
+            start_char: None,
+            end_char: Some(9),
+        };
+        let (label, body) = file_preview_text(&read);
+        assert_eq!(label, "Read (explicit range)");
+        assert_eq!(
+            body.as_ref(),
+            "Inclusive bounds: start_line 2, end_line 5, end_char 9"
+        );
+        assert_eq!(
+            file_preview_text(&FileApprovalPreview::EditPreimage),
+            (
+                "Edit preimage",
+                Cow::Borrowed("Full read of the current file before editing"),
+            )
+        );
+        assert_eq!(
+            file_preview_text(&FileApprovalPreview::Write {
+                content: "new\ncontent".into(),
+            }),
+            ("Proposed write", Cow::Borrowed("new\ncontent"))
+        );
+        let edit = FileApprovalPreview::Edit {
+            mode: "replace".into(),
+            changes: "--- a\n+++ b".into(),
+        };
+        let (label, body) = file_preview_text(&edit);
+        assert_eq!(label, "Proposed edit");
+        assert_eq!(body.as_ref(), "Mode: replace\n--- a\n+++ b");
+    }
+
+    #[test]
+    fn describe_prints_complete_preview_escaping_controls_but_keeping_lines() {
+        let request = file_request(Some(FileApprovalPreview::Write {
+            content: "line one\n\tline\\u{1b}[31mtwo\r\nend\r".into(),
+        }));
+        let rendered = describe(&request);
+        let expected =
+            "Preview: Proposed write\nline one\n\\u{9}line\\\\u{1b}[31mtwo\\u{d}\nend\\u{d}";
+        assert!(rendered.contains(expected));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains('\t'));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.contains("Operation: Edit"));
+        assert!(rendered.contains("Path: \"notes.txt\""));
+
+        let explicit = file_request(Some(FileApprovalPreview::Edit {
+            mode: "patch".into(),
+            changes: "@@ -1 +1 @@\n-old\n+new".into(),
+        }));
+        let rendered = describe(&explicit);
+        assert!(rendered.contains("Preview: Proposed edit\nMode: patch\n@@ -1 +1 @@\n-old\n+new"));
+        assert!(!rendered.contains("Applied"));
     }
 }

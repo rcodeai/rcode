@@ -198,6 +198,8 @@ Rules are evaluated in order and the first match wins. Unmatched targets are all
 
 File approval requests use the shared broker and carry `action`, `workspace_root`, requested `path`, and `resolved_path`. Move operations also carry `destination` and `resolved_destination`; absent destinations are omitted. No target content is read to construct a request. An `ask` operation fails closed when no responder is available, distinguishing automatic unavailability from an explicit denial; denial with advice reports `User denied. What to do instead:`.
 
+`preview` is display-only and excluded from logs and events: `read` with optional inclusive bounds (all absent means the default first 8,000 characters), `edit_preimage` for a full pre-edit read, `write` with the complete submitted content, or `edit` with the mode and complete effective instructions. It never replaces operation paths, changes authority, or denotes an applied result. Clients escape controls inertly and preserve line breaks; Plain prints the complete preview, while TUI details keep it scrollable.
+
 ## Virtual files
 
 `tool_runtime.virtual_files` is an ordered, hot-reloadable rule array for virtual targets, defaulting to `[]`. Each `[[tool_runtime.virtual_files]]` rule requires `path` and `action` (`allow`, `deny`, or `ask`) and accepts optional `operation` (`read`, `write`, or `edit`; omitted matches all). Invalid, null, or unknown fields, reserved or invalid schemes, empty suffixes, and invalid operations or actions are rejected; a valid scheme need not be registered.

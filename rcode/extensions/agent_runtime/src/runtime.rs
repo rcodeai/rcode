@@ -34,7 +34,7 @@ use rcode_protocol::{
     SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch, SessionReplay,
     SessionReplayChildReply, SessionReplayRootRetry, SessionSettingsInitializer, SessionStore,
     ApprovalBroker,
-    StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
+    StatusBarUpdatedEvent, StatusPaths, StoreDeleteOutcome,
     StoreModelPatchOutcome,
     SubagentActivity, SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
     ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
@@ -1045,27 +1045,6 @@ impl TurnJob {
 }
 
 #[derive(Clone, Copy)]
-enum RuntimeStatusKind {
-    TurnStatus,
-    Model,
-    Session,
-    Role,
-    BackgroundBusy,
-}
-
-impl RuntimeStatusKind {
-    fn key(self) -> &'static str {
-        match self {
-            Self::TurnStatus => "turn_status",
-            Self::Model => "model",
-            Self::Session => "session",
-            Self::Role => "role",
-            Self::BackgroundBusy => "background_busy",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(crate) enum SessionOperationAction {
     Create,
     Close,
@@ -1212,66 +1191,6 @@ pub(crate) async fn complete_session_operation(
             error = %error.diagnostic(),
             "failed to publish agent runtime activity completion"
         );
-    }
-}
-
-struct RuntimeStatusProvider {
-    kind: RuntimeStatusKind,
-    runtime: Weak<RuntimeCore>,
-}
-
-pub(crate) fn register_status_providers(
-    registry: &StatusBarRegistry,
-    runtime: &Arc<RuntimeCore>,
-) -> CoreResult<()> {
-    let runtime = Arc::downgrade(runtime);
-    for kind in [
-        RuntimeStatusKind::TurnStatus,
-        RuntimeStatusKind::Model,
-        RuntimeStatusKind::Session,
-        RuntimeStatusKind::Role,
-        RuntimeStatusKind::BackgroundBusy,
-    ] {
-        registry.register(Arc::new(RuntimeStatusProvider {
-            kind,
-            runtime: runtime.clone(),
-        }))?;
-    }
-    Ok(())
-}
-
-impl StatusBarItemProvider for RuntimeStatusProvider {
-    fn key(&self) -> &'static str {
-        self.kind.key()
-    }
-
-    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
-        let Some(runtime) = self.runtime.upgrade() else {
-            return Some(String::new());
-        };
-        let value = match self.kind {
-            RuntimeStatusKind::TurnStatus => session_id
-                .and_then(|id| live_session(&runtime, id))
-                .filter(|session| lock_or_recover(&session.active_turn).is_some())
-                .map_or_else(String::new, |session| {
-                    format!("turn running in {}", status_session_label(&session))
-                }),
-            RuntimeStatusKind::Model => session_id
-                .and_then(|id| live_session(&runtime, id))
-                .map_or_else(String::new, |session| model_status(&session)),
-            RuntimeStatusKind::Session => session_id
-                .and_then(|id| live_session(&runtime, id))
-                .map_or_else(String::new, |session| status_session_label(&session)),
-            RuntimeStatusKind::Role => session_id
-                .and_then(|id| live_session(&runtime, id))
-                .map_or_else(String::new, |session| {
-                    session_role(&session).unwrap_or_default()
-                }),
-            RuntimeStatusKind::BackgroundBusy => {
-                background_busy_status(&runtime, session_id)
-            }
-        };
-        Some(value)
     }
 }
 
@@ -1477,23 +1396,6 @@ fn session_role(session: &SessionHandle) -> Option<String> {
         .filter(|role| !role.is_empty())
 }
 
-fn status_session_label(session: &SessionHandle) -> String {
-    let meta = lock_or_recover(&session.meta);
-    match meta.title.as_deref().filter(|title| !title.is_empty()) {
-        Some(title) => title.to_string(),
-        None => session.session_id.0.clone(),
-    }
-}
-
-fn model_status(session: &SessionHandle) -> String {
-    let meta = lock_or_recover(&session.meta);
-    meta.metadata
-        .get(session_metadata_keys::MODEL)
-        .and_then(|raw| ModelSpec::parse(raw).ok())
-        .map(|model| model.to_string())
-        .unwrap_or_default()
-}
-
 fn config_fallback_models(config: &AgentRuntimeConfig) -> CoreResult<Vec<ModelSpec>> {
     config.default_fallbacks()
 }
@@ -1645,28 +1547,6 @@ fn resolve_metadata_patch(
         primary: ModelFieldPatch::Set(primary),
         fallbacks,
     })))
-}
-
-/// Counts active or queued turns, but not `WorkerActivity::running`, which remains set until
-/// after `session.turn.completed` is published.
-fn background_busy_status(runtime: &RuntimeCore, focused: Option<&SessionId>) -> String {
-    let sessions = lock_or_recover(&runtime.sessions);
-    let mut busy_count = 0;
-    for (session_id, session) in sessions.iter() {
-        if focused == Some(session_id) {
-            continue;
-        }
-        let active = lock_or_recover(&session.active_turn).is_some();
-        let queued = lock_or_recover(&session.activity).queued > 0;
-        if active || queued {
-            busy_count += 1;
-        }
-    }
-    if busy_count == 0 {
-        String::new()
-    } else {
-        format!("{busy_count} background session(s) busy")
-    }
 }
 
 /// Shared runtime state behind weak root-service bindings.
@@ -5934,6 +5814,28 @@ impl SessionController for RuntimeCore {
         self.main_roles_snapshot()
     }
 
+    fn live_status_paths(&self, session_id: &SessionId) -> Option<StatusPaths> {
+        let handle = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .cloned()?;
+        let directory = lock_or_recover(&handle.meta).directory.clone();
+        let policy = handle
+            .scope
+            .get_inherited(&keys::WORKSPACE_POLICY)
+            .ok()
+            .flatten();
+        let (workspace_root, base_directory) = match policy {
+            Some(policy) => (Some(policy.workspace_root), policy.base_directory),
+            None => (None, None),
+        };
+        Some(StatusPaths {
+            scope_id: handle.scope.id(),
+            directory,
+            workspace_root,
+            base_directory,
+        })
+    }
+
     async fn send_agent_mailbox_message(
         &self,
         message: AgentMailboxMessage,
@@ -6135,7 +6037,7 @@ impl SessionController for RuntimeCore {
         let Some(handle) = live_session(self, session_id) else {
             return Ok(None);
         };
-        let (title, created_at_ms, primary_model) = {
+        let (raw_title, created_at_ms, primary_model) = {
             let meta = lock_or_recover(&handle.meta);
             (
                 meta.title.clone(),
@@ -6145,6 +6047,11 @@ impl SessionController for RuntimeCore {
                     .and_then(|raw| ModelSpec::parse(raw).ok()),
             )
         };
+        let title = raw_title.and_then(|title| {
+            let sessions = lock_or_recover(&self.sessions);
+            rcode_protocol::safe_status_title(&title, sessions.keys())
+                .map(std::borrow::Cow::into_owned)
+        });
         let busy = lock_or_recover(&handle.activity).is_busy();
         let turn_active = lock_or_recover(&handle.active_turn).is_some();
         let background_busy_count = include_background_busy.then(|| {
@@ -12148,6 +12055,11 @@ impl SessionController for RuntimeServiceBinding {
             return Vec::new();
         };
         runtime.main_roles_snapshot()
+    }
+
+    fn live_status_paths(&self, session_id: &SessionId) -> Option<StatusPaths> {
+        let runtime = self.upgrade_for_roles().ok()?;
+        runtime.live_status_paths(session_id)
     }
 
     async fn create_session(

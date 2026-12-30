@@ -5,9 +5,9 @@ use crate::config::{clone_context, parse_config, ParsedSkillsConfig};
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure,
     DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull,
-    FieldPath, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax,
-    MapSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax, ObjectSyntax,
-    OneOfSyntax, ArraySyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
+    FieldPath, GuideSource, InputDeclaration, InputSyntax, IntegerSyntax, MapKeyCompletion,
+    MapKeySyntax, MapSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax,
+    ObjectSyntax, OneOfSyntax, ArraySyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
     PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
     PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
     CONFIG_CONTRACT_PRESENTATION,
@@ -251,11 +251,13 @@ Synthetic example (illustrative only):
 trusted_roots = ["/opt/example/skills", "shared/skills"]
 ```"#;
 
+static ITEMS_GUIDE_SOURCES: &[GuideSource] = &[GuideSource::ToolNames];
+
 const ITEMS_GUIDE: &str = r#"`skills.items` maps stable lowercase skill ids (`[a-z0-9][a-z0-9_-]*`, 1 to 64 bytes) to inline skill definitions. Each item requires inline `body` (bounded by `skills.max_body_bytes`), `name`, and `description`; unknown or legacy `source`, `path`, and `trusted` fields are rejected.
 
 Optional fields: `resources_dir`, `enabled` (inherits `skills.default_enabled`), `version` (omitted means a deterministic SHA-256 hex digest of canonical metadata and inline body), unique ASCII `tags`, `when_to_use`, `allowed_tools`, non-secret string `metadata`, and `visibility` (`listed` or `hidden`). Hidden skills are omitted from `skill://index` and `SkillUsage` and are not implicitly activated; explicit activation still requires `allow_hidden_activation`.
 
-`allowed_tools` is advisory metadata only: it never widens agent tool permissions, and reading or activating a skill never grants tools. Reading a skill never activates it either. Auxiliary `resources_dir` reads require a matching entry in `skills.trusted_roots` and normal disk authorization.
+`allowed_tools` names tools the skill expects; the guide appendix lists currently visible registered tool names. It is advisory/narrowing metadata only: it never widens agent tool permissions, and reading or activating a skill never grants tools. A skill may name a tool that is not currently visible, and the agent's effective permission policy still decides what can run. Reading a skill never activates it either. Auxiliary `resources_dir` reads require a matching entry in `skills.trusted_roots` and normal disk authorization.
 
 A decoded body starting with an unescaped `!` is executed by configuration loading. To keep a literal leading `!`, write one extra leading backslash in the decoded value: in a TOML literal string use `body = '\!...'`; in a basic string double the backslash, `body = "\\!..."`.
 
@@ -270,7 +272,7 @@ name = "Example Notes"
 description = "Synthetic helper for drafting notes."
 body = '\!Synthetic instructions; this line is not a command.'
 resources_dir = "shared/skills/example-notes"
-allowed_tools = ["read"]
+allowed_tools = ["example_tool"]
 
 [skills.items.example-hidden]
 name = "Example Hidden"
@@ -429,6 +431,7 @@ pub(crate) fn register(
             [ITEMS_FIELD],
         )
         .with_guide(ITEMS_GUIDE)
+        .with_guide_sources(ITEMS_GUIDE_SOURCES)
         .with_member_selection(ITEMS_SELECTION)
         .with_syntax(InputSyntax::Map(&ITEMS_MAP_SYNTAX)),
     )?;
@@ -651,6 +654,12 @@ mod tests {
                 .find(|item| item.key() == &key)
                 .unwrap_or_else(|| panic!("missing presentation {}", key.name()));
             assert_eq!(presentation.guide(), Some(guide));
+            if key == ITEMS_KEY {
+                assert!(matches!(presentation.guide_sources(), [GuideSource::ToolNames]));
+                assert!(guide.contains("visible registered tool names"));
+            } else {
+                assert!(presentation.guide_sources().is_empty());
+            }
         }
     }
 }

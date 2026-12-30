@@ -16,7 +16,7 @@ use rcode_protocol::{
     BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitOutcome,
     BgTaskWaitRequest, BgTaskWork, BGTASK_RECORD_VERSION,
     AgentId, ApprovalBroker, ApprovalOperation, ApprovalOwner, ApprovalRequest, DialogMessage,
-    FileAction, FileOperation, SessionId, ToolCallRequest, ToolCallResult, ToolExecutor,
+    FileAction, FileApprovalPreview, FileOperation, SessionId, ToolCallRequest, ToolCallResult, ToolExecutor,
     ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, ToolResultDisplay, TurnId,
     VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
     VirtualFileFeedback, VirtualFilePolicy, VirtualFileProvider, VirtualFileRegistry,
@@ -2565,4 +2565,270 @@ async fn virtual_partial_edit_presents_reason_count_and_retained_diff_without_en
     let replay_display = replay_owned_display(&root, &request, &owned).expect("replayed edit display");
     assert_eq!(replay_display.markdown, markdown);
     assert_eq!(replay_display.max_lines, NonZeroU16::new(8));
+}
+
+#[tokio::test]
+async fn approval_preview_virtual_config_write() {
+    let (_temp, root, _mem) = fixture(json!([])).await;
+    let registry = root
+        .get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
+    let config = Arc::new(TextProvider::default());
+    registry.register("config", config.clone()).unwrap();
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let path = "config://values/tool_runtime.default_timeout_ms";
+    let content = "[tool_runtime]\ndefault_timeout_ms = \"30s\"\n# unicode ✓\n";
+    let config_for_check = config.clone();
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-config-write",
+            "write",
+            json!({ "path": path, "content": content }),
+        )],
+        move |request| {
+            let state = config_for_check.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "provider content I/O before approval");
+            assert!(state.commits.is_empty(), "provider commit before approval");
+            assert_eq!(state.default_action_calls.len(), 1);
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile {
+                    action,
+                    path: operation_path,
+                    destination,
+                } => {
+                    assert_eq!(*action, FileOperation::Write);
+                    assert_eq!(operation_path, path);
+                    assert!(destination.is_none());
+                }
+                other => panic!("unexpected approval operation: {other:?}"),
+            }
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Write {
+                    content: content.to_string(),
+                })
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    let value = envelope(&results[0], "success", &[path]);
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(
+        value["results"][0]["output"],
+        format!("wrote {} bytes to {path}", content.len())
+    );
+    let state = config.0.lock().unwrap();
+    assert_eq!(state.files["values/tool_runtime.default_timeout_ms"].0, content);
+    assert_eq!(state.commits.len(), 1);
+    assert!(state.requests.iter().any(|request| request.intent == FileOperation::Write));
+}
+
+#[tokio::test]
+async fn approval_preview_virtual_move_and_delete_paths_defer_provider_io() {
+    let (_temp, root, provider) = fixture(json!([
+        {"path": "mem://move-source", "operation": "edit", "action": "ask"},
+        {"path": "mem://move-destination", "operation": "edit", "action": "ask"},
+        {"path": "mem://delete-target", "operation": "edit", "action": "ask"}
+    ]))
+    .await;
+    {
+        let mut state = provider.0.lock().unwrap();
+        state.files.insert("move-source".into(), ("old\n".into(), 1));
+        state.files.insert("delete-target".into(), ("gone\n".into(), 1));
+    }
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let move_input = "*** Begin Patch\n*** Update File: mem://move-source\n*** Move to: mem://move-destination\n@@\n-old\n+new\n*** End Patch\n";
+    let provider_for_check = provider.clone();
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-virtual-move",
+            "edit",
+            json!({ "input": move_input }),
+        )],
+        move |request| {
+            let state = provider_for_check.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "provider I/O before move approval");
+            assert!(state.commits.is_empty(), "provider commit before move approval");
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile {
+                    action,
+                    path,
+                    destination,
+                } => {
+                    assert_eq!(*action, FileOperation::Edit);
+                    assert_eq!(path, "mem://move-source");
+                    assert_eq!(destination.as_deref(), Some("mem://move-destination"));
+                }
+                other => panic!("unexpected move approval operation: {other:?}"),
+            }
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Edit {
+                    mode: "apply_patch".to_string(),
+                    changes: move_input.to_string(),
+                })
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    envelope(
+        &results[0],
+        "success",
+        &["mem://move-source", "mem://move-destination"],
+    );
+    assert_eq!(approvals.len(), 1, "move endpoints share one approval");
+    {
+        let mut state = provider.0.lock().unwrap();
+        assert!(!state.files.contains_key("move-source"));
+        assert_eq!(state.files["move-destination"].0, "new\n");
+        assert_eq!(state.commits.len(), 1);
+        state.requests.clear();
+    }
+
+    let delete_input = "*** Begin Patch\n*** Delete File: mem://delete-target\n*** End Patch\n";
+    let provider_for_check = provider.clone();
+    provider.0.lock().unwrap().commits.clear();
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-virtual-delete",
+            "edit",
+            json!({ "input": delete_input }),
+        )],
+        move |request| {
+            let state = provider_for_check.0.lock().unwrap();
+            assert!(state.requests.is_empty(), "provider I/O before delete approval");
+            assert!(state.commits.is_empty(), "provider commit before delete approval");
+            drop(state);
+            match &request.operation {
+                ApprovalOperation::VirtualFile {
+                    action,
+                    path,
+                    destination,
+                } => {
+                    assert_eq!(*action, FileOperation::Edit);
+                    assert_eq!(path, "mem://delete-target");
+                    assert!(destination.is_none());
+                }
+                other => panic!("unexpected delete approval operation: {other:?}"),
+            }
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Edit {
+                    mode: "apply_patch".to_string(),
+                    changes: delete_input.to_string(),
+                })
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    envelope(&results[0], "success", &["mem://delete-target"]);
+    assert_eq!(approvals.len(), 1);
+    let state = provider.0.lock().unwrap();
+    assert!(!state.files.contains_key("delete-target"));
+    assert_eq!(state.commits.len(), 1);
+}
+
+#[tokio::test]
+async fn mixed_duplicate_direct_disk_target_authorizes_internal_preimage_read() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    std::fs::write(workspace.join("disk.txt"), "alpha\nbeta\n").unwrap();
+    let (root, _extension) = initialized(section_with(
+        workspace,
+        json!({
+            "edit_mode": "apply_patch",
+            "virtual_files": [
+                {"path": "mem://note", "action": "allow"}
+            ],
+            "file_policy": [
+                {"path": "disk.txt", "operation": "edit", "action": "allow"},
+                {"path": "disk.txt", "operation": "read", "action": "ask"}
+            ]
+        }),
+    ))
+    .await;
+    let registry = root
+        .get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
+    let provider = Arc::new(TextProvider::default());
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .insert("note".into(), ("old\n".into(), 1));
+    registry.register("mem", provider.clone()).unwrap();
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let input = "*** Begin Patch\n*** Update File: disk.txt\n@@\n-alpha\n+ALPHA\n*** Update File: mem://note\n@@\n-old\n+new\n*** Update File: disk.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n";
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "duplicate-disk-mixed",
+            "edit",
+            json!({ "input": input }),
+        )],
+        |request| {
+            match &request.operation {
+                ApprovalOperation::File { action, .. } => {
+                    assert_eq!(
+                        *action,
+                        FileOperation::Read,
+                        "duplicate disk preimage read must use Read authorization"
+                    );
+                }
+                other => panic!("unexpected approval: {other:?}"),
+            }
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::EditPreimage),
+                "internal preimage read preview must be EditPreimage"
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    envelope(&results[0], "success", &["disk.txt", "mem://note"]);
+    assert!(
+        !approvals.is_empty(),
+        "duplicate direct disk preimage read must be independently authorized"
+    );
+    assert!(approvals.iter().all(|request| {
+        matches!(
+            &request.operation,
+            ApprovalOperation::File { action, .. } if *action == FileOperation::Read
+        ) && request.preview == Some(FileApprovalPreview::EditPreimage)
+    }));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("disk.txt")).unwrap(),
+        "ALPHA\nbeta\n"
+    );
+    let state = provider.0.lock().unwrap();
+    assert_eq!(state.files["note"], ("new\n".into(), 2));
+    assert_eq!(state.commits.len(), 1);
 }

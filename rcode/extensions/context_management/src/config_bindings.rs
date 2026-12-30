@@ -1,8 +1,9 @@
 //! Owner-local configuration validation and presentation (CTX-API-04, CQC-API-01..02).
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax, InputDeclaration, InputSyntax, IntegerSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
 use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, HookOutcome, Scope, HOOK_CONFIG_VALIDATE};
 use crate::config::{self, ContextConfig};
+use crate::planner;
 
 const TRIGGERS_FIELD: FieldKey = FieldKey::new("triggers");
 const STRATEGY_ORDER_FIELD: FieldKey = FieldKey::new("strategy_order");
@@ -83,20 +84,40 @@ triggers = ["usage_threshold"]
 ```
 "#;
 
-const STRATEGY_ORDER_GUIDE: &str = r#"# Compaction strategy order
+static STRATEGY_ORDER_GUIDE: LazyLock<String> = LazyLock::new(build_strategy_order_guide);
+
+fn build_strategy_order_guide() -> String {
+    let declarations = planner::strategy_declarations();
+    let registered = declarations
+        .iter()
+        .map(|declaration| format!("- `{}`: {}", declaration.name, declaration.guide))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let example = declarations
+        .iter()
+        .rev()
+        .map(|declaration| format!("\"{}\"", declaration.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"# Compaction strategy order
 
 `strategy_order` is a non-empty ordered list of lowercase strategy names matching `[a-z0-9_]+`. The automatic chain tries strategies in this order. A strategy that is unavailable, inapplicable, or fails records a reason and advances to the next entry without publishing a partial result.
 
-Names are validated syntactically and need not be registered in the current build or route; an unavailable name is skipped during automatic compaction. An explicit `/compact strategy <name>` for an unknown or unavailable strategy fails without mutating context. `native` compaction is attempted only when the bound provider and model support it and it is compatible with the confirmed prefix; `incremental_summary` replaces only settled source windows with incremental summaries.
+Names are validated syntactically and need not be registered in the current build or route; an unavailable name is skipped during automatic compaction. An explicit `/compact strategy <name>` for an unknown or unavailable strategy fails without mutating context. Strategies registered in the current build:
+
+{registered}
 
 Source and timing: `NextUse`; the effective chain is read for each policy evaluation. Reloads affect later automatic and manual operations, not an already committed projection.
 
 Illustrative synthetic example (not a default):
 ```toml
 [context_management]
-strategy_order = ["incremental_summary", "native"]
+strategy_order = [{example}]
 ```
-"#;
+"#
+    )
+}
 
 const THRESHOLD_GUIDE: &str = r#"# Context threshold ratio
 
@@ -122,7 +143,7 @@ const THRESHOLD_TOKENS_GUIDE: &str = r#"# Fixed token threshold
 
 `threshold_tokens` is an optional positive token count. It accepts a positive JSON integer or a strict base-1000 count string: ASCII digits with at most one decimal point followed by a case-insensitive `k`, `m`, `g`, or `t` unit. The resolved value must be an exact positive integer; zero, negatives, bare numeric strings, fractions that do not resolve exactly, overflow, and unknown units are rejected. Omitting the key or setting `null` leaves no fixed threshold and uses `threshold`.
 
-When present, `threshold_tokens` replaces the ratio calculation completely for `usage_threshold`: it triggers when measured input plus output for the current matching physical target is at or above the fixed count. It takes precedence whether it is lower or higher than the ratio result and works even when the route window is unknown. It does not by itself enable the trigger: `usage_threshold` must remain in `triggers`, and measured matching usage is still required. It does not change `/context` or `{context}` window display.
+When present, `threshold_tokens` replaces the ratio calculation completely for `usage_threshold`: it triggers when measured input plus output for the current matching physical target is at or above the fixed count. It takes precedence whether it is lower or higher than the ratio result and works even when the route window is unknown. It does not by itself enable the trigger: `usage_threshold` must remain in `triggers`, and measured matching usage is still required. It does not change `/context` or the registered context status key window display.
 
 Source and timing: `NextUse`; the effective threshold is read for each policy evaluation. The absent state is distinct from a configured value and is reported as absent, not as a default number.
 
@@ -175,6 +196,8 @@ const SUMMARY_TARGET_GUIDE: &str = r#"# Summary model target
 A configured value is either a complete physical target (`provider/model:level`, with the colon and thinking-level suffix required) or `@preset`. `@preset` resolves through the runtime bridge against the session's captured model presets into a non-empty ordered list of physical candidates; the side call tries those candidates in order. An explicit target that cannot be resolved fails the summary operation and never silently falls back to the current target. Omission or `null` is the only way to select the current target.
 
 Source and timing: `NextUse`; the value is read for each summary operation. Preset definitions come from session-captured configuration, so a later change to global presets does not retarget an existing session's captured aliases. The absent state is distinct from a configured value and is reported as absent, not as a synthetic target.
+
+Authorized discovery: preset aliases and complete physical targets are live or session-captured data and are neither listed here nor validated against the current catalog. Discover preset aliases through the existing authorized configuration inspection surface for the session's captured `agent_runtime.model_presets` (for example `/config show agent_runtime.model_presets` when that command is registered), and discover complete physical targets through the existing authorized model catalog path (for example `/model ls` when available). This guide contains no current role, model, provider, or preset identifiers.
 
 Illustrative synthetic example (not a default):
 ```toml
@@ -312,7 +335,7 @@ fn register_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         "set the ordered context compaction strategy chain",
         [STRATEGY_ORDER.id(), STRATEGY_ORDER_DEFAULT.id()],
         [STRATEGY_ORDER_FIELD],
-    ).with_syntax(STRATEGY_ORDER_SYNTAX).with_guide(STRATEGY_ORDER_GUIDE))?;
+    ).with_syntax(STRATEGY_ORDER_SYNTAX).with_guide(STRATEGY_ORDER_GUIDE.as_str()))?;
     owner.register_presentation(PresentationDeclaration::new(
         THRESHOLD_PRESENTATION,
         "set the context usage ratio that triggers compaction",
@@ -771,6 +794,49 @@ mod tests {
         let summary = row(&rows, "context_management.summary_target");
         assert_eq!(summary.default, Disclosure::Known(None));
         known_str(&summary.effective, "absent");
+    }
+
+    #[test]
+    fn guides_derive_strategy_inventory_and_direct_authorized_discovery() {
+        let (_scope, graph) = setup(json!({}));
+        let metadata: Vec<_> = graph.presentation_metadata_iter().cloned().collect();
+        for entry in &metadata {
+            let guide = entry.guide().expect("owner presentation guide");
+            assert!(guide.chars().count() <= 8_000, "{}", entry.key().name());
+            assert!(!guide.contains("{context}"));
+            assert!(!guide.contains("{background_busy}"));
+        }
+
+        let strategy = metadata
+            .iter()
+            .find(|entry| entry.key().name() == "context_management.strategy_order")
+            .expect("strategy_order metadata")
+            .guide()
+            .expect("strategy_order guide");
+        for declaration in planner::strategy_declarations() {
+            assert!(strategy.contains(&format!("`{}`", declaration.name)), "{}", declaration.name);
+            assert!(strategy.contains(declaration.guide), "{}", declaration.name);
+        }
+        assert!(strategy.contains("need not be registered"));
+
+        let summary = metadata
+            .iter()
+            .find(|entry| entry.key().name() == "context_management.summary_target")
+            .expect("summary_target metadata")
+            .guide()
+            .expect("summary_target guide");
+        assert!(summary.contains("agent_runtime.model_presets"));
+        assert!(summary.contains("/config show agent_runtime.model_presets"));
+        assert!(summary.contains("/model ls"));
+        assert!(summary.contains("no current role, model, provider, or preset identifiers"));
+
+        let threshold_tokens = metadata
+            .iter()
+            .find(|entry| entry.key().name() == "context_management.threshold_tokens")
+            .expect("threshold_tokens metadata")
+            .guide()
+            .expect("threshold_tokens guide");
+        assert!(threshold_tokens.contains("registered context status key window display"));
     }
 
     #[test]

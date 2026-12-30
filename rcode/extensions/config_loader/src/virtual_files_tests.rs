@@ -1,21 +1,26 @@
-//! Focused acceptance tests for `CFG-ACC-33..37` and `CFG-API-11` through the real
+//! Focused acceptance tests for `CFG-ACC-33..38` and `CFG-API-11` through the real
 //! `config_loader`-registered `config://` provider (`PROTO-API-04`).
 
 use super::*;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use rcode_config_contract::{
-    ApplyTiming, DisclosurePolicy, FactDeclaration, FieldDeclaration, FieldNull, InputDeclaration,
-    InputSyntax, OwnerDeclaration, OwnerRegistration, PersistenceSensitivity, PresentationDeclaration,
-    PresentationKey, PresentationRow, RestartDeclaration, SafeDisplayValue, SectionAbsent,
-    SectionNull, PartialSection, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    ApplyTiming, DisclosurePolicy, FactDeclaration, FieldDeclaration, FieldNull, GuideSource,
+    InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration, PersistenceSensitivity,
+    PresentationDeclaration, PresentationKey, PresentationRow, RestartDeclaration,
+    SafeDisplayValue, SectionAbsent, SectionNull, PartialSection, UnknownFields,
+    CONFIG_CONTRACT_PRESENTATION,
+};
+use rcode_protocol::{
+    StatusBarItemProvider, StatusBarRegistry, StatusDisplayInput, StatusValueDemand,
+    StatusValueKind, StatusVariableDeclaration, Tool, ToolDefinition, ToolRegistry,
+    VirtualFileProvider, WorkspacePolicy,
 };
 use rcode_core::ConfigResolutionContext;
 use rcode_protocol::{
     AgentContextState, AgentId, ContextMode, FileAction, FileOperation, SessionId, TurnId,
     TurnState, VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult, VirtualFileExpected,
-    VirtualFileProvider, VirtualFileRegistry, VirtualFileRequest, VirtualFileSnapshot,
-    VirtualFileVersion,
+    VirtualFileRegistry, VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion,
 };
 
 // Field paths/facts for the test owner. Every fact produces `Option<String>` from the raw
@@ -372,7 +377,19 @@ impl Extension for VirtualFilesOwner {
         owner.register_presentation(PresentationDeclaration::new(VF_SLASH_KEY, "slashed key value", [VF_SLASH_FACT.id()], [VF_SLASH_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_OPTIONAL_KEY, "optional public value", [VF_OPTIONAL_FACT.id()], [VF_OPTIONAL_FIELD]))?;
         owner.register_presentation(PresentationDeclaration::new(VF_TAINTED_KEY, "tainted public value", [VF_TAINTED_FACT.id()], [VF_TAINTED_FIELD]))?;
-        owner.register_presentation(PresentationDeclaration::new(VF_GROUP_KEY, "enclosing public group", [VF_GROUP_FACT.id()], [VF_GROUP_FIELD]))?;
+        owner.register_presentation(
+            PresentationDeclaration::new(
+                VF_GROUP_KEY,
+                "enclosing public group",
+                [VF_GROUP_FACT.id()],
+                [VF_GROUP_FIELD],
+            )
+            .with_guide_sources(&[
+                GuideSource::StatusVariables,
+                GuideSource::ToolNames,
+                GuideSource::VirtualPrefixes,
+            ]),
+        )?;
         owner.register_presentation(PresentationDeclaration::new(VF_SECRET_KEY, "write-only secret", [VF_SECRET_FACT.id()], [VF_SECRET_FIELD]).with_guide(VF_GUIDE))?;
         owner.register_presentation(PresentationDeclaration::new(VF_CREDENTIAL_KEY, "write-only credential", [VF_CREDENTIAL_FACT.id()], [VF_CREDENTIAL_FIELD]))?;
         scope.config_store().declare_restart_required_with_comparator(
@@ -694,6 +711,14 @@ const VF_DIAG_PROVIDER: (&str, &str) = (
     "config virtual file provider is unavailable",
     "Wait for config_loader startup or shutdown to finish and retry in an active session.",
 );
+const VF_DIAG_BATCH_WRITE_ONLY: (&str, &str) = (
+    "config batch is write-only",
+    "Use Write with config://batch and a TOML document of registered settings.",
+);
+const VF_DIAG_BATCH_INVALID: (&str, &str) = (
+    "config batch must contain registered nonexecutable settings",
+    "Submit a nonempty TOML document using exact keys from config://groups/ and no executable strings.",
+);
 
 fn vf_error_message<T: std::fmt::Debug>(result: CoreResult<T>, forbidden: &[&str]) -> String {
     let error = result.expect_err("expected a fixed provider error");
@@ -1008,7 +1033,6 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "guides/demo.value",
         "guides/demo.unknown",
         "guides/demo.hidden",
-        "guides/demo.group",
         "guides/demo",
     ] {
         assert!(
@@ -1179,6 +1203,239 @@ async fn virtual_files_metadata_routes_and_default_actions() {
         "default_action performs no value read or presentation dispatch"
     );
     assert_eq!(harness.scope.config().version(), version_before);
+}
+
+struct DynamicStatusProvider {
+    declaration: StatusVariableDeclaration,
+}
+
+impl StatusBarItemProvider for DynamicStatusProvider {
+    fn declaration(&self) -> StatusVariableDeclaration {
+        self.declaration
+    }
+
+    fn value(&self, _input: &StatusDisplayInput<'_>) -> Option<String> {
+        None
+    }
+}
+
+struct GuideProbeTool {
+    name: &'static str,
+    definition_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for GuideProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        self.definition_calls.fetch_add(1, Ordering::SeqCst);
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: "guide probe tool".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _args: serde_json::Map<String, Value>,
+    ) -> CoreResult<String> {
+        Err(CoreError::External {
+            extension: "config_loader_test".to_string(),
+            message: "guide probe tool is never executed".to_string(),
+        })
+    }
+}
+
+struct ExtraPrefixProvider;
+
+#[async_trait]
+impl VirtualFileProvider for ExtraPrefixProvider {
+    async fn read(
+        &self,
+        _scope: &Scope,
+        _request: &VirtualFileRequest,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        Ok(None)
+    }
+
+    async fn commit(
+        &self,
+        _scope: &Scope,
+        _request: &VirtualFileRequest,
+        _commit: VirtualFileCommit,
+    ) -> CoreResult<VirtualFileCommitResult> {
+        Err(CoreError::External {
+            extension: "config_loader_test".to_string(),
+            message: "extra prefix provider is never committed".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn config_guides_resolve_declared_public_sources_deterministically_and_invalidate_tokens() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let scope = &harness.scope;
+    let provider = vf_provider(scope);
+    let version_before = scope.config().version();
+    let dispatches_before = vh.control.presentation_dispatches.load(Ordering::SeqCst);
+
+    let definition = vf_read_ok(&provider, FileOperation::Read, "definitions/demo.group").await;
+    let definition_value: Value =
+        serde_json::from_str(&definition.text).expect("group definition JSON");
+    assert_eq!(definition_value["guide_uri"], "config://guides/demo.group");
+
+    let first = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group").await;
+    assert!(first.text.contains("## Registered status variables"));
+    assert!(first.text.contains("## Registered tool names"));
+    assert!(first.text.contains("## Registered virtual file prefixes"));
+    assert!(first.text.contains("config_version"));
+    assert!(first.text.contains("`count`"));
+    assert!(first.text.contains("- `config`"));
+    assert!(!first.text.contains("file other"));
+    assert!(!first.text.contains("top-secret"));
+    assert!(!first.text.contains("vf-session"));
+    assert!(!first.text.contains("test:default"));
+
+    let repeated = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group").await;
+    assert_eq!(repeated.text, first.text);
+    assert_eq!(
+        repeated.version, first.version,
+        "identical public guide body reuses its token"
+    );
+
+    let status_registry = scope
+        .require_service::<StatusBarRegistry>()
+        .expect("shared status bar registry");
+    status_registry
+        .register(Arc::new(DynamicStatusProvider {
+            declaration: StatusVariableDeclaration {
+                key: "zz_dynamic_status",
+                description: "Dynamic *desc* <tag>",
+                kind: StatusValueKind::Text,
+                demand: StatusValueDemand {
+                    paths: true,
+                    ..Default::default()
+                },
+            },
+        }))
+        .expect("register dynamic status provider");
+    status_registry
+        .register(Arc::new(DynamicStatusProvider {
+            declaration: StatusVariableDeclaration {
+                key: "aa_early_status",
+                description: "Earlier dynamic status",
+                kind: StatusValueKind::Ratio,
+                demand: StatusValueDemand::default(),
+            },
+        }))
+        .expect("register early status provider");
+
+    let with_status = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group").await;
+    assert!(with_status.text.contains("zz_dynamic_status"));
+    assert!(with_status.text.contains("aa_early_status"));
+    let early = with_status
+        .text
+        .find("aa_early_status")
+        .expect("early status key");
+    let config_version = with_status
+        .text
+        .find("config_version")
+        .expect("config_version status key");
+    let dynamic = with_status
+        .text
+        .find("zz_dynamic_status")
+        .expect("dynamic status key");
+    assert!(
+        early < config_version && config_version < dynamic,
+        "status declarations sorted by key"
+    );
+    assert!(
+        !with_status.text.contains("<tag>"),
+        "Markdown-sensitive description escaped"
+    );
+    assert_ne!(
+        with_status.version, first.version,
+        "changed public guide body invalidates its token"
+    );
+    let repeated_status = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group").await;
+    assert_eq!(repeated_status.version, with_status.version);
+
+    let tool_registry = Arc::new(ToolRegistry::new());
+    let definition_calls = Arc::new(AtomicUsize::new(0));
+    tool_registry
+        .register(Arc::new(GuideProbeTool {
+            name: "zz_public_tool",
+            definition_calls: Arc::clone(&definition_calls),
+        }))
+        .expect("register zz public tool");
+    tool_registry
+        .register(Arc::new(GuideProbeTool {
+            name: "aa_public_tool",
+            definition_calls: Arc::clone(&definition_calls),
+        }))
+        .expect("register aa public tool");
+    scope
+        .register_service::<ToolRegistry>(Arc::clone(&tool_registry))
+        .expect("register tool registry service");
+    let calls_after_register = definition_calls.load(Ordering::SeqCst);
+    let with_tools = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group").await;
+    let alpha_tool = with_tools
+        .text
+        .find("- `aa_public_tool`")
+        .expect("aa public tool listed");
+    let zeta_tool = with_tools
+        .text
+        .find("- `zz_public_tool`")
+        .expect("zz public tool listed");
+    assert!(alpha_tool < zeta_tool, "visible tool names sorted");
+    assert_eq!(
+        definition_calls.load(Ordering::SeqCst),
+        calls_after_register,
+        "guide reads never invoke tool definition callbacks"
+    );
+    assert_ne!(with_tools.version, with_status.version);
+
+    let virtual_registry = scope
+        .require_service::<VirtualFileRegistry>()
+        .expect("canonical root VirtualFileRegistry");
+    virtual_registry
+        .register("zz-extra", Arc::new(ExtraPrefixProvider))
+        .expect("register zz virtual prefix");
+    virtual_registry
+        .register("aa-extra", Arc::new(ExtraPrefixProvider))
+        .expect("register aa virtual prefix");
+    let with_prefixes = vf_read_ok(&provider, FileOperation::Read, "guides/demo.group").await;
+    let alpha_prefix = with_prefixes
+        .text
+        .find("- `aa-extra`")
+        .expect("aa prefix listed");
+    let config_prefix = with_prefixes
+        .text
+        .find("- `config`")
+        .expect("config prefix listed");
+    let zeta_prefix = with_prefixes
+        .text
+        .find("- `zz-extra`")
+        .expect("zz prefix listed");
+    assert!(
+        alpha_prefix < config_prefix && config_prefix < zeta_prefix,
+        "virtual file prefixes sorted"
+    );
+    assert_ne!(with_prefixes.version, with_tools.version);
+    assert_eq!(
+        scope.config().version(),
+        version_before,
+        "guide reads change no configuration state"
+    );
+    assert_eq!(
+        vh.control.presentation_dispatches.load(Ordering::SeqCst),
+        dispatches_before,
+        "guide reads invoke no presentation callbacks"
+    );
 }
 
 #[tokio::test]
@@ -2870,6 +3127,915 @@ async fn virtual_files_reload_epoch_invalidation_and_rejected_reload_preservatio
         vf_token(&vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await);
     assert_ne!(fresh_blind, blind_token);
     assert_ne!(fresh_blind, reloaded_read.version);
+}
+
+#[tokio::test]
+async fn virtual_files_batch_multi_change_table_boundaries_and_save() {
+    let (directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&rcode_protocol::topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("subscribe activity");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe messages");
+    let config_path = directory.path().join("rcode.toml");
+    let original_file = std::fs::read_to_string(&config_path).expect("read original config");
+    let initial_version = harness.scope.config().version();
+
+    assert_eq!(
+        vf_read_ok(&provider, FileOperation::Read, "values/demo.defaulted")
+            .await
+            .text,
+        "\"built default\""
+    );
+    let preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_eq!(preimage.text, "");
+    assert!(preimage.feedback.is_none());
+    let token = vf_token(&preimage);
+    let repeated = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_eq!(
+        repeated.version, token,
+        "repeated batch preimages reuse one blind token"
+    );
+    assert_eq!(repeated.text, "");
+
+    let batch_document = r#"config_loader.debounce_ms = 500
+
+[demo]
+value = "batch value"
+other = "batch other"
+mode = "safe"
+defaulted = "batch defaulted"
+"a.b" = "batch dotted"
+"with space" = "batch spaced"
+"a/b" = "batch slashed"
+"#;
+    let committed = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&token.0),
+        batch_document,
+    )
+    .await
+    .expect("batch multi-change succeeds");
+    assert_eq!(committed.actual_text, None);
+    assert!(committed.content_withheld);
+    assert!(
+        committed.feedback.is_none(),
+        "batch success returns no per-key feedback"
+    );
+    let returned = committed
+        .version
+        .clone()
+        .expect("batch success returns its new blind token");
+    assert_ne!(returned, token, "accepted batch advances the epoch");
+    let rendered = format!("{committed:?}");
+    for sentinel in [
+        "batch value",
+        "batch other",
+        "batch defaulted",
+        "batch dotted",
+        "batch spaced",
+        "batch slashed",
+        "file value",
+    ] {
+        assert!(
+            !rendered.contains(sentinel),
+            "batch result stays content-free: {rendered}"
+        );
+    }
+    let next_preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_eq!(
+        next_preimage.version, returned,
+        "post-acceptance blind batch token is the next preimage token"
+    );
+
+    assert_eq!(
+        harness.scope.config().version(),
+        initial_version + 1,
+        "batch proposes and publishes one final candidate"
+    );
+    for (path, expected) in [
+        (&["value"][..], json!("batch value")),
+        (&["other"][..], json!("batch other")),
+        (&["mode"][..], json!("safe")),
+        (&["defaulted"][..], json!("batch defaulted")),
+        (&["a.b"][..], json!("batch dotted")),
+        (&["with space"][..], json!("batch spaced")),
+        (&["a/b"][..], json!("batch slashed")),
+        (&["restart"][..], json!("active")),
+    ] {
+        assert_eq!(
+            vf_demo_raw(harness, path).unwrap(),
+            expected,
+            "demo raw value at {path:?}"
+        );
+    }
+    assert_eq!(
+        vf_demo_raw(harness, &["a"]),
+        None,
+        "quoted dotted key is one segment"
+    );
+    assert_eq!(
+        vf_demo_raw(harness, &["group", "secret"]).unwrap(),
+        json!("top-secret")
+    );
+    assert_eq!(
+        vf_read_ok(
+            &provider,
+            FileOperation::Read,
+            "values/config_loader.debounce_ms"
+        )
+        .await
+        .text,
+        "500"
+    );
+    assert_eq!(
+        vf_read_ok(
+            &provider,
+            FileOperation::Read,
+            "values/config_loader.watch_enabled"
+        )
+        .await
+        .text,
+        "false",
+        "batch preserves unrelated loader settings"
+    );
+    assert_eq!(
+        vf_read_ok(&provider, FileOperation::Read, "values/demo.defaulted")
+            .await
+            .text,
+        "\"batch defaulted\""
+    );
+    assert_eq!(
+        vf_read_ok(&provider, FileOperation::Read, "values/demo.\"a.b\"")
+            .await
+            .text,
+        "\"batch dotted\""
+    );
+
+    let expected_paths: &[&[&str]] = &[
+        &["config_loader", "debounce_ms"][..],
+        &["demo", "a.b"][..],
+        &["demo", "a/b"][..],
+        &["demo", "defaulted"][..],
+        &["demo", "mode"][..],
+        &["demo", "other"][..],
+        &["demo", "value"][..],
+        &["demo", "with space"][..],
+    ];
+    for path in expected_paths.iter().copied() {
+        assert!(
+            vf_overlay_has(harness, path),
+            "batch stages overlay entry {path:?}"
+        );
+    }
+    for path in [
+        &["demo", "restart"][..],
+        &["demo", "group", "secret"][..],
+        &["demo", "a", "b"][..],
+    ] {
+        assert!(
+            !vf_overlay_has(harness, path),
+            "batch leaves unrelated path {path:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read file after batch"),
+        original_file,
+        "batch commit never writes the active TOML file"
+    );
+
+    let status = editor(harness).status().await.expect("status after batch");
+    assert_eq!(status.save.unsaved_entries, expected_paths.len());
+    assert_eq!(status.save.saved_but_masked_entries, 0);
+    for path in expected_paths.iter().copied() {
+        assert!(
+            status
+                .save
+                .unsaved_paths
+                .contains(&ConfigPath::new(path.iter().copied()).unwrap()),
+            "status reports unsaved batch entry {path:?}"
+        );
+    }
+    vf_assert_no_events(&mut activity, &mut messages);
+
+    let saved = editor_save(harness, None)
+        .await
+        .expect("explicit save persists the batch overlay");
+    assert_saved(saved, expected_paths.len(), 0);
+    let saved_file = std::fs::read_to_string(&config_path).expect("read saved file");
+    let parsed: toml::Value = toml::from_str(&saved_file).expect("saved batch TOML parses");
+    let loader = parsed
+        .get("config_loader")
+        .and_then(toml::Value::as_table)
+        .expect("saved config_loader table");
+    assert_eq!(
+        loader.get("debounce_ms").and_then(toml::Value::as_integer),
+        Some(500)
+    );
+    let demo = parsed
+        .get("demo")
+        .and_then(toml::Value::as_table)
+        .expect("saved demo table");
+    for (key, expected) in [
+        ("value", "batch value"),
+        ("other", "batch other"),
+        ("mode", "safe"),
+        ("defaulted", "batch defaulted"),
+        ("a.b", "batch dotted"),
+        ("with space", "batch spaced"),
+        ("a/b", "batch slashed"),
+    ] {
+        assert_eq!(
+            demo.get(key).and_then(toml::Value::as_str),
+            Some(expected),
+            "saved batch key {key}"
+        );
+    }
+    assert_eq!(
+        demo.get("restart").and_then(toml::Value::as_str),
+        Some("active")
+    );
+    for path in expected_paths.iter().copied() {
+        assert!(
+            !vf_overlay_has(harness, path),
+            "save clears overlay entry {path:?}"
+        );
+    }
+    let after_save = editor(harness).status().await.expect("status after save");
+    assert_eq!(after_save.save.unsaved_entries, 0);
+    let after_save_preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_ne!(
+        after_save_preimage.version, returned,
+        "save publication advances the batch token epoch"
+    );
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Write,
+            "batch",
+            vf_version(&returned.0),
+            "[demo]\nvalue = \"stale batch\"\n",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["stale batch"],
+    );
+    assert_eq!(
+        vf_read_ok(&provider, FileOperation::Read, "values/demo.value")
+            .await
+            .text,
+        "\"batch value\""
+    );
+    let _ = directory;
+}
+
+#[tokio::test]
+async fn virtual_files_batch_rejects_invalid_documents_atomically() {
+    let (directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&rcode_protocol::topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("subscribe activity");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe messages");
+    let config_path = directory.path().join("rcode.toml");
+    let original_file = std::fs::read_to_string(&config_path).expect("read original config");
+    let initial_version = harness.scope.config().version();
+    let token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let value_token = vf_token(
+        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+    );
+
+    let rejected_documents: &[(&str, (&str, &str), &[&str])] = &[
+        (
+            "[demo]\nvalue = \"partial-value\"\nunknown = \"unknown-leaf-sentinel\"\n",
+            VF_DIAG_BATCH_INVALID,
+            &["partial-value", "unknown-leaf-sentinel"],
+        ),
+        (
+            "[demo]\nother = \"partial-other\"\n[demo.unknown]\nleaf = \"unknown-branch-sentinel\"\n",
+            VF_DIAG_BATCH_INVALID,
+            &["partial-other", "unknown-branch-sentinel"],
+        ),
+        (
+            "[nosuch]\nkey = \"unknown-table-sentinel\"\n",
+            VF_DIAG_BATCH_INVALID,
+            &["unknown-table-sentinel"],
+        ),
+        ("[demo]\n", VF_DIAG_BATCH_INVALID, &[]),
+        ("", VF_DIAG_BATCH_INVALID, &[]),
+        ("   \n\t", VF_DIAG_BATCH_INVALID, &[]),
+        (
+            "[demo\nvalue = \"malformed-sentinel\"\n",
+            VF_DIAG_BATCH_INVALID,
+            &["malformed-sentinel"],
+        ),
+        (
+            "[demo]\nvalue = \"partial-exec\"\nother = \"!executable-sentinel\"\n",
+            VF_DIAG_BATCH_INVALID,
+            &["partial-exec", "executable-sentinel"],
+        ),
+        (
+            "[demo]\nvalue = '!literal-executable-sentinel'\n",
+            VF_DIAG_BATCH_INVALID,
+            &["literal-executable-sentinel"],
+        ),
+        (
+            "[demo]\nvalue = \"partial-selector-value\"\n[config_loader]\npath = \"/tmp/batch-selector-sentinel.toml\"\n",
+            VF_DIAG_FORBIDDEN,
+            &["partial-selector-value", "batch-selector-sentinel.toml"],
+        ),
+        (
+            "config_loader.env_prefix = \"BATCH_SELECTOR_PREFIX_\"\n[demo]\nother = \"partial-prefix-value\"\n",
+            VF_DIAG_FORBIDDEN,
+            &["partial-prefix-value", "BATCH_SELECTOR_PREFIX_"],
+        ),
+    ];
+    for (document, expected, forbidden) in rejected_documents.iter().copied() {
+        vf_error_pair(
+            vf_put(
+                &provider,
+                FileOperation::Write,
+                "batch",
+                vf_version(&token.0),
+                document,
+            )
+            .await,
+            expected,
+            forbidden,
+        );
+        assert_eq!(
+            harness.scope.config().version(),
+            initial_version,
+            "rejected batch leaves the snapshot unchanged"
+        );
+        assert_eq!(
+            vf_demo_raw(harness, &["value"]).unwrap(),
+            json!("file value")
+        );
+        assert_eq!(
+            vf_demo_raw(harness, &["other"]).unwrap(),
+            json!("file other")
+        );
+        assert!(!vf_overlay_has(harness, &["demo", "value"]));
+        assert!(!vf_overlay_has(harness, &["demo", "other"]));
+        assert!(!vf_overlay_has(harness, &["config_loader", "debounce_ms"]));
+        assert_eq!(
+            vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+            token,
+            "rejected batch leaves the accepted epoch and tokens unchanged"
+        );
+        assert_eq!(
+            vf_token(
+                &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await
+            ),
+            value_token
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read config after rejected batch"),
+            original_file
+        );
+    }
+
+    let proposals = Arc::new(AtomicUsize::new(0));
+    let proposals_hook = Arc::clone(&proposals);
+    harness
+        .scope
+        .hooks()
+        .register(
+            &HOOK_CONFIG_VALIDATE,
+            5,
+            move |_scope, payload: &mut ConfigValidationPayload| {
+                let proposals = Arc::clone(&proposals_hook);
+                let reject = payload
+                    .candidate
+                    .raw_section("demo")
+                    .and_then(|section| section.get("value"))
+                    .and_then(Value::as_str)
+                    == Some("rejected");
+                Box::pin(async move {
+                    proposals.fetch_add(1, Ordering::SeqCst);
+                    if reject {
+                        payload.rejection_reason = Some(ConfigDiagnostic::new(
+                            "test_validator",
+                            "value",
+                            "rejected",
+                            "use an accepted value",
+                        ));
+                        Ok(HookOutcome::ShortCircuit)
+                    } else {
+                        Ok(HookOutcome::Continue)
+                    }
+                })
+            },
+        )
+        .expect("register counting validator");
+
+    let rejection_document = "[demo]\nvalue = \"rejected\"\nother = \"should-not-apply\"\n";
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Write,
+            "batch",
+            vf_version(&token.0),
+            rejection_document,
+        )
+        .await,
+        VF_DIAG_REJECTED,
+        &["\"rejected\"", "should-not-apply", "use an accepted value"],
+    );
+    assert_eq!(
+        proposals.load(Ordering::SeqCst),
+        1,
+        "one final candidate proposal for the rejected batch"
+    );
+    assert_eq!(harness.scope.config().version(), initial_version);
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!("file value")
+    );
+    assert_eq!(
+        vf_demo_raw(harness, &["other"]).unwrap(),
+        json!("file other")
+    );
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+    assert!(!vf_overlay_has(harness, &["demo", "other"]));
+    assert_eq!(
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        token
+    );
+
+    let valid_document =
+        "config_loader.debounce_ms = 300\n[demo]\nvalue = \"single value\"\nother = \"single other\"\n";
+    let committed = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&token.0),
+        valid_document,
+    )
+    .await
+    .expect("valid batch succeeds after rejected batches");
+    assert_eq!(committed.actual_text, None);
+    assert!(committed.content_withheld);
+    assert!(committed.feedback.is_none());
+    assert_eq!(
+        proposals.load(Ordering::SeqCst),
+        2,
+        "batch proposes the final candidate once across groups"
+    );
+    assert_eq!(harness.scope.config().version(), initial_version + 1);
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!("single value")
+    );
+    assert_eq!(
+        vf_demo_raw(harness, &["other"]).unwrap(),
+        json!("single other")
+    );
+    assert!(vf_overlay_has(harness, &["config_loader", "debounce_ms"]));
+    assert!(vf_overlay_has(harness, &["demo", "value"]));
+    assert!(vf_overlay_has(harness, &["demo", "other"]));
+    assert_eq!(
+        vf_read_ok(
+            &provider,
+            FileOperation::Read,
+            "values/config_loader.debounce_ms"
+        )
+        .await
+        .text,
+        "300"
+    );
+    assert_ne!(
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        token
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read config after valid batch"),
+        original_file
+    );
+    vf_assert_no_events(&mut activity, &mut messages);
+    let _ = directory;
+}
+
+#[tokio::test]
+async fn virtual_files_batch_registered_key_table_and_array_boundaries() {
+    let (directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let config_path = directory.path().join("rcode.toml");
+    let original_file = std::fs::read_to_string(&config_path).expect("read original config");
+    let initial_version = harness.scope.config().version();
+
+    let table_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let table_commit = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&table_token.0),
+        "[demo.value]\nnested = \"table-boundary-sentinel\"\n",
+    )
+    .await
+    .expect("table value at a registered key is one whole replacement");
+    assert_eq!(table_commit.actual_text, None);
+    assert!(table_commit.content_withheld);
+    assert!(table_commit.feedback.is_none());
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!({ "nested": "table-boundary-sentinel" }),
+        "table boundary stops at registered demo.value instead of descending"
+    );
+    assert!(vf_overlay_has(harness, &["demo", "value"]));
+    assert!(!vf_overlay_has(harness, &["demo", "value", "nested"]));
+    assert_eq!(
+        vf_demo_raw(harness, &["other"]).unwrap(),
+        json!("file other"),
+        "table boundary replacement preserves unrelated settings"
+    );
+    assert_eq!(harness.scope.config().version(), initial_version + 1);
+
+    let array_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    assert_ne!(array_token, table_token);
+    let array_commit = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&array_token.0),
+        "[demo]\nother = [\"array-boundary-sentinel\"]\n",
+    )
+    .await
+    .expect("array value at a registered key is one whole replacement");
+    assert_eq!(array_commit.actual_text, None);
+    assert!(array_commit.content_withheld);
+    assert!(array_commit.feedback.is_none());
+    assert_eq!(
+        vf_demo_raw(harness, &["other"]).unwrap(),
+        json!(["array-boundary-sentinel"])
+    );
+    assert!(vf_overlay_has(harness, &["demo", "other"]));
+    assert!(!vf_overlay_has(harness, &["demo", "other", "0"]));
+    assert_eq!(harness.scope.config().version(), initial_version + 2);
+
+    let group_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    let group_commit = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&group_token.0),
+        "[demo.group]\nsecret = \"group-boundary-sentinel\"\n",
+    )
+    .await
+    .expect("registered demo.group stops the walk as one table replacement");
+    assert_eq!(group_commit.actual_text, None);
+    assert!(group_commit.content_withheld);
+    assert_eq!(
+        vf_demo_raw(harness, &["group"])
+            .and_then(|group| group.get("secret").cloned())
+            .unwrap(),
+        json!("group-boundary-sentinel"),
+        "registered group key replacement keeps the whole table value"
+    );
+    assert!(
+        vf_overlay_has(harness, &["demo", "group"]),
+        "registered group key is replaced whole rather than descending to secret"
+    );
+    assert!(!vf_overlay_has(harness, &["demo", "group", "secret"]));
+    assert_eq!(harness.scope.config().version(), initial_version + 3);
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read file after boundary batches"),
+        original_file,
+        "boundary batch commits never write the active TOML file"
+    );
+    let _ = directory;
+}
+
+#[tokio::test]
+async fn virtual_files_batch_cas_separation_and_epoch_boundaries() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let initial_version = harness.scope.config().version();
+
+    let value_read = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    let value_read_token = vf_token(&value_read);
+    let value_blind_token = vf_token(
+        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+    );
+    let batch_preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_eq!(batch_preimage.text, "");
+    assert!(batch_preimage.feedback.is_none());
+    let batch_token = vf_token(&batch_preimage);
+    assert_ne!(batch_token, value_read_token);
+    assert_ne!(batch_token, value_blind_token);
+    assert_eq!(
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        batch_token,
+        "batch blind token is stable within one epoch"
+    );
+
+    let cross_document = "[demo]\nvalue = \"cross-route-sentinel\"\n";
+    let conflicts: &[(FileOperation, &str, VirtualFileExpected, &str, &[&str])] = &[
+        (
+            FileOperation::Write,
+            "batch",
+            vf_version(&value_blind_token.0),
+            cross_document,
+            &["cross-route-sentinel"],
+        ),
+        (
+            FileOperation::Write,
+            "batch",
+            vf_version(&value_read_token.0),
+            cross_document,
+            &["cross-route-sentinel"],
+        ),
+        (
+            FileOperation::Write,
+            "batch",
+            VirtualFileExpected::Missing,
+            cross_document,
+            &["cross-route-sentinel"],
+        ),
+        (
+            FileOperation::Write,
+            "values/demo.value",
+            vf_version(&batch_token.0),
+            "\"batch-on-values-sentinel\"",
+            &["batch-on-values-sentinel"],
+        ),
+        (
+            FileOperation::Edit,
+            "values/demo.value",
+            vf_version(&batch_token.0),
+            "\"batch-on-edit-sentinel\"",
+            &["batch-on-edit-sentinel"],
+        ),
+    ];
+    for (intent, path, expected, text, forbidden) in conflicts {
+        vf_error_pair(
+            vf_put(&provider, *intent, *path, expected.clone(), *text).await,
+            VF_DIAG_CONFLICT,
+            *forbidden,
+        );
+    }
+    assert_eq!(harness.scope.config().version(), initial_version);
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!("file value")
+    );
+    assert!(!vf_overlay_has(harness, &["demo", "value"]));
+    assert_eq!(
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        batch_token
+    );
+    assert_eq!(
+        vf_token(
+            &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await
+        ),
+        value_blind_token
+    );
+
+    let accepted = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&batch_token.0),
+        "[demo]\nvalue = \"batch cas value\"\n",
+    )
+    .await
+    .expect("valid batch CAS succeeds");
+    assert_eq!(accepted.actual_text, None);
+    assert!(accepted.content_withheld);
+    assert!(accepted.feedback.is_none());
+    let new_batch = accepted
+        .version
+        .clone()
+        .expect("batch success returns its new blind token");
+    assert_ne!(new_batch, batch_token);
+    assert_eq!(harness.scope.config().version(), initial_version + 1);
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!("batch cas value")
+    );
+    assert_eq!(
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        new_batch
+    );
+    let value_after = vf_read_ok(&provider, FileOperation::Read, "values/demo.value").await;
+    assert_eq!(value_after.text, "\"batch cas value\"");
+    assert_ne!(value_after.version, value_read_token);
+    assert_ne!(
+        new_batch, value_after.version,
+        "batch token stays distinct from readable values tokens"
+    );
+
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Write,
+            "batch",
+            vf_version(&batch_token.0),
+            "[demo]\nvalue = \"stale-old-batch\"\n",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["stale-old-batch"],
+    );
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Write,
+            "batch",
+            vf_version(&value_blind_token.0),
+            "[demo]\nvalue = \"stale-values-token\"\n",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["stale-values-token"],
+    );
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Write,
+            "values/demo.value",
+            vf_version(&new_batch.0),
+            "\"batch-token-on-values-after-batch\"",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["batch-token-on-values-after-batch"],
+    );
+
+    let fresh_values_blind = vf_token(
+        &vf_read_ok(&provider, FileOperation::Write, "values/demo.value").await,
+    );
+    let values_commit = vf_put(
+        &provider,
+        FileOperation::Write,
+        "values/demo.value",
+        vf_version(&fresh_values_blind.0),
+        "\"values after batch\"",
+    )
+    .await
+    .expect("values write advances the shared epoch");
+    assert_eq!(
+        values_commit.actual_text.as_deref(),
+        Some("\"values after batch\"")
+    );
+    assert_eq!(harness.scope.config().version(), initial_version + 2);
+    vf_error_pair(
+        vf_put(
+            &provider,
+            FileOperation::Write,
+            "batch",
+            vf_version(&new_batch.0),
+            "[demo]\nvalue = \"stale-after-values\"\n",
+        )
+        .await,
+        VF_DIAG_CONFLICT,
+        &["stale-after-values"],
+    );
+    let batch_after_values = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_ne!(batch_after_values.version, new_batch);
+    assert_ne!(batch_after_values.version, batch_token);
+}
+
+#[tokio::test]
+async fn virtual_files_batch_route_feedback_and_default_actions() {
+    let (_directory, vh) = vf_default_harness().await;
+    let harness = &vh.harness;
+    let provider = vf_provider(&harness.scope);
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&rcode_protocol::topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("subscribe activity");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe messages");
+    let version_before = harness.scope.config().version();
+
+    for intent in [FileOperation::Read, FileOperation::Edit] {
+        vf_error_pair(
+            vf_read(&provider, intent, "batch").await,
+            VF_DIAG_BATCH_WRITE_ONLY,
+            &["file value"],
+        );
+    }
+    for path in ["Batch", "batch/", "batches", "batch/demo"] {
+        for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
+            vf_error_pair(
+                vf_read(&provider, intent, path).await,
+                VF_DIAG_UNKNOWN_ROUTE,
+                &["file value"],
+            );
+        }
+        assert_eq!(
+            vf_default_action(&provider, FileOperation::Read, path).await,
+            FileAction::Ask,
+            "unknown batch alias requires approval: {path}"
+        );
+    }
+    for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
+        assert_eq!(
+            vf_default_action(&provider, intent, "batch").await,
+            FileAction::Ask,
+            "batch default_action is independently Ask"
+        );
+    }
+    let preimage = vf_read_ok(&provider, FileOperation::Write, "batch").await;
+    assert_eq!(preimage.text, "");
+    assert!(preimage.feedback.is_none());
+    let token = vf_token(&preimage);
+
+    let committed = vf_put(
+        &provider,
+        FileOperation::Write,
+        "batch",
+        vf_version(&token.0),
+        "[demo]\nvalue = \"route-feedback-sentinel\"\n",
+    )
+    .await
+    .expect("batch commit succeeds");
+    assert_eq!(committed.actual_text, None);
+    assert!(committed.content_withheld);
+    assert!(committed.feedback.is_none());
+    let rendered = format!("{committed:?}");
+    assert!(!rendered.contains("route-feedback-sentinel"));
+    assert!(!rendered.contains("file value"));
+    let returned = committed.version.clone().expect("batch returns a blind version");
+    assert_ne!(returned, token);
+    assert_eq!(harness.scope.config().version(), version_before + 1);
+    let route_token = vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await);
+    assert_eq!(route_token, returned);
+
+    let rejected_changes: &[(FileOperation, VirtualFileChange, &[&str])] = &[
+        (
+            FileOperation::Edit,
+            VirtualFileChange::Put {
+                text: "[demo]\nvalue = \"cross-intent-sentinel\"\n".to_string(),
+            },
+            &["cross-intent-sentinel"],
+        ),
+        (
+            FileOperation::Read,
+            VirtualFileChange::Put {
+                text: "[demo]\nvalue = \"read-commit-sentinel\"\n".to_string(),
+            },
+            &["read-commit-sentinel"],
+        ),
+        (FileOperation::Write, VirtualFileChange::Delete, &[]),
+        (
+            FileOperation::Write,
+            VirtualFileChange::Move {
+                destination: "values/demo.value".to_string(),
+                destination_expected: VirtualFileExpected::Missing,
+                text: "[demo]\nvalue = \"move-sentinel\"\n".to_string(),
+            },
+            &["move-sentinel"],
+        ),
+    ];
+    for (intent, change, forbidden) in rejected_changes {
+        vf_error_pair(
+            vf_commit(
+                &provider,
+                *intent,
+                "batch",
+                vf_version(&route_token.0),
+                change.clone(),
+            )
+            .await,
+            VF_DIAG_BATCH_WRITE_ONLY,
+            *forbidden,
+        );
+    }
+    assert_eq!(harness.scope.config().version(), version_before + 1);
+    assert_eq!(
+        vf_demo_raw(harness, &["value"]).unwrap(),
+        json!("route-feedback-sentinel")
+    );
+    assert_eq!(
+        vf_token(&vf_read_ok(&provider, FileOperation::Write, "batch").await),
+        route_token
+    );
+    vf_assert_no_events(&mut activity, &mut messages);
 }
 
 // === END ===

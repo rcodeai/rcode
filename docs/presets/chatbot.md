@@ -314,7 +314,7 @@ Both forms are available while the session is busy, do not attach a session or c
 
 ### Shell and file approvals
 
-When `[shell]` policy chooses `ask`, or `tool_runtime.file_policy` or the workspace default asks for a file operation, the chatbot prompts before effects. Shell prompts show original command, executing dialect, working directory, and expanded rule-blocked operation. File prompts show the action, effective workspace, requested path, resolved target, and move destination without reading file contents. A narrowed child workspace denies before asking.
+When `[shell]` policy chooses `ask`, or `tool_runtime.file_policy` or the workspace default asks for a file operation, the chatbot prompts before effects. Shell prompts show original command, executing dialect, working directory, and expanded rule-blocked operation. File prompts show the action, effective workspace, requested path, resolved target, move destination, and any display-only preview. A narrowed child workspace denies before asking.
 
 Prompts show enough source context to distinguish the session and agent without raw identifiers. All request values are inert text. Unmatched shell operations use `default_action`; conservative built-in allows and user `allow` rules run without prompting.
 
@@ -322,7 +322,9 @@ The request's required `description` expresses intent only and never substitutes
 
 Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain offers Deny and Deny with feedback (`What to do instead?`) and handles pending requests sequentially.
 
-Plain displays the short description as an escaped `Description:` line. Approval grants only that operation once. Deny with feedback opens a separate prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history, preserving the current draft and focus. The TUI is unchanged.
+Plain displays the short description as an escaped `Description:` line. Approval grants only that operation once. Deny with feedback opens a separate prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history, preserving the current draft and focus.
+
+Previews are display-only submitted context, never an applied result. Read previews distinguish the default first 8,000 characters from explicit inclusive bounds; edit preimage previews identify the pre-edit read; write previews carry the complete content; edit previews include the mode and effective instructions. Plain prints the complete text with controls escaped and line breaks preserved; TUI shows compact details and full text under `F2`.
 
 The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar, leaving the conversation visible. It keeps that status bar and the configured prompt in place, and uses the real input bar for both the original draft and the feedback draft. Shell and file requests share this panel, focus flow, and navigation.
 
@@ -416,7 +418,7 @@ Both scopes show full session IDs in both Plain output and the TUI popup. Listin
 
 ### Main roles
 
-`/new --role <name>` (or `-r <name>`) selects a configured `main` or `all` role at creation; omission creates an unroled session. Unknown or ineligible roles are rejected before creation. The frozen name and validated role configuration, including prompt, are stored as Ordinary session metadata and are never re-resolved after reloads. Never put secrets in roles. The `{role}` status placeholder and legacy `role` provider report the frozen name.
+`/new --role <name>` (or `-r <name>`) selects a configured `main` or `all` role at creation; omission creates an unroled session. Unknown or ineligible roles are rejected before creation. The frozen name and validated role configuration, including prompt, are stored as Ordinary session metadata and are never re-resolved after reloads. Never put secrets in roles. The registered `{role}` status key reports the frozen name.
 
 ### Command input syntax
 
@@ -633,7 +635,7 @@ Durable background task reports are not pending injections and are never listed,
 
 Chatbot defaults to JSONL session storage under `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root), including `session_data.jsonl` for session-scoped small data. `rcode-data-store` provides the root `DataStore` service over the bootstrap-selected root and its fixed `shared` and `local` subtrees; there is no `[data_store]` TOML section. There is no global checkpoint, snapshot restore, or migration; session data is deleted with its session and never copied by forks.
 
-Context management adds `/context`, `/compact`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. `{context}` renders measured usage when added to a status template; the default status bar does not include it. Without this extension, text-only operation continues and image requests fail explicitly.
+Context management adds `/context`, `/compact`, `context://` virtual files, image normalization, and automatic usage-threshold and provider-overflow compaction enabled by default. It registers five independent context status keys; the removed `{context}` has no alias, and the default status bar does not include them. Compose them in a custom template, for example `{context_used_tokens}/{context_window_tokens}`. Without this extension, text-only operation continues and image requests fail explicitly.
 
 `/attach <path>` stages a local image for the focused live session; `/attach --clear` discards it. Staging is consumed only after matching session and turn acceptance, so a rejected submission keeps the batch. The runtime accepts single-frame PNG, JPEG, and WebP up to its limits and fails oversized or malformed batches atomically. See [context images](/configuration/context-management#images).
 

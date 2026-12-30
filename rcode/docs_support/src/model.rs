@@ -12,6 +12,9 @@ pub struct ReferenceDoc {
     pub extensions: Vec<ExtensionDoc>,
     pub commands: Vec<CommandDoc>,
     pub status_placeholders: Vec<StatusPlaceholderDoc>,
+    pub guide_sources: Vec<GuideSourceDoc>,
+    pub public_tools: Vec<String>,
+    pub public_virtual_prefixes: Vec<String>,
     pub operation_message_kinds: Vec<OperationMessageKindDoc>,
 }
 
@@ -112,12 +115,21 @@ pub struct CommandDoc {
     pub echo: bool,
 }
 
-/// Built-in status template placeholder declaration from `rcode-protocol`.
+/// Registered public status-variable declaration from `StatusBarRegistry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusPlaceholderDoc {
     pub key: String,
+    pub description: String,
+    pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub demands: Vec<String>,
+}
+
+/// Public guide-source metadata declared on one verified presentation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideSourceDoc {
+    pub path: String,
+    pub sources: Vec<String>,
 }
 
 /// Public protected-path inventory entry (name only, never values).

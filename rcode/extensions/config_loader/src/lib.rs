@@ -48,8 +48,8 @@ use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, DataRoot, OperationContext,
     OperationIdIssuer, OperationMessage, OperationReloader, OperationResult, OperationSource,
-    ReloadTerminalStatus, SafeReloadFailure, SessionId, StatusBarItemProvider,
-    StatusBarRegistry,
+    ReloadTerminalStatus, SafeReloadFailure, StatusBarItemProvider, StatusBarRegistry,
+    StatusDisplayInput, StatusValueDemand, StatusValueKind, StatusVariableDeclaration,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -2309,12 +2309,20 @@ impl OperationReloader for OperationReloadService {
 struct ConfigVersionProvider;
 
 impl StatusBarItemProvider for ConfigVersionProvider {
-    fn key(&self) -> &'static str {
-        "config_version"
+    fn declaration(&self) -> StatusVariableDeclaration {
+        StatusVariableDeclaration {
+            key: "config_version",
+            description: "Effective configuration snapshot version.",
+            kind: StatusValueKind::Count,
+            demand: StatusValueDemand {
+                config_version: true,
+                ..StatusValueDemand::default()
+            },
+        }
     }
 
-    fn value(&self, scope: &Scope, _session_id: Option<&SessionId>) -> Option<String> {
-        Some(scope.config().version().to_string())
+    fn value(&self, input: &StatusDisplayInput<'_>) -> Option<String> {
+        input.config_version.map(|version| version.to_string())
     }
 }
 

@@ -11,8 +11,8 @@ use super::{
     ApprovalResponse,
 };
 use rcode_protocol::{
-    ApprovalBroker, ApprovalOperation, FileOperation, SessionId, VirtualFileChange,
-    VirtualFileFeedback, VirtualFileRegistry, VirtualFileRoute,
+    ApprovalBroker, ApprovalOperation, FileApprovalPreview, FileOperation, SessionId,
+    VirtualFileChange, VirtualFileFeedback, VirtualFileRegistry, VirtualFileRoute,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -1312,4 +1312,211 @@ async fn forwarded_read_selection_keeps_original_target_privacy_and_hint() {
         .map(|request| (request.intent, request.path.clone()))
         .collect();
     assert_eq!(reads, vec![(FileOperation::Read, "note".to_string())]);
+}
+
+#[tokio::test]
+async fn approval_preview_forwarded_hops_reuse_invocation_preview() {
+    let (_temp, root, target) = fixture(json!([
+        {"path": "alias://secret", "operation": "read", "action": "ask"},
+        {"path": "mem://secret", "operation": "read", "action": "ask"}
+    ]))
+    .await;
+    target
+        .0
+        .lock()
+        .unwrap()
+        .files
+        .insert("secret".into(), ("target-body\n".into(), 1));
+    let source = provider_with(
+        Some(virtual_forward("mem://secret")),
+        &[("secret", "source-body\n")],
+    );
+    register_provider(&root, "alias", &source);
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let scope = caller(&root);
+    let expected_preview = FileApprovalPreview::Read {
+        start_line: Some(1),
+        end_line: Some(1),
+        start_char: Some(1),
+        end_char: Some(4),
+    };
+    let target_for_check = target.clone();
+    let source_for_check = source.clone();
+    let expected_for_check = expected_preview.clone();
+    let (results, approvals) = execute_with_approval(
+        &scope,
+        &owner,
+        vec![call(
+            "preview-forward-virtual",
+            "read",
+            json!({
+                "path": "alias://secret",
+                "start_line": 1,
+                "end_line": 1,
+                "start_char": 1,
+                "end_char": 4
+            }),
+        )],
+        move |request| {
+            assert!(
+                target_for_check.0.lock().unwrap().requests.is_empty(),
+                "target provider content read before approval"
+            );
+            assert!(target_for_check.0.lock().unwrap().commits.is_empty());
+            assert!(
+                source_for_check.0.lock().unwrap().requests.is_empty(),
+                "forwarding provider content read before approval"
+            );
+            match &request.operation {
+                ApprovalOperation::VirtualFile {
+                    action,
+                    path,
+                    destination,
+                } => {
+                    assert_eq!(*action, FileOperation::Read);
+                    assert!(destination.is_none());
+                    assert!(
+                        path == "alias://secret" || path == "mem://secret",
+                        "unexpected hop path: {path}"
+                    );
+                }
+                other => panic!("unexpected approval operation: {other:?}"),
+            }
+            assert_eq!(request.preview, Some(expected_for_check.clone()));
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    let value = envelope(&results[0], "success", &["alias://secret"]);
+    assert_eq!(approvals.len(), 2, "both virtual hops require approval");
+    assert_eq!(
+        approvals
+            .iter()
+            .map(|request| match &request.operation {
+                ApprovalOperation::VirtualFile { path, .. } => path.as_str(),
+                other => panic!("unexpected approval operation: {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        vec!["alias://secret", "mem://secret"]
+    );
+    assert_eq!(value["results"][0]["output"], "targ");
+    assert!(!results[0].output.contains("mem://secret"), "{}", results[0].output);
+
+    let disk_temp = TempDir::new().unwrap();
+    let workspace = disk_temp.path().canonicalize().unwrap();
+    let disk_file = workspace.join("disk-preview-approval.txt");
+    std::fs::write(&disk_file, "disk approval body\n").unwrap();
+    let canonical_file = disk_file.canonicalize().unwrap();
+    let (disk_root, _extension) = initialized(section_with(
+        &workspace,
+        json!({
+            "edit_mode": "apply_patch",
+            "file_policy": [{"path": "disk-preview-approval.txt", "operation": "read", "action": "ask"}],
+            "virtual_files": [{"path": "alias://disk-note", "operation": "read", "action": "ask"}]
+        }),
+    ))
+    .await;
+    let disk_source = provider_with(
+        Some(disk_forward(disk_file.clone(), Some(vec![workspace.clone()]))),
+        &[],
+    );
+    register_provider(&disk_root, "alias", &disk_source);
+    let disk_owner = disk_root
+        .require_service::<ApprovalBroker>()
+        .unwrap()
+        .subscribe_session(SessionId::new("session-1"))
+        .unwrap();
+    let disk_scope = caller(&disk_root);
+    let workspace_for_check = workspace.clone();
+    let canonical_for_check = canonical_file.clone();
+    let source_for_check = disk_source.clone();
+    let disk_file_for_check = disk_file.clone();
+    let (results, approvals) = execute_with_approval(
+        &disk_scope,
+        &disk_owner,
+        vec![call(
+            "preview-forward-disk",
+            "read",
+            json!({
+                "path": "alias://disk-note",
+                "start_line": 1,
+                "end_line": 1
+            }),
+        )],
+        move |request| {
+            assert!(
+                source_for_check.0.lock().unwrap().requests.is_empty(),
+                "forwarding provider content read before approval"
+            );
+            assert!(source_for_check.0.lock().unwrap().commits.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&disk_file_for_check).unwrap(),
+                "disk approval body\n"
+            );
+            match &request.operation {
+                ApprovalOperation::VirtualFile {
+                    action,
+                    path,
+                    destination,
+                } => {
+                    assert_eq!(*action, FileOperation::Read);
+                    assert_eq!(path, "alias://disk-note");
+                    assert!(destination.is_none());
+                }
+                ApprovalOperation::File {
+                    action,
+                    workspace_root,
+                    path,
+                    resolved_path,
+                    destination,
+                    resolved_destination,
+                } => {
+                    assert_eq!(*action, FileOperation::Read);
+                    assert_eq!(workspace_root, &workspace_for_check);
+                    assert!(path.is_absolute());
+                    assert_eq!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some("disk-preview-approval.txt")
+                    );
+                    assert_eq!(resolved_path, &canonical_for_check);
+                    assert!(destination.is_none());
+                    assert!(resolved_destination.is_none());
+                }
+                other => panic!("unexpected approval operation: {other:?}"),
+            }
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Read {
+                    start_line: Some(1),
+                    end_line: Some(1),
+                    start_char: None,
+                    end_char: None,
+                })
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    let value = envelope(&results[0], "success", &["alias://disk-note"]);
+    assert_eq!(approvals.len(), 2, "virtual and disk hops require approval");
+    assert_eq!(
+        value["results"][0]["output"], "disk approval body\n"
+    );
+    assert!(
+        !results[0].output.contains("disk-preview-approval.txt"),
+        "{}",
+        results[0].output
+    );
+    assert!(matches!(
+        &approvals[0].operation,
+        ApprovalOperation::VirtualFile { path, .. } if path == "alias://disk-note"
+    ));
+    assert!(matches!(
+        &approvals[1].operation,
+        ApprovalOperation::File { path, .. } if path == &disk_file
+    ));
 }

@@ -72,7 +72,14 @@ export interface CommandDoc {
 
 export interface StatusPlaceholderDoc {
   key: string
+  description: string
+  kind: string
   demands?: string[]
+}
+
+export interface GuideSourceDoc {
+  path: string
+  sources: string[]
 }
 
 export interface OperationMessageKindDoc {
@@ -88,6 +95,9 @@ export interface ReferenceDoc {
   extensions: ExtensionDoc[]
   commands: CommandDoc[]
   status_placeholders: StatusPlaceholderDoc[]
+  guide_sources: GuideSourceDoc[]
+  public_tools: string[]
+  public_virtual_prefixes: string[]
   operation_message_kinds: OperationMessageKindDoc[]
 }
 

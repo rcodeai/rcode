@@ -13,7 +13,7 @@ use rcode_protocol::{
 use crate::config::ContextConfig;
 use crate::state::Replacement;
 
-pub(crate) const INCREMENTAL_SUMMARY: &str = "incremental_summary";
+pub(crate) use super::SUMMARY_STRATEGY as INCREMENTAL_SUMMARY;
 pub(crate) const HANDOFF: &str = "handoff";
 
 /// Inputs for one summary or handoff derivation.

@@ -139,7 +139,10 @@ async fn config_skill_is_discoverable_without_user_configuration_and_loads_lazil
     assert!(body.text.contains("config://groups/"));
     assert!(body.text.contains("config://definitions/<key>"));
     assert!(body.text.contains("config://guides/<key>"));
+    assert!(body.text.contains("config://batch"));
     assert!(body.text.contains("guide_uri"));
+    assert!(body.text.contains("public guide sources"));
+    assert!(body.text.contains("appendices"));
     assert!(body.text.contains("frontend.status_bar"));
     assert!(body.text.contains("config://definitions/frontend.status_bar"));
     assert!(body.text.contains("config://guides/frontend.status_bar"));

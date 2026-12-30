@@ -3,7 +3,7 @@
 use super::{apply, display::EditDisplay, path_policy_for, policy, source, verify_hashline_provenance, EditState, MAX_AUTHORIZE_ROUNDS};
 use omp_edit::{EditMode, EditUnit, FileOpIntent, Inspection};
 use rcode_core::{CoreResult, Scope};
-use crate::tools::fs::AuthorizedFile;
+use crate::tools::fs::{AuthorizedFile, FileApprovalPreviewSource};
 use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ fn pair_plan_endpoints(
     }).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_unit(
     state: &EditState,
     scope: &Scope,
@@ -31,6 +32,7 @@ pub(super) async fn execute_unit(
     description: Option<&str>,
     mode: EditMode,
     input: &str,
+    preview: FileApprovalPreviewSource<'_>,
     display: Option<&mut EditDisplay>,
     authorized: Option<Arc<AuthorizedFile>>,
     failed: &HashSet<PathBuf>,
@@ -41,11 +43,12 @@ pub(super) async fn execute_unit(
 ) -> CoreResult<String> {
     let path_policy = path_policy_for(workspace).await?;
     let mut requested = Vec::new();
-    let result = execute_unit_inner(state, scope, workspace, unit, call_id, description, mode, input, display, authorized, failed, &mut requested, execution_id, credit_path, effects, &path_policy).await;
+    let result = execute_unit_inner(state, scope, workspace, unit, call_id, description, mode, input, preview, display, authorized, failed, &mut requested, execution_id, credit_path, effects, &path_policy).await;
     resolved.extend(pair_plan_endpoints(unit, &path_policy, &requested));
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_unit_inner(
     state: &EditState,
     scope: &Scope,
@@ -55,6 +58,7 @@ async fn execute_unit_inner(
     description: Option<&str>,
     mode: EditMode,
     input: &str,
+    preview: FileApprovalPreviewSource<'_>,
     display: Option<&mut EditDisplay>,
     authorized: Option<Arc<AuthorizedFile>>,
     failed: &HashSet<PathBuf>,
@@ -74,7 +78,7 @@ async fn execute_unit_inner(
     let mut auth = if let Some(authorized) = authorized {
         source::AuthorizedSet::load_pre_authorized(scope, workspace, path_policy.clone(), &unit.path, unit.move_to.as_deref(), call_id, description, authorized, Some((failed, &mut *resolved))).await?
     } else {
-        source::AuthorizedSet::load_initial(scope, workspace, path_policy.clone(), call_id, description, &inspection, Some((failed, &mut *resolved))).await?
+        source::AuthorizedSet::load_initial(scope, workspace, path_policy.clone(), call_id, description, preview, &inspection, Some((failed, &mut *resolved))).await?
     };
     for _ in 0..MAX_AUTHORIZE_ROUNDS {
         if mode == EditMode::Hashline { verify_hashline_provenance(&auth, &store, input)?; }
@@ -88,7 +92,7 @@ async fn execute_unit_inner(
             auth.missing_staged_targets(staged)
         } else { Vec::new() };
         if !missing.is_empty() {
-            if auth.authorize_pending(scope, workspace, missing, call_id, Some((failed, &mut *resolved))).await? { continue; }
+            if auth.authorize_pending(scope, workspace, missing, call_id, preview, Some((failed, &mut *resolved))).await? { continue; }
             return Err(policy::tool_error("edit target authorization did not converge"));
         }
         break;
@@ -107,7 +111,7 @@ async fn execute_unit_inner(
         } else { Vec::new() };
         if !missing.is_empty() {
             drop(guard);
-            if auth.authorize_pending(scope, workspace, missing, call_id, Some((failed, &mut *resolved))).await? { continue; }
+            if auth.authorize_pending(scope, workspace, missing, call_id, preview, Some((failed, &mut *resolved))).await? { continue; }
             return Err(policy::tool_error("edit target authorization did not converge"));
         }
         let staged = outcome.map_err(|error| policy::tool_error(error.to_string()))?;

@@ -1,8 +1,9 @@
 // Spec: PROTO-API-09
 
 use crate::SessionId;
-use rcode_core::{CoreError, CoreResult, Scope};
+use rcode_core::{CoreError, CoreResult, ScopeId};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// Default template for the top status bar.
@@ -11,7 +12,7 @@ pub const DEFAULT_TOP_STATUS_TEMPLATE: &[&str] = &["{session}"];
 /// Default template for the bottom status bar.
 pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] = &[
     "{turn_status}",
-    "{background_busy}",
+    "{background_busy_count|hide_zero} background busy",
     "{model}",
     "config v{config_version}",
     "cache rate {cache_rate|percent}",
@@ -112,19 +113,6 @@ pub fn scan_status_template(template: &str) -> StatusTemplateScanner<'_> {
     }
 }
 
-/// Returns the base name for a declared bar or turn key expression with a pipe suffix.
-/// Unknown and extension expressions are returned exactly as supplied.
-pub fn status_placeholder_key(expression: &str) -> &str {
-    let Some((base, _)) = expression.split_once('|') else {
-        return expression;
-    };
-    if status_variable_index(base).is_some() || turn_status_key(base).is_some() {
-        base
-    } else {
-        expression
-    }
-}
-
 fn parse_status_style(name: &str) -> Option<StatusTemplateStyle> {
     Some(match name {
         "bold" => StatusTemplateStyle::Bold,
@@ -158,7 +146,7 @@ fn parse_status_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     ))
 }
 
-/// Typed fact categories required by a built-in status display variable.
+/// Typed fact categories required by a registered status display variable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusValueDemand {
     pub session_metadata: bool,
@@ -169,6 +157,7 @@ pub struct StatusValueDemand {
     pub live_session_count: bool,
     pub turn_metrics_summary: bool,
     pub context: bool,
+    pub paths: bool,
 }
 
 impl StatusValueDemand {
@@ -183,214 +172,31 @@ impl StatusValueDemand {
             live_session_count: self.live_session_count || other.live_session_count,
             turn_metrics_summary: self.turn_metrics_summary || other.turn_metrics_summary,
             context: self.context || other.context,
+            paths: self.paths || other.paths,
         }
     }
 }
 
+/// Registered declaration kind; determines the formatting directives clients apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusValueKind {
+    Count,
+    Duration,
+    Ratio,
+    Timestamp,
+    Text,
+}
+
+/// Public static metadata for one registered status bar key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusVariableDeclaration {
     pub key: &'static str,
+    pub description: &'static str,
+    pub kind: StatusValueKind,
     pub demand: StatusValueDemand,
 }
 
-const EMPTY_STATUS_VALUE_DEMAND: StatusValueDemand = StatusValueDemand {
-    session_metadata: false,
-    session_activity: false,
-    background_busy_count: false,
-    primary_model: false,
-    config_version: false,
-    live_session_count: false,
-    turn_metrics_summary: false,
-    context: false,
-};
-const SESSION_METADATA_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    session_metadata: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const SESSION_ACTIVITY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    session_activity: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const SESSION_METADATA_ACTIVITY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    session_metadata: true,
-    session_activity: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const BACKGROUND_BUSY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    background_busy_count: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const PRIMARY_MODEL_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    primary_model: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const CONFIG_VERSION_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    config_version: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const LIVE_SESSION_COUNT_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    live_session_count: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const TURN_METRICS_SUMMARY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    turn_metrics_summary: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-const CONTEXT_STATUS_DEMAND: StatusValueDemand = StatusValueDemand {
-    context: true,
-    ..EMPTY_STATUS_VALUE_DEMAND
-};
-
-static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 31] = [
-    StatusVariableDeclaration {
-        key: "background_busy",
-        demand: BACKGROUND_BUSY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "busy",
-        demand: SESSION_ACTIVITY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "cache_rate",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "cache_read_input_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "cache_write_input_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "config_version",
-        demand: CONFIG_VERSION_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "context",
-        demand: CONTEXT_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "input_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "last_root_turn_completed_at_ms",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "last_root_turn_duration_ms",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "last_root_turn_status",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "live_session_count",
-        demand: LIVE_SESSION_COUNT_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "model",
-        demand: PRIMARY_MODEL_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "output_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "provider_completed_responses",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "recorded_root_turns",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "recorded_subagent_turns",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "role",
-        demand: SESSION_METADATA_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "session",
-        demand: SESSION_METADATA_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "session_created_at_ms",
-        demand: SESSION_METADATA_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "session_state",
-        demand: SESSION_METADATA_ACTIVITY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_cache_read_input_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_cache_write_input_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_input_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_output_tokens",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_provider_completed_responses",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_tool_failures",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "subagent_tool_successes",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "tool_failures",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "tool_successes",
-        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
-    },
-    StatusVariableDeclaration {
-        key: "turn_status",
-        demand: SESSION_METADATA_ACTIVITY_STATUS_DEMAND,
-    },
-];
-
-/// Finite built-in status-display declarations in ascending case-sensitive key order.
-pub fn status_variable_declarations() -> &'static [StatusVariableDeclaration] {
-    &STATUS_VARIABLE_DECLARATIONS
-}
-
-fn status_variable_index(key: &str) -> Option<usize> {
-    STATUS_VARIABLE_DECLARATIONS
-        .binary_search_by(|declaration| declaration.key.cmp(key))
-        .ok()
-}
-
-/// Returns the declared input demand, or `None` for an unknown key.
-pub fn status_value_demand(key: &str) -> Option<StatusValueDemand> {
-    status_variable_index(key).map(|index| STATUS_VARIABLE_DECLARATIONS[index].demand)
-}
-
-/// Returns whether `key` requires a durable turn-metrics summary.
-pub fn status_value_needs_summary(key: &str) -> bool {
-    status_value_demand(key).is_some_and(|demand| demand.turn_metrics_summary)
-}
-
-
-/// Borrowed, typed facts for a pure status-value projection; no live scope identity is required.
+/// Borrowed, typed facts for pure status-value provider projections.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusDisplayInput<'a> {
     /// `None` is a valid no-focus input.
@@ -408,6 +214,17 @@ pub struct StatusDisplayInput<'a> {
     pub summary: Option<&'a crate::TurnMetricsSummary>,
     pub live_session_count: Option<usize>,
     pub context: Option<&'a crate::ContextStatus>,
+    /// Live-session paths; supplied only when selected declarations demand them.
+    pub paths: Option<&'a StatusPaths>,
+}
+
+/// Synchronous live-session path snapshot fenced by the live incarnation's `ScopeId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusPaths {
+    pub scope_id: ScopeId,
+    pub directory: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
+    pub base_directory: Option<PathBuf>,
 }
 
 fn sanitize_status_value<'a>(value: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
@@ -447,168 +264,39 @@ pub fn safe_status_title<'a>(
     Some(safe_title)
 }
 
-/// Resolves only `key`, borrowing unchanged text and owning only formatted/sanitized output.
-pub fn project_status_value<'a>(
-    input: &StatusDisplayInput<'a>,
-    key: &str,
-    known_session_ids: impl IntoIterator<Item = &'a SessionId>,
-) -> Option<std::borrow::Cow<'a, str>> {
-    let index = status_variable_index(key)?;
-    if key == "context" {
-        input.session_id?;
-        let context = input.context?;
-        return Some(std::borrow::Cow::Owned(format!(
-            "{}/{}",
-            context.used_tokens?,
-            context.observation.as_ref()?.context_window?
-        )));
+/// Lexical display helper for path keys without filesystem access or canonicalization.
+///
+/// When `name_only` is true it returns the original basename (a root uses its root
+/// representation); otherwise a captured `home` prefix is abbreviated by exact path components
+/// to `~`.
+pub fn status_path_label(path: &Path, home: Option<&Path>, name_only: bool) -> String {
+    if name_only {
+        return match path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => path.to_string_lossy().into_owned(),
+        };
     }
-    // The existing projection indices exclude the context declaration.
-    let declaration_index = if index > 6 { index - 1 } else { index };
-    if matches!(
-        declaration_index,
-        2 | 3 | 4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28
-    ) {
-        return project_summary_status_value(input, declaration_index);
-    }
-
-    use std::borrow::Cow;
-    Some(match declaration_index {
-        0 => match input.background_busy_count? {
-            0 => Cow::Borrowed(""),
-            count => Cow::Owned(format!("{count} background session(s) busy")),
-        },
-        1 => Cow::Borrowed(if input.busy? { "true" } else { "false" }),
-        5 => Cow::Owned(input.config_version?.to_string()),
-        10 => Cow::Owned(input.live_session_count?.to_string()),
-        11 => {
-            input.session_id?;
-            sanitize_status_value(Cow::Owned(input.primary_model?.to_string()))
-        }
-        16 => {
-            input.session_id?;
-            Cow::Borrowed(input.role.unwrap_or(""))
-        }
-        17 => {
-            let session_id = input.session_id?;
-            let title = input.title.and_then(|title| {
-                safe_status_title(
-                    title,
-                    known_session_ids
-                        .into_iter()
-                        .chain(std::iter::once(session_id)),
-                )
+    if let Some(home) = home {
+        let mut home_components = home.components().peekable();
+        if home_components.peek().is_some() {
+            let mut path_components = path.components();
+            let matches_home = home_components.all(|home_component| {
+                path_components.next().is_some_and(|path_component| path_component == home_component)
             });
-            title.unwrap_or(Cow::Borrowed("session"))
-        }
-        18 => {
-            input.session_id?;
-            Cow::Owned(input.created_at_ms?.to_string())
-        }
-        19 => {
-            let state = if input.session_id.is_none() {
-                "unknown"
-            } else if input.busy == Some(true) || input.turn_active == Some(true) {
-                "busy"
-            } else if input.created_at_ms.is_some()
-                && input.busy == Some(false)
-                && input.turn_active == Some(false)
-            {
-                "idle"
-            } else {
-                "unknown"
-            };
-            Cow::Borrowed(state)
-        }
-        29 => {
-            input.session_id?;
-            if input.busy == Some(true) || input.turn_active == Some(true) {
-                Cow::Borrowed("turn running")
-            } else if input.busy == Some(false) && input.turn_active == Some(false) {
-                Cow::Borrowed("")
-            } else {
-                return None;
+            if matches_home {
+                let mut abbreviated = PathBuf::from("~");
+                for component in path_components {
+                    abbreviated.push(component.as_os_str());
+                }
+                return abbreviated.to_string_lossy().into_owned();
             }
         }
-        _ => return None,
-    })
-}
-
-fn project_summary_status_value<'a>(
-    input: &StatusDisplayInput<'a>,
-    declaration_index: usize,
-) -> Option<std::borrow::Cow<'a, str>> {
-    use std::borrow::Cow;
-
-    input.session_id?;
-    let summary = input.summary?;
-    match declaration_index {
-        2 => cache_rate_value(
-            summary.totals.cache_usage,
-            summary.totals.completed_responses,
-        )
-        .map(Cow::Owned),
-        3 => metric_count_value(
-            summary.totals.cache_read_input_tokens,
-            summary.totals.completed_responses,
-        ),
-        4 => metric_count_value(
-            summary.totals.cache_write_input_tokens,
-            summary.totals.completed_responses,
-        ),
-        6 => metric_count_value(
-            summary.totals.input_tokens,
-            summary.totals.completed_responses,
-        ),
-        7 => Some(Cow::Owned(
-            summary.last_root_turn.as_ref()?.completed_at_ms.to_string(),
-        )),
-        8 => Some(Cow::Owned(
-            summary.last_root_turn.as_ref()?.duration_ms.to_string(),
-        )),
-        9 => Some(Cow::Borrowed(turn_completion_label(
-            summary.last_root_turn.as_ref()?.status,
-        ))),
-        12 => metric_count_value(
-            summary.totals.output_tokens,
-            summary.totals.completed_responses,
-        ),
-        13 => Some(lower_bound_counter(summary.totals.completed_responses)),
-        14 => Some(lower_bound_counter(summary.root_turns)),
-        15 => Some(lower_bound_counter(summary.subagent_turns)),
-        20 => {
-            let totals = summary.subagent_totals.as_ref()?;
-            metric_count_value(totals.cache_read_input_tokens, totals.completed_responses)
-        }
-        21 => {
-            let totals = summary.subagent_totals.as_ref()?;
-            metric_count_value(totals.cache_write_input_tokens, totals.completed_responses)
-        }
-        22 => {
-            let totals = summary.subagent_totals.as_ref()?;
-            metric_count_value(totals.input_tokens, totals.completed_responses)
-        }
-        23 => {
-            let totals = summary.subagent_totals.as_ref()?;
-            metric_count_value(totals.output_tokens, totals.completed_responses)
-        }
-        24 => Some(lower_bound_counter(
-            summary.subagent_totals.as_ref()?.completed_responses,
-        )),
-        25 => Some(lower_bound_counter(
-            summary.subagent_totals.as_ref()?.tool_failures,
-        )),
-        26 => Some(lower_bound_counter(
-            summary.subagent_totals.as_ref()?.tool_successes,
-        )),
-        27 => Some(lower_bound_counter(summary.totals.tool_failures)),
-        28 => Some(lower_bound_counter(summary.totals.tool_successes)),
-        _ => None,
     }
+    path.to_string_lossy().into_owned()
 }
 
-
-fn cache_rate_value(
+/// Paired cache-read rate fraction for one completed-response count.
+pub fn cache_rate_value(
     usage: Option<crate::TurnCacheUsage>,
     completed_responses: u64,
 ) -> Option<String> {
@@ -626,7 +314,8 @@ fn cache_rate_value(
 }
 
 
-fn lower_bound_counter<'a>(value: u64) -> std::borrow::Cow<'a, str> {
+/// Bounded decimal text for a count; saturated counters remain a truthful lower bound.
+pub fn lower_bound_counter<'a>(value: u64) -> std::borrow::Cow<'a, str> {
     if value == u64::MAX {
         std::borrow::Cow::Owned(format!("≥{value}"))
     } else {
@@ -634,7 +323,8 @@ fn lower_bound_counter<'a>(value: u64) -> std::borrow::Cow<'a, str> {
     }
 }
 
-fn metric_count_value<'a>(
+/// Projects one count dimension from reported response coverage.
+pub fn metric_count_value<'a>(
     count: crate::TurnMetricCount,
     completed_responses: u64,
 ) -> Option<std::borrow::Cow<'a, str>> {
@@ -653,7 +343,8 @@ fn metric_count_value<'a>(
     })
 }
 
-fn turn_completion_label(status: crate::TurnCompletionStatus) -> &'static str {
+/// Stable snake_case label for one turn completion status.
+pub fn turn_completion_label(status: crate::TurnCompletionStatus) -> &'static str {
     match status {
         crate::TurnCompletionStatus::Completed => "completed",
         crate::TurnCompletionStatus::ShortCircuited => "short_circuited",
@@ -677,19 +368,42 @@ enum TurnStatusKey {
     EstimatedOutputTokensPerSecond,
 }
 
+/// Canonical per-turn key names shared by lookup and guide enumeration.
+const TURN_STATUS_KEY_NAMES: [&str; 11] = [
+    "turn_input_tokens",
+    "turn_uncached_input_tokens",
+    "turn_output_tokens",
+    "turn_cache_rate",
+    "turn_cache_read_input_tokens",
+    "turn_cache_write_input_tokens",
+    "turn_total_tokens",
+    "turn_completed_at_ms",
+    "turn_duration_ms",
+    "turn_duration_seconds",
+    "turn_estimated_output_tokens_per_second",
+];
+
+/// Enumerates the canonical per-turn keys for guide generation without reading a turn.
+pub fn turn_status_keys() -> &'static [&'static str] {
+    &TURN_STATUS_KEY_NAMES
+}
+
 fn turn_status_key(key: &str) -> Option<TurnStatusKey> {
-    Some(match key {
-        "turn_input_tokens" => TurnStatusKey::InputTokens,
-        "turn_uncached_input_tokens" => TurnStatusKey::UncachedInputTokens,
-        "turn_output_tokens" => TurnStatusKey::OutputTokens,
-        "turn_cache_rate" => TurnStatusKey::CacheRate,
-        "turn_cache_read_input_tokens" => TurnStatusKey::CacheReadInputTokens,
-        "turn_cache_write_input_tokens" => TurnStatusKey::CacheWriteInputTokens,
-        "turn_total_tokens" => TurnStatusKey::TotalTokens,
-        "turn_completed_at_ms" => TurnStatusKey::CompletedAtMs,
-        "turn_duration_ms" => TurnStatusKey::DurationMs,
-        "turn_duration_seconds" => TurnStatusKey::DurationSeconds,
-        "turn_estimated_output_tokens_per_second" => TurnStatusKey::EstimatedOutputTokensPerSecond,
+    let index = TURN_STATUS_KEY_NAMES
+        .iter()
+        .position(|candidate| *candidate == key)?;
+    Some(match index {
+        0 => TurnStatusKey::InputTokens,
+        1 => TurnStatusKey::UncachedInputTokens,
+        2 => TurnStatusKey::OutputTokens,
+        3 => TurnStatusKey::CacheRate,
+        4 => TurnStatusKey::CacheReadInputTokens,
+        5 => TurnStatusKey::CacheWriteInputTokens,
+        6 => TurnStatusKey::TotalTokens,
+        7 => TurnStatusKey::CompletedAtMs,
+        8 => TurnStatusKey::DurationMs,
+        9 => TurnStatusKey::DurationSeconds,
+        10 => TurnStatusKey::EstimatedOutputTokensPerSecond,
         _ => return None,
     })
 }
@@ -755,7 +469,8 @@ pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Op
 }
 
 
-fn exact_turn_metric_coverage(
+/// True only for exact, complete positive response coverage without overflow.
+pub fn exact_turn_metric_coverage(
     reported_responses: u64,
     completed_responses: u64,
     overflowed: bool,
@@ -793,16 +508,22 @@ pub fn status_template_from_raw(
         .collect()
 }
 
-/// Provides the value for one status bar item.
+/// Provides the declaration and synchronous safe value for one status bar item.
 pub trait StatusBarItemProvider: Send + Sync {
-    fn key(&self) -> &'static str;
-    fn value(&self, scope: &Scope, session_id: Option<&SessionId>) -> Option<String>;
+    fn declaration(&self) -> StatusVariableDeclaration;
+    fn value(&self, input: &StatusDisplayInput<'_>) -> Option<String>;
+}
+
+#[derive(Clone)]
+struct StatusBarRegistration {
+    declaration: StatusVariableDeclaration,
+    provider: Arc<dyn StatusBarItemProvider>,
 }
 
 /// Thread-safe registry of status bar item providers.
 #[derive(Default)]
 pub struct StatusBarRegistry {
-    providers: RwLock<Arc<BTreeMap<&'static str, Arc<dyn StatusBarItemProvider>>>>,
+    providers: RwLock<Arc<BTreeMap<&'static str, StatusBarRegistration>>>,
 }
 
 impl StatusBarRegistry {
@@ -813,7 +534,8 @@ impl StatusBarRegistry {
 
     /// Registers a provider, rejecting duplicate item keys.
     pub fn register(&self, provider: Arc<dyn StatusBarItemProvider>) -> CoreResult<()> {
-        let key = provider.key();
+        let declaration = provider.declaration();
+        let key = declaration.key;
         let mut providers = self
             .providers
             .write()
@@ -824,24 +546,91 @@ impl StatusBarRegistry {
                 message: format!("duplicate status bar item key: {key}"),
             });
         }
-        Arc::make_mut(&mut providers).insert(key, provider);
+        Arc::make_mut(&mut providers).insert(
+            key,
+            StatusBarRegistration {
+                declaration,
+                provider,
+            },
+        );
         Ok(())
     }
 
-    /// Returns available status bar item values in key order.
-    pub fn items(&self, scope: &Scope, session_id: Option<&SessionId>) -> BTreeMap<String, String> {
+    /// Returns every registered declaration in deterministic case-sensitive key order.
+    pub fn declarations(&self) -> Vec<StatusVariableDeclaration> {
         let providers = self
             .providers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let mut items = BTreeMap::new();
-        for (key, provider) in providers.iter() {
-            if let Some(value) = provider.value(scope, session_id) {
-                items.insert((*key).to_string(), value);
+        providers
+            .values()
+            .map(|registration| registration.declaration)
+            .collect()
+    }
+
+    /// Selects distinct registered keys referenced by the supplied templates.
+    pub fn select<'a>(&self, templates: impl IntoIterator<Item = &'a str>) -> StatusSelection {
+        let providers = self
+            .providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut selected = BTreeMap::new();
+        for template in templates {
+            for token in scan_status_template(template) {
+                let StatusTemplateToken::Placeholder(expression) = token else {
+                    continue;
+                };
+                let resolved = expression
+                    .split_once('|')
+                    .map(|(base, _)| base)
+                    .filter(|base| providers.contains_key(base))
+                    .unwrap_or(expression);
+                if let Some(registration) = providers.get(resolved) {
+                    selected.insert(registration.declaration.key, registration.clone());
+                }
             }
         }
-        items
+        StatusSelection {
+            selected: Arc::new(selected),
+        }
+    }
+}
+
+/// Result of template selection over registered declarations; each selected key appears once.
+#[derive(Clone, Default)]
+pub struct StatusSelection {
+    selected: Arc<BTreeMap<&'static str, StatusBarRegistration>>,
+}
+
+impl StatusSelection {
+    /// Fieldwise union of selected declarations' demands.
+    pub fn demand(&self) -> StatusValueDemand {
+        self.selected
+            .values()
+            .fold(StatusValueDemand::default(), |demand, registration| {
+                demand.union(registration.declaration.demand)
+            })
+    }
+
+    /// Selected declarations in deterministic case-sensitive key order.
+    pub fn declarations(&self) -> Vec<StatusVariableDeclaration> {
+        self.selected
+            .values()
+            .map(|registration| registration.declaration)
+            .collect()
+    }
+
+    /// Synchronous I/O-free values from selected registered providers in deterministic key order.
+    pub fn values(&self, input: &StatusDisplayInput<'_>) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        for (key, registration) in self.selected.iter() {
+            if let Some(value) = registration.provider.value(input) {
+                values.insert((*key).to_string(), value);
+            }
+        }
+        values
     }
 }
 #[cfg(test)]
@@ -849,10 +638,12 @@ mod tests {
     use super::*;
     use crate::{
         AgentId, TurnCacheUsage, TurnCompletionStatus, TurnId, TurnMetricCount,
-        TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnRequestOutputMetrics,
-        TurnStreamOutputMetrics,
+        TurnMetricsRecord, TurnMetricsTotals, TurnRequestOutputMetrics, TurnStreamOutputMetrics,
     };
     use std::borrow::Cow;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     fn turn_metrics_view(
         totals: TurnMetricsTotals,
         completed_at_ms: u64,
@@ -876,6 +667,199 @@ mod tests {
         }
     }
 
+    struct TestStatusProvider {
+        declaration: StatusVariableDeclaration,
+        value: Option<&'static str>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    fn status_declaration(key: &'static str, demand: StatusValueDemand) -> StatusVariableDeclaration {
+        StatusVariableDeclaration {
+            key,
+            description: "test status item",
+            kind: StatusValueKind::Text,
+            demand,
+        }
+    }
+
+    impl StatusBarItemProvider for TestStatusProvider {
+        fn declaration(&self) -> StatusVariableDeclaration {
+            self.declaration
+        }
+
+        fn value(&self, _input: &StatusDisplayInput<'_>) -> Option<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.value.map(str::to_string)
+        }
+    }
+
+    #[test]
+    fn status_path_label_abbreviates_exact_home_components_and_names_use_basename() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            status_path_label(Path::new("/home/user"), Some(home), false),
+            "~"
+        );
+        assert_eq!(
+            status_path_label(Path::new("/home/user/projects/app"), Some(home), false),
+            "~/projects/app"
+        );
+        assert_eq!(
+            status_path_label(Path::new("/home/user2/projects"), Some(home), false),
+            "/home/user2/projects"
+        );
+        assert_eq!(
+            status_path_label(Path::new("/tmp/file"), Some(home), false),
+            "/tmp/file"
+        );
+        assert_eq!(
+            status_path_label(Path::new("/home/user/projects/app"), None, false),
+            "/home/user/projects/app"
+        );
+        assert_eq!(
+            status_path_label(Path::new("/home/user/projects/app"), Some(home), true),
+            "app"
+        );
+        assert_eq!(
+            status_path_label(Path::new("/home/user/"), Some(home), true),
+            "user"
+        );
+        assert_eq!(status_path_label(Path::new("/"), Some(home), true), "/");
+        assert_eq!(status_path_label(Path::new("/"), Some(home), false), "/");
+    }
+
+    #[test]
+    fn status_bar_registry_declares_selects_demands_and_projects_selected_only() {
+        let registry = StatusBarRegistry::default();
+        assert!(registry.declarations().is_empty());
+        let empty_templates = registry.select(std::iter::empty::<&str>());
+        assert!(empty_templates.declarations().is_empty());
+        assert_eq!(empty_templates.demand(), StatusValueDemand::default());
+        assert!(empty_templates
+            .values(&StatusDisplayInput::default())
+            .is_empty());
+
+        let alpha_calls = Arc::new(AtomicUsize::new(0));
+        let middle_calls = Arc::new(AtomicUsize::new(0));
+        let zeta_calls = Arc::new(AtomicUsize::new(0));
+        registry
+            .register(Arc::new(TestStatusProvider {
+                declaration: status_declaration(
+                    "zeta",
+                    StatusValueDemand {
+                        turn_metrics_summary: true,
+                        ..StatusValueDemand::default()
+                    },
+                ),
+                value: Some("0"),
+                calls: Arc::clone(&zeta_calls),
+            }))
+            .expect("unique zeta key registers");
+        registry
+            .register(Arc::new(TestStatusProvider {
+                declaration: status_declaration("middle", StatusValueDemand::default()),
+                value: None,
+                calls: Arc::clone(&middle_calls),
+            }))
+            .expect("unique middle key registers");
+        registry
+            .register(Arc::new(TestStatusProvider {
+                declaration: status_declaration(
+                    "alpha",
+                    StatusValueDemand {
+                        paths: true,
+                        ..StatusValueDemand::default()
+                    },
+                ),
+                value: Some(""),
+                calls: Arc::clone(&alpha_calls),
+            }))
+            .expect("unique alpha key registers");
+
+        assert!(matches!(
+            registry.register(Arc::new(TestStatusProvider {
+                declaration: status_declaration("alpha", StatusValueDemand::default()),
+                value: Some("duplicate"),
+                calls: Arc::new(AtomicUsize::new(0)),
+            })),
+            Err(CoreError::External { extension, .. }) if extension == "rcode-protocol"
+        ));
+
+        let declarations = registry.declarations();
+        assert_eq!(
+            declarations
+                .iter()
+                .map(|declaration| declaration.key)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "middle", "zeta"]
+        );
+        assert_eq!(declarations[0].kind, StatusValueKind::Text);
+        assert_eq!(declarations[0].description, "test status item");
+
+        let selection = registry.select([
+            "{zeta|compact}",
+            "{alpha|percent|UTC}",
+            "{unknown|compact}",
+            "{missing}",
+            "literal {bold} {{alpha}} {alpha}",
+        ]);
+        assert_eq!(
+            selection
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.key)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        assert_eq!(
+            selection.demand(),
+            StatusValueDemand {
+                turn_metrics_summary: true,
+                paths: true,
+                ..StatusValueDemand::default()
+            }
+        );
+        let values = selection.values(&StatusDisplayInput::default());
+        assert_eq!(
+            values.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        assert_eq!(values.get("alpha").map(String::as_str), Some(""));
+        assert_eq!(values.get("zeta").map(String::as_str), Some("0"));
+        assert_eq!(alpha_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(zeta_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(middle_calls.load(Ordering::SeqCst), 0);
+
+        assert!(registry
+            .select(["{alpha_extra|compact}", "{unknown}"])
+            .declarations()
+            .is_empty());
+
+        registry
+            .register(Arc::new(TestStatusProvider {
+                declaration: status_declaration("beta", StatusValueDemand::default()),
+                value: Some("late"),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }))
+            .expect("unique beta key registers");
+        assert_eq!(
+            selection
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.key)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        assert_eq!(
+            registry
+                .select(["{beta}"])
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.key)
+                .collect::<Vec<_>>(),
+            vec!["beta"]
+        );
+    }
 
     #[test]
     fn status_template_scanner_preserves_literals_escapes_and_styles() {
@@ -948,291 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn status_projection_preserves_focus_unknown_and_global_values() {
-        let target = SessionId("target-id".to_string());
-        let focused = StatusDisplayInput {
-            session_id: Some(&target),
-            title: Some("Target target-id"),
-            created_at_ms: Some(1234),
-            busy: Some(false),
-            turn_active: Some(false),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(&focused, "session", std::iter::empty()),
-            Some(Cow::Borrowed("session"))
-        );
-        assert_eq!(
-            project_status_value(&focused, "turn_status", std::iter::empty()),
-            Some(Cow::Borrowed(""))
-        );
-        assert_eq!(
-            project_status_value(&focused, "session_state", std::iter::empty()),
-            Some(Cow::Borrowed("idle"))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    busy: Some(true),
-                    turn_active: None,
-                    ..focused
-                },
-                "turn_status",
-                std::iter::empty()
-            ),
-            Some(Cow::Borrowed("turn running"))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    session_id: Some(&target),
-                    busy: Some(false),
-                    turn_active: None,
-                    ..StatusDisplayInput::default()
-                },
-                "turn_status",
-                std::iter::empty()
-            ),
-            None
-        );
-
-        let no_focus = StatusDisplayInput {
-            busy: Some(true),
-            turn_active: Some(true),
-            config_version: Some(7),
-            live_session_count: Some(3),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(&no_focus, "session", std::iter::empty()),
-            None
-        );
-        assert_eq!(
-            project_status_value(&no_focus, "turn_status", std::iter::empty()),
-            None
-        );
-        assert_eq!(
-            project_status_value(&no_focus, "session_state", std::iter::empty()),
-            Some(Cow::Borrowed("unknown"))
-        );
-        assert_eq!(
-            project_status_value(&no_focus, "config_version", std::iter::empty()),
-            Some(Cow::Owned("7".to_string()))
-        );
-        assert_eq!(
-            project_status_value(&no_focus, "live_session_count", std::iter::empty()),
-            Some(Cow::Owned("3".to_string()))
-        );
-        assert_eq!(
-            project_status_value(&no_focus, "session_created_at_ms", std::iter::empty()),
-            None
-        );
-        assert_eq!(
-            project_status_value(&no_focus, "unknown", std::iter::empty()),
-            None
-        );
-    }
-
-    #[test]
-    fn model_status_projection_sanitizes_control_characters() {
-        let session_id = SessionId("session".to_string());
-        let model = crate::ModelSpec {
-            provider: "prov\u{001b}ider".to_string(),
-            model: "mod\nel".to_string(),
-            thinking_level: None,
-        };
-        let input = StatusDisplayInput {
-            session_id: Some(&session_id),
-            primary_model: Some(&model),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(&input, "model", std::iter::empty()),
-            Some(Cow::Owned("prov ider/mod el:default".to_string()))
-        );
-    }
-
-    #[test]
-    fn role_status_projection_renders_selected_name_or_empty_string() {
-        let session_id = SessionId("session".to_string());
-        let focused = StatusDisplayInput {
-            session_id: Some(&session_id),
-            role: Some("writer"),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(&focused, "role", std::iter::empty()),
-            Some(Cow::Borrowed("writer"))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    role: None,
-                    ..focused
-                },
-                "role",
-                std::iter::empty()
-            ),
-            Some(Cow::Borrowed(""))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    session_id: None,
-                    role: Some("writer"),
-                    ..StatusDisplayInput::default()
-                },
-                "role",
-                std::iter::empty()
-            ),
-            None
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput::default(),
-                "role",
-                std::iter::empty()
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn status_variable_declarations_exactly_cover_projectable_builtin_keys() {
-        let expected_keys = [
-            "background_busy",
-            "busy",
-            "cache_rate",
-            "cache_read_input_tokens",
-            "cache_write_input_tokens",
-            "config_version",
-            "context",
-            "input_tokens",
-            "last_root_turn_completed_at_ms",
-            "last_root_turn_duration_ms",
-            "last_root_turn_status",
-            "live_session_count",
-            "model",
-            "output_tokens",
-            "provider_completed_responses",
-            "recorded_root_turns",
-            "recorded_subagent_turns",
-            "role",
-            "session",
-            "session_created_at_ms",
-            "session_state",
-            "subagent_cache_read_input_tokens",
-            "subagent_cache_write_input_tokens",
-            "subagent_input_tokens",
-            "subagent_output_tokens",
-            "subagent_provider_completed_responses",
-            "subagent_tool_failures",
-            "subagent_tool_successes",
-            "tool_failures",
-            "tool_successes",
-            "turn_status",
-        ];
-        assert!(
-            status_variable_declarations()
-                .iter()
-                .map(|declaration| declaration.key)
-                .eq(expected_keys)
-        );
-
-        let session_id = SessionId("target".to_string());
-        let model = crate::ModelSpec {
-            provider: "provider".to_string(),
-            model: "model".to_string(),
-            thinking_level: None,
-        };
-        let measured = || TurnMetricCount {
-            known_sum: 1,
-            reported_responses: 1,
-            overflowed: false,
-        };
-        let complete_totals = || TurnMetricsTotals {
-            completed_responses: 1,
-            tool_successes: 1,
-            tool_failures: 1,
-            input_tokens: measured(),
-            output_tokens: measured(),
-            cache_read_input_tokens: measured(),
-            cache_write_input_tokens: measured(),
-            cache_usage: Some(TurnCacheUsage {
-                input_tokens: 1,
-                cache_read_input_tokens: 0,
-                reported_responses: 1,
-                overflowed: false,
-            }),
-            ..TurnMetricsTotals::default()
-        };
-        let summary = TurnMetricsSummary {
-            root_turns: 1,
-            subagent_turns: 1,
-            totals: complete_totals(),
-            subagent_totals: Some(complete_totals()),
-            last_root_turn: Some(TurnMetricsRecord {
-                record_id: "record".to_string(),
-                parent_record_id: None,
-                agent_id: AgentId("agent".to_string()),
-                turn_id: TurnId("turn".to_string()),
-                status: TurnCompletionStatus::Completed,
-                completed_at_ms: 1,
-                duration_ms: 1,
-                totals: TurnMetricsTotals::default(),
-                response_ledger: false,
-                intervals: Vec::new(),
-            }),
-        };
-        let context = crate::ContextStatus {
-            observation: Some(crate::ContextObservation {
-                model: model.clone(),
-                input_tokens: Some(1),
-                output_tokens: Some(1),
-                context_window: Some(100),
-            }),
-            used_tokens: Some(2),
-            input_budget: Some(85),
-        };
-        let input = StatusDisplayInput {
-            session_id: Some(&session_id),
-            title: Some("Target title"),
-            role: Some("writer"),
-            created_at_ms: Some(1),
-            busy: Some(false),
-            turn_active: Some(false),
-            primary_model: Some(&model),
-            config_version: Some(1),
-            background_busy_count: Some(1),
-            summary: Some(&summary),
-            live_session_count: Some(1),
-            context: Some(&context),
-        };
-        for declaration in status_variable_declarations() {
-            assert_eq!(
-                status_value_demand(declaration.key),
-                Some(declaration.demand),
-                "{}",
-                declaration.key
-            );
-            assert!(
-                project_status_value(&input, declaration.key, std::iter::empty()).is_some(),
-                "{}",
-                declaration.key
-            );
-        }
-
-        for key in ["", "Busy", "busy ", "unknown"] {
-            assert_eq!(status_value_demand(key), None, "{key}");
-            assert_eq!(
-                project_status_value(&input, key, std::iter::empty()),
-                None,
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
     fn status_value_demand_union_is_fieldwise_or() {
         let first = StatusValueDemand {
             session_metadata: true,
@@ -1246,6 +945,7 @@ mod tests {
             primary_model: true,
             live_session_count: true,
             context: true,
+            paths: true,
             ..StatusValueDemand::default()
         };
         assert_eq!(
@@ -1259,324 +959,11 @@ mod tests {
                 live_session_count: true,
                 turn_metrics_summary: true,
                 context: true,
+                paths: true,
             }
         );
     }
 
-    #[test]
-    fn context_status_projects_measured_used_and_total_ctx_acc_02() {
-        let session = SessionId("session".to_owned());
-        let mut context = crate::ContextStatus {
-            observation: Some(crate::ContextObservation {
-                model: crate::ModelSpec {
-                    provider: "provider".into(),
-                    model: "model".into(),
-                    thinking_level: None,
-                },
-                input_tokens: Some(0),
-                output_tokens: Some(0),
-                context_window: Some(100),
-            }),
-            used_tokens: Some(0),
-            input_budget: Some(85),
-        };
-        let project = |context: &crate::ContextStatus| {
-            project_status_value(
-                &StatusDisplayInput { session_id: Some(&session), context: Some(context), ..Default::default() },
-                "context",
-                std::iter::empty(),
-            ).map(|value| value.into_owned())
-        };
-        assert_eq!(project(&context).as_deref(), Some("0/100"));
-        context.used_tokens = None;
-        assert_eq!(project(&context), None);
-        context.used_tokens = Some(5);
-        context.observation.as_mut().unwrap().context_window = None;
-        assert_eq!(project(&context), None);
-        assert!(status_value_demand("context").unwrap().context);
-    }
-
-    #[test]
-    fn busy_and_live_session_count_preserve_unavailable_and_zero_values() {
-        let unavailable = StatusDisplayInput::default();
-        assert_eq!(
-            project_status_value(&unavailable, "busy", std::iter::empty()),
-            None
-        );
-        assert_eq!(
-            project_status_value(&unavailable, "live_session_count", std::iter::empty()),
-            None
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    busy: Some(false),
-                    ..unavailable
-                },
-                "busy",
-                std::iter::empty()
-            ),
-            Some(Cow::Borrowed("false"))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    busy: Some(true),
-                    ..unavailable
-                },
-                "busy",
-                std::iter::empty()
-            ),
-            Some(Cow::Borrowed("true"))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    live_session_count: Some(0),
-                    ..unavailable
-                },
-                "live_session_count",
-                std::iter::empty()
-            ),
-            Some(Cow::Owned("0".to_string()))
-        );
-        assert_eq!(
-            project_status_value(
-                &StatusDisplayInput {
-                    live_session_count: Some(12),
-                    ..unavailable
-                },
-                "live_session_count",
-                std::iter::empty()
-            ),
-            Some(Cow::Owned("12".to_string()))
-        );
-    }
-
-    #[test]
-    fn status_value_demands_and_summary_classification_are_exact() {
-        assert_eq!(
-            status_value_demand("session"),
-            Some(StatusValueDemand {
-                session_metadata: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        assert_eq!(
-            status_value_demand("role"),
-            Some(StatusValueDemand {
-                session_metadata: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        assert_eq!(
-            status_value_demand("session_created_at_ms"),
-            Some(StatusValueDemand {
-                session_metadata: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        for key in ["turn_status", "session_state"] {
-            assert_eq!(
-                status_value_demand(key),
-                Some(StatusValueDemand {
-                    session_metadata: true,
-                    session_activity: true,
-                    ..StatusValueDemand::default()
-                }),
-                "{key}"
-            );
-        }
-        assert_eq!(
-            status_value_demand("busy"),
-            Some(StatusValueDemand {
-                session_activity: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        assert_eq!(
-            status_value_demand("background_busy"),
-            Some(StatusValueDemand {
-                background_busy_count: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        assert_eq!(
-            status_value_demand("model"),
-            Some(StatusValueDemand {
-                primary_model: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        assert_eq!(
-            status_value_demand("config_version"),
-            Some(StatusValueDemand {
-                config_version: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        assert_eq!(
-            status_value_demand("live_session_count"),
-            Some(StatusValueDemand {
-                live_session_count: true,
-                ..StatusValueDemand::default()
-            })
-        );
-        for declaration in status_variable_declarations() {
-            assert_eq!(
-                status_value_needs_summary(declaration.key),
-                declaration.demand.turn_metrics_summary,
-                "{}",
-                declaration.key
-            );
-        }
-        assert_eq!(status_value_demand("unknown"), None);
-        assert!(!status_value_needs_summary("unknown"));
-    }
-
-    #[test]
-    fn summary_status_classification_matches_supported_projection_keys() {
-        let summary_keys = [
-            "last_root_turn_status",
-            "last_root_turn_completed_at_ms",
-            "last_root_turn_duration_ms",
-            "recorded_root_turns",
-            "recorded_subagent_turns",
-            "provider_completed_responses",
-            "tool_successes",
-            "tool_failures",
-            "input_tokens",
-            "output_tokens",
-            "cache_rate",
-            "cache_read_input_tokens",
-            "cache_write_input_tokens",
-            "subagent_provider_completed_responses",
-            "subagent_tool_successes",
-            "subagent_tool_failures",
-            "subagent_input_tokens",
-            "subagent_output_tokens",
-            "subagent_cache_read_input_tokens",
-            "subagent_cache_write_input_tokens",
-        ];
-        let summary_demand = StatusValueDemand {
-            turn_metrics_summary: true,
-            ..StatusValueDemand::default()
-        };
-        for key in summary_keys {
-            assert!(status_value_needs_summary(key), "{key}");
-            assert_eq!(status_value_demand(key), Some(summary_demand), "{key}");
-        }
-        for key in [
-            "busy",
-            "role",
-            "session",
-            "turn_status",
-            "background_busy",
-            "model",
-            "config_version",
-            "session_state",
-            "session_created_at_ms",
-            "live_session_count",
-            "turn_cache_rate",
-            "unknown",
-        ] {
-            assert!(!status_value_needs_summary(key), "{key}");
-        }
-    }
-
-    #[test]
-    fn summary_projection_preserves_lower_bounds_and_child_totals() {
-        let target = SessionId("target".to_string());
-        let summary = TurnMetricsSummary {
-            root_turns: u64::MAX,
-            subagent_turns: 2,
-            totals: TurnMetricsTotals {
-                completed_responses: u64::MAX,
-                tool_successes: u64::MAX,
-                input_tokens: TurnMetricCount {
-                    known_sum: 0,
-                    reported_responses: 1,
-                    overflowed: false,
-                },
-                ..TurnMetricsTotals::default()
-            },
-            subagent_totals: Some(TurnMetricsTotals {
-                completed_responses: 2,
-                input_tokens: TurnMetricCount {
-                    known_sum: 44,
-                    reported_responses: 2,
-                    overflowed: false,
-                },
-                ..TurnMetricsTotals::default()
-            }),
-            last_root_turn: Some(TurnMetricsRecord {
-                record_id: "record".to_string(),
-                parent_record_id: None,
-                agent_id: AgentId("agent".to_string()),
-                turn_id: TurnId("turn".to_string()),
-                status: TurnCompletionStatus::Failed,
-                completed_at_ms: 123,
-                duration_ms: 45,
-                totals: TurnMetricsTotals::default(),
-                response_ledger: false,
-                intervals: Vec::new(),
-            }),
-        };
-        let input = StatusDisplayInput {
-            session_id: Some(&target),
-            summary: Some(&summary),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(&input, "recorded_root_turns", std::iter::empty()),
-            Some(Cow::Owned(format!("≥{}", u64::MAX)))
-        );
-        assert_eq!(
-            project_status_value(&input, "provider_completed_responses", std::iter::empty()),
-            Some(Cow::Owned(format!("≥{}", u64::MAX)))
-        );
-        assert_eq!(
-            project_status_value(&input, "input_tokens", std::iter::empty()),
-            Some(Cow::Owned("≥0".to_string()))
-        );
-        assert_eq!(
-            project_status_value(&input, "output_tokens", std::iter::empty()),
-            None
-        );
-        assert_eq!(
-            project_status_value(&input, "subagent_input_tokens", std::iter::empty()),
-            Some(Cow::Owned("44".to_string()))
-        );
-        assert_eq!(
-            project_status_value(&input, "last_root_turn_status", std::iter::empty()),
-            Some(Cow::Borrowed("failed"))
-        );
-        assert_eq!(
-            project_status_value(&input, "last_root_turn_completed_at_ms", std::iter::empty()),
-            Some(Cow::Owned("123".to_string()))
-        );
-        assert_eq!(
-            project_status_value(&input, "last_root_turn_duration_ms", std::iter::empty()),
-            Some(Cow::Owned("45".to_string()))
-        );
-
-        let legacy_summary = TurnMetricsSummary {
-            subagent_totals: None,
-            ..summary.clone()
-        };
-        let legacy_input = StatusDisplayInput {
-            summary: Some(&legacy_summary),
-            ..input
-        };
-        assert_eq!(
-            project_status_value(
-                &legacy_input,
-                "subagent_input_tokens",
-                std::iter::empty()
-            ),
-            None
-        );
-    }
     #[test]
     fn turn_footer_template_and_classification_are_exact() {
         assert_eq!(
@@ -1603,6 +990,7 @@ mod tests {
             "turn_duration_seconds",
             "turn_estimated_output_tokens_per_second",
         ];
+        assert_eq!(turn_status_keys(), &keys);
         for key in keys {
             assert!(turn_status_value_needs_metrics(key), "{key}");
         }
@@ -1845,47 +1233,6 @@ mod tests {
     }
 
     #[test]
-    fn status_placeholder_key_strips_only_declared_base_keys() {
-        assert_eq!(
-            status_placeholder_key("turn_uncached_input_tokens|compact"),
-            "turn_uncached_input_tokens"
-        );
-        assert_eq!(
-            status_placeholder_key("input_tokens|grouped"),
-            "input_tokens"
-        );
-        assert_eq!(
-            status_placeholder_key("cache_rate|percent"),
-            "cache_rate"
-        );
-        assert_eq!(
-            status_placeholder_key("turn_cache_rate|percent"),
-            "turn_cache_rate"
-        );
-        assert_eq!(
-            status_placeholder_key("session_created_at_ms|yyyy|UTC"),
-            "session_created_at_ms"
-        );
-        assert_eq!(status_placeholder_key("session"), "session");
-        assert_eq!(
-            status_placeholder_key("extension_item|compact"),
-            "extension_item|compact"
-        );
-        assert_eq!(
-            status_placeholder_key("unknown|session|UTC"),
-            "unknown|session|UTC"
-        );
-        assert_eq!(
-            status_placeholder_key("turn_input_tokens_extra|compact"),
-            "turn_input_tokens_extra|compact"
-        );
-        assert_eq!(
-            status_placeholder_key("turn_output_tokens_per_second|ms"),
-            "turn_output_tokens_per_second|ms"
-        );
-    }
-
-    #[test]
     fn turn_footer_estimated_rate_uses_paired_sums_and_rounds_half_up() {
         let make_rate_view = |completed_responses, output_tokens, duration_ns| {
             turn_metrics_view(
@@ -2044,101 +1391,6 @@ mod tests {
                 &mixed,
                 "turn_estimated_output_tokens_per_second"
             ),
-            None
-        );
-    }
-
-    #[test]
-    fn cache_rate_projects_summary_paired_usage_with_quality_guards() {
-        let target = SessionId("target".to_string());
-        let project = |usage| {
-            let summary = TurnMetricsSummary {
-                totals: TurnMetricsTotals {
-                    completed_responses: 3,
-                    cache_usage: usage,
-                    ..TurnMetricsTotals::default()
-                },
-                subagent_totals: Some(TurnMetricsTotals {
-                    cache_usage: Some(TurnCacheUsage {
-                        input_tokens: 5,
-                        cache_read_input_tokens: 5,
-                        reported_responses: 1,
-                        overflowed: false,
-                    }),
-                    ..TurnMetricsTotals::default()
-                }),
-                ..TurnMetricsSummary::default()
-            };
-            let input = StatusDisplayInput {
-                session_id: Some(&target),
-                summary: Some(&summary),
-                ..StatusDisplayInput::default()
-            };
-            project_status_value(&input, "cache_rate", std::iter::empty())
-                .map(|value| value.into_owned())
-        };
-        let usage = |input_tokens, cache_read_input_tokens, reported_responses, overflowed| {
-            Some(TurnCacheUsage {
-                input_tokens,
-                cache_read_input_tokens,
-                reported_responses,
-                overflowed,
-            })
-        };
-
-        assert_eq!(
-            project(usage(4, 1, 2, false)),
-            Some("0.25".to_string())
-        );
-        assert_eq!(
-            project(usage(3, 1, 1, false)),
-            Some((1.0_f64 / 3.0_f64).to_string())
-        );
-        assert_eq!(project(usage(10, 0, 1, false)), Some("0".to_string()));
-        assert_eq!(project(None), None);
-        assert_eq!(project(usage(0, 0, 1, false)), None);
-        assert_eq!(project(usage(4, 5, 1, false)), None);
-        assert_eq!(project(usage(10, 2, 0, false)), None);
-        assert_eq!(project(usage(10, 2, 4, false)), None);
-        assert_eq!(project(usage(10, 2, u64::MAX, false)), None);
-        assert_eq!(project(usage(10, 2, 1, true)), None);
-
-        let legacy_only = TurnMetricsSummary {
-            totals: TurnMetricsTotals {
-                completed_responses: 1,
-                input_tokens: TurnMetricCount {
-                    known_sum: 10,
-                    reported_responses: 1,
-                    overflowed: false,
-                },
-                cache_read_input_tokens: TurnMetricCount {
-                    known_sum: 2,
-                    reported_responses: 1,
-                    overflowed: false,
-                },
-                ..TurnMetricsTotals::default()
-            },
-            ..TurnMetricsSummary::default()
-        };
-        let legacy_summary_without_pairs = StatusDisplayInput {
-            session_id: Some(&target),
-            summary: Some(&legacy_only),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(
-                &legacy_summary_without_pairs,
-                "cache_rate",
-                std::iter::empty()
-            ),
-            None
-        );
-        let missing_focus = StatusDisplayInput {
-            summary: Some(&legacy_only),
-            ..StatusDisplayInput::default()
-        };
-        assert_eq!(
-            project_status_value(&missing_focus, "cache_rate", std::iter::empty()),
             None
         );
     }

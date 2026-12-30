@@ -297,15 +297,17 @@ Tool presentation titles, summaries, previews, references, and bodies are inert 
 
 ## Shell and file approvals
 
-When `[shell]` policy decides `ask`, or `tool_runtime.file_policy` or the workspace default asks for a file operation, TUI and Plain prompt before the worker performs the effect. Shell prompts show original command, executing dialect, working directory, and expanded rule-blocked operation. File prompts show the action, effective workspace, requested path, resolved target, and any move destination, without reading file contents. Default file policy allows unmatched workspace paths and asks outside; a narrowed child workspace denies before asking.
+When `[shell]` policy decides `ask`, or `tool_runtime.file_policy` or the workspace default asks for a file operation, TUI and Plain prompt before effects. Shell prompts show original command, executing dialect, working directory, and expanded rule-blocked operation. File prompts show action, effective workspace, requested path, resolved target, move destination, and any display-only preview. Default file policy allows unmatched workspace paths and asks outside; narrowed child workspaces deny before asking.
 
 Prompts show enough source context to distinguish the session and agent without raw identifiers. All request values are inert text; terminal control sequences and markup are never evaluated. Unmatched shell operations use `default_action`; user `allow` rules and built-in allows skip the prompt.
 
 The request's required `description` expresses intent only and never substitutes for the original command or expanded operation; approval pairs the effective call's post-hook description with the effective operation.
 
+Previews are display-only submitted context, never an applied result. Read previews distinguish the default first 8,000 characters from explicit inclusive line and character bounds; edit preimage previews identify the full pre-edit read; write previews carry the complete submitted content; edit previews include the edit mode and complete effective instructions. All preview text is inert, with controls escaped and line breaks preserved. Plain prints the complete preview; TUI shows compact details with visible overflow and the entire text under `F2`.
+
 Each prompt requires an explicit allow-once or deny choice. Plain displays a fresh per-request short decimal code and requires `allow <code>` (for example `allow 4821`) to approve; bare `allow` or a stale code is rejected. Plain handles pending requests sequentially.
 
-Plain offers Deny and Deny with feedback (`What to do instead?`), displaying the short description as an escaped `Description:` line. Approval grants only the displayed operation once. Deny with feedback opens the separate feedback prompt; editing it preserves the pending request identity and the current draft and focus. The TUI is unchanged and keeps its framed choices.
+Plain offers Deny and Deny with feedback (`What to do instead?`), displaying the short description as an escaped `Description:` line. Approval grants only the displayed operation once. Deny with feedback opens the separate feedback prompt; editing it preserves the pending request identity and the current draft and focus. The TUI keeps its framed choices.
 
 The TUI draws a bordered approval panel above the status bar that sits above the prompt and input bar, leaving the conversation visible. It keeps that status bar and the configured prompt in place, and uses the real input bar for both the original draft and the feedback draft. Shell and file requests share this panel, focus flow, and navigation.
 
@@ -359,29 +361,55 @@ The next prompt sends the staged batch in order. Staging is consumed only after 
 
 With `rcode-context-management`, `/context` prints the latest accepted measurement for the focused session, and `/compact` runs the configured compaction chain. `/compact` also accepts `strategy <name>`, `restore <ref>`, `prune <ref>`, `relevance <query>`, `handoff`, and `rollover`.
 
-Without the extension, these commands are absent and the `{context}` placeholder stays unavailable. See [context management](/configuration/context-management#commands-and-status) for output fields and completion rules.
+Without the extension, these commands are absent and the five registered `context_*` status keys stay unavailable. See [context management](/configuration/context-management#commands-and-status) for output fields and completion rules.
 
 ## TUI prompt formatting
 
-In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal.
+Plain and TUI command echoes always use the literal `prompt` value, never TUI decorations. In TUI builds, the editor uses that literal as fallback; the unconfigured default retains bold and an implicit `{rust}` foreground, while an explicitly configured prompt never receives that implicit tag.
 
-The prompt starts bold. When `prompt` is omitted, the default `"rcode> "` also receives an implicit `{rust}` foreground; an explicitly configured prompt does not.
+TUI prompt layout templates interpret the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax). They do not interpolate placeholders, so an unknown `{name}` remains literal.
 
-The formatted prefix appears in the input bar and on command echoes, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width.
+The formatted prompt applies only to prompt rows, never to message text; continuation lines align with the input column.
 
 Rendered output keeps the same spacing live and in replay: a submitted-input echo and each completed turn end with one generated trailing blank, while notice and error output follows [TUI notification grouping](#tui-notification-grouping). Adjacent generated spacing requests coalesce to one blank.
 
 Replay does not add notices absent from the stored messages.
 
+## TUI prompt layout templates
+
+`[frontend.cli.tui_prompt]` is available only with `--features tui`. Its seven leaves are independent and hot-reloadable: `header` and `footer` are arrays of fixed row templates, and `line`, `single`, `first`, `middle`, and `last` are optional editor templates. Omitted arrays are empty and omitted or `null` editor leaves are absent.
+
+Each row template starts with a fresh style. `header` and `footer` forbid `{input}` and allow at most one `{fill}` (spaces) or `{fill:c}` (one printable character of display width one), repeating with the active style to consume remaining columns.
+
+Editor templates require exactly one unescaped `{input}` and forbid fill. Text before `{input}` is the prefix, text after it is a right-aligned suffix, and input occupies remaining columns. Malformed layout tags and embedded CR or LF reject startup and reload candidates.
+
+Editor rows resolve by visual row of the full draft, including soft wraps: `single` → `first` → `line` → fallback for one row; `first` → `line` → fallback for the first row; `middle` → `line` → indent for middle rows; and `last` → `middle` → `line` → indent for the last row. The fallback is the literal `prompt`, and indent aligns to the first input column.
+
+Reload reflows the editor without changing the draft or cursor. Slots preserve the raw draft, completion offsets, history, and submission.
+
 ```toml
 [frontend.cli]
-prompt = "{bold}{rust}rcode> {reset}"
+prompt = "rcode> "
 divider_color = "rust"
+
+[frontend.cli.tui_prompt]
+header = ["{bold}{rust}rcode{reset}"]
+footer = ["{dim}{fill:─}{reset}"]
+single = "{bold}{rust}> {reset}{input}"
+first = "{bold}{rust}> {reset}{input}"
+middle = "{dim}  {reset}{input}"
+last = "{dim}  {reset}{input}"
 ```
 
 `divider_color` sets both one-row separators: the top sits immediately below the shared `frontend.top_status_bar` and the bottom immediately above the shared `frontend.status_bar`. An empty `frontend.top_status_bar` hides only the top bar and its divider.
 
 In compact layouts, the bottom divider is omitted first; in very short layouts, both dividers are omitted to preserve the status bars, input, and transcript. Both separators are shown when space permits.
+
+## Migration and bulk edits
+
+The former root-level `frontend_cli` table is not read. No alias, fallback, or migration warning is added; move those settings under `[frontend.cli]` and shared templates under `[frontend]`. Validation phases, reload outcomes, and runtime behavior are otherwise unchanged.
+
+Use `config://batch` to apply several registered settings atomically in one write; batch is write-only and accepts one TOML document of exact registered keys. See [configuration loader](/configuration/config-loader) for batch and `config://values` rules.
 
 ## TUI code syntax highlighting
 
@@ -402,7 +430,7 @@ Token styles use the existing foreground-only palette: keywords and storage are 
 
 Markdown and code rendering add no background color or reverse video. Explicit formatting such as `{bg:#202020}` remains available for the prompt and shared status bars.
 
-For the shared template grammar, built-in bar placeholders, safe TUI display projection, and provider behavior, see [shared frontend configuration](/configuration/frontend). The TUI applies the shared [display formats](/configuration/frontend#display-formats) and local or named timezone choices per placeholder occurrence after raw projection. The TUI passes the focused session ID to registered status-bar providers.
+For the shared template grammar, registered bar keys, safe TUI display projection, and provider behavior, see [shared frontend configuration](/configuration/frontend). The TUI applies the shared [display formats](/configuration/frontend#display-formats) and local or named timezone choices per placeholder occurrence after raw projection. It passes the focused session in the shared `StatusDisplayInput` to selected registered providers without querying unselected keys.
 
 The TUI refreshes both bars after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in either bar, with no duplicate badge in the input bar. During a live focused root execution, ordinary input enqueues a user injection instead of blocking; see [Busy input and pending injections](#busy-input-and-pending-injections).
 
@@ -609,6 +637,7 @@ The frontend owner's public fields are:
 
 - the shared `frontend.top_status_bar`, `frontend.status_bar`, and `frontend.turn_footer` templates;
 - the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `tool_result_mode`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`, `merge_notifications`;
+- the seven `frontend.cli.tui_prompt` layout leaves when built with TUI;
 - TUI keybindings when built with TUI.
 
 The same selector and protected policy apply with or without the Loader, and without the Loader only owner-attested source-independent built-in defaults can be shown.

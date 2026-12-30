@@ -405,6 +405,9 @@ impl SubagentInspection {
             parent.prompt = self.transcript.prompt.clone();
             parent.prompt_text = Arc::clone(&self.transcript.prompt_text);
             parent.prompt_explicit = self.transcript.prompt_explicit;
+            parent.prompt_config = self.transcript.prompt_config.clone();
+            parent.prompt_templates = Arc::clone(&self.transcript.prompt_templates);
+            parent.prompt_scroll = self.transcript.prompt_scroll;
             parent.highlight = highlight;
             parent.show_thinking = show_thinking;
             parent.show_tool_output = show_tool_output;
@@ -564,6 +567,9 @@ fn new_child_transcript(parent: &TuiModel) -> Box<TuiModel> {
     transcript.prompt = parent.prompt.clone();
     transcript.prompt_text = Arc::clone(&parent.prompt_text);
     transcript.prompt_explicit = parent.prompt_explicit;
+    transcript.prompt_config = parent.prompt_config.clone();
+    transcript.prompt_templates = Arc::clone(&parent.prompt_templates);
+    transcript.prompt_scroll = parent.prompt_scroll;
     transcript.highlight = parent.highlight;
     transcript.show_thinking = parent.show_thinking;
     transcript.show_tool_output = parent.show_tool_output;

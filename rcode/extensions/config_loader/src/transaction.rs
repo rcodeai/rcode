@@ -124,6 +124,24 @@ pub(super) fn valid_overlay_path(path: &[String]) -> bool {
     true
 }
 
+/// One staged temporary-overlay mutation applied in a single transaction.
+pub(super) enum OverlayEdit {
+    Set(ConfigPath, toml::Value),
+    Remove(ConfigPath),
+}
+
+impl OverlayEdit {
+    pub(super) fn set(path: ConfigPath, value: toml::Value) -> Self {
+        Self::Set(path, value)
+    }
+
+    fn path(&self) -> &ConfigPath {
+        match self {
+            Self::Set(path, _) | Self::Remove(path) => path,
+        }
+    }
+}
+
 
 
 fn path_is_masked(
@@ -916,8 +934,25 @@ impl LoaderCore {
         value: Option<toml::Value>,
         conflicts: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Result<EditOutcome, EditorError> {
-        let path = path.segments().to_vec();
-        if !valid_overlay_path(&path) {
+        let edit = match value {
+            Some(value) => OverlayEdit::Set(path, value),
+            None => OverlayEdit::Remove(path),
+        };
+        self.apply_overlay_edits(scope, vec![edit], conflicts).await
+    }
+
+    /// Stages all overlay edits on one copy of the accepted overlay, builds one candidate, and
+    /// submits one proposal; nothing is accepted unless that proposal succeeds.
+    pub(super) async fn apply_overlay_edits(
+        &self,
+        scope: &Scope,
+        edits: Vec<OverlayEdit>,
+        conflicts: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Result<EditOutcome, EditorError> {
+        if edits
+            .iter()
+            .any(|edit| !valid_overlay_path(edit.path().segments()))
+        {
             return Err(EditorError::InvalidPath);
         }
 
@@ -936,9 +971,15 @@ impl LoaderCore {
         ) = {
             let state = lock(&self.state);
             let mut next = state.overlay.clone();
-            match value {
-                Some(value) => set_overlay_entry(&mut next, &path, value),
-                None => remove_overlay_entry(&mut next, &path),
+            for edit in edits {
+                match edit {
+                    OverlayEdit::Set(path, value) => {
+                        set_overlay_entry(&mut next, path.segments(), value)
+                    }
+                    OverlayEdit::Remove(path) => {
+                        remove_overlay_entry(&mut next, path.segments())
+                    }
+                }
             }
             let changed = next != state.overlay;
             let generation = if changed {

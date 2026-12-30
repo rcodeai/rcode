@@ -9,7 +9,8 @@ use rcode_core::{
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, CommandRegistry, OperationContext,
     OperationIdIssuer, OperationReloader, OperationSource, ReloadTerminalEvent,
-    ReloadTerminalObserver, ReloadTerminalStatus, StatusBarRegistry,
+    ReloadTerminalObserver, ReloadTerminalStatus, StatusBarRegistry, StatusDisplayInput,
+    StatusValueKind,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -194,9 +195,31 @@ async fn config_version_status_bar_item_reports_effective_version() {
     let registry = scope
         .require_service::<StatusBarRegistry>()
         .expect("shared status bar registry");
-    let expected_version = scope.config().version().to_string();
-    let items = registry.items(&scope, None);
-    assert_eq!(items.get("config_version"), Some(&expected_version));
+    let expected_version = scope.config().version();
+    let declarations = registry.declarations();
+    let declaration = declarations
+        .iter()
+        .find(|declaration| declaration.key == "config_version")
+        .expect("config_version declaration is registered");
+    assert!(matches!(declaration.kind, StatusValueKind::Count));
+    assert!(declaration.demand.config_version);
+    assert!(!declaration.description.trim().is_empty());
+
+    let selection = registry.select(["config v{config_version}"]);
+    assert!(selection.demand().config_version);
+    let values = selection.values(&StatusDisplayInput {
+        config_version: Some(expected_version),
+        ..Default::default()
+    });
+    assert_eq!(
+        values.get("config_version"),
+        Some(&expected_version.to_string())
+    );
+    let unavailable = selection.values(&StatusDisplayInput::default());
+    assert!(
+        unavailable.get("config_version").is_none(),
+        "unavailable config version is omitted"
+    );
 
     engine.shutdown().await.expect("shutdown engine");
 }

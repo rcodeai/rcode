@@ -15,7 +15,7 @@ use rcode_core::{
 };
 use rcode_protocol::{
     hooks, topics, AgentId, ApprovalBroker, ApprovalOperation, ApprovalOwner, ApprovalRequest,
-    DialogMessage, FileAction, FileOperation, FilePolicy, FileRule, ParamType, SessionId,
+    DialogMessage, FileAction, FileApprovalPreview, FileOperation, FilePolicy, FileRule, ParamType, SessionId,
     ToolCallRequest, ToolCallResult, ToolErrorHookPayload, ToolExecuteHookPayload,
     ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, ToolRegistry,
     ToolResultDisplay, TurnId, VirtualFileChange, VirtualFileCommit, VirtualFileCommitResult,
@@ -2874,4 +2874,125 @@ async fn rewritten_file_request_keeps_original_description_and_compact_title() {
         completed[0].target.as_deref(),
         Some(path_display(&["notes", "original.txt"]).as_str())
     );
+}
+
+#[tokio::test]
+async fn approval_preview_disk_read_default_and_explicit() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = create_canonical_dir(&temp, "workspace");
+    let outside = create_canonical_dir(&temp, "outside");
+    let target = outside.join("preview-read.txt");
+    write(&target, "alpha\nbeta\ngamma\n");
+
+    let (root, _extension) = initialized(section(&workspace)).await;
+    let owner = session_approval_owner(&root);
+    let caller = caller(&root);
+
+    let (results, requests) = execute_with_responses(
+        &caller,
+        &owner,
+        vec![call(
+            "preview-read-default",
+            "read",
+            json!({ "path": target.to_string_lossy() }),
+        )],
+        |request| {
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Read {
+                    start_line: None,
+                    end_line: None,
+                    start_char: None,
+                    end_char: None,
+                })
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).expect("preview target unchanged"),
+                "alpha\nbeta\ngamma\n"
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(results[0].output.contains("alpha"), "{}", results[0].output);
+    assert_eq!(requests.len(), 1);
+
+    let (results, requests) = execute_with_responses(
+        &caller,
+        &owner,
+        vec![call(
+            "preview-read-explicit",
+            "read",
+            json!({
+                "path": target.to_string_lossy(),
+                "start_line": 2,
+                "end_line": 3,
+                "start_char": 1,
+                "end_char": 2
+            }),
+        )],
+        |request| {
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Read {
+                    start_line: Some(2),
+                    end_line: Some(3),
+                    start_char: Some(1),
+                    end_char: Some(2),
+                })
+            );
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "be");
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn approval_preview_disk_write_content_and_no_io_before_grant() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = create_canonical_dir(&temp, "workspace");
+    let outside = create_canonical_dir(&temp, "outside");
+    let missing_parent = outside.join("created");
+    let target = missing_parent.join("preview-write.txt");
+    let content = "line one\nsecond line — unicode ✓\n";
+
+    let (root, _extension) = initialized(section(&workspace)).await;
+    let owner = session_approval_owner(&root);
+    let caller = caller(&root);
+
+    let (results, requests) = execute_with_responses(
+        &caller,
+        &owner,
+        vec![call(
+            "preview-write",
+            "write",
+            json!({
+                "path": target.to_string_lossy(),
+                "content": content,
+                "create_parents": true
+            }),
+        )],
+        |request| {
+            assert_eq!(
+                request.preview,
+                Some(FileApprovalPreview::Write {
+                    content: content.to_string(),
+                })
+            );
+            assert!(!missing_parent.exists(), "parent directory created before approval");
+            assert!(!target.exists(), "target written before approval");
+            ApprovalResponse::Allow
+        },
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("written target"),
+        content
+    );
+    assert_eq!(requests.len(), 1);
 }

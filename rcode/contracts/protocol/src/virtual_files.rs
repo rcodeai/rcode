@@ -333,4 +333,101 @@ impl VirtualFileRegistry {
     pub fn get(&self, prefix: &str) -> Option<VirtualFileProviderHandle> {
         self.entries.lock().unwrap_or_else(|error| error.into_inner()).get(&prefix.to_ascii_lowercase()).cloned()
     }
+    /// Lists only currently registered public prefixes in deterministic ascending order without
+    /// provider I/O or callbacks.
+    pub fn prefixes(&self) -> Vec<String> {
+        let entries = self.entries.lock().unwrap_or_else(|error| error.into_inner());
+        let mut prefixes: Vec<String> = entries.keys().cloned().collect();
+        drop(entries);
+        prefixes.sort_unstable();
+        prefixes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl VirtualFileProvider for CountingProvider {
+        async fn read(
+            &self,
+            _scope: &Scope,
+            _request: &VirtualFileRequest,
+        ) -> CoreResult<Option<VirtualFileSnapshot>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        async fn commit(
+            &self,
+            _scope: &Scope,
+            _request: &VirtualFileRequest,
+            _commit: VirtualFileCommit,
+        ) -> CoreResult<VirtualFileCommitResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(VirtualFileCommitResult {
+                version: None,
+                actual_text: None,
+                content_withheld: false,
+                feedback: None,
+            })
+        }
+
+        async fn default_action(&self, _request: &VirtualFileRequest) -> FileAction {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            FileAction::Ask
+        }
+
+        async fn route(
+            &self,
+            _scope: &Scope,
+            _request: &VirtualFileRequest,
+        ) -> CoreResult<VirtualFileRoute> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(VirtualFileRoute::Local)
+        }
+    }
+
+    #[test]
+    fn prefixes_list_registered_public_prefixes_without_provider_calls() {
+        let registry = VirtualFileRegistry::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let register = |prefix: &str| {
+            registry
+                .register(
+                    prefix,
+                    Arc::new(CountingProvider {
+                        calls: Arc::clone(&calls),
+                    }),
+                )
+                .unwrap()
+        };
+        let notes = register("Notes");
+        register("config");
+        register("alpha");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            registry.prefixes(),
+            vec![
+                "alpha".to_string(),
+                "config".to_string(),
+                "notes".to_string()
+            ]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        registry.unregister(&notes).unwrap();
+        assert_eq!(
+            registry.prefixes(),
+            vec!["alpha".to_string(), "config".to_string()]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }

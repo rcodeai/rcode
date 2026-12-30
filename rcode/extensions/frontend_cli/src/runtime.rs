@@ -18,7 +18,10 @@ use crate::history::History;
 use crate::local_state::LocalState;
 use crate::state::{lock, new_turn_id, CliState, RetryHandoff};
 #[cfg(feature = "tui")]
-use crate::status::project_tui_status_with_context;
+use crate::status::{
+    build_status_input, project_registered_status, safe_status_title_value,
+    select_registered_status, selected_status_demand, StatusInputFacts,
+};
 use crate::surface::{
     AnswerOrigin, AnswerOutputHandle, CommittedInjectionIdentity, InputEvent, OutputKind,
     PrivateNoticeKind, SessionNoticeOrigin, Surface, UiView,
@@ -33,7 +36,7 @@ use rcode_protocol::hooks;
 use rcode_protocol::{TurnDisplayAnchor, TurnDisplayAnchorKind};
 use rcode_protocol::TurnMetricsView;
 #[cfg(feature = "tui")]
-use rcode_protocol::StatusBarRegistry;
+use rcode_protocol::{LiveSessionStatus, StatusBarRegistry, StatusSelection};
 use rcode_protocol::topics;
 use rcode_protocol::{
     classify_command_name, is_root_tool_presentation, session_directory_label,
@@ -60,8 +63,6 @@ use rcode_protocol::TurnMetricsSummary;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::future::Future;
-#[cfg(feature = "tui")]
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -783,7 +784,11 @@ enum Step {
     #[cfg(feature = "tui")]
     SummaryHydration(Option<SummaryHydrationResult>),
     #[cfg(feature = "tui")]
-    LiveSessionCountHydration(LiveSessionCountHydrationResult),
+    ContextHydration(Option<ContextHydrationResult>),
+    #[cfg(feature = "tui")]
+    LiveStatusHydration(Option<LiveStatusHydrationResult>),
+    #[cfg(feature = "tui")]
+    LiveSessionCountHydration(Option<LiveSessionCountHydrationResult>),
     SubagentHydration(bool),
     SubagentRecheck,
 }
@@ -1071,31 +1076,16 @@ async fn run_subagent_hydration_worker(
 #[derive(Clone, PartialEq, Eq)]
 struct SummaryHydrationKey {
     session_id: SessionId,
+    scope_id: Option<ScopeId>,
     top_template: Vec<String>,
     bottom_template: Vec<String>,
-    summary: bool,
-    context: bool,
 }
 
 #[cfg(feature = "tui")]
-#[derive(Clone)]
 struct SummaryHydrationResult {
     generation: u64,
     key: SummaryHydrationKey,
     summary: Option<TurnMetricsSummary>,
-    context: Option<rcode_protocol::ContextStatus>,
-    complete: bool,
-}
-
-#[cfg(feature = "tui")]
-#[derive(Clone)]
-enum SummaryHydrationCommand {
-    Idle,
-    Stop,
-    Load {
-        generation: u64,
-        key: SummaryHydrationKey,
-    },
 }
 
 #[cfg(feature = "tui")]
@@ -1103,7 +1093,51 @@ struct SummaryHydrationCache {
     generation: u64,
     key: SummaryHydrationKey,
     summary: Option<TurnMetricsSummary>,
+}
+
+#[cfg(feature = "tui")]
+#[derive(Clone, PartialEq, Eq)]
+struct ContextHydrationKey {
+    session_id: SessionId,
+    scope_id: Option<ScopeId>,
+    top_template: Vec<String>,
+    bottom_template: Vec<String>,
+}
+
+#[cfg(feature = "tui")]
+struct ContextHydrationResult {
+    generation: u64,
+    key: ContextHydrationKey,
     context: Option<rcode_protocol::ContextStatus>,
+}
+
+#[cfg(feature = "tui")]
+struct ContextHydrationCache {
+    generation: u64,
+    key: ContextHydrationKey,
+    context: Option<rcode_protocol::ContextStatus>,
+}
+
+#[cfg(feature = "tui")]
+#[derive(Clone, PartialEq, Eq)]
+struct LiveStatusHydrationKey {
+    session_id: SessionId,
+    include_background_busy: bool,
+    scope_id: Option<ScopeId>,
+}
+
+#[cfg(feature = "tui")]
+struct LiveStatusHydrationResult {
+    generation: u64,
+    key: LiveStatusHydrationKey,
+    status: Option<LiveSessionStatus>,
+}
+
+#[cfg(feature = "tui")]
+struct LiveStatusHydrationCache {
+    generation: u64,
+    key: LiveStatusHydrationKey,
+    status: Option<LiveSessionStatus>,
 }
 
 #[cfg(feature = "tui")]
@@ -1119,99 +1153,17 @@ struct LiveSessionCountHydrationCache {
 }
 
 #[cfg(feature = "tui")]
-enum StatusHydrationEvent {
-    Summary(Option<SummaryHydrationResult>),
-    LiveSessionCount(LiveSessionCountHydrationResult),
-}
+type SummaryHydrationFuture = tokio::task::JoinHandle<SummaryHydrationResult>;
+
+#[cfg(feature = "tui")]
+type ContextHydrationFuture = tokio::task::JoinHandle<ContextHydrationResult>;
+
+#[cfg(feature = "tui")]
+type LiveStatusHydrationFuture = tokio::task::JoinHandle<LiveStatusHydrationResult>;
 
 #[cfg(feature = "tui")]
 type LiveSessionCountHydrationFuture =
-    Pin<Box<dyn Future<Output = LiveSessionCountHydrationResult> + Send>>;
-
-#[cfg(feature = "tui")]
-async fn run_summary_hydration_worker(
-    controller: Option<Arc<dyn SessionController>>,
-    scope: Scope,
-    mut requests: watch::Receiver<SummaryHydrationCommand>,
-    results: watch::Sender<Option<SummaryHydrationResult>>,
-) {
-    let mut command = requests.borrow_and_update().clone();
-    loop {
-        match command {
-            SummaryHydrationCommand::Idle => {
-                if requests.changed().await.is_err() {
-                    return;
-                }
-                command = requests.borrow_and_update().clone();
-            }
-            SummaryHydrationCommand::Stop => return,
-            SummaryHydrationCommand::Load { generation, key } => {
-                let session_id = key.session_id.clone();
-                let needs_summary = key.summary;
-                let needs_context = key.context;
-                let partial_key = key.clone();
-                let query = async {
-                    let context = if needs_context {
-                        if let Some(runtime) = scope.service::<dyn rcode_protocol::ContextRuntime>() {
-                            runtime.status(&scope, &session_id, &root_agent_id(&session_id)).await.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if needs_context && needs_summary {
-                        results.send_replace(Some(SummaryHydrationResult {
-                            generation,
-                            key: partial_key.clone(),
-                            summary: None,
-                            context: context.clone(),
-                            complete: false,
-                        }));
-                    }
-                    let summary = if needs_summary {
-                        match controller.as_ref() {
-                            Some(controller) => match controller.load_turn_metrics_summary(&session_id).await {
-                                Ok(summary) => summary,
-                                Err(error) => {
-                                    tracing::debug!(error = %error.diagnostic(), "unable to load TUI turn metrics summary");
-                                    None
-                                }
-                            },
-                            None => None,
-                        }
-                    } else {
-                        None
-                    };
-                    (summary, context)
-                };
-                tokio::pin!(query);
-                tokio::select! {
-                    biased;
-                    changed = requests.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        command = requests.borrow_and_update().clone();
-                    }
-                    (summary, context) = &mut query => {
-                        results.send_replace(Some(SummaryHydrationResult {
-                            generation,
-                            key,
-                            summary,
-                            context,
-                            complete: true,
-                        }));
-                        if requests.changed().await.is_err() {
-                            return;
-                        }
-                        command = requests.borrow_and_update().clone();
-                    }
-                }
-            }
-        }
-    }
-}
+    tokio::task::JoinHandle<LiveSessionCountHydrationResult>;
 
 /// Deferred history failure so the admission permit releases before any awaited notice.
 enum HistoryFailure {
@@ -1355,21 +1307,25 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     summary_hydration_key: Option<SummaryHydrationKey>,
     #[cfg(feature = "tui")]
-    summary_hydration_request: watch::Sender<SummaryHydrationCommand>,
-    #[cfg(feature = "tui")]
-    summary_hydration_request_rx: Option<watch::Receiver<SummaryHydrationCommand>>,
-    #[cfg(feature = "tui")]
-    summary_hydration_result_tx: Option<watch::Sender<Option<SummaryHydrationResult>>>,
-    #[cfg(feature = "tui")]
-    summary_hydration_results: watch::Receiver<Option<SummaryHydrationResult>>,
-    #[cfg(feature = "tui")]
-    summary_hydration_worker: JoinSet<()>,
-    #[cfg(feature = "tui")]
-    summary_hydration_pending: bool,
-    #[cfg(feature = "tui")]
-    summary_hydration_results_open: bool,
+    summary_hydration_future: Option<SummaryHydrationFuture>,
     #[cfg(feature = "tui")]
     summary_hydration_cache: Option<SummaryHydrationCache>,
+    #[cfg(feature = "tui")]
+    context_hydration_generation: u64,
+    #[cfg(feature = "tui")]
+    context_hydration_key: Option<ContextHydrationKey>,
+    #[cfg(feature = "tui")]
+    context_hydration_future: Option<ContextHydrationFuture>,
+    #[cfg(feature = "tui")]
+    context_hydration_cache: Option<ContextHydrationCache>,
+    #[cfg(feature = "tui")]
+    live_status_hydration_generation: u64,
+    #[cfg(feature = "tui")]
+    live_status_hydration_key: Option<LiveStatusHydrationKey>,
+    #[cfg(feature = "tui")]
+    live_status_hydration_future: Option<LiveStatusHydrationFuture>,
+    #[cfg(feature = "tui")]
+    live_status_hydration_cache: Option<LiveStatusHydrationCache>,
     #[cfg(feature = "tui")]
     live_session_count_generation: u64,
     #[cfg(feature = "tui")]
@@ -1562,11 +1518,6 @@ impl Ui {
             Self::subscribe_model_catalog(&scope);
 
         #[cfg(feature = "tui")]
-        let (summary_hydration_request, summary_hydration_request_rx) =
-            watch::channel(SummaryHydrationCommand::Idle);
-        #[cfg(feature = "tui")]
-        let (summary_hydration_result_tx, summary_hydration_results) = watch::channel(None);
-        #[cfg(feature = "tui")]
         let (subagent_request, subagent_request_rx) =
             watch::channel(SubagentHydrationCommand::Idle);
         #[cfg(feature = "tui")]
@@ -1625,21 +1576,25 @@ impl Ui {
             #[cfg(feature = "tui")]
             summary_hydration_key: None,
             #[cfg(feature = "tui")]
-            summary_hydration_request,
-            #[cfg(feature = "tui")]
-            summary_hydration_request_rx: Some(summary_hydration_request_rx),
-            #[cfg(feature = "tui")]
-            summary_hydration_result_tx: Some(summary_hydration_result_tx),
-            #[cfg(feature = "tui")]
-            summary_hydration_results,
-            #[cfg(feature = "tui")]
-            summary_hydration_worker: JoinSet::new(),
-            #[cfg(feature = "tui")]
-            summary_hydration_pending: false,
-            #[cfg(feature = "tui")]
-            summary_hydration_results_open: true,
+            summary_hydration_future: None,
             #[cfg(feature = "tui")]
             summary_hydration_cache: None,
+            #[cfg(feature = "tui")]
+            context_hydration_generation: 0,
+            #[cfg(feature = "tui")]
+            context_hydration_key: None,
+            #[cfg(feature = "tui")]
+            context_hydration_future: None,
+            #[cfg(feature = "tui")]
+            context_hydration_cache: None,
+            #[cfg(feature = "tui")]
+            live_status_hydration_generation: 0,
+            #[cfg(feature = "tui")]
+            live_status_hydration_key: None,
+            #[cfg(feature = "tui")]
+            live_status_hydration_future: None,
+            #[cfg(feature = "tui")]
+            live_status_hydration_cache: None,
             #[cfg(feature = "tui")]
             subagent_focus: None,
             #[cfg(feature = "tui")]
@@ -1821,22 +1776,6 @@ impl Ui {
     /// (`CLI-API-01`, `CLI-ACC-01`).
     pub(crate) async fn run(mut self) -> CoreResult<()> {
         #[cfg(feature = "tui")]
-        {
-            let request_rx = self
-                .summary_hydration_request_rx
-                .take()
-                .expect("summary worker starts once");
-            let result_tx = self
-                .summary_hydration_result_tx
-                .take()
-                .expect("summary worker starts once");
-            let controller = self.scope.service::<dyn SessionController>();
-            self.summary_hydration_worker
-                .spawn(run_summary_hydration_worker(
-                    controller, self.scope.clone(), request_rx, result_tx,
-                ));
-        }
-        #[cfg(feature = "tui")]
         if Self::active_surface_is_tui(self.surface.as_ref()) {
             let request_rx = self
                 .subagent_request_rx
@@ -1853,16 +1792,18 @@ impl Ui {
         self.approval_owner = None;
         #[cfg(feature = "tui")]
         {
-            self.summary_hydration_request
-                .send_replace(SummaryHydrationCommand::Stop);
-            while let Some(result) = self.summary_hydration_worker.join_next().await {
-                if let Err(error) = result {
-                    tracing::debug!(%error, "summary hydration worker stopped unexpectedly");
-                }
+            if let Some(task) = self.summary_hydration_future.take() {
+                task.abort();
             }
-        }
-        #[cfg(feature = "tui")]
-        {
+            if let Some(task) = self.context_hydration_future.take() {
+                task.abort();
+            }
+            if let Some(task) = self.live_status_hydration_future.take() {
+                task.abort();
+            }
+            if let Some(task) = self.live_session_count_future.take() {
+                task.abort();
+            }
             self.subagent_request
                 .send_replace(SubagentHydrationCommand::Stop);
             while let Some(result) = self.subagent_worker.join_next().await {
@@ -1915,37 +1856,98 @@ impl Ui {
             #[cfg(not(feature = "tui"))]
             let tool_animation_tick = std::future::pending::<()>();
             #[cfg(feature = "tui")]
-            let summary_hydration_enabled =
-                self.summary_hydration_pending && self.summary_hydration_results_open;
+            let summary_hydration_enabled = self.summary_hydration_future.is_some();
+            #[cfg(feature = "tui")]
+            let context_hydration_enabled = self.context_hydration_future.is_some();
+            #[cfg(feature = "tui")]
+            let live_status_hydration_enabled = self.live_status_hydration_future.is_some();
             #[cfg(feature = "tui")]
             let live_session_count_hydration_enabled =
                 self.live_session_count_future.is_some();
             #[cfg(feature = "tui")]
-            let status_hydration_enabled =
-                summary_hydration_enabled || live_session_count_hydration_enabled;
-            #[cfg(not(feature = "tui"))]
-            let status_hydration_enabled = false;
-            #[cfg(feature = "tui")]
-            let status_hydration = {
-                let summary_results = &mut self.summary_hydration_results;
-                let live_session_count_future = &mut self.live_session_count_future;
+            let summary_hydration = {
+                let future = &mut self.summary_hydration_future;
                 async move {
-                    match Self::wait_for_status_hydration(
-                        summary_results,
-                        summary_hydration_enabled,
-                        live_session_count_future,
-                    )
-                    .await
+                    match future
+                        .as_mut()
+                        .expect("summary hydration branch requires a pending request")
+                        .await
                     {
-                        StatusHydrationEvent::Summary(result) => Step::SummaryHydration(result),
-                        StatusHydrationEvent::LiveSessionCount(result) => {
-                            Step::LiveSessionCountHydration(result)
+                        Ok(result) => Step::SummaryHydration(Some(result)),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "summary hydration task stopped");
+                            Step::SummaryHydration(None)
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "tui")]
+            let context_hydration = {
+                let future = &mut self.context_hydration_future;
+                async move {
+                    match future
+                        .as_mut()
+                        .expect("context hydration branch requires a pending request")
+                        .await
+                    {
+                        Ok(result) => Step::ContextHydration(Some(result)),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "context hydration task stopped");
+                            Step::ContextHydration(None)
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "tui")]
+            let live_status_hydration = {
+                let future = &mut self.live_status_hydration_future;
+                async move {
+                    match future
+                        .as_mut()
+                        .expect("live status hydration branch requires a pending request")
+                        .await
+                    {
+                        Ok(result) => Step::LiveStatusHydration(Some(result)),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "live status hydration task stopped");
+                            Step::LiveStatusHydration(None)
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "tui")]
+            let live_session_count_hydration = {
+                let future = &mut self.live_session_count_future;
+                async move {
+                    match future
+                        .as_mut()
+                        .expect("live count hydration branch requires a pending request")
+                        .await
+                    {
+                        Ok(result) => Step::LiveSessionCountHydration(Some(result)),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "live count hydration task stopped");
+                            Step::LiveSessionCountHydration(None)
                         }
                     }
                 }
             };
             #[cfg(not(feature = "tui"))]
-            let status_hydration = std::future::pending::<Step>();
+            let summary_hydration_enabled = false;
+            #[cfg(not(feature = "tui"))]
+            let context_hydration_enabled = false;
+            #[cfg(not(feature = "tui"))]
+            let live_status_hydration_enabled = false;
+            #[cfg(not(feature = "tui"))]
+            let live_session_count_hydration_enabled = false;
+            #[cfg(not(feature = "tui"))]
+            let summary_hydration = std::future::pending::<Step>();
+            #[cfg(not(feature = "tui"))]
+            let context_hydration = std::future::pending::<Step>();
+            #[cfg(not(feature = "tui"))]
+            let live_status_hydration = std::future::pending::<Step>();
+            #[cfg(not(feature = "tui"))]
+            let live_session_count_hydration = std::future::pending::<Step>();
             #[cfg(feature = "tui")]
             let model_catalog_wake = self.model_catalog_wake_rx.recv();
             #[cfg(not(feature = "tui"))]
@@ -2005,7 +2007,10 @@ impl Ui {
                     }
                 },
                 input = self.surface.next_input(), if accepts_input => Step::Input(input),
-                status = status_hydration, if status_hydration_enabled => status,
+                summary = summary_hydration, if summary_hydration_enabled => summary,
+                context = context_hydration, if context_hydration_enabled => context,
+                live_status = live_status_hydration, if live_status_hydration_enabled => live_status,
+                live_count = live_session_count_hydration, if live_session_count_hydration_enabled => live_count,
             };
             match step {
                 Step::Cancelled => break,
@@ -2051,26 +2056,36 @@ impl Ui {
                     self.sync()?;
                 }
                 #[cfg(feature = "tui")]
-                Step::SummaryHydration(Some(result)) => {
-                    if result.generation == self.summary_hydration_generation
-                        && self.summary_hydration_key.as_ref() == Some(&result.key)
-                    {
-                        self.summary_hydration_pending = !result.complete;
+                Step::SummaryHydration(result) => {
+                    self.summary_hydration_future = None;
+                    if let Some(result) = result {
+                        self.accept_summary_hydration(result);
+                        self.sync()?;
                     }
-                    self.accept_summary_hydration(result);
-                    self.sync()?;
                 }
                 #[cfg(feature = "tui")]
-                Step::SummaryHydration(None) => {
-                    self.summary_hydration_pending = false;
-                    self.summary_hydration_results_open = false;
-                    self.sync()?;
+                Step::ContextHydration(result) => {
+                    self.context_hydration_future = None;
+                    if let Some(result) = result {
+                        self.accept_context_hydration(result);
+                        self.sync()?;
+                    }
+                }
+                #[cfg(feature = "tui")]
+                Step::LiveStatusHydration(result) => {
+                    self.live_status_hydration_future = None;
+                    if let Some(result) = result {
+                        self.accept_live_status_hydration(result);
+                        self.sync()?;
+                    }
                 }
                 #[cfg(feature = "tui")]
                 Step::LiveSessionCountHydration(result) => {
                     self.live_session_count_future = None;
-                    self.accept_live_session_count_hydration(result);
-                    self.sync()?;
+                    if let Some(result) = result {
+                        self.accept_live_session_count_hydration(result);
+                        self.sync()?;
+                    }
                 }
                 Step::SubagentHydration(changed) => {
                     #[cfg(feature = "tui")]
@@ -3207,46 +3222,95 @@ impl Ui {
     }
 
     #[cfg(feature = "tui")]
-    fn update_status_hydration(&mut self, state: &CliState) {
+    fn update_status_hydration(
+        &mut self,
+        focused: Option<&SessionId>,
+        selection: Option<&StatusSelection>,
+        top_template: &[String],
+        bottom_template: &[String],
+    ) {
         if !self.surface.supports_status_bar() {
+            self.invalidate_live_status_hydration();
             self.invalidate_summary_hydration();
+            self.invalidate_context_hydration();
             self.invalidate_live_session_count();
             return;
         }
 
-        let top_template = &state.config.shared.top_status_bar;
-        let bottom_template = &state.config.shared.status_bar;
-        let mut demand = rcode_protocol::StatusValueDemand::default();
-        for template in top_template.iter().chain(bottom_template.iter()) {
-            for token in rcode_protocol::scan_status_template(template) {
-                if let rcode_protocol::StatusTemplateToken::Placeholder(expression) = token {
-                    let key = rcode_protocol::status_placeholder_key(expression);
-                    if let Some(value_demand) = rcode_protocol::status_value_demand(key) {
-                        demand = demand.union(value_demand);
-                    }
-                }
+        let demand = selected_status_demand(selection);
+
+        let live_status_demanded = demand.session_metadata
+            || demand.session_activity
+            || demand.background_busy_count
+            || demand.primary_model;
+        if !live_status_demanded || focused.is_none() {
+            self.invalidate_live_status_hydration();
+        } else {
+            let session_id = focused.expect("live status demand requires focus").clone();
+            let key = LiveStatusHydrationKey {
+                scope_id: self
+                    .live_session_scopes
+                    .get(&session_id)
+                    .map(|live| live.scope_id),
+                session_id,
+                include_background_busy: demand.background_busy_count,
+            };
+            if self.live_status_hydration_key.as_ref() != Some(&key) {
+                self.invalidate_live_status_hydration();
+                self.start_live_status_hydration(key);
+            } else if self.live_status_hydration_future.is_none()
+                && self.live_status_hydration_cache.is_none()
+            {
+                self.start_live_status_hydration(key);
             }
         }
-        let summary = state.focused.is_some() && (demand.turn_metrics_summary || demand.context);
-        if summary {
+
+        let summary_demanded = focused.is_some() && demand.turn_metrics_summary;
+        if summary_demanded {
+            let session_id = focused.expect("summary demand requires focus").clone();
             let key = SummaryHydrationKey {
-                session_id: state.focused.as_ref().expect("summary demand requires focus").clone(),
-                top_template: top_template.clone(),
-                bottom_template: bottom_template.clone(),
-                summary: demand.turn_metrics_summary,
-                context: demand.context,
+                scope_id: self
+                    .live_session_scopes
+                    .get(&session_id)
+                    .map(|live| live.scope_id),
+                session_id,
+                top_template: top_template.to_vec(),
+                bottom_template: bottom_template.to_vec(),
             };
             if self.summary_hydration_key.as_ref() != Some(&key) {
                 self.invalidate_summary_hydration();
                 self.start_summary_hydration(key);
-            } else if self.summary_hydration_results_open
-                && !self.summary_hydration_pending
+            } else if self.summary_hydration_future.is_none()
                 && self.summary_hydration_cache.is_none()
             {
                 self.start_summary_hydration(key);
             }
         } else {
             self.invalidate_summary_hydration();
+        }
+
+        let context_demanded = focused.is_some() && demand.context;
+        if context_demanded {
+            let session_id = focused.expect("context demand requires focus").clone();
+            let key = ContextHydrationKey {
+                scope_id: self
+                    .live_session_scopes
+                    .get(&session_id)
+                    .map(|live| live.scope_id),
+                session_id,
+                top_template: top_template.to_vec(),
+                bottom_template: bottom_template.to_vec(),
+            };
+            if self.context_hydration_key.as_ref() != Some(&key) {
+                self.invalidate_context_hydration();
+                self.start_context_hydration(key);
+            } else if self.context_hydration_future.is_none()
+                && self.context_hydration_cache.is_none()
+            {
+                self.start_context_hydration(key);
+            }
+        } else {
+            self.invalidate_context_hydration();
         }
 
         let live_session_count = demand.live_session_count;
@@ -3263,17 +3327,98 @@ impl Ui {
     }
 
     #[cfg(feature = "tui")]
+    fn start_live_status_hydration(&mut self, key: LiveStatusHydrationKey) {
+        self.live_status_hydration_generation =
+            self.live_status_hydration_generation.wrapping_add(1);
+        let generation = self.live_status_hydration_generation;
+        let controller = self.scope.service::<dyn SessionController>();
+        let session_id = key.session_id.clone();
+        let include_background_busy = key.include_background_busy;
+        self.live_status_hydration_key = Some(key.clone());
+        self.live_status_hydration_cache = None;
+        self.live_status_hydration_future = Some(tokio::spawn(async move {
+            let status = match controller {
+                Some(controller) => match controller
+                    .read_live_session_status(&session_id, include_background_busy)
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %error.diagnostic(),
+                            "unable to read live TUI session status"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            LiveStatusHydrationResult {
+                generation,
+                key,
+                status,
+            }
+        }));
+    }
+
+    #[cfg(feature = "tui")]
     fn start_summary_hydration(&mut self, key: SummaryHydrationKey) {
         self.summary_hydration_generation =
             self.summary_hydration_generation.wrapping_add(1);
         let generation = self.summary_hydration_generation;
+        let controller = self.scope.service::<dyn SessionController>();
+        let session_id = key.session_id.clone();
         self.summary_hydration_key = Some(key.clone());
         self.summary_hydration_cache = None;
-        if self.summary_hydration_results_open {
-            self.summary_hydration_pending = true;
-            self.summary_hydration_request
-                .send_replace(SummaryHydrationCommand::Load { generation, key });
-        }
+        self.summary_hydration_future = Some(tokio::spawn(async move {
+            let summary = match controller {
+                Some(controller) => match controller
+                    .load_turn_metrics_summary(&session_id)
+                    .await
+                {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %error.diagnostic(),
+                            "unable to load TUI turn metrics summary"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            SummaryHydrationResult {
+                generation,
+                key,
+                summary,
+            }
+        }));
+    }
+
+    #[cfg(feature = "tui")]
+    fn start_context_hydration(&mut self, key: ContextHydrationKey) {
+        self.context_hydration_generation =
+            self.context_hydration_generation.wrapping_add(1);
+        let generation = self.context_hydration_generation;
+        let scope = self.scope.clone();
+        let runtime = self.scope.service::<dyn rcode_protocol::ContextRuntime>();
+        let session_id = key.session_id.clone();
+        self.context_hydration_key = Some(key.clone());
+        self.context_hydration_cache = None;
+        self.context_hydration_future = Some(tokio::spawn(async move {
+            let context = match runtime {
+                Some(runtime) => runtime
+                    .status(&scope, &session_id, &root_agent_id(&session_id))
+                    .await
+                    .ok(),
+                None => None,
+            };
+            ContextHydrationResult {
+                generation,
+                key,
+                context,
+            }
+        }));
     }
 
     #[cfg(feature = "tui")]
@@ -3283,7 +3428,7 @@ impl Ui {
         let generation = self.live_session_count_generation;
         let controller = self.scope.service::<dyn SessionController>();
         self.live_session_count_cache = None;
-        self.live_session_count_future = Some(Box::pin(async move {
+        self.live_session_count_future = Some(tokio::spawn(async move {
             let count = match controller {
                 Some(controller) => match controller.list_active_sessions().await {
                     Ok(sessions) => Some(sessions.len()),
@@ -3299,18 +3444,50 @@ impl Ui {
     }
 
     #[cfg(feature = "tui")]
+    fn invalidate_live_status_hydration(&mut self) {
+        let had_hydration = self.live_status_hydration_key.is_some()
+            || self.live_status_hydration_future.is_some()
+            || self.live_status_hydration_cache.is_some();
+        self.live_status_hydration_key = None;
+        if let Some(task) = self.live_status_hydration_future.take() {
+            task.abort();
+        }
+        self.live_status_hydration_cache = None;
+        if had_hydration {
+            self.live_status_hydration_generation =
+                self.live_status_hydration_generation.wrapping_add(1);
+        }
+    }
+
+    #[cfg(feature = "tui")]
     fn invalidate_summary_hydration(&mut self) {
         let had_hydration = self.summary_hydration_key.is_some()
-            || self.summary_hydration_pending
+            || self.summary_hydration_future.is_some()
             || self.summary_hydration_cache.is_some();
         self.summary_hydration_key = None;
-        self.summary_hydration_pending = false;
+        if let Some(task) = self.summary_hydration_future.take() {
+            task.abort();
+        }
         self.summary_hydration_cache = None;
         if had_hydration {
             self.summary_hydration_generation =
                 self.summary_hydration_generation.wrapping_add(1);
-            self.summary_hydration_request
-                .send_replace(SummaryHydrationCommand::Idle);
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn invalidate_context_hydration(&mut self) {
+        let had_hydration = self.context_hydration_key.is_some()
+            || self.context_hydration_future.is_some()
+            || self.context_hydration_cache.is_some();
+        self.context_hydration_key = None;
+        if let Some(task) = self.context_hydration_future.take() {
+            task.abort();
+        }
+        self.context_hydration_cache = None;
+        if had_hydration {
+            self.context_hydration_generation =
+                self.context_hydration_generation.wrapping_add(1);
         }
     }
 
@@ -3320,11 +3497,49 @@ impl Ui {
             || self.live_session_count_future.is_some()
             || self.live_session_count_cache.is_some();
         self.live_session_count_demanded = false;
-        self.live_session_count_future = None;
+        if let Some(task) = self.live_session_count_future.take() {
+            task.abort();
+        }
         self.live_session_count_cache = None;
         if had_hydration {
             self.live_session_count_generation =
                 self.live_session_count_generation.wrapping_add(1);
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn refresh_live_status_hydration(&mut self) {
+        if self.live_status_hydration_key.is_some() {
+            self.invalidate_live_status_hydration();
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn refresh_background_busy_status_if_selected(&mut self) {
+        if self
+            .live_status_hydration_key
+            .as_ref()
+            .is_some_and(|key| key.include_background_busy)
+        {
+            self.invalidate_live_status_hydration();
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn clear_hydration_for_scope_change(&mut self, session_id: &SessionId) {
+        if self
+            .summary_hydration_key
+            .as_ref()
+            .is_some_and(|key| &key.session_id == session_id)
+        {
+            self.invalidate_summary_hydration();
+        }
+        if self
+            .context_hydration_key
+            .as_ref()
+            .is_some_and(|key| &key.session_id == session_id)
+        {
+            self.invalidate_context_hydration();
         }
     }
 
@@ -3336,21 +3551,63 @@ impl Ui {
     }
 
     #[cfg(feature = "tui")]
+    fn refresh_context_hydration(&mut self) {
+        if self.context_hydration_key.is_some() {
+            self.invalidate_context_hydration();
+        }
+    }
+
+    #[cfg(feature = "tui")]
     fn refresh_live_session_count(&mut self) {
         if self.live_session_count_demanded {
             self.live_session_count_generation =
                 self.live_session_count_generation.wrapping_add(1);
-            self.live_session_count_future = None;
+            if let Some(task) = self.live_session_count_future.take() {
+                task.abort();
+            }
             self.live_session_count_cache = None;
         }
     }
 
     #[cfg(feature = "tui")]
+    fn accept_live_status_hydration(&mut self, result: LiveStatusHydrationResult) {
+        let focused = lock(&self.state).focused.clone();
+        if result.generation != self.live_status_hydration_generation
+            || self.live_status_hydration_key.as_ref() != Some(&result.key)
+            || focused.as_ref() != Some(&result.key.session_id)
+        {
+            return;
+        }
+        let current_scope = self
+            .live_session_scopes
+            .get(&result.key.session_id)
+            .map(|live| live.scope_id);
+        if let Some(captured) = result.key.scope_id {
+            if current_scope != Some(captured) {
+                return;
+            }
+        }
+        let status = result.status.filter(|status| {
+            current_scope.is_some_and(|scope_id| status.scope_id == scope_id)
+        });
+        self.live_status_hydration_cache = Some(LiveStatusHydrationCache {
+            generation: result.generation,
+            key: result.key,
+            status,
+        });
+    }
+
+    #[cfg(feature = "tui")]
     fn accept_summary_hydration(&mut self, result: SummaryHydrationResult) {
         let focused = lock(&self.state).focused.clone();
+        let current_scope = self
+            .live_session_scopes
+            .get(&result.key.session_id)
+            .map(|live| live.scope_id);
         if result.generation != self.summary_hydration_generation
             || self.summary_hydration_key.as_ref() != Some(&result.key)
             || focused.as_ref() != Some(&result.key.session_id)
+            || result.key.scope_id != current_scope
         {
             return;
         }
@@ -3358,6 +3615,26 @@ impl Ui {
             generation: result.generation,
             key: result.key,
             summary: result.summary,
+        });
+    }
+
+    #[cfg(feature = "tui")]
+    fn accept_context_hydration(&mut self, result: ContextHydrationResult) {
+        let focused = lock(&self.state).focused.clone();
+        let current_scope = self
+            .live_session_scopes
+            .get(&result.key.session_id)
+            .map(|live| live.scope_id);
+        if result.generation != self.context_hydration_generation
+            || self.context_hydration_key.as_ref() != Some(&result.key)
+            || focused.as_ref() != Some(&result.key.session_id)
+            || result.key.scope_id != current_scope
+        {
+            return;
+        }
+        self.context_hydration_cache = Some(ContextHydrationCache {
+            generation: result.generation,
+            key: result.key,
             context: result.context,
         });
     }
@@ -3376,47 +3653,6 @@ impl Ui {
             generation: result.generation,
             count: result.count,
         });
-    }
-
-    #[cfg(feature = "tui")]
-    async fn wait_for_summary_hydration(
-        results: &mut watch::Receiver<Option<SummaryHydrationResult>>,
-    ) -> Option<SummaryHydrationResult> {
-        if results.changed().await.is_err() {
-            return None;
-        }
-        results.borrow_and_update().clone()
-    }
-
-    #[cfg(feature = "tui")]
-    async fn wait_for_live_session_count_hydration(
-        future: &mut Option<LiveSessionCountHydrationFuture>,
-    ) -> LiveSessionCountHydrationResult {
-        future
-            .as_mut()
-            .expect("live count hydration branch requires a pending request")
-            .as_mut()
-            .await
-    }
-
-    #[cfg(feature = "tui")]
-    async fn wait_for_status_hydration(
-        summary_results: &mut watch::Receiver<Option<SummaryHydrationResult>>,
-        summary_enabled: bool,
-        live_session_count_future: &mut Option<LiveSessionCountHydrationFuture>,
-    ) -> StatusHydrationEvent {
-        let live_session_count_enabled = live_session_count_future.is_some();
-        tokio::select! {
-            biased;
-            summary = Self::wait_for_summary_hydration(summary_results), if summary_enabled => {
-                StatusHydrationEvent::Summary(summary)
-            },
-            live_session_count = Self::wait_for_live_session_count_hydration(
-                live_session_count_future
-            ), if live_session_count_enabled => {
-                StatusHydrationEvent::LiveSessionCount(live_session_count)
-            },
-        }
     }
 
     fn prepare_prompt(&mut self) -> CoreResult<()> {
@@ -3463,6 +3699,8 @@ impl Ui {
             #[cfg(feature = "tui")]
             status_items: &empty_status_items,
             #[cfg(feature = "tui")]
+            status_kinds: BTreeMap::new(),
+            #[cfg(feature = "tui")]
             tool_summaries: &[],
             active_turns: &empty_active_turns,
             busy: &empty_busy,
@@ -3471,11 +3709,31 @@ impl Ui {
     }
     fn sync(&mut self) -> CoreResult<()> {
         #[cfg(feature = "tui")]
-        let focused = {
-            let state_handle = Arc::clone(&self.state);
-            let state = lock(&state_handle);
-            self.update_status_hydration(&state);
-            state.focused.clone()
+        let status_selection = if self.surface.supports_status_bar() {
+            let (top_template, bottom_template, focused) = {
+                let state = lock(&self.state);
+                (
+                    state.config.shared.top_status_bar.clone(),
+                    state.config.shared.status_bar.clone(),
+                    state.focused.clone(),
+                )
+            };
+            let registry = self.scope.service::<StatusBarRegistry>();
+            let mut templates =
+                Vec::with_capacity(top_template.len() + bottom_template.len());
+            templates.extend(top_template.iter().cloned());
+            templates.extend(bottom_template.iter().cloned());
+            let selection = select_registered_status(registry.as_deref(), &templates);
+            self.update_status_hydration(
+                focused.as_ref(),
+                selection.as_ref(),
+                &top_template,
+                &bottom_template,
+            );
+            Some((selection, focused))
+        } else {
+            self.update_status_hydration(None, None, &[], &[]);
+            None
         };
         #[cfg(feature = "tui")]
         if self.surface.supports_status_bar() {
@@ -3483,14 +3741,83 @@ impl Ui {
             self.surface.set_subagents(&self.subagent_summaries);
         }
         #[cfg(feature = "tui")]
-        let mut status_items = if self.surface.supports_status_bar() {
-            self.scope
-                .service::<StatusBarRegistry>()
-                .map_or_else(BTreeMap::new, |registry| {
-                    registry.items(&self.scope, focused.as_ref())
+        let (status_items, status_kinds) = if let Some((selection, focused)) =
+            status_selection.as_ref()
+        {
+            let selection = selection.as_ref();
+            let demand = selected_status_demand(selection);
+            let focused_id = focused.as_ref().cloned();
+            let known_ids = {
+                let state = lock(&self.state);
+                state
+                    .sessions
+                    .iter()
+                    .map(|meta| meta.session_id.clone())
+                    .collect::<Vec<_>>()
+            };
+            let paths = if demand.paths {
+                focused_id
+                    .as_ref()
+                    .and_then(|session_id| self.live_status_paths_for(session_id))
+            } else {
+                None
+            };
+            let live_status = self
+                .live_status_hydration_cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.generation == self.live_status_hydration_generation
+                        && self.live_status_hydration_key.as_ref() == Some(&cache.key)
+                        && focused_id.as_ref() == Some(&cache.key.session_id)
                 })
+                .and_then(|cache| cache.status.as_ref());
+            let summary = self
+                .summary_hydration_cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.generation == self.summary_hydration_generation
+                        && self.summary_hydration_key.as_ref() == Some(&cache.key)
+                        && focused_id.as_ref() == Some(&cache.key.session_id)
+                })
+                .and_then(|cache| cache.summary.as_ref());
+            let context = self
+                .context_hydration_cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.generation == self.context_hydration_generation
+                        && self.context_hydration_key.as_ref() == Some(&cache.key)
+                        && focused_id.as_ref() == Some(&cache.key.session_id)
+                })
+                .and_then(|cache| cache.context.as_ref());
+            let live_session_count = self
+                .live_session_count_cache
+                .as_ref()
+                .filter(|cache| {
+                    cache.generation == self.live_session_count_generation
+                        && self.live_session_count_demanded
+                })
+                .and_then(|cache| cache.count);
+            let safe_title = live_status.and_then(|status| {
+                safe_status_title_value(
+                    status.title.as_deref(),
+                    focused_id.iter().chain(known_ids.iter()),
+                )
+            });
+            let input = build_status_input(StatusInputFacts {
+                session_id: focused_id.as_ref(),
+                title: safe_title.as_deref(),
+                live_status,
+                config_version: self.config_version,
+                summary,
+                live_session_count,
+                context,
+                paths: paths.as_ref(),
+                demand,
+            });
+            let projection = project_registered_status(selection, &input);
+            (projection.values, projection.kinds)
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         };
 
         #[cfg(feature = "tui")]
@@ -3500,24 +3827,6 @@ impl Ui {
             .map(|controller| controller.available_main_roles())
             .unwrap_or_default();
         let state = lock(&self.state);
-        #[cfg(feature = "tui")]
-        {
-            let summary = self.summary_hydration_cache.as_ref().filter(|cache| {
-                cache.generation == self.summary_hydration_generation
-                    && self.summary_hydration_key.as_ref() == Some(&cache.key)
-                    && state.focused.as_ref() == Some(&cache.key.session_id)
-            }).and_then(|cache| cache.summary.as_ref());
-            let live_session_count = self.live_session_count_cache.as_ref().filter(|cache| {
-                cache.generation == self.live_session_count_generation
-                    && self.live_session_count_demanded
-            }).and_then(|cache| cache.count);
-            let context = self.summary_hydration_cache.as_ref().filter(|cache| {
-                cache.generation == self.summary_hydration_generation
-                    && self.summary_hydration_key.as_ref() == Some(&cache.key)
-                    && state.focused.as_ref() == Some(&cache.key.session_id)
-            }).and_then(|cache| cache.context.as_ref());
-            project_tui_status_with_context(&mut status_items, &state, summary, live_session_count, context);
-        }
         let view = UiView {
             #[cfg(feature = "tui")]
             provider_registry: self.scope.service::<rcode_protocol::ProviderRegistry>(),
@@ -3555,11 +3864,21 @@ impl Ui {
             #[cfg(feature = "tui")]
             status_items: &status_items,
             #[cfg(feature = "tui")]
+            status_kinds,
+            #[cfg(feature = "tui")]
             tool_summaries: &self.tool_summaries,
             active_turns: &state.active_turns,
             busy: &state.busy,
         };
         self.surface.sync(&view)
+    }
+
+    #[cfg(feature = "tui")]
+    fn live_status_paths_for(&self, session_id: &SessionId) -> Option<rcode_protocol::StatusPaths> {
+        let controller = self.scope.service::<dyn SessionController>()?;
+        let paths = controller.live_status_paths(session_id)?;
+        let live = self.live_session_scopes.get(session_id)?;
+        (live.scope_id == paths.scope_id).then_some(paths)
     }
 
     fn note_injection_update_lag(&mut self) {
@@ -4438,6 +4757,8 @@ impl Ui {
                 self.forget_session_answers(session_id);
             }
         }
+        #[cfg(feature = "tui")]
+        self.clear_hydration_for_scope_change(session_id);
         self.live_session_scopes.insert(
             session_id.clone(),
             LiveSessionScope::new(scope_id, generation_fence),
@@ -4622,6 +4943,8 @@ impl Ui {
         {
             self.live_session_scopes.remove(session_id);
             self.clear_child_terminal_cursors(session_id);
+            #[cfg(feature = "tui")]
+            self.clear_hydration_for_scope_change(session_id);
         }
         self.clear_latest_completed_answer_rendered_for_session_scope(
             session_id,
@@ -5896,6 +6219,8 @@ impl Ui {
                 self.refresh_approvals().await?;
                 self.record_live_close_watermark(&session_id, event_id);
                 #[cfg(feature = "tui")]
+                let had_live_binding = self.live_session_scopes.contains_key(&session_id);
+                #[cfg(feature = "tui")]
                 if let Some(scope_id) = self
                     .live_session_scopes
                     .get(&session_id)
@@ -5922,6 +6247,10 @@ impl Ui {
                     #[cfg(feature = "tui")]
                     self.tool_summaries.clear();
                     self.sync()?;
+                }
+                #[cfg(feature = "tui")]
+                if !focus_was_closed && had_live_binding {
+                    self.refresh_background_busy_status_if_selected();
                 }
                 if focus_was_closed || self.surface.isolates_session_transcripts() {
                     self.finish_stream_for(Some(&session_id)).await?;
@@ -5975,6 +6304,8 @@ impl Ui {
                     return Ok(false);
                 }
                 #[cfg(feature = "tui")]
+                let had_live_binding = self.live_session_scopes.contains_key(&session_id);
+                #[cfg(feature = "tui")]
                 if let Some(scope_id) = self
                     .live_session_scopes
                     .get(&session_id)
@@ -5997,6 +6328,10 @@ impl Ui {
                     #[cfg(feature = "tui")]
                     self.tool_summaries.clear();
                     self.sync()?;
+                }
+                #[cfg(feature = "tui")]
+                if !focus_was_deleted && had_live_binding {
+                    self.refresh_background_busy_status_if_selected();
                 }
                 if focus_was_deleted || self.surface.isolates_session_transcripts() {
                     self.finish_stream_for(Some(&session_id)).await?;
@@ -6062,7 +6397,11 @@ impl Ui {
                 }
                 #[cfg(feature = "tui")]
                 if focused {
+                    self.refresh_live_status_hydration();
                     self.refresh_summary_hydration();
+                    self.refresh_context_hydration();
+                } else {
+                    self.refresh_background_busy_status_if_selected();
                 }
                 let answer_keys = self.answer_state_keys_for_turn(
                     &session_id,
@@ -6251,6 +6590,10 @@ impl Ui {
                 let session_id = meta.session_id.clone();
                 lock(&self.state).upsert_session_with_focus(meta, false);
                 self.stored_only_sessions.remove(&session_id);
+                #[cfg(feature = "tui")]
+                if self.is_focused(&session_id) {
+                    self.refresh_live_status_hydration();
+                }
                 Ok(false)
             }
             BusEvent::TurnStarted(payload) => {
@@ -6312,6 +6655,11 @@ impl Ui {
                 drop(released_permit);
                 if self.is_focused(&payload.session_id) {
                     self.injection_view_dirty = true;
+                    #[cfg(feature = "tui")]
+                    self.refresh_live_status_hydration();
+                } else {
+                    #[cfg(feature = "tui")]
+                    self.refresh_background_busy_status_if_selected();
                 }
                 Ok(false)
             }
@@ -6331,7 +6679,11 @@ impl Ui {
                 #[cfg(feature = "tui")]
                 if payload.session_id.as_ref().is_some_and(|id| self.is_focused(id))
                 {
-                    self.refresh_summary_hydration();
+                    self.refresh_live_status_hydration();
+                    self.refresh_context_hydration();
+                    if payload.key.is_none() {
+                        self.refresh_summary_hydration();
+                    }
                 }
                 #[cfg(not(feature = "tui"))]
                 let _ = status_scope_id;
@@ -7699,7 +8051,11 @@ impl Ui {
             #[cfg(feature = "tui")]
             SummaryHydration(Option<SummaryHydrationResult>),
             #[cfg(feature = "tui")]
-            LiveSessionCountHydration(LiveSessionCountHydrationResult),
+            ContextHydration(Option<ContextHydrationResult>),
+            #[cfg(feature = "tui")]
+            LiveStatusHydration(Option<LiveStatusHydrationResult>),
+            #[cfg(feature = "tui")]
+            LiveSessionCountHydration(Option<LiveSessionCountHydrationResult>),
         }
 
         let scope = self.scope.clone();
@@ -7740,39 +8096,98 @@ impl Ui {
                 #[cfg(not(feature = "tui"))]
                 let tool_animation_tick = std::future::pending::<()>();
                 #[cfg(feature = "tui")]
-                let summary_hydration_enabled =
-                    self.summary_hydration_pending && self.summary_hydration_results_open;
+                let summary_hydration_enabled = self.summary_hydration_future.is_some();
+                #[cfg(feature = "tui")]
+                let context_hydration_enabled = self.context_hydration_future.is_some();
+                #[cfg(feature = "tui")]
+                let live_status_hydration_enabled = self.live_status_hydration_future.is_some();
                 #[cfg(feature = "tui")]
                 let live_session_count_hydration_enabled =
                     self.live_session_count_future.is_some();
                 #[cfg(feature = "tui")]
-                let status_hydration_enabled =
-                    summary_hydration_enabled || live_session_count_hydration_enabled;
-                #[cfg(not(feature = "tui"))]
-                let status_hydration_enabled = false;
-                #[cfg(feature = "tui")]
-                let status_hydration = {
-                    let summary_results = &mut self.summary_hydration_results;
-                    let live_session_count_future = &mut self.live_session_count_future;
+                let summary_hydration = {
+                    let future = &mut self.summary_hydration_future;
                     async move {
-                        match Self::wait_for_status_hydration(
-                            summary_results,
-                            summary_hydration_enabled,
-                            live_session_count_future,
-                        )
-                        .await
+                        match future
+                            .as_mut()
+                            .expect("summary hydration branch requires a pending request")
+                            .await
                         {
-                            StatusHydrationEvent::Summary(result) => {
-                                WaitStep::SummaryHydration(result)
+                            Ok(result) => WaitStep::SummaryHydration(Some(result)),
+                            Err(error) => {
+                                tracing::debug!(error = %error, "summary hydration task stopped");
+                                WaitStep::SummaryHydration(None)
                             }
-                            StatusHydrationEvent::LiveSessionCount(result) => {
-                                WaitStep::LiveSessionCountHydration(result)
+                        }
+                    }
+                };
+                #[cfg(feature = "tui")]
+                let context_hydration = {
+                    let future = &mut self.context_hydration_future;
+                    async move {
+                        match future
+                            .as_mut()
+                            .expect("context hydration branch requires a pending request")
+                            .await
+                        {
+                            Ok(result) => WaitStep::ContextHydration(Some(result)),
+                            Err(error) => {
+                                tracing::debug!(error = %error, "context hydration task stopped");
+                                WaitStep::ContextHydration(None)
+                            }
+                        }
+                    }
+                };
+                #[cfg(feature = "tui")]
+                let live_status_hydration = {
+                    let future = &mut self.live_status_hydration_future;
+                    async move {
+                        match future
+                            .as_mut()
+                            .expect("live status hydration branch requires a pending request")
+                            .await
+                        {
+                            Ok(result) => WaitStep::LiveStatusHydration(Some(result)),
+                            Err(error) => {
+                                tracing::debug!(error = %error, "live status hydration task stopped");
+                                WaitStep::LiveStatusHydration(None)
+                            }
+                        }
+                    }
+                };
+                #[cfg(feature = "tui")]
+                let live_session_count_hydration = {
+                    let future = &mut self.live_session_count_future;
+                    async move {
+                        match future
+                            .as_mut()
+                            .expect("live count hydration branch requires a pending request")
+                            .await
+                        {
+                            Ok(result) => WaitStep::LiveSessionCountHydration(Some(result)),
+                            Err(error) => {
+                                tracing::debug!(error = %error, "live count hydration task stopped");
+                                WaitStep::LiveSessionCountHydration(None)
                             }
                         }
                     }
                 };
                 #[cfg(not(feature = "tui"))]
-                let status_hydration = std::future::pending::<WaitStep>();
+                let summary_hydration_enabled = false;
+                #[cfg(not(feature = "tui"))]
+                let context_hydration_enabled = false;
+                #[cfg(not(feature = "tui"))]
+                let live_status_hydration_enabled = false;
+                #[cfg(not(feature = "tui"))]
+                let live_session_count_hydration_enabled = false;
+                #[cfg(not(feature = "tui"))]
+                let summary_hydration = std::future::pending::<WaitStep>();
+                #[cfg(not(feature = "tui"))]
+                let context_hydration = std::future::pending::<WaitStep>();
+                #[cfg(not(feature = "tui"))]
+                let live_status_hydration = std::future::pending::<WaitStep>();
+                #[cfg(not(feature = "tui"))]
+                let live_session_count_hydration = std::future::pending::<WaitStep>();
                 let terminal_enabled = terminal_rx.is_some() && terminal.is_none();
                 let approval_owner = self.approval_owner.clone();
                 let approval_revision = self.approval_revision;
@@ -7798,7 +8213,10 @@ impl Ui {
                     input = self.surface.next_input(), if approval_active => WaitStep::ApprovalInput(input),
                     _ = self.scope.cancellation().cancelled(), if approval_open => WaitStep::ApprovalShutdown,
                     _ = self.control.wait_latched(), if approval_open => WaitStep::ApprovalShutdown,
-                    status = status_hydration, if status_hydration_enabled => status,
+                    summary = summary_hydration, if summary_hydration_enabled => summary,
+                    context = context_hydration, if context_hydration_enabled => context,
+                    live_status = live_status_hydration, if live_status_hydration_enabled => live_status,
+                    live_count = live_session_count_hydration, if live_session_count_hydration_enabled => live_count,
                     _ = tool_animation_tick => WaitStep::ToolAnimationTick,
                 };
                 match step {
@@ -7893,36 +8311,62 @@ impl Ui {
                         }
                     }
                     #[cfg(feature = "tui")]
-                    WaitStep::SummaryHydration(Some(result)) => {
-                        if result.generation == self.summary_hydration_generation
-                            && self.summary_hydration_key.as_ref() == Some(&result.key)
-                        {
-                            self.summary_hydration_pending = false;
-                        }
-                        self.accept_summary_hydration(result);
-                        if let Err(error) = self.sync() {
-                            if service_error.is_none() {
-                                service_error = Some(error);
+                    WaitStep::SummaryHydration(result) => {
+                        self.summary_hydration_future = None;
+                        let result = result.filter(|result| {
+                            result.generation == self.summary_hydration_generation
+                                && self.summary_hydration_key.as_ref() == Some(&result.key)
+                        });
+                        if let Some(result) = result {
+                            self.accept_summary_hydration(result);
+                            if let Err(error) = self.sync() {
+                                if service_error.is_none() {
+                                    service_error = Some(error);
+                                }
                             }
                         }
                     }
                     #[cfg(feature = "tui")]
-                    WaitStep::SummaryHydration(None) => {
-                        self.summary_hydration_pending = false;
-                        self.summary_hydration_results_open = false;
-                        if let Err(error) = self.sync() {
-                            if service_error.is_none() {
-                                service_error = Some(error);
+                    WaitStep::ContextHydration(result) => {
+                        self.context_hydration_future = None;
+                        let result = result.filter(|result| {
+                            result.generation == self.context_hydration_generation
+                                && self.context_hydration_key.as_ref() == Some(&result.key)
+                        });
+                        if let Some(result) = result {
+                            self.accept_context_hydration(result);
+                            if let Err(error) = self.sync() {
+                                if service_error.is_none() {
+                                    service_error = Some(error);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(feature = "tui")]
+                    WaitStep::LiveStatusHydration(result) => {
+                        self.live_status_hydration_future = None;
+                        let result = result.filter(|result| {
+                            result.generation == self.live_status_hydration_generation
+                                && self.live_status_hydration_key.as_ref() == Some(&result.key)
+                        });
+                        if let Some(result) = result {
+                            self.accept_live_status_hydration(result);
+                            if let Err(error) = self.sync() {
+                                if service_error.is_none() {
+                                    service_error = Some(error);
+                                }
                             }
                         }
                     }
                     #[cfg(feature = "tui")]
                     WaitStep::LiveSessionCountHydration(result) => {
                         self.live_session_count_future = None;
-                        self.accept_live_session_count_hydration(result);
-                        if let Err(error) = self.sync() {
-                            if service_error.is_none() {
-                                service_error = Some(error);
+                        if let Some(result) = result {
+                            self.accept_live_session_count_hydration(result);
+                            if let Err(error) = self.sync() {
+                                if service_error.is_none() {
+                                    service_error = Some(error);
+                                }
                             }
                         }
                     }

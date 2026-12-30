@@ -10,6 +10,7 @@ mod commands;
 mod files;
 mod planner;
 mod state;
+mod status;
 mod manager;
 
 use std::sync::Arc;
@@ -33,6 +34,7 @@ impl Extension for ContextManagementExtension {
         config_bindings::register(scope)?;
         commands::register(scope)?;
         files::register(scope)?;
+        status::register(scope)?;
         let manager: Arc<dyn ContextManager> = Arc::new(Manager);
         scope.register_service::<dyn ContextManager>(manager)?;
         Ok(())

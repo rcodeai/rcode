@@ -16,7 +16,7 @@ use rcode_core::{
 };
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const OWNER: &str = "llm_providers";
 const VALIDATOR: &str = "llm_providers.validate";
@@ -37,45 +37,99 @@ const PRESENTATION_KEY: PresentationKey =
 const PRESENTATION_DESCRIPTION: &str =
     "configure LLM provider entries and their nonsecret settings";
 // Spec: LLM-API-02, LLM-API-05, CQC-API-02
-const PROVIDERS_GUIDE: &str = r#"Configures physical provider entries under `llm_providers.providers`. Map keys are provider registration IDs; only entries present in this map are registered, and an absent or empty section registers no providers. Each entry requires a supported, feature-enabled `kind`: `openai` (Responses), `anthropic` (Messages), `openai_compat` (Chat Completions), or `deepseek_responses` (Responses).
+static PROVIDERS_GUIDE: LazyLock<String> = LazyLock::new(build_providers_guide);
 
-Kind-specific rules:
-- `chat_protocol` is valid only with `openai_compat` and accepts `generic`, `deepseek`, or `kimi`; omission means `generic`, and the value is never inferred from a provider ID, model, or URL. Chat Completions entries previously written as `kind = "openai"` use `openai_compat` with an explicit protocol.
-- `thinking_source` is valid only with `openai`, accepts `live_first` or `prefer_summary`, and defaults to `live_first` when omitted. It affects only displayed reasoning text and is never sent upstream.
-- Endpoints: built-in kinds default to their official endpoint, while `openai_compat` requires an explicit absolute `http` or `https` URL with a host. Any explicitly configured endpoint is treated as a custom route for automatic discovery, even when it spells the official URL.
+fn providers_guide() -> &'static str {
+    &PROVIDERS_GUIDE
+}
 
-`auto_discover`: omission permits automatic catalog discovery only for a built-in kind using its unmodified official endpoint; setting `true` opts a discovery-capable provider in, and `false` disables automatic discovery only (explicit refresh still works). `openai_compat` does not auto-discover by default. Manual model IDs remain available when discovery is disabled or unsupported.
+fn build_providers_guide() -> String {
+    let mut guide = String::new();
+    guide.push_str("Configures physical provider entries under `llm_providers.providers`. Map keys are provider registration IDs; only entries present in this map are registered, and an absent or empty section registers no providers. Provider registration IDs are configuration choices, not a discovered catalog; this guide never embeds current provider or model identifiers. To inspect the current model catalog, enabled physical providers, and advertised model IDs and thinking levels, use the shared `/model` command (`/model ls`, `/model refresh`); to inspect provider quotas and available limit identities, use `/usage`.\n\n");
+    let enabled = crate::provider_kind_descriptors()
+        .iter()
+        .filter(|descriptor| descriptor.enabled())
+        .collect::<Vec<_>>();
+    if enabled.is_empty() {
+        guide.push_str("No adapter kinds are enabled in this build, so no provider entries can be registered.\n");
+    } else {
+        guide.push_str("Each entry requires an enabled adapter `kind`. Adapter kinds enabled in this build:\n");
+        for descriptor in &enabled {
+            guide.push_str(&format!(
+                "- `{}` ({}, Cargo feature `{}`; ",
+                descriptor.kind(),
+                descriptor.protocol(),
+                descriptor.feature()
+            ));
+            if descriptor.requires_explicit_base_url() {
+                guide.push_str("requires an explicit absolute `http` or `https` URL with a host");
+            } else {
+                guide.push_str("defaults to its official endpoint");
+            }
+            let protocols = descriptor.chat_protocols();
+            if !protocols.is_empty() {
+                guide.push_str("; `chat_protocol` accepts ");
+                for (index, protocol) in protocols.iter().enumerate() {
+                    if index > 0 {
+                        guide.push_str(", ");
+                    }
+                    guide.push('`');
+                    guide.push_str(protocol);
+                    guide.push('`');
+                }
+                if descriptor.supports_chat_protocol_value("generic") {
+                    guide.push_str(" (omission means `generic`)");
+                }
+            }
+            if descriptor.supports_thinking_source() {
+                guide.push_str("; supports `thinking_source`");
+            }
+            guide.push_str(")\n");
+        }
+    }
+    if !enabled.is_empty() {
+        guide.push_str("\nKind-specific rules:\n");
+        if enabled.iter().any(|descriptor| descriptor.supports_chat_protocol()) {
+            guide.push_str("- `chat_protocol` is valid only for a kind that lists accepted values above; it selects that kind's wire dialect and is never inferred from a provider ID, model, or URL. Omission selects `generic` where the kind lists it. Chat Completions entries previously written with the Responses kind use the Chat Completions kind with an explicit protocol.\n");
+        }
+        if enabled.iter().any(|descriptor| descriptor.supports_thinking_source()) {
+            guide.push_str("- `thinking_source` is valid only for a kind marked as supporting it above, accepts `live_first` or `prefer_summary`, and defaults to `live_first` when omitted. It affects only displayed reasoning text and is never sent upstream.\n");
+        }
+        guide.push_str("- Endpoints: kinds with a default use their official endpoint, while a kind marked as requiring an explicit URL accepts an absolute `http` or `https` URL with a host. Any explicitly configured endpoint is treated as a custom route for automatic discovery, even when it spells the official URL.\n");
+    }
+    guide.push_str(r#"
+`auto_discover`: omission permits automatic catalog discovery only for a built-in kind using its unmodified official endpoint; setting `true` opts a discovery-capable provider in, and `false` disables automatic discovery only (explicit refresh still works). Kinds that require an explicit URL do not have a built-in endpoint and do not auto-discover by default. Manual model IDs remain available when discovery is disabled or unsupported.
 
-Credentials resolve with environment precedence: an environment-backed source, whether configured or supplied by the kind's built-in default, is read at request time and always wins; an inline credential is used only when that environment variable is unset or empty. `openai_compat` has no built-in credential fallback. Empty or whitespace-only configured credentials are rejected. Environment-backed values are resolved at request time and never copied into snapshots; inline credentials are redacted from diagnostics, logs, events, and safe presentation.
+Credentials resolve with environment precedence: an environment-backed source, whether configured or supplied by the kind's built-in default, is read at request time and always wins; an inline credential is used only when that environment variable is unset or empty. A kind that lists no built-in credential default has no built-in credential fallback. Empty or whitespace-only configured credentials are rejected. Environment-backed values are resolved at request time and never copied into snapshots; inline credentials are redacted from diagnostics, logs, events, and safe presentation.
 
 Prompt caching is opt-in per provider entry through its nested prompt-cache object, never as a section-level alias. When present it requires a nonempty, stable, nonsecret account/route label that must be rotated when that authority changes, rejects unknown nested keys, and defaults explicit cache-write controls to off. Without that object no new cache hints or write controls are sent. Only eligible official endpoints receive provider-specific cache controls; changing the label or write policy changes the cache binding for subsequent requests only.
 
 `default_timeout_ms` is a positive fallback timeout in integer milliseconds or a strict duration string (ASCII digits plus one case-sensitive `ms`, `s`, `m`, `h`, or `d` unit; no whitespace, signs, fractions, or rounding). A request without its own timeout uses this fallback, a request value overrides it, and a request-level explicit zero disables the deadline. `default_max_retries` is a nonnegative retry fallback: a request without a retry budget uses it, a request value overrides it, and a request-level explicit zero disables retries. Omitted defaults mean no deadline or no retries.
 
-`models` is manual public metadata. Each `id` must be nonempty, unique within the provider, and control-free; optional `display_name` is inert text and must also be control-free. `context_window` and `max_output_tokens` take a positive integer or a strict base-1000 count string with unit `k`, `m`, `g`, or `t` (case-insensitive, decimals allowed, exact positive integer conversion). `thinking_levels` is an ordered list of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or nonempty custom tokens without whitespace, controls, colon, or comma (`default` and `auto` are reserved). `vision` and `tool_calling` are booleans. For a matching exact model ID, manual fields override remote values; missing manual fields may be filled from known remote values; manual-only IDs remain listed. Never infer metadata from model names.
+`models` is manual public metadata. Each `id` must be nonempty, unique within the provider, and control-free; optional `display_name` is inert text and must also be control-free. `context_window` and `max_output_tokens` take a positive integer or a strict base-1000 count string with unit `k`, `m`, `g`, or `t` (case-insensitive, decimals allowed, exact positive integer conversion). `thinking_levels` is an ordered list of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or nonempty custom tokens without whitespace, controls, colon, or comma (`default` and `auto` are reserved). `vision` and `tool_calling` are booleans. For a matching exact model ID, manual fields override remote values; missing manual fields may be filled from known remote values; manual-only IDs remain listed. Never infer metadata from model names. To inspect currently discovered or listed model IDs and advertised thinking levels, use the shared `/model` catalog (`/model ls`, `/model refresh`); this guide never embeds current provider or model identifiers.
 
 Changes apply on the next use: in-flight requests keep the provider entry captured when they began. A rejected validation or reload keeps the active providers unchanged.
-
-Synthetic TOML example (illustrative values, not defaults):
-
-```toml
-[llm_providers.providers.example_openai]
-kind = "openai"
-thinking_source = "prefer_summary"
-auto_discover = false
-default_timeout_ms = "30s"
-default_max_retries = 1
-
-[[llm_providers.providers.example_openai.models]]
-id = "example-model"
-display_name = "Example Model"
-context_window = "128k"
-max_output_tokens = 8192
-thinking_levels = ["low", "high"]
-vision = true
-tool_calling = true
-```
-"#;
+"#);
+    if let Some(descriptor) = enabled
+        .iter()
+        .find(|descriptor| descriptor.supports_thinking_source() && !descriptor.requires_explicit_base_url())
+        .or_else(|| enabled.iter().find(|descriptor| !descriptor.requires_explicit_base_url()))
+        .or_else(|| enabled.first())
+    {
+        guide.push_str(&format!(
+            "\nSynthetic TOML example (illustrative values, not defaults):\n\n```toml\n[llm_providers.providers.example_provider]\nkind = \"{}\"\n",
+            descriptor.kind()
+        ));
+        if descriptor.requires_explicit_base_url() {
+            guide.push_str("# Endpoint and credential settings are illustrative and omitted here.\n");
+        }
+        if descriptor.supports_thinking_source() {
+            guide.push_str("thinking_source = \"prefer_summary\"\n");
+        }
+        guide.push_str("auto_discover = false\ndefault_timeout_ms = \"30s\"\ndefault_max_retries = 1\n\n[[llm_providers.providers.example_provider.models]]\nid = \"example-model\"\ndisplay_name = \"Example Model\"\ncontext_window = \"128k\"\nmax_output_tokens = 8192\nthinking_levels = [\"low\", \"high\"]\nvision = true\ntool_calling = true\n```\n");
+    }
+    guide
+}
 const PROVIDERS_SELECTION: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
     ("kind", MemberSelection::Scalar),
     ("chat_protocol", MemberSelection::Scalar),
@@ -234,7 +288,7 @@ pub(crate) fn register(
         PresentationDeclaration::new(PRESENTATION_KEY, PRESENTATION_DESCRIPTION, [], [])
             .with_member_selection(PROVIDERS_SELECTION)
             .with_syntax(PROVIDERS_SYNTAX)
-            .with_guide(PROVIDERS_GUIDE),
+            .with_guide(providers_guide()),
     )?;
     Ok((registry, owner))
 }
@@ -725,7 +779,6 @@ mod syntax_tests {
         assert!(!guide.trim().is_empty());
         assert!(guide.chars().count() <= 8_000);
         assert!(guide.chars().all(|character| !character.is_control() || character == '\n' || character == '\t'));
-        assert!(guide.contains("```toml"));
         for hidden in [
             "base_url",
             "api_key",
@@ -734,6 +787,51 @@ mod syntax_tests {
             "extra_headers",
         ] {
             assert!(!guide.contains(hidden), "guide must not expose hidden member {hidden}");
+        }
+        assert!(metadata.guide_sources().is_empty());
+        assert!(guide.contains("/model"));
+        assert!(guide.contains("/usage"));
+        let enabled: Vec<_> = crate::provider_kind_descriptors()
+            .iter()
+            .filter(|descriptor| descriptor.enabled())
+            .collect();
+        if enabled.is_empty() {
+            assert!(guide.contains("No adapter kinds are enabled in this build"));
+        } else {
+            assert!(guide.contains("```toml"));
+            let section = guide
+                .split_once("Adapter kinds enabled in this build:\n")
+                .expect("enabled kind section")
+                .1
+                .split_once("\n\n")
+                .expect("enabled kind section end")
+                .0;
+            let listed: Vec<&str> = section
+                .lines()
+                .map(|line| {
+                    line.strip_prefix("- `")
+                        .expect("kind bullet")
+                        .split_once('`')
+                        .expect("kind bullet closes")
+                        .0
+                })
+                .collect();
+            let expected: Vec<&str> = enabled.iter().map(|descriptor| descriptor.kind()).collect();
+            assert_eq!(listed, expected);
+            for descriptor in &enabled {
+                let line = section
+                    .lines()
+                    .find(|line| line.starts_with(&format!("- `{}`", descriptor.kind())))
+                    .expect("enabled descriptor line");
+                assert!(line.contains(&format!("Cargo feature `{}`", descriptor.feature())));
+                for protocol in descriptor.chat_protocols() {
+                    assert!(line.contains(&format!("`{protocol}`")));
+                }
+                assert_eq!(
+                    line.contains("supports `thinking_source`"),
+                    descriptor.supports_thinking_source()
+                );
+            }
         }
     }
 }

@@ -8,8 +8,8 @@ use rcode_core::{
     PathExpansion, PathResolver, Scope,
 };
 use rcode_protocol::{
-    status_template_from_raw, DataRoot, DEFAULT_BOTTOM_STATUS_TEMPLATE,
-    DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
+    scan_status_template, status_template_from_raw, DataRoot, StatusTemplateToken,
+    DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +39,126 @@ const HISTORY_FILE_RESOLVER: PathResolver = PathResolver::new(PathExpansion::Exp
 const LOCAL_STATE_DIR_KEY: &str = "local_state_dir";
 const LOCAL_STATE_DIR_FIELD: &str = "frontend.cli.local_state_dir";
 const LOCAL_STATE_DIR_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+
+const PROMPT_FIELD: &str = "frontend.cli.prompt";
+
+/// Returns the single layout slot in one raw TUI prompt template (`CLI-API-07`).
+///
+/// Row templates allow at most one `{fill}` or `{fill:c}` slot and forbid `{input}`;
+/// editor templates require exactly one unescaped `{input}` slot and forbid fill. The
+/// returned byte range includes the braces and the character is the fill character or a
+/// space for input. Escaped braces and style tags follow the shared protocol scanner.
+#[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
+pub(crate) fn prompt_slot(
+    text: &str,
+    editor: bool,
+) -> Result<Option<(std::ops::Range<usize>, char)>, String> {
+    if text
+        .chars()
+        .any(|character| matches!(character, '\r' | '\n'))
+    {
+        return Err("prompt layout templates must be single-line".to_string());
+    }
+
+    let mut slot = None;
+    let mut offset = 0usize;
+    let mut after_unclosed_brace = false;
+    for token in scan_status_template(text) {
+        match token {
+            StatusTemplateToken::Literal(literal) => {
+                if after_unclosed_brace {
+                    after_unclosed_brace = false;
+                    if is_unterminated_layout_tag(literal) {
+                        return Err("malformed prompt layout tag".to_string());
+                    }
+                }
+                if literal == "{" {
+                    after_unclosed_brace = true;
+                }
+                offset += literal.len();
+            }
+            StatusTemplateToken::EscapedBrace(_) => {
+                offset += 2;
+            }
+            StatusTemplateToken::Style(_) => {
+                let Some(closing) = text[offset..].find('}') else {
+                    return Err("malformed prompt style tag".to_string());
+                };
+                offset += closing + 1;
+            }
+            StatusTemplateToken::Placeholder(expression) => {
+                let start = offset;
+                let end = start + expression.len() + 2;
+                offset = end;
+                let fill = if expression == "input" {
+                    if !editor {
+                        return Err("row templates must not contain {input}".to_string());
+                    }
+                    ' '
+                } else if expression == "fill" {
+                    if editor {
+                        return Err("editor templates must not contain a fill slot".to_string());
+                    }
+                    ' '
+                } else if let Some(character) = expression.strip_prefix("fill:") {
+                    if editor {
+                        return Err("editor templates must not contain a fill slot".to_string());
+                    }
+                    parse_prompt_fill(character)?
+                } else if expression.starts_with("input:") {
+                    return Err("malformed {input} slot".to_string());
+                } else {
+                    continue;
+                };
+                if slot.is_some() {
+                    return Err("prompt layout templates allow at most one slot".to_string());
+                }
+                slot = Some((start..end, fill));
+            }
+        }
+    }
+    if editor && slot.is_none() {
+        return Err("editor templates require exactly one {input} slot".to_string());
+    }
+    Ok(slot)
+}
+
+#[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
+fn is_unterminated_layout_tag(literal: &str) -> bool {
+    literal == "fill"
+        || literal.starts_with("fill:")
+        || literal == "input"
+        || literal.starts_with("input:")
+}
+
+#[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
+fn parse_prompt_fill(rest: &str) -> Result<char, String> {
+    let mut characters = rest.chars();
+    let Some(character) = characters.next() else {
+        return Err("fill slots require one printable display cell".to_string());
+    };
+    if characters.next().is_some() || !is_printable_display_cell(character) {
+        return Err("fill slots require one printable display cell".to_string());
+    }
+    Ok(character)
+}
+
+#[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
+fn is_printable_display_cell(character: char) -> bool {
+    if character.is_control() || (character.is_whitespace() && character != ' ') {
+        return false;
+    }
+    #[cfg(feature = "tui")]
+    {
+        let mut utf8 = [0u8; 4];
+        let text = character.encode_utf8(&mut utf8);
+        ratatui::text::Span::raw(&*text).width() == 1
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        true
+    }
+}
 
 /// Samples the process home directory once for the owner's resolution lifetime.
 ///
@@ -204,6 +324,15 @@ fn cli_field_guidance(path: &'static str) -> &'static str {
             "use one of global, normal, all, or none"
         }
         "frontend.cli.tool_result_mode" => "use one of hidden, brief, or full",
+        "frontend.cli.tui_prompt" => "configure TUI prompt layouts as a table",
+        "frontend.cli.tui_prompt.header" | "frontend.cli.tui_prompt.footer" => {
+            "use an array of single-line layout strings"
+        }
+        "frontend.cli.tui_prompt.line"
+        | "frontend.cli.tui_prompt.single"
+        | "frontend.cli.tui_prompt.first"
+        | "frontend.cli.tui_prompt.middle"
+        | "frontend.cli.tui_prompt.last" => "use a single-line layout string",
         "frontend.cli.keybindings" => "configure keybindings as a table of key chords",
         "frontend.cli.keybindings.submit"
         | "frontend.cli.keybindings.newline"
@@ -374,6 +503,35 @@ fn validate_cli_field_types(section: &Value) -> Result<(), ConfigReadError> {
         Some(_) => return Err(ConfigReadError::CliField("frontend.cli.tool_result_mode")),
     }
     #[cfg(feature = "tui")]
+    match object.get("tui_prompt") {
+        None => {}
+        Some(Value::Object(prompt)) => {
+            for (key, field) in [
+                ("header", "frontend.cli.tui_prompt.header"),
+                ("footer", "frontend.cli.tui_prompt.footer"),
+            ] {
+                match prompt.get(key) {
+                    None => {}
+                    Some(Value::Array(entries)) if entries.iter().all(Value::is_string) => {}
+                    Some(_) => return Err(ConfigReadError::CliField(field)),
+                }
+            }
+            for (key, field) in [
+                ("line", "frontend.cli.tui_prompt.line"),
+                ("single", "frontend.cli.tui_prompt.single"),
+                ("first", "frontend.cli.tui_prompt.first"),
+                ("middle", "frontend.cli.tui_prompt.middle"),
+                ("last", "frontend.cli.tui_prompt.last"),
+            ] {
+                match prompt.get(key) {
+                    None | Some(Value::String(_)) | Some(Value::Null) => {}
+                    Some(_) => return Err(ConfigReadError::CliField(field)),
+                }
+            }
+        }
+        Some(_) => return Err(ConfigReadError::CliField("frontend.cli.tui_prompt")),
+    }
+    #[cfg(feature = "tui")]
     match object.get("keybindings") {
         None => {}
         Some(Value::Object(keybindings)) => {
@@ -454,6 +612,75 @@ fn hex_nibble(value: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Independently hot-reloadable TUI prompt layout templates (`CLI-API-02`, `CLI-API-07`).
+///
+/// Spec: CLI-API-02
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TuiPromptConfig {
+    /// Fixed rows above the scrolling editor; each row forbids `{input}` and allows at
+    /// most one `{fill}` or `{fill:c}` slot.
+    pub header: Vec<String>,
+    /// Fixed rows below the scrolling editor; same grammar as `header`.
+    pub footer: Vec<String>,
+    /// Editor template for every visual row; requires exactly one `{input}`.
+    pub line: Option<String>,
+    /// Editor template for a single visual row.
+    pub single: Option<String>,
+    /// Editor template for the first of multiple visual rows.
+    pub first: Option<String>,
+    /// Editor template for a middle visual row.
+    pub middle: Option<String>,
+    /// Editor template for the last of multiple visual rows.
+    pub last: Option<String>,
+}
+
+#[cfg(feature = "tui")]
+impl TuiPromptConfig {
+    fn validate(&self) -> Result<(), ConfigDiagnostic> {
+        for (field, template) in [
+            ("frontend.cli.tui_prompt.line", self.line.as_deref()),
+            ("frontend.cli.tui_prompt.single", self.single.as_deref()),
+            ("frontend.cli.tui_prompt.first", self.first.as_deref()),
+            ("frontend.cli.tui_prompt.middle", self.middle.as_deref()),
+            ("frontend.cli.tui_prompt.last", self.last.as_deref()),
+        ] {
+            if let Some(template) = template {
+                if prompt_slot(template, true).is_err() {
+                    return Err(prompt_layout_diagnostic(field, true));
+                }
+            }
+        }
+        for (field, rows) in [
+            ("frontend.cli.tui_prompt.header", &self.header),
+            ("frontend.cli.tui_prompt.footer", &self.footer),
+        ] {
+            for row in rows {
+                if prompt_slot(row, false).is_err() {
+                    return Err(prompt_layout_diagnostic(field, false));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "tui")]
+fn prompt_layout_diagnostic(field: &'static str, editor: bool) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        CLI_OWNER,
+        field,
+        "invalid_value",
+        if editor {
+            "use a single-line template with exactly one {input} slot and no fill slot"
+        } else {
+            "use single-line rows without {input} and at most one printable {fill} or {fill:c} slot"
+        },
+    )
+}
+
 /// TUI transcript notification grouping policy (`CLI-API-02`, `CLI-API-07`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -512,8 +739,11 @@ impl ToolResultMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CliConfig {
-    /// Text rendered before the interactive input position (prompt).
+    /// Literal single-line Plain prompt, TUI fallback and command echo prefix.
     pub prompt: String,
+    /// Independently hot-reloadable TUI layout templates (`CLI-API-07`).
+    #[cfg(feature = "tui")]
+    pub tui_prompt: TuiPromptConfig,
     /// Optional hot-reloadable history sink; switches are per-path and atomic, and `None`
     /// disables persistence (`CLI-API-04`).
     pub history_file: Option<PathBuf>,
@@ -550,6 +780,8 @@ impl Default for CliConfig {
     fn default() -> Self {
         Self {
             prompt: DEFAULT_PROMPT.to_string(),
+            #[cfg(feature = "tui")]
+            tui_prompt: TuiPromptConfig::default(),
             history_file: None,
             local_state_dir: PathBuf::from(DEFAULT_LOCAL_STATE_DIR),
             enable_syntax_highlighting: true,
@@ -632,6 +864,20 @@ impl CliConfig {
 
     /// Validates a merged configuration section before it may become active (`CLI-API-02`).
     pub(crate) fn validate(&self) -> Result<(), ConfigDiagnostic> {
+        if self
+            .prompt
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n'))
+        {
+            return Err(ConfigDiagnostic::new(
+                CLI_OWNER,
+                PROMPT_FIELD,
+                "invalid_value",
+                "use single-line prompt text without CR or LF",
+            ));
+        }
+        #[cfg(feature = "tui")]
+        self.tui_prompt.validate()?;
         if let Some(path) = &self.history_file {
             if path.as_os_str().is_empty() {
                 return Err(ConfigDiagnostic::new(
@@ -1253,5 +1499,289 @@ mod tests {
             "invalid 'frontend.cli' configuration section"
         );
 
+    }
+
+    #[test]
+    fn literal_prompt_rejects_embedded_cr_and_lf() {
+        for prompt in ["line one\nline two", "line one\rline two"] {
+            let error = read(json!({ "prompt": prompt }), Some("/home/user"))
+                .expect_err("multi-line prompt rejects");
+            let ConfigReadError::Validation(diagnostic) = error else {
+                panic!("multi-line prompt must be an owner validation diagnostic");
+            };
+            assert_eq!(
+                diagnostic,
+                ConfigDiagnostic::new(
+                    CLI_OWNER,
+                    "frontend.cli.prompt",
+                    "invalid_value",
+                    "use single-line prompt text without CR or LF",
+                )
+            );
+        }
+        let single_line = read(json!({ "prompt": "λ> " }), Some("/home/user"))
+            .expect("single-line prompt is valid");
+        assert_eq!(single_line.cli.prompt, "λ> ");
+    }
+
+    #[test]
+    fn row_prompt_slots_allow_at_most_one_fill_and_skip_escaped_braces() {
+        assert_eq!(
+            prompt_slot("plain row", false).expect("plain row is valid"),
+            None
+        );
+        assert_eq!(
+            prompt_slot("{{fill}} literal", false).expect("escaped braces are literal"),
+            None
+        );
+        let text = "{bold}prefix {fill} suffix";
+        let (range, fill) = prompt_slot(text, false)
+            .expect("fill row is valid")
+            .expect("fill slot exists");
+        assert_eq!(&text[range], "{fill}");
+        assert_eq!(fill, ' ');
+
+        let text = "{dim}{fill:─}{reset}";
+        let (range, fill) = prompt_slot(text, false)
+            .expect("character fill row is valid")
+            .expect("fill slot exists");
+        assert_eq!(&text[range], "{fill:─}");
+        assert_eq!(fill, '─');
+
+        for invalid in [
+            "{input}",
+            "{fill}{fill}",
+            "{fill}{fill:x}",
+            "{fill:}",
+            "{fill:ab}",
+            "{fill:\u{2028}}",
+            "{fill:\t}",
+            "row\nbreak",
+            "row\rbreak",
+        ] {
+            assert!(
+                prompt_slot(invalid, false).is_err(),
+                "row template must reject {invalid:?}"
+            );
+        }
+        #[cfg(feature = "tui")]
+        for invalid in ["{fill:界}", "{fill:\u{301}}"] {
+            assert!(
+                prompt_slot(invalid, false).is_err(),
+                "row template must reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_slot_rejects_unterminated_layout_tags_without_rejecting_literals() {
+        for malformed in [
+            "{fill",
+            "{fill:",
+            "{fill:ab",
+            "{input",
+            "{input:",
+            "{input:ab",
+        ] {
+            assert!(
+                prompt_slot(malformed, false).is_err(),
+                "row template must reject unterminated {malformed:?}"
+            );
+            assert!(
+                prompt_slot(malformed, true).is_err(),
+                "editor template must reject unterminated {malformed:?}"
+            );
+        }
+        assert!(prompt_slot("{input}{fill:", true).is_err());
+        assert!(prompt_slot("{input} {input:", true).is_err());
+        assert!(prompt_slot("{session", false)
+            .expect("unterminated unknown placeholder remains literal")
+            .is_none());
+        assert!(prompt_slot("{input} {session", true)
+            .expect("unrelated unterminated literal stays valid after input")
+            .is_some());
+        assert!(prompt_slot("{{fill:", false)
+            .expect("escaped opening brace is literal")
+            .is_none());
+        assert!(prompt_slot("{input} {{fill:", true)
+            .expect("escaped opening brace stays literal after input")
+            .is_some());
+        assert!(prompt_slot("{input} {fillx}", true)
+            .expect("unknown complete placeholder remains literal")
+            .is_some());
+    }
+
+    #[test]
+    fn editor_prompt_slots_require_exactly_one_unescaped_input() {
+        let text = "{bold}λ {input} {reset}suffix";
+        let (range, fill) = prompt_slot(text, true)
+            .expect("editor template is valid")
+            .expect("input slot exists");
+        assert_eq!(&text[range], "{input}");
+        assert_eq!(fill, ' ');
+
+        for invalid in [
+            "missing slot",
+            "{{input}}",
+            "{input}{input}",
+            "{fill}{input}",
+            "{input}{fill:x}",
+            "{input:rgba}",
+            "{input}{fill:",
+            "{input}{input:",
+            "{input}\n",
+            "{input}\r",
+        ] {
+            assert!(
+                prompt_slot(invalid, true).is_err(),
+                "editor template must reject {invalid:?}"
+            );
+        }
+        assert_eq!(
+            prompt_slot("{input}", false).is_err(),
+            true,
+            "row templates forbid input"
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_prompt_fields_default_independently_and_validate_slots() {
+        let defaults =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert_eq!(defaults.cli.tui_prompt, TuiPromptConfig::default());
+        assert!(defaults.cli.tui_prompt.header.is_empty());
+        assert!(defaults.cli.tui_prompt.footer.is_empty());
+        assert_eq!(defaults.cli.tui_prompt.line, None);
+        assert_eq!(defaults.cli.tui_prompt.single, None);
+        assert_eq!(defaults.cli.tui_prompt.first, None);
+        assert_eq!(defaults.cli.tui_prompt.middle, None);
+        assert_eq!(defaults.cli.tui_prompt.last, None);
+
+        let configured = read(
+            json!({
+                "tui_prompt": {
+                    "header": ["{bold}{rust}rcode{reset}"],
+                    "footer": ["{dim}{fill:─}{reset}"],
+                    "line": "{bold}λ {input}{reset}",
+                    "single": "{input}",
+                    "first": null,
+                    "middle": null,
+                    "last": null
+                }
+            }),
+            Some("/home/user"),
+        )
+        .expect("valid templates resolve");
+        assert_eq!(configured.cli.tui_prompt.header, vec!["{bold}{rust}rcode{reset}"]);
+        assert_eq!(configured.cli.tui_prompt.footer, vec!["{dim}{fill:─}{reset}"]);
+        assert_eq!(
+            configured.cli.tui_prompt.line.as_deref(),
+            Some("{bold}λ {input}{reset}")
+        );
+        assert_eq!(configured.cli.tui_prompt.single.as_deref(), Some("{input}"));
+        assert_eq!(configured.cli.tui_prompt.first, None);
+        assert_eq!(configured.cli.tui_prompt.middle, None);
+        assert_eq!(configured.cli.tui_prompt.last, None);
+
+        for (field, raw) in [
+            (
+                "frontend.cli.tui_prompt.header",
+                json!({ "tui_prompt": { "header": ["{input}"] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.header",
+                json!({ "tui_prompt": { "header": ["{fill}{fill}"] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.header",
+                json!({ "tui_prompt": { "header": ["{fill:ab}"] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.footer",
+                json!({ "tui_prompt": { "footer": ["{fill:界}"] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.header",
+                json!({ "tui_prompt": { "header": ["{fill:\u{2028}}"] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.line",
+                json!({ "tui_prompt": { "line": "no input" } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.line",
+                json!({ "tui_prompt": { "line": "{input}{fill:" } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.single",
+                json!({ "tui_prompt": { "single": "{input}{input}" } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.first",
+                json!({ "tui_prompt": { "first": "{fill}{input}" } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.middle",
+                json!({ "tui_prompt": { "middle": "{input}\n" } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.last",
+                json!({ "tui_prompt": { "last": "{input}\r" } }),
+            ),
+        ] {
+            let error = read(raw, Some("/home/user")).expect_err("invalid template rejects");
+            let ConfigReadError::Validation(diagnostic) = error else {
+                panic!("invalid template must be an owner validation diagnostic");
+            };
+            assert_eq!(diagnostic.field(), field);
+            assert_eq!(diagnostic.owner(), CLI_OWNER);
+            assert_eq!(diagnostic.code(), "invalid_value");
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_prompt_field_shapes_are_independent() {
+        for (field, raw) in [
+            (
+                "frontend.cli.tui_prompt",
+                json!({ "tui_prompt": [] }),
+            ),
+            (
+                "frontend.cli.tui_prompt.header",
+                json!({ "tui_prompt": { "header": "not an array" } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.footer",
+                json!({ "tui_prompt": { "footer": [7] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.line",
+                json!({ "tui_prompt": { "line": 7 } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.single",
+                json!({ "tui_prompt": { "single": false } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.first",
+                json!({ "tui_prompt": { "first": [] } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.middle",
+                json!({ "tui_prompt": { "middle": 1 } }),
+            ),
+            (
+                "frontend.cli.tui_prompt.last",
+                json!({ "tui_prompt": { "last": {} } }),
+            ),
+        ] {
+            let error = read(raw, Some("/home/user")).expect_err("wrong shape rejects");
+            let ConfigReadError::CliField(actual) = error else {
+                panic!("wrong shape must be a typed CLI field error");
+            };
+            assert_eq!(actual, field);
+        }
     }
 }

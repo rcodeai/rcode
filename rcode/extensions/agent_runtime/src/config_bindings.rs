@@ -10,7 +10,8 @@ use rcode_config_contract::{
     session_setting, ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry,
     ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey,
     ArraySyntax, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax,
-    InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, MemberSelection,
+    GuideSource, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax,
+    MemberSelection,
     ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration,
     PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
     PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
@@ -794,6 +795,8 @@ If `default_model` starts with `@`, it selects an entry from `model_presets` as 
 
 Source and timing: the effective values are sampled from the layered configuration at session creation (`NewSession`). Later configuration reloads do not change an existing session's captured defaults, and an explicit session model choice wins. A selected main role may override the model and fallbacks for that session.
 
+Configured provider ids, model names, preset aliases, and role names are not listed in this guide. Discover configured providers and cached model rows with the read-only `/model ls` command (use `/model ls --all` for all cached model rows), and inspect configured `model_presets` and configured role names through the configuration presentation (`/config show agent_runtime.model_presets`, `/config show agent_runtime.roles`) or the role discovery APIs (`SessionController::available_main_roles`, `SubagentSpawner::available_roles`).
+
 Illustrative synthetic example (not a default):
 ```toml
 [agent_runtime]
@@ -816,6 +819,8 @@ Expansion order: if `default_model` itself selects a preset, the resolved primar
 
 Source and timing: sampled from the layered configuration at session creation (`NewSession`); reloads do not alter an existing session's captured fallbacks. A role's non-empty `fallback_models` replaces the session-captured fallback list; an omitted or empty role fallback list keeps the captured defaults. Fallback routing applies only to failures before visible progress; once visible output or non-empty thinking progress exists, fallback switching stops. Retries are governed separately by `max_retries`.
 
+Configured physical model targets, preset aliases, and role names are not listed in this guide. Discover cached model rows with `/model ls --all`, configured presets with `/config show agent_runtime.model_presets`, and configured role names with `/config show agent_runtime.roles` or the role discovery APIs (`SessionController::available_main_roles`, `SubagentSpawner::available_roles`).
+
 Illustrative synthetic example (not a default):
 ```toml
 [agent_runtime]
@@ -833,6 +838,8 @@ Select a preset with `@alias` in `default_model`, `fallback_models`, role `model
 
 Source and timing: the map is captured at session creation (`NewSession`) for new sessions; reloads affect future sessions and do not rewrite already captured session presets. Malformed aliases, empty lists, malformed targets, and unknown preset references are rejected rather than treated as literal model names.
 
+Configured preset aliases and physical model names are not listed in this guide. Discover currently configured aliases through the configuration presentation (`/config show agent_runtime.model_presets`) and cached model rows with `/model ls --all`. The owning field for `context_management.summary_target` documents its own selector rules.
+
 Illustrative synthetic example (not a default):
 ```toml
 [agent_runtime]
@@ -849,6 +856,8 @@ const ROLES_GUIDE: &str = r#"# Agent roles
 Optional fields: `scope` limits who may select the role (`main`, `subagent`, or `all`); `model` and `fallback_models` select a complete physical target or `@preset`; `system_prompt` supplies the role prompt; `allowed_tools` is an allowlist ceiling intersected with effective permissions (it cannot widen access); `max_iterations` must be at least 1; `temperature` is a sampling temperature override for that role; `max_tokens` is an output-token limit. A non-empty role `fallback_models` replaces captured session fallbacks; an omitted or empty list keeps them.
 
 Source and timing: roles are validated as configuration metadata. When a main role is selected for a session, that exact validated role (including its prompt and tool ceiling) is frozen into session metadata; later role edits affect only future creation and child discovery, and an existing selection is never re-resolved by name. Role data is ordinary persisted metadata and must never contain secrets.
+
+Configured role names, configured model targets, and configured tool names are not listed in this guide. Discover configured role names through the configuration presentation (`/config show agent_runtime.roles`) and the role discovery APIs (`SessionController::available_main_roles` for main-eligible roles, `SubagentSpawner::available_roles` for subagent-eligible roles). Discover configured model targets with `/model ls --all` and preset aliases with `/config show agent_runtime.model_presets`. Public visible tool names are listed in the appended tool-name appendix when the tool registry is composed.
 
 Illustrative synthetic example (not a default):
 ```toml
@@ -873,6 +882,8 @@ Precedence: a selected role's `system_prompt` overrides this default for that se
 
 Source and timing: `NextTurn`; the effective value is sampled from each turn's pinned snapshot, so an in-flight turn keeps its pinned prompt and reloads affect subsequent turns. Omit the key or set `null` to clear the configured prompt. Prompt text must not contain hidden anti-user secrecy instructions.
 
+Configured role names and configured prompt rule identifiers are not listed in this guide. Discover configured role names through the configuration presentation (`/config show agent_runtime.roles`) or the role discovery APIs (`SessionController::available_main_roles`, `SubagentSpawner::available_roles`), and configured rule identifiers with `/config show agent_runtime.system_prompts`. Public visible tool names are listed in the appended tool-name appendix when the tool registry is composed.
+
 Illustrative synthetic example (not a default):
 ```toml
 [agent_runtime]
@@ -889,6 +900,8 @@ IDs must be unique across config rules and must not collide with built-in provid
 `when` is a table whose present fields must all match: `role`, `agent_kind` (`main` or `subagent`), `provider`, `model`, `thinking_level`, `tool_enabled`, `has_directory` (boolean), and the combinators `all`, `any` (non-empty arrays) and `not` (table). Combinator nesting is limited to depth 4; unknown keys, empty combinators, or invalid agent kinds fail validation. An omitted `when` matches always. `enabled_if` accepts a boolean, a signed 64-bit integer (`0` is false, non-zero is true), or a strict string `"true"`, `"false"`, or signed decimal integer; absent or `null` means true. A leading `!` command is resolved by the configuration loader at load or reload time, never per turn, and validation never executes a shell.
 
 Source and timing: `NextTurn`; rules are evaluated from each turn's pinned snapshot, so reloads affect subsequent turns and in-flight turns keep their pinned rules. Invalid rules fail candidate validation atomically with the active snapshot unchanged.
+
+Configured rule identifiers, configured role names, configured provider or model names, and configured tool names are not listed in this guide. Discover configured rule identifiers with `/config show agent_runtime.system_prompts`, configured role names with `/config show agent_runtime.roles` or the role discovery APIs (`SessionController::available_main_roles`, `SubagentSpawner::available_roles`), and cached model rows with `/model ls --all`. Registered prompt provider identifiers are exposed by `SystemPromptRegistry::provider_ids()`, and public visible tool names are listed in the appended tool-name appendix when the tool registry is composed.
 
 Illustrative synthetic example (not a default):
 ```toml
@@ -1574,6 +1587,33 @@ macro_rules! register_presentation {
             [$field::KEY],
         ))?
     };
+    ($owner:expr, $field:ident, guide: $guide:expr, sources: $sources:expr, member_schema: $schema:expr, $syntax:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_member_schema($schema)
+            .with_syntax($syntax)
+            .with_guide($guide)
+            .with_guide_sources($sources),
+        )?
+    };
+    ($owner:expr, $field:ident, guide: $guide:expr, sources: $sources:expr, $syntax:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_syntax($syntax)
+            .with_guide($guide)
+            .with_guide_sources($sources),
+        )?
+    };
     ($owner:expr, $field:ident, guide: $guide:expr) => {
         $owner.register_presentation(
             PresentationDeclaration::new(
@@ -1769,8 +1809,8 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, default_thinking_level, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
     register_presentation!(owner, fallback_models, guide: FALLBACK_MODELS_GUIDE, MODEL_TARGETS);
     register_presentation!(owner, model_presets, guide: MODEL_PRESETS_GUIDE, member_schema: PRESET_MEMBER_SCHEMA, PRESET_SYNTAX);
-    register_presentation!(owner, roles, guide: ROLES_GUIDE, member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
-    register_presentation!(owner, system_prompt, guide: SYSTEM_PROMPT_GUIDE, InputSyntax::String);
+    register_presentation!(owner, roles, guide: ROLES_GUIDE, sources: &[GuideSource::ToolNames], member_schema: ROLES_MEMBER_SCHEMA, ROLE_SYNTAX);
+    register_presentation!(owner, system_prompt, guide: SYSTEM_PROMPT_GUIDE, sources: &[GuideSource::ToolNames], InputSyntax::String);
     register_presentation!(owner, temperature, TEMPERATURE);
     register_presentation!(owner, max_tokens, U32_NONNEGATIVE);
     register_presentation!(owner, request_timeout_ms, guide: REQUEST_TIMEOUT_GUIDE, DURATION);
@@ -1784,7 +1824,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, tool_batch_timeout_ms, guide: TOOL_BATCH_TIMEOUT_GUIDE, DURATION);
     register_presentation!(owner, auto_create_session, guide: AUTO_CREATE_SESSION_GUIDE, InputSyntax::Bool);
     register_presentation!(owner, mailbox_capacity, guide: MAILBOX_CAPACITY_GUIDE, POSITIVE);
-    register_presentation!(owner, system_prompts, guide: SYSTEM_PROMPTS_GUIDE, member_schema: SYSTEM_PROMPTS_MEMBER_SCHEMA, SYSTEM_PROMPTS_SYNTAX);
+    register_presentation!(owner, system_prompts, guide: SYSTEM_PROMPTS_GUIDE, sources: &[GuideSource::ToolNames], member_schema: SYSTEM_PROMPTS_MEMBER_SCHEMA, SYSTEM_PROMPTS_SYNTAX);
     register_presentation!(owner, time_context, guide: TIME_CONTEXT_GUIDE, TIME_CONTEXT_SYNTAX);
 
     let presentation_owner = owner.clone();
@@ -2257,9 +2297,9 @@ fn push_row<T: PresentationProjection + Send + Sync + 'static>(
 mod tests {
     use super::{defaults, register, AgentRuntimeBindings, SessionSettingsInit, SECTION};
     use rcode_config_contract::{
-        ApplyTiming, Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation,
-        PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
-        PresentationView, SafeDisplayValue, SourceFlags,
+        ApplyTiming, Disclosure, EvidenceSet, FieldSourceEvidence, GuideSource,
+        PendingObservation, PresentationBatch, PresentationEvidence, PresentationInput,
+        PresentationRequest, PresentationView, SafeDisplayValue, SourceFlags,
     };
     use rcode_core::{ConfigDocument, ConfigPath, Scope};
     use rcode_protocol::{
@@ -2516,6 +2556,36 @@ mod tests {
                 Some(sensitivity)
             );
         }
+    }
+
+    #[test]
+    fn role_and_prompt_guides_append_tool_names() {
+        let (bindings, _) = register_bindings(ConfigDocument::new());
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified metadata");
+        for name in [
+            "agent_runtime.roles",
+            "agent_runtime.system_prompt",
+            "agent_runtime.system_prompts",
+        ] {
+            let item = metadata
+                .iter()
+                .find(|item| item.key().name() == name)
+                .expect("guide metadata");
+            assert!(
+                item.guide_sources()
+                    .iter()
+                    .any(|source| matches!(source, GuideSource::ToolNames)),
+                "{name} must append public tool names"
+            );
+        }
+        let fallback = metadata
+            .iter()
+            .find(|item| item.key().name() == "agent_runtime.fallback_models")
+            .expect("fallback metadata");
+        assert!(fallback.guide_sources().is_empty());
     }
 
     #[test]

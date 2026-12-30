@@ -128,7 +128,7 @@ pub(super) fn parse_toml_value(raw: &str) -> Result<toml::Value, EditorError> {
     Ok(value)
 }
 
-fn contains_executable_string(value: &toml::Value) -> bool {
+pub(super) fn contains_executable_string(value: &toml::Value) -> bool {
     match value {
         toml::Value::String(value) => value.starts_with('!'),
         toml::Value::Array(values) => values.iter().any(contains_executable_string),

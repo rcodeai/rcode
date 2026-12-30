@@ -18,8 +18,9 @@ use rcode_protocol::{
     Role, SessionController, SessionDeleteStatus, SessionId, SessionMeta, SessionModelPatch,
     SessionStore, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable,
     ShellOperationKind,
-    StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry,
+    StatusBarRegistry, StatusBarUpdatedEvent, StatusDisplayInput, SubagentSpawner, ToolRegistry,
     TurnCompletionStatus, TurnId,
+    FilePolicy, ShellPolicy, WorkspacePolicy,
     OperationSource,
     TurnSubmittedEvent,
 };
@@ -1276,6 +1277,52 @@ async fn agent_context_state_is_published_on_the_main_agent_scope() {
     .await;
 }
 
+async fn project_live_status(
+    harness: &Harness,
+    session_id: Option<&SessionId>,
+    selection: &rcode_protocol::StatusSelection,
+) -> BTreeMap<String, String> {
+    let demand = selection.demand();
+    let status = match session_id {
+        Some(session_id) => harness
+            .controller
+            .read_live_session_status(session_id, demand.background_busy_count)
+            .await
+            .expect("live session status"),
+        None => None,
+    };
+    let paths = match session_id {
+        Some(session_id) if demand.paths => harness.controller.live_status_paths(session_id),
+        _ => None,
+    };
+    let live_session_count = Some(
+        harness
+            .controller
+            .list_active_sessions()
+            .await
+            .expect("active sessions")
+            .len(),
+    );
+    let input = StatusDisplayInput {
+        session_id,
+        title: status.as_ref().and_then(|status| status.title.as_deref()),
+        role: status.as_ref().and_then(|status| status.role.as_deref()),
+        created_at_ms: status.as_ref().map(|status| status.created_at_ms),
+        busy: status.as_ref().map(|status| status.busy),
+        turn_active: status.as_ref().map(|status| status.turn_active),
+        primary_model: status
+            .as_ref()
+            .and_then(|status| status.primary_model.as_ref()),
+        background_busy_count: status
+            .as_ref()
+            .and_then(|status| status.background_busy_count),
+        live_session_count,
+        paths: paths.as_ref(),
+        ..StatusDisplayInput::default()
+    };
+    selection.values(&input)
+}
+
 #[tokio::test]
 async fn status_providers_reflect_live_session_context_and_completion() {
     within(async {
@@ -1316,11 +1363,49 @@ async fn status_providers_reflect_live_session_context_and_completion() {
             .root
             .require_service::<StatusBarRegistry>()
             .expect("shared status registry");
+        let selection = statuses.select([
+            "{session}",
+            "{role}",
+            "{model}",
+            "{busy}",
+            "{session_state}",
+            "{turn_status}",
+            "{background_busy_count}",
+            "{live_session_count}",
+            "{session_dir}",
+            "{session_dir_name}",
+        ]);
+        assert!(
+            statuses
+                .declarations()
+                .iter()
+                .any(|declaration| declaration.key == "session_dir_name")
+        );
+        assert!(
+            !statuses
+                .declarations()
+                .iter()
+                .any(|declaration| declaration.key == "background_busy")
+        );
 
-        let no_session = statuses.items(&harness.root, None);
-        for key in ["turn_status", "model", "session", "background_busy"] {
-            assert_eq!(no_session.get(key).map(String::as_str), Some(""));
+        let no_session = project_live_status(&harness, None, &selection).await;
+        for key in [
+            "session",
+            "role",
+            "model",
+            "busy",
+            "session_state",
+            "turn_status",
+            "background_busy_count",
+            "session_dir",
+            "session_dir_name",
+        ] {
+            assert_eq!(no_session.get(key).map(String::as_str), None, "{key}");
         }
+        assert_eq!(
+            no_session.get("live_session_count").map(String::as_str),
+            Some("0")
+        );
 
         let focused = harness
             .controller.create_session(common::operation_context(), Some("Focused session".to_string()), Vec::new(), BTreeMap::new(), None, None).await.expect("create focused session").outcome;
@@ -1343,7 +1428,8 @@ async fn status_providers_reflect_live_session_context_and_completion() {
             .expect("update session model");
         assert!(update.outcome.changed);
 
-        let focused_items = statuses.items(&harness.root, Some(&focused.session_id));
+        let focused_items =
+            project_live_status(&harness, Some(&focused.session_id), &selection).await;
         assert_eq!(
             focused_items.get("session").map(String::as_str),
             Some("Focused session")
@@ -1357,14 +1443,35 @@ async fn status_providers_reflect_live_session_context_and_completion() {
             Some("")
         );
         assert_eq!(
-            focused_items.get("background_busy").map(String::as_str),
-            Some("")
+            focused_items.get("session_state").map(String::as_str),
+            Some("idle")
+        );
+        assert_eq!(
+            focused_items.get("busy").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            focused_items
+                .get("background_busy_count")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            focused_items
+                .get("live_session_count")
+                .map(String::as_str),
+            Some("2")
         );
 
-        let background_items = statuses.items(&harness.root, Some(&background.session_id));
+        let background_items = project_live_status(
+            &harness,
+            Some(&background.session_id),
+            &selection,
+        )
+        .await;
         assert_eq!(
             background_items.get("session").map(String::as_str),
-            Some(background.session_id.0.as_str())
+            Some("session")
         );
         assert_eq!(
             background_items.get("model").map(String::as_str),
@@ -1377,42 +1484,60 @@ async fn status_providers_reflect_live_session_context_and_completion() {
             .await;
         request_started.wait().await;
 
-        let focused_during_turn = statuses.items(&harness.root, Some(&focused.session_id));
+        let focused_during_turn =
+            project_live_status(&harness, Some(&focused.session_id), &selection).await;
         assert_eq!(
             focused_during_turn.get("turn_status").map(String::as_str),
             Some("")
         );
         assert_eq!(
             focused_during_turn
-                .get("background_busy")
+                .get("background_busy_count")
                 .map(String::as_str),
-            Some("1 background session(s) busy")
+            Some("1")
         );
-        let background_during_turn = statuses.items(&harness.root, Some(&background.session_id));
-        let expected_turn_status = format!("turn running in {}", background.session_id.0);
+        let background_during_turn = project_live_status(
+            &harness,
+            Some(&background.session_id),
+            &selection,
+        )
+        .await;
         assert_eq!(
             background_during_turn
                 .get("turn_status")
                 .map(String::as_str),
-            Some(expected_turn_status.as_str())
+            Some("turn running")
         );
         assert_eq!(
             background_during_turn
-                .get("background_busy")
+                .get("background_busy_count")
                 .map(String::as_str),
-            Some("")
+            Some("0")
         );
 
         request_gate.open();
         let completion =
             Harness::next_completion(&mut completed, &TurnId::new("status-turn")).await;
         assert_eq!(completion.status, TurnCompletionStatus::Completed);
-        let after_completion = statuses.items(&harness.root, Some(&focused.session_id));
+        let mut after_completion =
+            project_live_status(&harness, Some(&focused.session_id), &selection).await;
+        for _ in 0..100_000 {
+            if after_completion
+                .get("background_busy_count")
+                .map(String::as_str)
+                == Some("0")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+            after_completion =
+                project_live_status(&harness, Some(&focused.session_id), &selection).await;
+        }
         assert_eq!(
             after_completion
-                .get("background_busy")
+                .get("background_busy_count")
                 .map(String::as_str),
-            Some("")
+            Some("0")
         );
         assert_eq!(
             after_completion.get("turn_status").map(String::as_str),
@@ -1420,6 +1545,110 @@ async fn status_providers_reflect_live_session_context_and_completion() {
         );
 
         harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_status_paths_capture_live_session_directory_and_inherited_policy() {
+    within(async {
+        let directory = std::env::temp_dir().join(format!(
+            "rcode-agent-runtime-paths-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&directory).expect("create temporary session directory");
+        let canonical_directory =
+            std::fs::canonicalize(&directory).expect("canonicalize temporary directory");
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+
+        let missing = SessionId::new("missing-live-session");
+        assert!(harness.controller.live_status_paths(&missing).is_none());
+
+        let meta = harness
+            .controller
+            .create_session(
+                common::operation_context(),
+                Some("Paths session".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+                Some(directory.clone()),
+                None,
+            )
+            .await
+            .expect("create session with directory")
+            .outcome;
+        let paths = harness
+            .controller
+            .live_status_paths(&meta.session_id)
+            .expect("live session paths");
+        let live_status = harness
+            .controller
+            .read_live_session_status(&meta.session_id, false)
+            .await
+            .expect("live status read")
+            .expect("live session");
+        assert_eq!(paths.scope_id, live_status.scope_id);
+        assert_eq!(paths.directory.as_deref(), Some(canonical_directory.as_path()));
+        assert_eq!(paths.workspace_root, None);
+        assert_eq!(paths.base_directory, None);
+
+        let policy = WorkspacePolicy {
+            ancestor_roots: Arc::from(Vec::<std::path::PathBuf>::new()),
+            base_directory: Some(std::path::PathBuf::from("/captured/base")),
+            workspace_root: std::path::PathBuf::from("/captured/root"),
+            default_timeout_ms: 0,
+            max_output_bytes: 0,
+            shell: ShellPolicy::default(),
+            files: FilePolicy::default(),
+            virtual_files: Default::default(),
+        };
+        harness.root.set_local(&keys::WORKSPACE_POLICY, policy);
+        let updated = harness
+            .controller
+            .live_status_paths(&meta.session_id)
+            .expect("live session paths after policy change");
+        assert_eq!(updated.scope_id, paths.scope_id);
+        assert_eq!(updated.directory.as_deref(), Some(canonical_directory.as_path()));
+        assert_eq!(
+            updated.workspace_root.as_deref(),
+            Some(std::path::Path::new("/captured/root"))
+        );
+        assert_eq!(
+            updated.base_directory.as_deref(),
+            Some(std::path::Path::new("/captured/base"))
+        );
+
+        let registry = harness
+            .root
+            .require_service::<StatusBarRegistry>()
+            .expect("shared status registry");
+        let selection = registry.select(["{session_dir}", "{session_dir_name}"]);
+        assert!(selection.demand().paths);
+        let input = StatusDisplayInput {
+            session_id: Some(&meta.session_id),
+            paths: Some(&updated),
+            ..StatusDisplayInput::default()
+        };
+        let values = selection.values(&input);
+        let expected_name = canonical_directory
+            .file_name()
+            .expect("temporary directory name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            values.get("session_dir_name").map(String::as_str),
+            Some(expected_name.as_str())
+        );
+        assert!(values
+            .get("session_dir")
+            .is_some_and(|value| value.ends_with(&expected_name)));
+
+        harness.stop().await;
+        let _ = std::fs::remove_dir_all(&directory);
     })
     .await;
 }

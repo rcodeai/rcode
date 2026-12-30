@@ -2273,7 +2273,8 @@ mod tests {
 
     #[test]
     fn config_show_completion_offers_options_values_and_paths_in_any_order() {
-        let commands = [config_command_spec()];
+        let config = config_command_spec();
+        let commands = [config.clone()];
         let context = CommandCompletionContext {
             contextual_candidates: BTreeMap::from([(
                 "config_paths".to_string(),
@@ -2325,6 +2326,24 @@ mod tests {
             "--origin",
             "--default",
         ];
+        for input in ["/", "/co", "/config"] {
+            let result = completion(input);
+            let candidate = result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.insert_text == "/config")
+                .unwrap_or_else(|| panic!("missing /config candidate for {input:?}"));
+            assert_eq!(
+                candidate.label,
+                "/config [{show|status|set|unset|save|reload}]",
+                "{input:?}"
+            );
+            assert!(!candidate.label.contains("--source"), "{input:?}");
+        }
+        assert_eq!(
+            completion("/config ").hint,
+            "/config [{show|status|set|unset|save|reload}] — inspect or edit configuration"
+        );
         for input in ["/config ", "/config --", "/config sh"] {
             let candidates = offered(input);
             for option in show_options {
@@ -2357,6 +2376,32 @@ mod tests {
                 );
             }
         }
+        let show_hint = completion("/config show ").hint;
+        assert!(show_hint.starts_with("/config show "));
+        assert!(show_hint.contains("[<path>]"));
+        for option in show_options {
+            assert!(
+                show_hint.contains(option),
+                "missing option {option:?} in {show_hint:?}"
+            );
+        }
+
+        assert_eq!(
+            config.compact_usage(),
+            "/config [{show|status|set|unset|save|reload}]"
+        );
+        let full_usage = config.usage();
+        assert!(full_usage.lines().any(|line| {
+            line.starts_with("/config ")
+                && line.contains("--source {built-in-default|")
+                && line.contains("show [<path>]")
+        }));
+        let help = rcode_protocol::help_syntax(std::slice::from_ref(&config));
+        assert!(help.text.lines().any(|line| {
+            line.trim_start().starts_with("/config ")
+                && line.contains("--source {built-in-default|")
+                && line.contains("show [<path>]")
+        }));
 
         for (option, text) in [
             ("--source", "Filter settings by their effective source"),

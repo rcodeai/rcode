@@ -246,6 +246,15 @@ pub fn build_reference_doc(
     let mut status_placeholders = runtime.status_placeholders;
     status_placeholders.sort_by(|a, b| a.key.cmp(&b.key));
 
+    let mut guide_sources = runtime.guide_sources;
+    guide_sources.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut public_tools = runtime.public_tools;
+    public_tools.sort();
+
+    let mut public_virtual_prefixes = runtime.public_virtual_prefixes;
+    public_virtual_prefixes.sort();
+
     ReferenceDoc {
         schema_version: 1,
         sections,
@@ -254,6 +263,9 @@ pub fn build_reference_doc(
         extensions: ast.extensions,
         commands,
         status_placeholders,
+        guide_sources,
+        public_tools,
+        public_virtual_prefixes,
         operation_message_kinds: ast.operation_message_kinds,
     }
 }

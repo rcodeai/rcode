@@ -31,7 +31,7 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             triggers: vec![TRIGGER_USAGE_THRESHOLD.into(), TRIGGER_CONTEXT_OVERFLOW.into()],
-            strategy_order: vec!["native".into(), "incremental_summary".into()],
+            strategy_order: crate::planner::strategy_names(),
             threshold: 0.90,
             threshold_tokens: None,
             output_reserve_ratio: 0.15,
@@ -202,6 +202,7 @@ mod tests {
         assert_eq!(config.recovery_target_ratio, 0.65);
         assert_eq!(config.triggers, ["usage_threshold", "context_overflow"]);
         assert_eq!(config.strategy_order, ["native", "incremental_summary"]);
+        assert_eq!(config.strategy_order, crate::planner::strategy_names());
         assert!(config.trigger_enabled(TRIGGER_USAGE_THRESHOLD));
         assert!(config.trigger_enabled(TRIGGER_CONTEXT_OVERFLOW));
         let fixed_tokens = parse_section(Some(&json!({"threshold_tokens": 100000}))).unwrap();

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 /// Minimal waker so mock futures/streams can be driven without pulling in an async runtime.
@@ -1000,6 +1000,14 @@ fn apply_model_patch_to_metadata(
     if requires_validation && SessionModelConfig::from_metadata(metadata).is_err() {
         return Err(store_error("stored session contains invalid model metadata"));
     }
+    if matches!(&patch.fallbacks, ModelFieldPatch::PrependReset(_)) {
+        return Err(store_error("PrependReset must be resolved before store entry"));
+    }
+    if matches!(&patch.fallbacks, ModelFieldPatch::SetResolved(_))
+        && !matches!(&patch.primary, ModelFieldPatch::Preserve)
+    {
+        return Err(store_error("SetResolved requires a preserved primary model"));
+    }
     let mut changed = false;
     match patch.primary {
         ModelFieldPatch::Preserve => {}
@@ -1022,6 +1030,13 @@ fn apply_model_patch_to_metadata(
                 metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
                 changed = true;
             }
+        }
+        ModelFieldPatch::Prepend(_)
+        | ModelFieldPatch::PrependReset(_)
+        | ModelFieldPatch::SetResolved(_) => {
+            return Err(store_error(
+                "resolved fallback patches are invalid for the primary model",
+            ));
         }
     }
     match patch.fallbacks {
@@ -1050,6 +1065,61 @@ fn apply_model_patch_to_metadata(
                 metadata.insert(
                     session_metadata_keys::MODEL_FALLBACKS.to_string(),
                     ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::Prepend(targets) => {
+            let primary = metadata
+                .get(session_metadata_keys::MODEL)
+                .and_then(|raw| ModelSpec::parse(raw).ok());
+            let mut candidates = targets;
+            if let Some(raw) = metadata.get(session_metadata_keys::MODEL_FALLBACKS) {
+                let existing = ModelSpec::parse_list(raw)
+                    .map_err(|_| store_error("stored session contains invalid fallback metadata"))?;
+                candidates.extend(existing);
+            }
+            let mut deduped = Vec::with_capacity(candidates.len());
+            for spec in candidates {
+                if primary.as_ref() != Some(&spec) && !deduped.contains(&spec) {
+                    deduped.push(spec);
+                }
+            }
+            let matches = metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map_or(deduped.is_empty(), |raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| current == deduped)
+                });
+            if !matches {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&deduped),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::PrependReset(_) => {
+            return Err(store_error("PrependReset must be resolved before store entry"));
+        }
+        ModelFieldPatch::SetResolved(targets) => {
+            let primary = metadata
+                .get(session_metadata_keys::MODEL)
+                .and_then(|raw| ModelSpec::parse(raw).ok());
+            let mut deduped = Vec::with_capacity(targets.len());
+            for spec in targets {
+                if primary.as_ref() != Some(&spec) && !deduped.contains(&spec) {
+                    deduped.push(spec);
+                }
+            }
+            let matches = metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map_or(false, |raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| current == deduped)
+                });
+            if !matches {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&deduped),
                 );
                 changed = true;
             }
@@ -1946,6 +2016,11 @@ fn session_controller_stored_listing_and_live_status_are_unsupported_by_default(
             if extension == "session_controller"
                 && message == "read_live_session_status is unsupported"
     ));
+    assert_eq!(
+        controller.live_status_paths(&session_id),
+        None,
+        "default synchronous live-status paths capture is absent"
+    );
 
     let (operation, _) = root_operation(&OperationIdIssuer::new());
     let retry_error = poll_ready(controller.retry_turn(
@@ -2162,38 +2237,55 @@ fn metrics_reader_exposes_global_and_per_session_snapshots() {
 
 // --- PROTO-API-09: StatusBarRegistry ---
 
+fn status_declaration(key: &'static str, demand: StatusValueDemand) -> StatusVariableDeclaration {
+    StatusVariableDeclaration {
+        key,
+        description: "test status item",
+        kind: StatusValueKind::Text,
+        demand,
+    }
+}
+
 struct StubStatusBarItemProvider {
-    key: &'static str,
+    declaration: StatusVariableDeclaration,
     value: Option<&'static str>,
 }
 
 impl StatusBarItemProvider for StubStatusBarItemProvider {
-    fn key(&self) -> &'static str {
-        self.key
+    fn declaration(&self) -> StatusVariableDeclaration {
+        self.declaration
     }
 
-    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
-        assert_eq!(session_id.map(|id| id.0.as_str()), Some("session-1"));
+    fn value(&self, input: &StatusDisplayInput<'_>) -> Option<String> {
+        assert_eq!(
+            input.session_id.map(|id| id.0.as_str()),
+            Some("session-1")
+        );
         self.value.map(|value| value.to_string())
     }
 }
 
 struct RegisterDuringValueStatusBarItemProvider {
+    registry: Weak<StatusBarRegistry>,
     registered: AtomicBool,
 }
 
 impl StatusBarItemProvider for RegisterDuringValueStatusBarItemProvider {
-    fn key(&self) -> &'static str {
-        "registrar"
+    fn declaration(&self) -> StatusVariableDeclaration {
+        status_declaration("registrar", StatusValueDemand::default())
     }
 
-    fn value(&self, scope: &Scope, _session_id: Option<&SessionId>) -> Option<String> {
+    fn value(&self, input: &StatusDisplayInput<'_>) -> Option<String> {
+        assert_eq!(
+            input.session_id.map(|id| id.0.as_str()),
+            Some("session-1")
+        );
         if !self.registered.swap(true, Ordering::SeqCst) {
-            scope
-                .require_service::<StatusBarRegistry>()
-                .expect("status registry is registered in the scope")
+            self.registry
+                .upgrade()
+                .expect("status registry remains alive")
                 .register(Arc::new(StubStatusBarItemProvider {
-                    key: "added",
+                    declaration: status_declaration("added", StatusValueDemand::default()),
                     value: Some("visible"),
                 }))
                 .expect("provider can register during value lookup");
@@ -2203,80 +2295,142 @@ impl StatusBarItemProvider for RegisterDuringValueStatusBarItemProvider {
 }
 
 #[test]
-fn status_bar_registry_registers_and_resolves_items() {
-    let scope = new_scope();
+fn status_bar_registry_declares_selects_and_projects_registered_items() {
     let session_id = SessionId::new("session-1");
+    let input = StatusDisplayInput {
+        session_id: Some(&session_id),
+        ..StatusDisplayInput::default()
+    };
     let registry = StatusBarRegistry::new();
     let default_registry = StatusBarRegistry::default();
 
-    assert!(registry.items(&scope, Some(&session_id)).is_empty());
-    assert!(default_registry.items(&scope, None).is_empty());
+    assert!(registry.declarations().is_empty());
+    assert!(default_registry.declarations().is_empty());
+    assert!(registry.select(["{alpha}"]).declarations().is_empty());
+    assert!(registry.select(["{alpha}"]).values(&input).is_empty());
 
-    for (key, value) in [
-        ("zeta", Some("")),
-        ("middle", None),
-        ("alpha", Some("ready")),
+    for (key, value, demand) in [
+        (
+            "zeta",
+            Some(""),
+            StatusValueDemand {
+                paths: true,
+                ..StatusValueDemand::default()
+            },
+        ),
+        ("middle", None, StatusValueDemand::default()),
+        (
+            "alpha",
+            Some("ready"),
+            StatusValueDemand {
+                turn_metrics_summary: true,
+                ..StatusValueDemand::default()
+            },
+        ),
     ] {
         registry
-            .register(Arc::new(StubStatusBarItemProvider { key, value }))
+            .register(Arc::new(StubStatusBarItemProvider {
+                declaration: status_declaration(key, demand),
+                value,
+            }))
             .expect("unique status bar item key must register");
     }
 
     assert!(matches!(
         registry.register(Arc::new(StubStatusBarItemProvider {
-            key: "alpha",
+            declaration: status_declaration("alpha", StatusValueDemand::default()),
             value: Some("duplicate"),
         })),
         Err(CoreError::External { extension, .. }) if extension == "rcode-protocol"
     ));
 
-    let items = registry.items(&scope, Some(&session_id));
+    let declarations = registry.declarations();
     assert_eq!(
-        items.keys().map(|key| key.as_str()).collect::<Vec<_>>(),
+        declarations
+            .iter()
+            .map(|declaration| declaration.key)
+            .collect::<Vec<_>>(),
+        vec!["alpha", "middle", "zeta"]
+    );
+
+    let selection = registry.select([
+        "{zeta|compact}",
+        "{alpha|percent}",
+        "{middle}",
+        "{unknown|hidden}",
+        "literal {bold}",
+    ]);
+    assert_eq!(
+        selection
+            .declarations()
+            .iter()
+            .map(|declaration| declaration.key)
+            .collect::<Vec<_>>(),
+        vec!["alpha", "middle", "zeta"]
+    );
+    assert_eq!(
+        selection.demand(),
+        StatusValueDemand {
+            turn_metrics_summary: true,
+            paths: true,
+            ..StatusValueDemand::default()
+        }
+    );
+    let values = selection.values(&input);
+    assert_eq!(
+        values.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["alpha", "zeta"]
     );
-    assert_eq!(items.get("alpha").map(String::as_str), Some("ready"));
-    assert_eq!(items.get("zeta").map(String::as_str), Some(""));
-    assert!(!items.contains_key("middle"));
+    assert_eq!(values.get("alpha").map(String::as_str), Some("ready"));
+    assert_eq!(values.get("zeta").map(String::as_str), Some(""));
+    assert!(!values.contains_key("middle"));
 }
 
 #[test]
-fn status_bar_registry_provider_can_register_another_item_during_lookup() {
-    let scope = new_scope();
+fn status_bar_registry_provider_can_register_another_item_during_value_lookup() {
     let session_id = SessionId::new("session-1");
     let registry = Arc::new(StatusBarRegistry::new());
-    scope
-        .register_service::<StatusBarRegistry>(Arc::clone(&registry))
-        .expect("status registry registers as a scope service");
     registry
         .register(Arc::new(RegisterDuringValueStatusBarItemProvider {
+            registry: Arc::downgrade(&registry),
             registered: AtomicBool::new(false),
         }))
         .expect("unique registration provider key");
 
-    let query_scope = scope.clone();
-    let query_registry = Arc::clone(&registry);
+    let selection = registry.select(["{registrar}"]);
     let query_session_id = session_id.clone();
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let query = std::thread::spawn(move || {
-        let items = query_registry.items(&query_scope, Some(&query_session_id));
-        send.send(items).expect("test receiver remains connected");
+        let input = StatusDisplayInput {
+            session_id: Some(&query_session_id),
+            ..StatusDisplayInput::default()
+        };
+        let values = selection.values(&input);
+        send.send(values).expect("test receiver remains connected");
     });
 
-    let first_items = receive
+    let first_values = receive
         .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("provider registration during lookup completes");
+        .expect("provider registration during value lookup completes");
     query.join().expect("status query thread completes");
     assert_eq!(
-        first_items.get("registrar").map(String::as_str),
+        first_values.get("registrar").map(String::as_str),
         Some("registered")
     );
-    assert!(!first_items.contains_key("added"));
+    assert!(!first_values.contains_key("added"));
 
-    let subsequent_items = registry.items(&scope, Some(&session_id));
+    let subsequent = registry.select(["{registrar}", "{added}"]);
+    let subsequent_values = subsequent.values(&StatusDisplayInput {
+        session_id: Some(&session_id),
+        ..StatusDisplayInput::default()
+    });
     assert_eq!(
-        subsequent_items.get("added").map(String::as_str),
+        subsequent_values.get("added").map(String::as_str),
         Some("visible")
+    );
+    assert_eq!(
+        subsequent_values.get("registrar").map(String::as_str),
+        Some("registered")
     );
 }
 
@@ -2636,7 +2790,7 @@ fn status_templates_use_defaults_only_for_missing_fields() {
         DEFAULT_BOTTOM_STATUS_TEMPLATE,
         &[
             "{turn_status}",
-            "{background_busy}",
+            "{background_busy_count|hide_zero} background busy",
             "{model}",
             "config v{config_version}",
             "cache rate {cache_rate|percent}"

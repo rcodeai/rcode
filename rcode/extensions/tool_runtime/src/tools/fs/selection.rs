@@ -9,6 +9,7 @@
 
 use crate::policy;
 use rcode_core::{CoreError, CoreResult};
+use rcode_protocol::FileApprovalPreview;
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 
@@ -82,6 +83,18 @@ impl ReadSelection {
             start_char,
             end_char,
         })
+    }
+
+    /// Builds the display-only approval preview for this parsed selection.
+    ///
+    /// Spec: PROTO-API-04, TOOL-API-04
+    pub(crate) fn approval_preview(&self) -> FileApprovalPreview {
+        FileApprovalPreview::Read {
+            start_line: self.start_line,
+            end_line: self.end_line,
+            start_char: self.start_char,
+            end_char: self.end_char,
+        }
     }
 
     /// Whether any explicit bound was supplied (bypassing only the 8,000-scalar default).

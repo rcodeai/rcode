@@ -21,7 +21,8 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, ContextManager, FileOperation,
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, ContextManager,
+    FileApprovalPreview, FileOperation,
     ImageInput, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
     ToolPresentationHints, ToolResultDisplay, VirtualFileChange, VirtualFileCommit,
     VirtualFileExpected, VirtualFileFeedback, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
@@ -153,6 +154,16 @@ impl AuthorizedFile {
     /// Spec: TOOL-API-06, PROTO-API-04
     pub(crate) fn within(&self) -> Option<&[PathBuf]> {
         self.within.as_deref()
+    }
+
+    /// Normalized requested path captured for this authorization.
+    ///
+    /// Used to bind an independently authorized preimage read to this edit target's authored
+    /// path without leaking a resolved alias.
+    ///
+    /// Spec: TOOL-API-04, TOOL-ACC-03
+    pub(crate) fn requested_path(&self) -> &Path {
+        &self.requested_path
     }
 
     /// Builds pinned containment roots for a forwarded disk terminal operation.
@@ -466,6 +477,53 @@ fn unstable_identity_error(path: &Path) -> CoreError {
     ))
 }
 
+/// Effective edit instructions carried by reference until an approval request is built.
+///
+/// Spec: PROTO-API-04, TOOL-API-04
+#[derive(Clone, Copy)]
+pub(crate) enum EditInstructionSource<'a> {
+    Structured(&'a Map<String, Value>),
+    Text(&'a str),
+}
+
+/// Invocation preview data carried cheaply by reference until a file approval is requested.
+///
+/// Spec: PROTO-API-04, TOOL-API-04, TOOL-API-06
+#[derive(Clone, Copy)]
+pub(crate) enum FileApprovalPreviewSource<'a> {
+    Read(ReadSelection),
+    EditPreimage,
+    Write(&'a str),
+    Edit {
+        mode: &'a str,
+        changes: EditInstructionSource<'a>,
+    },
+}
+
+impl FileApprovalPreviewSource<'_> {
+    /// Materializes the owned wire preview only when an approval request is actually built.
+    pub(crate) fn materialize(self) -> CoreResult<FileApprovalPreview> {
+        match self {
+            Self::Read(selection) => Ok(selection.approval_preview()),
+            Self::EditPreimage => Ok(FileApprovalPreview::EditPreimage),
+            Self::Write(content) => Ok(FileApprovalPreview::Write {
+                content: content.to_owned(),
+            }),
+            Self::Edit { mode, changes } => Ok(FileApprovalPreview::Edit {
+                mode: mode.to_owned(),
+                changes: match changes {
+                    EditInstructionSource::Structured(arguments) => {
+                        serde_json::to_string(arguments).map_err(|error| {
+                            policy::tool_error(format!("invalid edit preview: {error}"))
+                        })?
+                    }
+                    EditInstructionSource::Text(text) => text.to_owned(),
+                },
+            }),
+        }
+    }
+}
+
 /// Authorizes one read/write/edit operation and its optional move destination.
 ///
 /// Resolves the captured policy boundaries, normalizes the requested paths, resolves symlinks to
@@ -475,6 +533,7 @@ fn unstable_identity_error(path: &Path) -> CoreError {
 /// created before this returns `Ok`.
 ///
 /// Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03, PROTO-API-04
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize(
     scope: &Scope,
     policy: &WorkspacePolicy,
@@ -483,10 +542,12 @@ pub(crate) async fn authorize(
     destination: Option<&Path>,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
 ) -> CoreResult<AuthorizedFile> {
-    authorize_inner(scope, policy, action, path, destination, None, false, call_id, description, None).await
+    authorize_inner(scope, policy, action, path, destination, None, false, call_id, description, preview, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_with_resolved(
     scope: &Scope,
     policy: &WorkspacePolicy,
@@ -495,9 +556,10 @@ pub(crate) async fn authorize_with_resolved(
     destination: Option<&Path>,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
     resolved: Option<&mut Vec<(PathBuf, PathBuf)>>,
 ) -> CoreResult<AuthorizedFile> {
-    authorize_inner(scope, policy, action, path, destination, None, false, call_id, description, resolved).await
+    authorize_inner(scope, policy, action, path, destination, None, false, call_id, description, preview, resolved).await
 }
 
 /// Authorizes one forwarded disk route hop with additional required containment roots.
@@ -516,8 +578,9 @@ pub(crate) async fn authorize_disk_hop(
     within: Option<&[PathBuf]>,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
 ) -> CoreResult<AuthorizedFile> {
-    authorize_inner(scope, policy, action, path, None, within, true, call_id, description, None).await
+    authorize_inner(scope, policy, action, path, None, within, true, call_id, description, preview, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,6 +594,7 @@ async fn authorize_inner(
     checked: bool,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
     mut resolved: Option<&mut Vec<(PathBuf, PathBuf)>>,
 ) -> CoreResult<AuthorizedFile> {
     if let Some(roots) = within {
@@ -623,6 +687,7 @@ async fn authorize_inner(
             action,
             call_id,
             description,
+            preview,
             &requested_path,
             &resolved_path,
             &requested_destination,
@@ -680,12 +745,14 @@ fn first_outside_ceiling(
     resolved.to_path_buf()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request_file_approval(
     scope: &Scope,
     policy: &WorkspacePolicy,
     action: FileOperation,
     call_id: &str,
     description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
     requested_path: &Path,
     resolved_path: &Path,
     requested_destination: &Option<PathBuf>,
@@ -713,13 +780,15 @@ async fn request_file_approval(
     let description = description
         .filter(|description| !description.trim().is_empty())
         .unwrap_or_else(|| action_description(action));
-    let request = broker.request(
+    let preview = preview.materialize()?;
+    let request = broker.request_with_preview(
         caller.session_id.clone(),
         caller.agent_id.clone(),
         caller.turn_id.clone(),
         call_id.to_string(),
         description,
         operation,
+        preview,
     );
     let decision = tokio::select! {
         decision = request => decision,
@@ -1325,6 +1394,7 @@ impl ReadFileTool {
             None,
             &call_id,
             description.as_deref(),
+            FileApprovalPreviewSource::Read(selection),
         )
         .await?;
         let target = authorized.resolved_path.clone();
@@ -1985,6 +2055,7 @@ impl WriteFileTool {
         // Authorization resolves symlinks, evaluates rules over requested and resolved paths,
         // enforces the narrowed ceiling, and completes any approval wait before any directory or
         // file effect.
+        let authored_preview = FileApprovalPreviewSource::Write(content);
         let authorized = authorize(
             scope,
             workspace_policy,
@@ -1993,6 +2064,7 @@ impl WriteFileTool {
             None,
             &call_id,
             description.as_deref(),
+            authored_preview,
         )
         .await?;
         let target = authorized.resolved_path.clone();
@@ -2079,6 +2151,7 @@ async fn read_virtual_route(
         path,
         call_id,
         description,
+        FileApprovalPreviewSource::Read(*selection),
     )
     .await?;
     if chain.virtual_target().is_some() {
@@ -2329,6 +2402,7 @@ async fn write_virtual(
         path,
         call_id,
         description,
+        FileApprovalPreviewSource::Write(content),
     )
     .await?;
     if chain.virtual_target().is_some() {

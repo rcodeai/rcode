@@ -29,7 +29,7 @@ Extensions read the root `Arc<DataRoot>` service and use `DataStore::data_root()
 
 Session small data is owned exclusively by `rcode-session-store` under the session lease. DataStore delegates it through `current_session_data` and `open_session_data` and never stores session data beneath the data root. Extensions must use these provided services rather than writing session data globally.
 
-`rcode-context-management` owns request compaction, usage status, the `context://` virtual-file provider, and image normalization. Chatbot and daemon include both `rcode-data-store` and `rcode-context-management`; minimal includes neither. Optional context features and image-bearing requests fail explicitly when the extension is absent.
+`rcode-context-management` owns request compaction, five independent context status keys, the `context://` virtual-file provider, and image normalization. Chatbot and daemon include both `rcode-data-store` and `rcode-context-management`; minimal includes neither. Optional context features and image-bearing requests fail explicitly when the extension is absent.
 
 `rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route.
 
@@ -275,6 +275,8 @@ An extension contribution that masks an overlay entry causes ordinary save to wa
 
 Owners register static `PresentationDeclaration`s and fixed `CONFIG_CONTRACT_PRESENTATION` callbacks during `init` (`CQC-API-02`). Declared typed settings are public by default through owner-projected typed values; owners explicitly hide a named field or an opaque subtree, and hide takes precedence over disclosure.
 
+Owner metadata may attach immutable static Markdown with `with_guide` and closed public-metadata appendices with `with_guide_sources`. Declarations store only the `Copy` variants `GuideSource::StatusVariables`, `GuideSource::ToolNames`, and `GuideSource::VirtualPrefixes`, never callbacks. Definitions include `guide_uri` when a static guide or nonempty guide sources exist. Guide reads resolve appendices sorted and escaped from current public registries only.
+
 Shared configuration code and frontends do not hardcode visibility by field, path, owner, or domain.
 
 Unrecognized keys are listed by name only from the admitted effective snapshot.
@@ -321,7 +323,9 @@ The built-in `edit` tool uses `TOOL_PRIMARY_MODEL`, agent identity, and captured
 
 ## Status bar providers
 
-In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Provider strings are returned as raw values; display formats and timezone choices apply only in a rendering client to built-in placeholders and never to provider-supplied markup.
+In `init`, a custom extension obtains the shared root `StatusBarRegistry` through `scope.get_or_init_service` and registers an `Arc<dyn StatusBarItemProvider>` under a unique key. Duplicate keys fail registration. `declaration()` returns public key, description, `StatusValueKind`, and `StatusValueDemand` metadata; `value(&StatusDisplayInput<'_>)` is a synchronous, zero-I/O pure projection and never receives a `Scope`, services, raw configuration, or disk/network access.
+
+Selections resolve registered base keys before `|format`; unregistered expressions remain absent. Demand unions only selected declarations, and rendering clients apply formats according to the declared kind, including Count `hide_zero`, never to literals or provider markup. Path keys declare `paths` demand from captured `StatusPaths`.
 
 Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh.
 

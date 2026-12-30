@@ -32,7 +32,8 @@ use rcode_protocol::{
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
     SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
-    StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
+    StatusDisplayInput, StatusPaths, StatusValueDemand, StatusValueKind,
+    StatusVariableDeclaration, StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
     SegmentedCandidate, TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
     ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
     ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference,
@@ -47,8 +48,8 @@ use rcode_protocol::{
     SubagentMessage, SubagentSummary, SubagentView,
 };
 use rcode_protocol::{
-    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileOperation,
-    ShellOperationKind,
+    ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable, FileApprovalPreview,
+    FileOperation, ShellOperationKind,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2301,22 +2302,225 @@ impl MetricsReader for MockMetrics {
     }
 }
 
-struct FixedStatusProvider {
-    key: &'static str,
-    value: Option<&'static str>,
-    requested_sessions: Arc<Mutex<Vec<Option<String>>>>,
+struct InputStatusProvider<F> {
+    declaration: StatusVariableDeclaration,
+    value: F,
 }
 
-impl StatusBarItemProvider for FixedStatusProvider {
-    fn key(&self) -> &'static str {
-        self.key
+impl<F> StatusBarItemProvider for InputStatusProvider<F>
+where
+    F: Fn(&StatusDisplayInput<'_>) -> Option<String> + Send + Sync,
+{
+    fn declaration(&self) -> StatusVariableDeclaration {
+        self.declaration
     }
 
-    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
-        lock_or_recover(&self.requested_sessions)
-            .push(session_id.map(|session_id| session_id.0.clone()));
-        self.value.map(|value| value.to_string())
+    fn value(&self, input: &StatusDisplayInput<'_>) -> Option<String> {
+        (self.value)(input)
     }
+}
+
+fn status_declaration(
+    key: &'static str,
+    kind: StatusValueKind,
+    demand: StatusValueDemand,
+) -> StatusVariableDeclaration {
+    StatusVariableDeclaration {
+        key,
+        description: "test status provider",
+        kind,
+        demand,
+    }
+}
+
+fn register_status_provider<F>(
+    scope: &Scope,
+    key: &'static str,
+    kind: StatusValueKind,
+    demand: StatusValueDemand,
+    value: F,
+) where
+    F: Fn(&StatusDisplayInput<'_>) -> Option<String> + Send + Sync + 'static,
+{
+    let registry = scope.get_or_init_service(|| Arc::new(StatusBarRegistry::default()));
+    registry
+        .register(Arc::new(InputStatusProvider {
+            declaration: status_declaration(key, kind, demand),
+            value,
+        }))
+        .expect("register status provider");
+}
+
+fn register_standard_status_providers(scope: &Scope) {
+    register_status_provider(
+        scope,
+        "session",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            session_metadata: true,
+            ..Default::default()
+        },
+        |input| {
+            let session_id = input.session_id?;
+            let title = input
+                .title
+                .and_then(|title| rcode_protocol::safe_status_title(title, std::iter::once(session_id)));
+            Some(
+                title
+                    .map(|title| title.into_owned())
+                    .unwrap_or_else(|| "session".to_string()),
+            )
+        },
+    );
+    register_status_provider(
+        scope,
+        "role",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            session_metadata: true,
+            ..Default::default()
+        },
+        |input| Some(input.role.unwrap_or_default().to_string()),
+    );
+    register_status_provider(
+        scope,
+        "busy",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            session_activity: true,
+            ..Default::default()
+        },
+        |input| input.busy.map(|busy| busy.to_string()),
+    );
+    register_status_provider(
+        scope,
+        "turn_status",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            session_activity: true,
+            ..Default::default()
+        },
+        |input| {
+            input.session_id?;
+            if input.busy == Some(true) || input.turn_active == Some(true) {
+                Some("turn running".to_string())
+            } else if input.busy == Some(false) && input.turn_active == Some(false) {
+                Some(String::new())
+            } else {
+                None
+            }
+        },
+    );
+    register_status_provider(
+        scope,
+        "session_state",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            session_metadata: true,
+            session_activity: true,
+            ..Default::default()
+        },
+        |input| {
+            if input.session_id.is_none() {
+                return Some("unknown".to_string());
+            }
+            if input.busy == Some(true) || input.turn_active == Some(true) {
+                Some("busy".to_string())
+            } else if input.created_at_ms.is_some()
+                && input.busy == Some(false)
+                && input.turn_active == Some(false)
+            {
+                Some("idle".to_string())
+            } else {
+                Some("unknown".to_string())
+            }
+        },
+    );
+    register_status_provider(
+        scope,
+        "model",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            primary_model: true,
+            ..Default::default()
+        },
+        |input| input.primary_model.map(|model| model.to_string()),
+    );
+    register_status_provider(
+        scope,
+        "background_busy_count",
+        StatusValueKind::Count,
+        StatusValueDemand {
+            background_busy_count: true,
+            ..Default::default()
+        },
+        |input| input.background_busy_count.map(|count| count.to_string()),
+    );
+    register_status_provider(
+        scope,
+        "live_session_count",
+        StatusValueKind::Count,
+        StatusValueDemand {
+            live_session_count: true,
+            ..Default::default()
+        },
+        |input| input.live_session_count.map(|count| count.to_string()),
+    );
+    register_status_provider(
+        scope,
+        "recorded_root_turns",
+        StatusValueKind::Count,
+        StatusValueDemand {
+            turn_metrics_summary: true,
+            ..Default::default()
+        },
+        |input| input.summary.map(|summary| summary.root_turns.to_string()),
+    );
+    register_status_provider(
+        scope,
+        "cache_rate",
+        StatusValueKind::Ratio,
+        StatusValueDemand {
+            turn_metrics_summary: true,
+            ..Default::default()
+        },
+        |input| {
+            let summary = input.summary?;
+            let usage = summary.totals.cache_usage?;
+            if usage.input_tokens == 0 || usage.cache_read_input_tokens > usage.input_tokens {
+                return None;
+            }
+            Some(format!(
+                "{}",
+                usage.cache_read_input_tokens as f64 / usage.input_tokens as f64
+            ))
+        },
+    );
+    register_status_provider(
+        scope,
+        "context_used_tokens",
+        StatusValueKind::Count,
+        StatusValueDemand {
+            context: true,
+            ..Default::default()
+        },
+        |input| {
+            input
+                .context
+                .and_then(|context| context.used_tokens)
+                .map(|tokens| tokens.to_string())
+        },
+    );
+    register_status_provider(
+        scope,
+        "config_version",
+        StatusValueKind::Count,
+        StatusValueDemand {
+            config_version: true,
+            ..Default::default()
+        },
+        |input| input.config_version.map(|version| version.to_string()),
+    );
 }
 
 
@@ -4180,6 +4384,505 @@ async fn approval_rpc_fences_reattached_session_and_stale_close() {
 }
 
 #[tokio::test]
+async fn approval_list_inlines_preview_and_pages_overflow_at_exact_reply_boundary() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+
+    async fn raw_list(client: &mut DuplexJsonClient, session: &str, id: &str) -> Value {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "approval.list",
+            "params": { "session_id": session },
+        });
+        let bytes = serde_json::to_vec(&frame).expect("serialize raw request");
+        client.write_raw_line(&bytes).await;
+        client.read_next_frame().await
+    }
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+    let session_id = SessionId::new(&session);
+    let file_operation = || ApprovalOperation::File {
+        action: FileOperation::Write,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("out.txt"),
+        resolved_path: PathBuf::from("/workspace/out.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+
+    let mut probe = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-a"),
+        "call-probe".into(),
+        "write preview",
+        file_operation(),
+        FileApprovalPreview::Write { content: "a".into() },
+    ));
+    assert_pending_once(probe.as_mut());
+    let small_frame = raw_list(&mut owner, &session, "boundary-id").await;
+    assert_eq!(small_frame["result"][0]["call_id"], "call-probe");
+    assert_eq!(
+        small_frame["result"][0]["preview"],
+        json!({"kind": "write", "content": "a"})
+    );
+    assert!(small_frame["result"][0].get("preview_paged").is_none());
+    let small_len = serde_json::to_vec(&small_frame).expect("serialize inline frame").len();
+    let probe_id = small_frame["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let allow_probe = owner
+        .send_request("approval.respond", json!({"request_id": probe_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_probe).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), probe.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+
+    let fit_len = crate::outbound::MAX_FRAME_BYTES - small_len;
+    let mut fit = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-a"),
+        "call-bound".into(),
+        "write preview",
+        file_operation(),
+        FileApprovalPreview::Write { content: "a".repeat(fit_len) },
+    ));
+    assert_pending_once(fit.as_mut());
+    let fit_frame = raw_list(&mut owner, &session, "boundary-id").await;
+    assert_eq!(fit_frame["result"][0]["call_id"], "call-bound");
+    assert!(fit_frame["result"][0].get("preview_paged").is_none());
+    assert_eq!(
+        fit_frame["result"][0]["preview"]["content"].as_str().unwrap().len(),
+        fit_len
+    );
+    let fit_id = fit_frame["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let allow_fit = owner
+        .send_request("approval.respond", json!({"request_id": fit_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_fit).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), fit.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+
+    let mut overflow = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-a"),
+        "call-boun2".into(),
+        "write preview",
+        file_operation(),
+        FileApprovalPreview::Write { content: "a".repeat(fit_len + 1) },
+    ));
+    let mut shell = Box::pin(broker.request(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-a"),
+        "call-shell".into(),
+        "write preview",
+        ApprovalOperation::Shell {
+            kind: ShellOperationKind::External,
+            target: "printf".into(),
+            args: vec!["%s".into(), "hello".into()],
+            cwd: PathBuf::from("/workspace"),
+            command: "printf '%s' hello".into(),
+            shell_type: "bash".into(),
+        },
+    ));
+    assert_pending_once(overflow.as_mut());
+    assert_pending_once(shell.as_mut());
+    let paged_frame = raw_list(&mut owner, &session, "boundary-id").await;
+    let items = paged_frame["result"].as_array().expect("paged approval list");
+    assert_eq!(items.len(), 2);
+    let preview_item = items.iter().find(|item| item["call_id"] == "call-boun2").unwrap();
+    assert!(preview_item.get("preview").is_none());
+    assert_eq!(preview_item["preview_paged"], json!(true));
+    assert_eq!(preview_item["operation"], json!({
+        "type": "file",
+        "action": "write",
+        "workspace_root": "/workspace",
+        "path": "out.txt",
+        "resolved_path": "/workspace/out.txt",
+    }));
+    let shell_item = items.iter().find(|item| item["call_id"] == "call-shell").unwrap();
+    assert!(shell_item.get("preview").is_none());
+    assert!(shell_item.get("preview_paged").is_none());
+    assert_eq!(shell_item["operation"]["type"], "shell");
+    let overflow_id = preview_item["request_id"].as_str().unwrap().to_owned();
+    let shell_id = shell_item["request_id"].as_str().unwrap().to_owned();
+    let allow_overflow = owner
+        .send_request("approval.respond", json!({"request_id": overflow_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_overflow).await.0["result"], json!({}));
+    let allow_shell = owner
+        .send_request("approval.respond", json!({"request_id": shell_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_shell).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), overflow.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), shell.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
+}
+
+#[tokio::test]
+async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_and_stale() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut foreign, foreign_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+    let session_id = SessionId::new(&session);
+    let file_operation = || ApprovalOperation::File {
+        action: FileOperation::Write,
+        workspace_root: PathBuf::from("/workspace"),
+        path: PathBuf::from("notes.txt"),
+        resolved_path: PathBuf::from("/workspace/notes.txt"),
+        destination: None,
+        resolved_destination: None,
+    };
+
+    let preview = FileApprovalPreview::Write {
+        content: "你好😀\n\"\\\tabc".repeat(8),
+    };
+    let expected = serde_json::to_string(&preview).expect("serialize preview");
+    let mut pending = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-preview"),
+        "call-preview".into(),
+        "write notes",
+        file_operation(),
+        preview.clone(),
+    ));
+    assert_pending_once(pending.as_mut());
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    assert_eq!(listed["result"][0]["preview"], serde_json::to_value(&preview).unwrap());
+    assert!(listed["result"][0].get("preview_paged").is_none());
+    let request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+
+    let mut offset = 0usize;
+    let mut reconstructed = String::new();
+    let mut pages = 0usize;
+    loop {
+        let id = owner
+            .send_request(
+                "approval.preview.read",
+                json!({
+                    "session_id": session,
+                    "request_id": request_id,
+                    "offset": offset,
+                    "limit": 5,
+                }),
+            )
+            .await;
+        let (page, _) = owner.read_until_response(id).await;
+        assert!(page.get("error").is_none(), "preview page failed: {page}");
+        let content = page["result"]["content"].as_str().expect("preview content");
+        assert!(content.chars().count() <= 5);
+        reconstructed.push_str(content);
+        pages += 1;
+        if let Some(next) = page["result"].get("next_offset") {
+            let next = next.as_u64().expect("numeric next offset") as usize;
+            assert_eq!(next, offset + content.len());
+            assert!(next < expected.len());
+            offset = next;
+        } else {
+            assert_eq!(offset + content.len(), expected.len());
+            break;
+        }
+    }
+    assert_eq!(reconstructed, expected);
+    assert!(pages > 3);
+
+    let char_start = expected.find('你').expect("multibyte preview content");
+    for invalid in [
+        json!({"session_id": session, "request_id": request_id, "offset": char_start + 1}),
+        json!({"session_id": session, "request_id": request_id, "offset": expected.len() + 1}),
+        json!({"session_id": session, "request_id": request_id, "offset": -1}),
+        json!({"session_id": session, "request_id": request_id, "offset": "1"}),
+        json!({"session_id": session, "request_id": request_id, "offset": null}),
+        json!({"session_id": session, "request_id": request_id, "limit": 0}),
+        json!({"session_id": session, "request_id": request_id, "limit": 16_385}),
+        json!({"session_id": session, "request_id": request_id, "limit": -1}),
+        json!({"session_id": session, "request_id": request_id, "limit": null}),
+        json!({"session_id": session, "request_id": request_id, "extra": true}),
+    ] {
+        let id = owner.send_request("approval.preview.read", invalid).await;
+        let (response, _) = owner.read_until_response(id).await;
+        assert_fixed_error(&response, -32602, "Invalid params");
+    }
+
+    let foreign_read = foreign
+        .send_request(
+            "approval.preview.read",
+            json!({"session_id": session, "request_id": request_id}),
+        )
+        .await;
+    assert_fixed_error(
+        &foreign.read_until_response(foreign_read).await.0,
+        -32000,
+        "Operation failed",
+    );
+    let create_other = owner.send_request("session.create", json!({})).await;
+    let (created_other, _) = owner.read_until_response(create_other).await;
+    let other_session = created_other["result"]["outcome"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let subscribe_other = foreign
+        .send_request("approval.subscribe", json!({"session_id": other_session}))
+        .await;
+    assert!(foreign.read_until_response(subscribe_other).await.0.get("result").is_some());
+    let foreign_owned = foreign
+        .send_request(
+            "approval.preview.read",
+            json!({"session_id": other_session, "request_id": request_id}),
+        )
+        .await;
+    assert_fixed_error(
+        &foreign.read_until_response(foreign_owned).await.0,
+        -32000,
+        "Operation failed",
+    );
+
+    let mut shell = Box::pin(broker.request(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-shell"),
+        "call-shell".into(),
+        "run shell",
+        ApprovalOperation::Shell {
+            kind: ShellOperationKind::External,
+            target: "ls".into(),
+            args: vec!["-la".into()],
+            cwd: PathBuf::from("/workspace"),
+            command: "ls -la".into(),
+            shell_type: "bash".into(),
+        },
+    ));
+    assert_pending_once(shell.as_mut());
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let shell_id = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["call_id"] == "call-shell")
+        .and_then(|item| item["request_id"].as_str())
+        .unwrap()
+        .to_owned();
+    let no_preview = owner
+        .send_request(
+            "approval.preview.read",
+            json!({"session_id": session, "request_id": shell_id}),
+        )
+        .await;
+    assert_fixed_error(
+        &owner.read_until_response(no_preview).await.0,
+        -32000,
+        "Operation failed",
+    );
+    let allow_shell = owner
+        .send_request("approval.respond", json!({"request_id": shell_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_shell).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), shell.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+
+    let allow_preview = owner
+        .send_request("approval.respond", json!({"request_id": request_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_preview).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+    let stale = owner
+        .send_request(
+            "approval.preview.read",
+            json!({"session_id": session, "request_id": request_id}),
+        )
+        .await;
+    assert_fixed_error(
+        &owner.read_until_response(stale).await.0,
+        -32000,
+        "Operation failed",
+    );
+
+    let large_preview = FileApprovalPreview::Write { content: "b".repeat(20_000) };
+    let large_expected = serde_json::to_string(&large_preview).expect("serialize large preview");
+    let mut large_pending = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-large"),
+        "call-large".into(),
+        "write large",
+        file_operation(),
+        large_preview,
+    ));
+    assert_pending_once(large_pending.as_mut());
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let large_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let first = owner
+        .send_request(
+            "approval.preview.read",
+            json!({"session_id": session, "request_id": large_id}),
+        )
+        .await;
+    let (first_page, _) = owner.read_until_response(first).await;
+    let first_content = first_page["result"]["content"].as_str().unwrap();
+    assert_eq!(first_content.chars().count(), 16_384);
+    let next_offset = first_page["result"]["next_offset"].as_u64().unwrap() as usize;
+    assert_eq!(next_offset, 16_384);
+    let second = owner
+        .send_request(
+            "approval.preview.read",
+            json!({
+                "session_id": session,
+                "request_id": large_id,
+                "offset": next_offset,
+                "limit": 16_384,
+            }),
+        )
+        .await;
+    let (second_page, _) = owner.read_until_response(second).await;
+    assert!(second_page["result"].get("next_offset").is_none());
+    let second_content = second_page["result"]["content"].as_str().unwrap();
+    assert_eq!(
+        format!("{first_content}{second_content}"),
+        large_expected
+    );
+    let allow_large = owner
+        .send_request("approval.respond", json!({"request_id": large_id, "allow": true}))
+        .await;
+    assert_eq!(owner.read_until_response(allow_large).await.0["result"], json!({}));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), large_pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Allow
+    );
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
+    finish_run(foreign_task).await.expect("foreign connection shutdown");
+}
+
+#[tokio::test]
+async fn approval_preview_read_revalidates_live_session_and_owner_each_page() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller.clone()).expect("register controller");
+    let broker = Arc::new(ApprovalBroker::new());
+    scope.register_service::<ApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let session_id = SessionId::new(&session);
+    let old_scope = controller.session_scope(&session_id).expect("created live session scope");
+    let subscribe = owner.send_request("approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+
+    let mut pending = Box::pin(broker.request_with_preview(
+        session_id.clone(),
+        AgentId::new("child"),
+        TurnId::new("turn-fence"),
+        "call-fence".into(),
+        "write fenced preview",
+        ApprovalOperation::File {
+            action: FileOperation::Write,
+            workspace_root: PathBuf::from("/workspace"),
+            path: PathBuf::from("fenced.txt"),
+            resolved_path: PathBuf::from("/workspace/fenced.txt"),
+            destination: None,
+            resolved_destination: None,
+        },
+        FileApprovalPreview::Write { content: "fencing 内容😀".repeat(4) },
+    ));
+    assert_pending_once(pending.as_mut());
+    let list = owner.send_request("approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let first = owner
+        .send_request(
+            "approval.preview.read",
+            json!({
+                "session_id": session,
+                "request_id": request_id,
+                "offset": 0,
+                "limit": 4,
+            }),
+        )
+        .await;
+    let (first_page, _) = owner.read_until_response(first).await;
+    let next_offset = first_page["result"]["next_offset"].as_u64().unwrap();
+
+    let replacement_scope = controller.replace_session_scope(&session_id);
+    assert_ne!(old_scope.id(), replacement_scope.id());
+    let stale_page = owner
+        .send_request(
+            "approval.preview.read",
+            json!({
+                "session_id": session,
+                "request_id": request_id,
+                "offset": next_offset,
+                "limit": 4,
+            }),
+        )
+        .await;
+    assert_fixed_error(
+        &owner.read_until_response(stale_page).await.0,
+        -32000,
+        "Operation failed",
+    );
+    assert_pending_once(pending.as_mut());
+
+    broker.close_session(&session_id);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending.as_mut()).await.unwrap(),
+        ApprovalDecision::Unavailable(ApprovalUnavailable::SessionClosed)
+    );
+
+    scope.request_shutdown();
+    finish_run(owner_task).await.expect("owner connection shutdown");
+}
+
+#[tokio::test]
 async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
     let scope = Scope::new_root(document(&creator_config()));
     let controller = Arc::new(MockController::new(&scope));
@@ -4311,59 +5014,64 @@ async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
 }
 
 #[tokio::test]
-async fn status_get_returns_key_order_and_filters_empty_rendered_values() {
+async fn status_get_endpoint_is_removed_without_alias() {
     let scope = Scope::new_root(document(&creator_config()));
-    let registry = Arc::new(StatusBarRegistry::new());
-    let requested_sessions = Arc::new(Mutex::new(Vec::new()));
-    for (key, value) in [
-        ("zeta", Some("last")),
-        ("middle", Some("")),
-        ("alpha", Some("first")),
-        ("omitted", None),
-    ] {
-        registry
-            .register(Arc::new(FixedStatusProvider {
-                key,
-                value,
-                requested_sessions: Arc::clone(&requested_sessions),
-            }))
-            .expect("register status provider");
-    }
-    scope
-        .register_service::<StatusBarRegistry>(registry)
-        .expect("register status registry");
     let (mut client, run_task) = creator_client(&scope).await;
 
-    let id = client
-        .send_request("status.get", json!({ "session_id": "session-status" }))
-        .await;
-    let (response, notifications) = client.read_until_response(id).await;
-
-    assert_eq!(
-        response["result"]["items"],
-        json!({ "alpha": "first", "middle": "", "zeta": "last" })
-    );
-    assert_eq!(response["result"]["rendered"], json!(["first", "last"]));
-    assert_eq!(
-        *lock_or_recover(&requested_sessions),
-        vec![Some("session-status".to_string()); 4]
-    );
-    assert!(notifications.is_empty());
+    for params in [json!({}), json!({ "session_id": "session-status" })] {
+        let id = client.send_request("status.get", params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert_fixed_error(&response, -32601, "Method not found");
+        assert!(response.get("result").is_none());
+        assert!(!response.to_string().contains("items"));
+        assert!(!response.to_string().contains("rendered"));
+        assert!(notifications.is_empty());
+    }
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("status daemon shutdown");
 }
 
 #[tokio::test]
-async fn status_get_returns_empty_without_a_registry() {
-    let scope = Scope::new_root(document(&creator_config()));
-    let (mut client, run_task) = creator_client(&scope).await;
+async fn status_top_get_returns_empty_values_without_a_registry() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "top_status_bar": ["{session}"] }),
+    ));
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    let session_id = "status-no-registry";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
 
-    let id = client.send_request("status.get", json!({})).await;
+    let id = client
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
     let (response, notifications) = client.read_until_response(id).await;
-
-    assert_eq!(response["result"], json!({ "items": {}, "rendered": [] }));
+    assert_eq!(
+        response["result"],
+        json!({ "template": ["{session}"], "values": {} })
+    );
     assert!(notifications.is_empty());
+    let calls = controller.calls();
+    assert_eq!(
+        calls.live_status_calls,
+        vec![(session_id.to_string(), false)]
+    );
+    assert!(calls.paths_calls.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("status daemon shutdown");
@@ -8342,6 +9050,7 @@ struct ApiTestControllerCalls {
     stored_list_calls: usize,
     attach_calls: Vec<String>,
     live_status_calls: Vec<(String, bool)>,
+    paths_calls: Vec<String>,
     active_list_calls: usize,
     summary_calls: Vec<String>,
     turn_metrics_page_calls: Vec<(String, Option<String>, usize)>,
@@ -8363,6 +9072,7 @@ struct ApiTestController {
     fail_active_list: std::sync::atomic::AtomicBool,
     fail_summary: std::sync::atomic::AtomicBool,
     status_read_gate: Mutex<Option<(usize, Arc<TestDispatchGate>)>>,
+    summary_gate: Mutex<Option<Arc<TestDispatchGate>>>,
     metrics_page_gate: Mutex<Option<Arc<TestDispatchGate>>>,
     metrics_record_gate: Mutex<Option<Arc<TestDispatchGate>>>,
     turn_status_override: Mutex<Option<Option<TurnMetricsView>>>,
@@ -8389,6 +9099,7 @@ impl ApiTestController {
             fail_active_list: std::sync::atomic::AtomicBool::new(false),
             fail_summary: std::sync::atomic::AtomicBool::new(false),
             status_read_gate: Mutex::new(None),
+            summary_gate: Mutex::new(None),
             metrics_page_gate: Mutex::new(None),
             metrics_record_gate: Mutex::new(None),
             turn_status_override: Mutex::new(None),
@@ -8457,6 +9168,10 @@ impl ApiTestController {
     }
     fn gate_live_status_call(&self, call_index: usize, gate: Arc<TestDispatchGate>) {
         *lock_or_recover(&self.status_read_gate) = Some((call_index, gate));
+    }
+
+    fn gate_summary_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.summary_gate) = Some(gate);
     }
 
     fn set_turn_metrics_records(
@@ -8627,6 +9342,20 @@ impl SessionController for ApiTestController {
         Ok(lock_or_recover(&self.live)
             .get(&session_id.0)
             .map(|session| session.status.clone()))
+    }
+
+    fn live_status_paths(&self, session_id: &SessionId) -> Option<StatusPaths> {
+        lock_or_recover(&self.calls)
+            .paths_calls
+            .push(session_id.0.clone());
+        lock_or_recover(&self.live)
+            .get(&session_id.0)
+            .map(|session| StatusPaths {
+                scope_id: session.status.scope_id,
+                directory: session.meta.directory.clone(),
+                workspace_root: None,
+                base_directory: None,
+            })
     }
 
     async fn list_subagents(
@@ -8922,6 +9651,16 @@ impl SessionController for ApiTestController {
                 extension: "api_test".to_string(),
                 message: "private summary failure".to_string(),
             });
+        }
+        let gate = { lock_or_recover(&self.summary_gate).take() };
+        if let Some(gate) = gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test summary gate proceed semaphore closed");
+            permit.forget();
         }
         Ok(lock_or_recover(&self.live)
             .get(&session_id.0)
@@ -11521,7 +12260,7 @@ async fn standalone_frontend_status_templates_project_and_reject_invalid_shapes(
     let scope = Scope::new_root(root_document(json!({
         "frontend": {
             "top_status_bar": ["{session}"],
-            "status_bar": ["{background_busy}"],
+            "status_bar": ["{background_busy_count}"],
             "turn_footer": ["{turn_output_tokens}"],
         },
         "frontend_cli": {
@@ -11546,6 +12285,7 @@ async fn standalone_frontend_status_templates_project_and_reject_invalid_shapes(
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
 
     let top = crate::status_api::read(&scope, crate::status_api::Bar::Top, &session)
         .await
@@ -11556,12 +12296,10 @@ async fn standalone_frontend_status_templates_project_and_reject_invalid_shapes(
     let bottom = crate::status_api::read(&scope, crate::status_api::Bar::Bottom, &session)
         .await
         .expect("read standalone shared bottom template");
-    assert_eq!(bottom["template"], json!(["{background_busy}"]));
-    assert!(
-        !bottom["values"]["background_busy"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty()
+    assert_eq!(bottom["template"], json!(["{background_busy_count}"]));
+    assert_eq!(
+        bottom["values"],
+        json!({ "background_busy_count": "2" })
     );
     assert!(crate::status_api::mentions_background_busy(
         &scope,
@@ -11609,14 +12347,14 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
             "{session}",
             "{session_state}",
             "{turn_status}",
-            "{provider_secret}"
+            "{unknown_provider}"
         ],
         "status_bar": [
-            "{background_busy}",
+            "{background_busy_count}",
             "{live_session_count}",
             "{recorded_root_turns}",
             "{input_tokens}",
-            "{provider_secret}"
+            "{unknown_provider}"
         ]
     });
     let scope = Scope::new_root(api_test_document(&config, frontend_cli));
@@ -11637,18 +12375,19 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
     let provider_calls = Arc::new(Mutex::new(Vec::new()));
-    let registry = Arc::new(StatusBarRegistry::new());
-    registry
-        .register(Arc::new(FixedStatusProvider {
-            key: "provider_secret",
-            value: Some("private-provider-value"),
-            requested_sessions: Arc::clone(&provider_calls),
-        }))
-        .expect("register provider");
-    scope
-        .register_service::<StatusBarRegistry>(registry)
-        .expect("register status registry");
+    let unused_calls = Arc::clone(&provider_calls);
+    register_status_provider(
+        &scope,
+        "unused_provider",
+        StatusValueKind::Count,
+        StatusValueDemand::default(),
+        move |input| {
+            lock_or_recover(&unused_calls).push(input.session_id.map(|id| id.0.clone()));
+            Some("private-provider-value".to_string())
+        },
+    );
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
@@ -11670,7 +12409,7 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
             "{session}",
             "{session_state}",
             "{turn_status}",
-            "{provider_secret}"
+            "{unknown_provider}"
         ])
     );
     assert_eq!(
@@ -11705,11 +12444,11 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
     assert_eq!(
         bottom["result"]["template"],
         json!([
-            "{background_busy}",
+            "{background_busy_count}",
             "{live_session_count}",
             "{recorded_root_turns}",
             "{input_tokens}",
-            "{provider_secret}"
+            "{unknown_provider}"
         ])
     );
     assert_eq!(
@@ -11721,12 +12460,9 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
     );
     assert_eq!(bottom["result"]["values"]["live_session_count"], "1");
     assert_eq!(bottom["result"]["values"]["recorded_root_turns"], "7");
+    assert_eq!(bottom["result"]["values"]["background_busy_count"], "2");
     assert!(bottom["result"]["values"].get("input_tokens").is_none());
-    assert!(!bottom["result"]["values"]["background_busy"]
-        .as_str()
-        .unwrap_or_default()
-        .is_empty());
-    assert!(bottom["result"]["values"].get("provider_secret").is_none());
+    assert!(bottom["result"]["values"].get("unknown_provider").is_none());
     assert!(notifications.is_empty());
     assert_eq!(controller.calls().summary_calls, vec![session_id]);
     assert_eq!(controller.calls().active_list_calls, 1);
@@ -11767,7 +12503,7 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
         drain_and_collect_health(extension.as_ref(), &scope, &mut client)
             .await
             .is_empty(),
-        "status.get must not add an ordinary session subscription"
+        "status reads must not add an ordinary session subscription"
     );
 
 
@@ -11813,6 +12549,7 @@ async fn status_template_edges_use_shared_demand_without_extra_reads() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
 
     let response = crate::status_api::read(&scope, crate::status_api::Bar::Top, &session_id)
         .await
@@ -11847,7 +12584,7 @@ async fn status_template_edges_use_shared_demand_without_extra_reads() {
         bottom["template"],
         json!([
             "{turn_status}",
-            "{background_busy}",
+            "{background_busy_count|hide_zero} background busy",
             "{model}",
             "config v{config_version}",
             "cache rate {cache_rate|percent}"
@@ -11857,7 +12594,7 @@ async fn status_template_edges_use_shared_demand_without_extra_reads() {
         bottom["values"],
         json!({
             "turn_status": "",
-            "background_busy": "3 background session(s) busy",
+            "background_busy_count": "3",
             "config_version": "1",
             "cache_rate": "0.25"
         })
@@ -11894,8 +12631,8 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
             "{provider_secret|custom}"
         ],
         "status_bar": [
-            "{background_busy|compact}",
-            "{background_busy|grouped}",
+            "{background_busy_count|compact}",
+            "{background_busy_count|grouped}",
             "{recorded_root_turns|grouped}",
             "{recorded_root_turns|compact}",
             "{cache_rate}",
@@ -11961,6 +12698,7 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
 
     let top = crate::status_api::read(&scope, crate::status_api::Bar::Top, &session_id)
         .await
@@ -11986,7 +12724,7 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
     assert_eq!(
         bottom["values"],
         json!({
-            "background_busy": "3 background session(s) busy",
+            "background_busy_count": "3",
             "recorded_root_turns": "1234",
             "cache_rate": "0.25"
         })
@@ -12028,6 +12766,305 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
 }
 
 #[tokio::test]
+async fn status_get_selects_registered_custom_count_provider_and_omits_unknown_and_removed_keys() {
+    let config = api_test_config();
+    let template = json!([
+        "{custom_count}",
+        "{custom_count|grouped}",
+        "{custom_count|hide_zero}",
+        "{unknown_key}",
+        "{background_busy}",
+        "{context}"
+    ]);
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "top_status_bar": template.clone() }),
+    ));
+    let session_id = "custom-count-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let closure_observed = Arc::clone(&observed);
+    register_status_provider(
+        &scope,
+        "custom_count",
+        StatusValueKind::Count,
+        StatusValueDemand {
+            session_activity: true,
+            ..Default::default()
+        },
+        move |input| {
+            lock_or_recover(&closure_observed).push((
+                input.session_id.is_some(),
+                input.title.is_some(),
+                input.busy,
+                input.turn_active,
+                input.config_version,
+                input.paths.is_some(),
+            ));
+            input.busy.map(|_| "0007".to_string())
+        },
+    );
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["template"], template);
+    assert_eq!(
+        response["result"]["values"],
+        json!({ "custom_count": "0007" })
+    );
+    assert!(notifications.is_empty());
+    assert_eq!(
+        *lock_or_recover(&observed),
+        vec![(true, false, Some(false), Some(false), None, false)]
+    );
+    let calls = controller.calls();
+    assert_eq!(
+        calls.live_status_calls,
+        vec![(session_id.to_string(), false)]
+    );
+    assert!(calls.paths_calls.is_empty());
+    assert!(calls.summary_calls.is_empty());
+    assert_eq!(calls.active_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_get_sanitizes_provider_output_and_blocks_known_session_id_leakage() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({
+            "top_status_bar": ["{session}", "{test_text}", "{test_id}"]
+        }),
+    ));
+    let session_id = "leaky-status-session";
+    let session_scope = scope.fork();
+    let mut meta = session_meta(session_id);
+    meta.title = Some(format!("Title exposing {session_id}"));
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    register_standard_status_providers(&scope);
+    register_status_provider(
+        &scope,
+        "test_text",
+        StatusValueKind::Text,
+        StatusValueDemand::default(),
+        |_| Some("line1\nline2\u{7}end".to_string()),
+    );
+    register_status_provider(
+        &scope,
+        "test_id",
+        StatusValueKind::Text,
+        StatusValueDemand::default(),
+        |input| Some(format!("id={}", input.session_id?.0)),
+    );
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert_eq!(
+        response["result"]["values"],
+        json!({
+            "session": "session",
+            "test_text": "line1 line2 end"
+        })
+    );
+    assert!(!response.to_string().contains(session_id));
+    assert!(notifications.is_empty());
+    let calls = controller.calls();
+    assert_eq!(
+        calls.live_status_calls,
+        vec![(session_id.to_string(), false)]
+    );
+    assert!(calls.paths_calls.is_empty());
+    assert!(calls.summary_calls.is_empty());
+    assert_eq!(calls.active_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_get_reads_paths_once_and_projects_only_demanded_paths() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "top_status_bar": ["{test_dir}", "{test_dir_name}"] }),
+    ));
+    let session_id = "paths-once-session";
+    let session_scope = scope.fork();
+    let mut meta = session_meta(session_id);
+    meta.directory = Some(PathBuf::from("/home/example/project"));
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    register_status_provider(
+        &scope,
+        "test_dir",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            paths: true,
+            ..Default::default()
+        },
+        |input| {
+            input
+                .paths
+                .and_then(|paths| paths.directory.as_ref())
+                .map(|path| path.display().to_string())
+        },
+    );
+    register_status_provider(
+        &scope,
+        "test_dir_name",
+        StatusValueKind::Text,
+        StatusValueDemand {
+            paths: true,
+            ..Default::default()
+        },
+        |input| {
+            input.paths.and_then(|paths| {
+                let name = paths
+                    .directory
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string);
+                assert!(input.title.is_none() && input.busy.is_none());
+                name
+            })
+        },
+    );
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert_eq!(
+        response["result"]["values"],
+        json!({
+            "test_dir": "/home/example/project",
+            "test_dir_name": "project"
+        })
+    );
+    assert!(notifications.is_empty());
+    let calls = controller.calls();
+    assert_eq!(calls.paths_calls, vec![session_id.to_string()]);
+    assert_eq!(
+        calls.live_status_calls,
+        vec![(session_id.to_string(), false)]
+    );
+    assert!(calls.summary_calls.is_empty());
+    assert_eq!(calls.active_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_get_rejects_stale_live_scope_after_async_summary_read() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "top_status_bar": ["{recorded_root_turns}"] }),
+    ));
+    let session_id = "stale-status-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        Some(rcode_protocol::TurnMetricsSummary {
+            root_turns: 7,
+            ..rcode_protocol::TurnMetricsSummary::default()
+        }),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    register_standard_status_providers(&scope);
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let gate = TestDispatchGate::new();
+    controller.gate_summary_read(Arc::clone(&gate));
+    let id = client
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("status summary read reached its gate")
+        .expect("test gate entered semaphore open");
+    entered.forget();
+    let replacement_scope = scope.fork();
+    controller.set_live_scope(session_id, replacement_scope.id());
+    gate.proceed.add_permits(1);
+    let (response, notifications) = client.read_until_response(id).await;
+    assert_fixed_error(&response, -32000, "Operation failed");
+    assert!(!response.to_string().contains(session_id));
+    assert!(notifications.is_empty());
+    let calls = controller.calls();
+    assert!(calls.paths_calls.is_empty());
+    assert_eq!(calls.summary_calls, vec![session_id.to_string()]);
+    assert_eq!(
+        calls.live_status_calls,
+        vec![
+            (session_id.to_string(), false),
+            (session_id.to_string(), false)
+        ]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
 async fn optional_status_failures_omit_unknown_fields_only() {
     let config = api_test_config();
     let frontend_cli = json!({
@@ -12059,6 +13096,7 @@ async fn optional_status_failures_omit_unknown_fields_only() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
@@ -14882,7 +15920,7 @@ async fn background_busy_derivative_targets_only_selected_bar() {
     let config = api_test_config();
     let frontend_cli = json!({
         "top_status_bar": ["{session}"],
-        "status_bar": ["{background_busy}"]
+        "status_bar": ["{background_busy_count}"]
     });
     let scope = Scope::new_root(api_test_document(&config, frontend_cli));
     let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
@@ -14896,6 +15934,7 @@ async fn background_busy_derivative_targets_only_selected_bar() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
@@ -14940,7 +15979,7 @@ async fn replaced_background_close_preserves_legacy_refresh_without_bar_hint() {
     let config = api_test_config();
     let frontend_cli = json!({
         "top_status_bar": [],
-        "status_bar": ["{background_busy}"]
+        "status_bar": ["{background_busy_count}"]
     });
     let scope = Scope::new_root(api_test_document(&config, frontend_cli));
     let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
@@ -14954,6 +15993,7 @@ async fn replaced_background_close_preserves_legacy_refresh_without_bar_hint() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
@@ -23688,6 +24728,7 @@ async fn status_role_projects_live_status_role_name_only() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    register_standard_status_providers(&scope);
 
     let role = crate::status_api::read(
         &scope,
@@ -23768,7 +24809,7 @@ impl rcode_protocol::ContextRuntime for FrontendContextRuntime {
 async fn status_get_binds_actual_request_scope_for_context_ctx_acc_01() {
     let config = api_test_config();
     let scope = Scope::new_root(api_test_document(&config, json!({
-        "top_status_bar": ["{context}"]
+        "top_status_bar": ["{context_used_tokens}"]
     })));
     let session = SessionId::new("context-session");
     let session_scope = scope.fork();
@@ -23779,7 +24820,8 @@ async fn status_get_binds_actual_request_scope_for_context_ctx_acc_01() {
         api_live_status(&meta, session_scope.id(), true, true, None),
         None,
     );
-    scope.register_service::<dyn SessionController>(controller).unwrap();
+    scope.register_service::<dyn SessionController>(controller.clone()).unwrap();
+    register_standard_status_providers(&scope);
     let runtime = Arc::new(FrontendContextRuntime {
         root: scope.id(),
         bound: Mutex::new(Vec::new()),
@@ -23792,8 +24834,22 @@ async fn status_get_binds_actual_request_scope_for_context_ctx_acc_01() {
     let mut client = tcp_client(addr).await;
     let id = client.send_request("status.top.get", json!({"session_id": session.0})).await;
     let (response, _) = client.read_until_response(id).await;
-    assert_eq!(response["result"]["values"]["context"], json!("25/100"));
+    assert_eq!(
+        response["result"]["values"],
+        json!({ "context_used_tokens": "25" })
+    );
     assert_eq!(lock_or_recover(&runtime.bound).len(), 1);
+    let calls = controller.calls();
+    assert!(calls.paths_calls.is_empty());
+    assert_eq!(
+        calls.live_status_calls,
+        vec![
+            (session.0.clone(), false),
+            (session.0.clone(), false)
+        ]
+    );
+    assert!(calls.summary_calls.is_empty());
+    assert_eq!(calls.active_list_calls, 0);
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
 }

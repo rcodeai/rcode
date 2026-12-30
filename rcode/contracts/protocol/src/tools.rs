@@ -1154,6 +1154,24 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Lists visible registered names in ascending order without sampling definitions or
+    /// invoking tool callbacks; hidden and reserved-only names are omitted.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn public_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = {
+            let state = self.read();
+            state
+                .tools
+                .iter()
+                .filter(|(_, registered)| registered.visibility == ToolVisibility::Visible)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        names.sort_unstable();
+        names
+    }
+
     /// Returns exact current valid definitions for visible registrations, filtered by an
     /// optional allowlist (used for narrowed subagent scopes) and ordered by tool name.
     ///
@@ -1360,5 +1378,87 @@ pub trait ToolExecutor: Send + Sync {
         _presentations: Vec<ToolPresentationHandle>,
     ) -> CoreResult<Vec<ToolCallResult>> {
         self.execute_batch(scope, batch_id, calls).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTool {
+        name: &'static str,
+        definitions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingTool {
+        fn definition(&self) -> ToolDefinition {
+            self.definitions.fetch_add(1, Ordering::SeqCst);
+            ToolDefinition {
+                name: self.name.to_string(),
+                description: "counting tool".to_string(),
+                parameters: vec![ParameterSpec {
+                    name: "input".to_string(),
+                    description: "stub payload".to_string(),
+                    param_type: ParamType::String,
+                    required: true,
+                    default: None,
+                }],
+                raw_json_schema: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &WorkspacePolicy,
+            _args: serde_json::Map<String, Value>,
+        ) -> CoreResult<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn public_names_lists_only_visible_registered_names_without_callbacks() {
+        let registry = ToolRegistry::new();
+        let zeta_definitions = Arc::new(AtomicUsize::new(0));
+        let alpha_definitions = Arc::new(AtomicUsize::new(0));
+        let hidden_definitions = Arc::new(AtomicUsize::new(0));
+        registry
+            .register(Arc::new(CountingTool {
+                name: "zeta",
+                definitions: Arc::clone(&zeta_definitions),
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(CountingTool {
+                name: "alpha",
+                definitions: Arc::clone(&alpha_definitions),
+            }))
+            .unwrap();
+        let hidden = registry.reserve("hidden").unwrap();
+        registry
+            .register_reserved(
+                &hidden,
+                Arc::new(CountingTool {
+                    name: "hidden",
+                    definitions: Arc::clone(&hidden_definitions),
+                }),
+                ToolVisibility::Hidden,
+            )
+            .unwrap();
+        registry.reserve("reserved_only").unwrap();
+        assert_eq!(zeta_definitions.load(Ordering::SeqCst), 1);
+        assert_eq!(alpha_definitions.load(Ordering::SeqCst), 1);
+        assert_eq!(hidden_definitions.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            registry.public_names(),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
+        assert_eq!(zeta_definitions.load(Ordering::SeqCst), 1);
+        assert_eq!(alpha_definitions.load(Ordering::SeqCst), 1);
+        assert_eq!(hidden_definitions.load(Ordering::SeqCst), 1);
     }
 }

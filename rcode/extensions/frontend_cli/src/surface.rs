@@ -211,6 +211,8 @@ pub(crate) struct UiView<'a> {
     pub(crate) prompt_explicit: bool,
     #[cfg(feature = "tui")]
     pub(crate) status_items: &'a BTreeMap<String, String>,
+    #[cfg(feature = "tui")]
+    pub(crate) status_kinds: BTreeMap<String, rcode_protocol::StatusValueKind>,
     pub(crate) active_turns: &'a HashMap<SessionId, TurnId>,
     pub(crate) busy: &'a HashSet<SessionId>,
     #[cfg(feature = "tui")]

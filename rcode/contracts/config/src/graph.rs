@@ -542,6 +542,17 @@ pub struct OneOfSyntax {
     pub rule: Option<&'static str>,
 }
 
+/// Closed public registration metadata source attachable to a presentation guide (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuideSource {
+    /// Every registered status-variable declaration (`PROTO-API-09`, `PROTO-API-11`).
+    StatusVariables,
+    /// Visible registered tool names without definition callbacks (`PROTO-API-04`).
+    ToolNames,
+    /// Registered public virtual-file prefixes (`PROTO-API-04`).
+    VirtualPrefixes,
+}
+
 /// Owner-static description and roots for one safe presentation row (`CQC-API-02`).
 #[derive(Clone, Debug)]
 pub struct PresentationDeclaration {
@@ -553,6 +564,7 @@ pub struct PresentationDeclaration {
     member_selection: Option<MemberSelection>,
     member_schema: Option<MemberSelection>,
     guide: Option<&'static str>,
+    guide_sources: &'static [GuideSource],
 }
 
 impl PresentationDeclaration {
@@ -571,12 +583,19 @@ impl PresentationDeclaration {
             member_selection: None,
             member_schema: None,
             guide: None,
+            guide_sources: &[],
         }
     }
 
     /// Attaches optional static public usage Markdown to this presentation (`CQC-API-02`).
     pub fn with_guide(mut self, guide: &'static str) -> Self {
         self.guide = Some(guide);
+        self
+    }
+
+    /// Attaches closed static public-metadata appendices alongside static guidance (`CQC-API-02`).
+    pub fn with_guide_sources(mut self, sources: &'static [GuideSource]) -> Self {
+        self.guide_sources = sources;
         self
     }
 
@@ -628,11 +647,13 @@ pub struct PresentationMetadata {
     member_selection: Option<MemberSelection>,
     member_schema: Option<MemberSelection>,
     guide: Option<&'static str>,
+    guide_sources: &'static [GuideSource],
 }
 
 impl PresentationMetadata {
     pub const fn key(&self) -> &PresentationKey { &self.key }
     pub const fn guide(&self) -> Option<&'static str> { self.guide }
+    pub const fn guide_sources(&self) -> &'static [GuideSource] { self.guide_sources }
     pub const fn description(&self) -> &'static str { self.description }
 
     pub fn fact_closure(&self) -> &[FactId] { &self.fact_closure }
@@ -1516,6 +1537,7 @@ fn verify_owners(
                 member_selection: declaration.member_selection,
                 member_schema: declaration.member_schema,
                 guide: declaration.guide,
+                guide_sources: declaration.guide_sources,
             };
             presentations.insert(declaration.key, VerifiedPresentation { owner_index, metadata, fact_roots });
         }
@@ -3133,6 +3155,139 @@ mod tests {
     }
 
     #[test]
+    fn presentation_guide_sources_are_closed_static_metadata_preserved_by_verification() {
+        // Spec: CQC-API-02, CQC-ACC-20
+        const GUIDED_FIELD: FieldKey = FieldKey::new("value");
+        const GUIDED_PATH: FieldPath = FieldPath::new(&["guide_sources", "value"]);
+        const GUIDED_FACT: FactKey<usize> = FactKey::new("test.guide_sources.value");
+        const GUIDED_KEY: PresentationKey =
+            PresentationKey::new("guide_sources.value", GUIDED_PATH);
+        const SOURCE_ONLY_FIELD: FieldKey = FieldKey::new("sources");
+        const SOURCE_ONLY_PATH: FieldPath = FieldPath::new(&["guide_sources", "sources"]);
+        const SOURCE_ONLY_FACT: FactKey<usize> = FactKey::new("test.guide_sources.sources");
+        const SOURCE_ONLY_KEY: PresentationKey =
+            PresentationKey::new("guide_sources.sources", SOURCE_ONLY_PATH);
+        const PLAIN_FIELD: FieldKey = FieldKey::new("plain");
+        const PLAIN_PATH: FieldPath = FieldPath::new(&["guide_sources", "plain"]);
+        const PLAIN_FACT: FactKey<usize> = FactKey::new("test.guide_sources.plain");
+        const PLAIN_KEY: PresentationKey = PresentationKey::new("guide_sources.plain", PLAIN_PATH);
+        const GUIDE: &str = "# Usage\n\nSet a synthetic TOML value such as `value = 1`.\n";
+        static SOURCES: &[GuideSource] = &[
+            GuideSource::StatusVariables,
+            GuideSource::ToolNames,
+            GuideSource::VirtualPrefixes,
+        ];
+        static SOURCE_ONLY: &[GuideSource] = &[GuideSource::VirtualPrefixes];
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "guide_sources",
+            "guide_sources",
+            vec![
+                declared_field(
+                    GUIDED_FIELD,
+                    GUIDED_PATH,
+                    GUIDED_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                ),
+                declared_field(
+                    SOURCE_ONLY_FIELD,
+                    SOURCE_ONLY_PATH,
+                    SOURCE_ONLY_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                ),
+                declared_field(
+                    PLAIN_FIELD,
+                    PLAIN_PATH,
+                    PLAIN_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                ),
+            ],
+        ));
+        for fact in [GUIDED_FACT, SOURCE_ONLY_FACT, PLAIN_FACT] {
+            registration
+                .register_fact(FactDeclaration::new(
+                    fact,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+        }
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    GUIDED_KEY,
+                    "show a setting with static guidance and appendices",
+                    [GUIDED_FACT.id()],
+                    [GUIDED_FIELD],
+                )
+                .with_guide(GUIDE)
+                .with_guide_sources(SOURCES),
+            )
+            .unwrap();
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    SOURCE_ONLY_KEY,
+                    "show a setting with appendices only",
+                    [SOURCE_ONLY_FACT.id()],
+                    [SOURCE_ONLY_FIELD],
+                )
+                .with_guide_sources(SOURCE_ONLY),
+            )
+            .unwrap();
+        registration
+            .register_presentation(PresentationDeclaration::new(
+                PLAIN_KEY,
+                "show a setting without guidance",
+                [PLAIN_FACT.id()],
+                [PLAIN_FIELD],
+            ))
+            .unwrap();
+
+        let graph = registry.verify().unwrap();
+        let guided = graph.presentation_metadata(&GUIDED_KEY).unwrap();
+        assert_eq!(guided.guide(), Some(GUIDE));
+        assert!(std::ptr::eq(guided.guide().unwrap().as_ptr(), GUIDE.as_ptr()));
+        assert_eq!(guided.guide_sources(), SOURCES);
+        assert!(std::ptr::eq(guided.guide_sources().as_ptr(), SOURCES.as_ptr()));
+        let source_only = graph.presentation_metadata(&SOURCE_ONLY_KEY).unwrap();
+        assert_eq!(source_only.guide(), None);
+        assert_eq!(source_only.guide_sources(), SOURCE_ONLY);
+        assert!(std::ptr::eq(
+            source_only.guide_sources().as_ptr(),
+            SOURCE_ONLY.as_ptr(),
+        ));
+        let plain = graph.presentation_metadata(&PLAIN_KEY).unwrap();
+        assert!(plain.guide_sources().is_empty());
+        assert_eq!(
+            registry
+                .presentation_for_path(&SOURCE_ONLY_PATH.to_core_path().unwrap())
+                .unwrap()
+                .unwrap()
+                .guide_sources(),
+            SOURCE_ONLY,
+        );
+        let selected = graph.select_presentation_metadata(&["guide_sources".to_string()]);
+        assert_eq!(selected.len(), 3);
+        assert!(selected.iter().any(|metadata| {
+            metadata.key() == &GUIDED_KEY
+                && metadata.guide() == Some(GUIDE)
+                && metadata.guide_sources() == SOURCES
+        }));
+        assert!(selected.iter().any(|metadata| {
+            metadata.key() == &SOURCE_ONLY_KEY
+                && metadata.guide().is_none()
+                && metadata.guide_sources() == SOURCE_ONLY
+        }));
+        assert!(selected
+            .iter()
+            .any(|metadata| metadata.key() == &PLAIN_KEY && metadata.guide_sources().is_empty()));
+    }
+
+    #[test]
     fn presentation_guides_reject_blank_oversize_and_unsafe_text_without_exposing_it() {
         // Spec: CQC-API-02
         const VALUE_FIELD: FieldKey = FieldKey::new("value");
@@ -3169,7 +3324,8 @@ mod tests {
                         [VALUE_FACT.id()],
                         [VALUE_FIELD],
                     )
-                    .with_guide(guide),
+                    .with_guide(guide)
+                    .with_guide_sources(&[GuideSource::ToolNames]),
                 )
                 .unwrap();
             registry.verify()
@@ -3255,7 +3411,8 @@ mod tests {
                     [HIDDEN_FACT.id()],
                     [HIDDEN_FIELD],
                 )
-                .with_guide(GUIDE),
+                .with_guide(GUIDE)
+                .with_guide_sources(&[GuideSource::StatusVariables]),
             )
             .unwrap();
 

@@ -106,6 +106,7 @@ enum EndpointRequirement {
 #[derive(Clone, Copy)]
 pub(crate) struct ProviderKindDescriptor {
     kind: &'static str,
+    protocol: &'static str,
     endpoint: EndpointRequirement,
     default_api_key_env: Option<&'static str>,
     feature: &'static str,
@@ -115,6 +116,22 @@ pub(crate) struct ProviderKindDescriptor {
 }
 
 impl ProviderKindDescriptor {
+    pub(crate) const fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    pub(crate) const fn protocol(&self) -> &'static str {
+        self.protocol
+    }
+
+    pub(crate) const fn chat_protocols(&self) -> &'static [&'static str] {
+        self.chat_protocols
+    }
+
+    pub(crate) fn supports_thinking_source(&self) -> bool {
+        matches!(self.kind, "openai")
+    }
+
     pub(crate) const fn enabled(&self) -> bool {
         self.enabled
     }
@@ -175,6 +192,7 @@ const OPENAI_COMPAT_PROTOCOLS: &[&str] = &["generic", "deepseek", "kimi"];
 static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
     ProviderKindDescriptor {
         kind: "openai",
+        protocol: "OpenAI Responses API",
         endpoint: EndpointRequirement::BuiltInDefault("https://api.openai.com/v1"),
         default_api_key_env: Some("OPENAI_API_KEY"),
         feature: "openai",
@@ -184,6 +202,7 @@ static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
     },
     ProviderKindDescriptor {
         kind: "anthropic",
+        protocol: "Anthropic Messages API",
         endpoint: EndpointRequirement::BuiltInDefault("https://api.anthropic.com/v1"),
         default_api_key_env: Some("ANTHROPIC_API_KEY"),
         feature: "anthropic",
@@ -193,6 +212,7 @@ static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
     },
     ProviderKindDescriptor {
         kind: "openai_compat",
+        protocol: "OpenAI-compatible Chat Completions",
         endpoint: EndpointRequirement::Explicit,
         default_api_key_env: None,
         feature: "openai-compat",
@@ -202,6 +222,7 @@ static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
     },
     ProviderKindDescriptor {
         kind: "deepseek_responses",
+        protocol: "DeepSeek Responses API",
         endpoint: EndpointRequirement::BuiltInDefault("https://api.deepseek.com"),
         default_api_key_env: Some("DEEPSEEK_API_KEY"),
         feature: "openai-compat",
@@ -213,6 +234,10 @@ static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
 
 pub(crate) fn provider_kind_descriptor(kind: &str) -> Option<&'static ProviderKindDescriptor> {
     PROVIDER_KIND_DESCRIPTORS.iter().find(|descriptor| descriptor.kind == kind)
+}
+
+pub(crate) fn provider_kind_descriptors() -> &'static [ProviderKindDescriptor] {
+    PROVIDER_KIND_DESCRIPTORS
 }
 
 #[cfg(feature = "openai")]

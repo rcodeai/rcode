@@ -5,8 +5,9 @@
 //! (`CLI-EXC-04`).
 
 use crate::config::{
-    parse_tui_color, CliConfig, NotificationGrouping, ResolvedFrontendConfig,
-    SharedFrontendTemplates, ToolResultMode, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
+    parse_tui_color, prompt_slot, CliConfig, NotificationGrouping, ResolvedFrontendConfig,
+    SharedFrontendTemplates, ToolResultMode, TuiColor, TuiKeybindings, TuiPromptConfig,
+    DEFAULT_PROMPT,
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
@@ -31,8 +32,8 @@ use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
     ActivityStatus, AgentId, CommandCandidateValue, CommandCompletionContext, CommandInputs,
     CompletionSession, CommandOutput, InjectionRole, InjectionTarget, LlmThinkingChunkEvent,
-    PendingInjection, PresentationTarget, SessionId, SessionReplay, SubagentSummary,
-    SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
+    PendingInjection, PresentationTarget, SessionId, SessionReplay, StatusValueKind,
+    SubagentSummary, SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
     ToolPresentationMode, ToolPresentationStatus, ToolPreviewKind, ToolReference,
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
@@ -57,6 +58,8 @@ mod status_format;
 mod tool_render;
 mod transcript_reading;
 mod subagent_inspection;
+#[cfg(test)]
+mod prompt_tests;
 
 use self::approval_panel::{ApprovalAction, ApprovalMode, TuiApproval};
 
@@ -128,14 +131,14 @@ fn pending_injection_preview(content: &str, max_width: usize) -> String {
     preview
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct StyledText {
     text: String,
     spans: Vec<StyledSpan>,
     width: usize,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct StyledSpan {
     start: usize,
     end: usize,
@@ -168,6 +171,77 @@ impl StyledText {
             Span::styled(&self.text[span.start..span.end], span.style)
         })
     }
+
+    fn slice(&self, start: usize, end: usize) -> StyledText {
+        let start = start.min(self.text.len());
+        let end = end.min(self.text.len()).max(start);
+        let mut sliced = StyledText::default();
+        for span in &self.spans {
+            let span_start = span.start.max(start);
+            let span_end = span.end.min(end);
+            if span_start < span_end {
+                sliced.push(&self.text[span_start..span_end], span.style);
+            }
+        }
+        sliced.width = str_display_width(&sliced.text);
+        sliced
+    }
+
+    fn clipped_left(&self, max_width: usize) -> StyledText {
+        if max_width == 0 || self.text.is_empty() {
+            return StyledText::default();
+        }
+        let mut width = 0usize;
+        let mut cut = self.text.len();
+        for (index, character) in self.text.char_indices() {
+            let character_width = char_display_width(character);
+            if character_width > 0 && width.saturating_add(character_width) > max_width {
+                cut = index;
+                break;
+            }
+            width = width.saturating_add(character_width);
+        }
+        self.slice(0, cut)
+    }
+
+    fn clipped_right(&self, max_width: usize) -> StyledText {
+        if max_width == 0 || self.text.is_empty() {
+            return StyledText::default();
+        }
+        let mut width = 0usize;
+        let mut start = self.text.len();
+        for (index, character) in self.text.char_indices().rev() {
+            let character_width = char_display_width(character);
+            if character_width > 0 && width.saturating_add(character_width) > max_width {
+                start = index + character.len_utf8();
+                break;
+            }
+            width = width.saturating_add(character_width);
+            start = index;
+        }
+        self.slice(start, self.text.len())
+    }
+
+    fn owned_spans(&self) -> Vec<Span<'static>> {
+        self.spans
+            .iter()
+            .map(|span| {
+                Span::styled(
+                    self.text[span.start..span.end].to_string(),
+                    span.style,
+                )
+            })
+            .collect()
+    }
+}
+
+fn styled_spaces(width: usize) -> StyledText {
+    let mut rendered = StyledText::default();
+    if width > 0 {
+        rendered.push(&" ".repeat(width), Style::default());
+        rendered.width = width;
+    }
+    rendered
 }
 
 fn ratatui_color(color: TuiColor) -> Color {
@@ -373,9 +447,32 @@ fn safe_status_value(value: &str) -> Cow<'_, str> {
     }
 }
 
-fn is_builtin_status_key(key: &str) -> bool {
-    rcode_protocol::status_value_demand(key).is_some()
-        || rcode_protocol::turn_status_value_needs_metrics(key)
+fn status_expression_key<'a>(
+    expression: &'a str,
+    kinds: &BTreeMap<String, StatusValueKind>,
+) -> &'a str {
+    let base = expression
+        .split_once('|')
+        .map(|(base, _)| base)
+        .unwrap_or(expression);
+    if kinds.contains_key(base) {
+        base
+    } else {
+        expression
+    }
+}
+
+fn turn_footer_kinds() -> BTreeMap<String, StatusValueKind> {
+    rcode_protocol::turn_status_keys()
+        .iter()
+        .copied()
+        .map(|key| {
+            (
+                key.to_string(),
+                crate::bindings::turn_footer_value_kind(key).unwrap_or(StatusValueKind::Text),
+            )
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -391,14 +488,15 @@ fn push_status_literal<'a>(
     mut text: &'a str,
     tokens: &mut std::iter::Peekable<rcode_protocol::StatusTemplateScanner<'a>>,
     substitutions: &BTreeMap<String, String>,
+    kinds: &BTreeMap<String, StatusValueKind>,
 ) {
     loop {
         if text.ends_with('(') {
             if let Some(rcode_protocol::StatusTemplateToken::Placeholder(expression)) =
                 tokens.peek().copied()
             {
-                let base = rcode_protocol::status_placeholder_key(expression);
-                if is_builtin_status_key(base) && !substitutions.contains_key(base) {
+                let base = status_expression_key(expression, kinds);
+                if kinds.contains_key(base) && !substitutions.contains_key(base) {
                     parsed.has_placeholders = true;
                     tokens.next();
                     if let Some(rcode_protocol::StatusTemplateToken::Literal(closing)) =
@@ -426,6 +524,7 @@ fn push_status_literal<'a>(
 fn parse_status_template(
     template: &str,
     substitutions: Option<&BTreeMap<String, String>>,
+    kinds: &BTreeMap<String, StatusValueKind>,
     initial_style: Style,
 ) -> StatusTemplateParse {
     let mut parsed = StatusTemplateParse::default();
@@ -435,7 +534,7 @@ fn parse_status_template(
         match token {
             rcode_protocol::StatusTemplateToken::Literal(text) => {
                 if let Some(substitutions) = substitutions {
-                    push_status_literal(&mut parsed, style, text, &mut tokens, substitutions);
+                    push_status_literal(&mut parsed, style, text, &mut tokens, substitutions, kinds);
                 } else {
                     parsed.rendered.push(text, style);
                 }
@@ -449,9 +548,14 @@ fn parse_status_template(
             rcode_protocol::StatusTemplateToken::Placeholder(expression) => {
                 parsed.has_placeholders = true;
                 if let Some(substitutions) = substitutions {
-                    let base = rcode_protocol::status_placeholder_key(expression);
+                    let base = status_expression_key(expression, kinds);
                     if let Some(value) = substitutions.get(base) {
-                        let formatted = status_format::format_value(base, expression, value);
+                        let formatted = match kinds.get(base) {
+                            Some(kind) => {
+                                status_format::format_value(base, *kind, expression, value)
+                            }
+                            None => Cow::Borrowed(value.as_str()),
+                        };
                         let safe = safe_status_value(formatted.as_ref());
                         if !safe.is_empty() {
                             parsed.has_value = true;
@@ -473,20 +577,23 @@ fn parse_status_template(
     parsed
 }
 
+#[cfg(test)]
 fn parse_styled_text(
     template: &str,
     substitutions: Option<&BTreeMap<String, String>>,
+    kinds: &BTreeMap<String, StatusValueKind>,
     initial_style: Style,
 ) -> StyledText {
-    parse_status_template(template, substitutions, initial_style).rendered
+    parse_status_template(template, substitutions, kinds, initial_style).rendered
 }
 
 fn parse_status_item(
     template: &str,
     substitutions: &BTreeMap<String, String>,
+    kinds: &BTreeMap<String, StatusValueKind>,
     initial_style: Style,
 ) -> Option<StyledText> {
-    let parsed = parse_status_template(template, Some(substitutions), initial_style);
+    let parsed = parse_status_template(template, Some(substitutions), kinds, initial_style);
     if parsed.rendered.text.is_empty() || (parsed.has_placeholders && !parsed.has_value) {
         return None;
     }
@@ -570,12 +677,13 @@ fn styled_text_range_line<'a>(styled: &'a StyledText, range: &Range<usize>) -> L
 fn format_status_templates(
     templates: &[String],
     status_items: &BTreeMap<String, String>,
+    status_kinds: &BTreeMap<String, StatusValueKind>,
     rendered: &mut Vec<StyledText>,
 ) {
     let base_style = Style::default().fg(Color::DarkGray);
     rendered.clear();
     for template in templates {
-        if let Some(item) = parse_status_item(template, status_items, base_style) {
+        if let Some(item) = parse_status_item(template, status_items, status_kinds, base_style) {
             rendered.push(item);
         }
     }
@@ -595,6 +703,7 @@ fn format_turn_footer(
         return None;
     }
     let base_style = Style::default().fg(Color::Indexed(103));
+    let kinds = turn_footer_kinds();
     let mut needs_metrics = Vec::with_capacity(templates.len());
     let mut has_known = Vec::with_capacity(templates.len());
     let mut raw_values: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -604,8 +713,8 @@ fn format_turn_footer(
         let mut item_has_known = false;
         for token in rcode_protocol::scan_status_template(template) {
             if let rcode_protocol::StatusTemplateToken::Placeholder(expression) = token {
-                let key = rcode_protocol::status_placeholder_key(expression);
-                if rcode_protocol::turn_status_value_needs_metrics(key) {
+                let key = status_expression_key(expression, &kinds);
+                if kinds.contains_key(key) {
                     item_needs_metrics = true;
                     let value = raw_values
                         .entry(key.to_string())
@@ -634,7 +743,7 @@ fn format_turn_footer(
         if needs_metrics && !has_known {
             continue;
         }
-        if let Some(item) = parse_status_item(template, &substitutions, base_style) {
+        if let Some(item) = parse_status_item(template, &substitutions, &kinds, base_style) {
             items.push(item);
         }
     }
@@ -1359,7 +1468,268 @@ fn parse_prompt(prompt: &str, prompt_explicit: bool) -> StyledText {
     if !prompt_explicit && prompt == DEFAULT_PROMPT {
         style = style.fg(ratatui_color(TuiColor::Rust));
     }
-    parse_styled_text(prompt, None, style)
+    let mut rendered = StyledText::default();
+    rendered.push(prompt, style);
+    rendered.width = str_display_width(prompt);
+    rendered
+}
+
+/// Parses one prompt style-tagged segment using the shared protocol scanner (`CLI-API-07`).
+/// Unknown placeholders remain literal with their braces because prompt templates have no
+/// status substitutions.
+fn parse_prompt_part(text: &str, initial_style: Style) -> (StyledText, Style) {
+    let mut rendered = StyledText::default();
+    let mut style = initial_style;
+    for token in rcode_protocol::scan_status_template(text) {
+        match token {
+            rcode_protocol::StatusTemplateToken::Literal(literal) => {
+                rendered.push(literal, style);
+            }
+            rcode_protocol::StatusTemplateToken::EscapedBrace(brace) => {
+                let mut encoded = [0; 4];
+                rendered.push(brace.encode_utf8(&mut encoded), style);
+            }
+            rcode_protocol::StatusTemplateToken::Placeholder(expression) => {
+                rendered.push("{", style);
+                rendered.push(expression, style);
+                rendered.push("}", style);
+            }
+            rcode_protocol::StatusTemplateToken::Style(style_tag) => {
+                apply_status_template_style(style_tag, &mut style);
+            }
+        }
+    }
+    rendered.width = str_display_width(&rendered.text);
+    (rendered, style)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FramePromptTemplate {
+    prefix: StyledText,
+    suffix: StyledText,
+    fill: Option<char>,
+    fill_style: Style,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct EditorPromptTemplate {
+    prefix: StyledText,
+    suffix: StyledText,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PromptTemplates {
+    header: Vec<FramePromptTemplate>,
+    footer: Vec<FramePromptTemplate>,
+    line: Option<EditorPromptTemplate>,
+    single: Option<EditorPromptTemplate>,
+    first: Option<EditorPromptTemplate>,
+    middle: Option<EditorPromptTemplate>,
+    last: Option<EditorPromptTemplate>,
+}
+
+fn parse_frame_prompt_template(text: &str) -> Option<FramePromptTemplate> {
+    let slot = prompt_slot(text, false).ok()?;
+    if let Some((range, fill)) = slot {
+        let (prefix, style_at_slot) =
+            parse_prompt_part(&text[..range.start], Style::default());
+        let (suffix, _) = parse_prompt_part(&text[range.end..], style_at_slot);
+        Some(FramePromptTemplate {
+            prefix,
+            suffix,
+            fill: Some(fill),
+            fill_style: style_at_slot,
+        })
+    } else {
+        let (prefix, _) = parse_prompt_part(text, Style::default());
+        Some(FramePromptTemplate {
+            prefix,
+            suffix: StyledText::default(),
+            fill: None,
+            fill_style: Style::default(),
+        })
+    }
+}
+
+fn parse_editor_prompt_template(text: &str) -> Option<EditorPromptTemplate> {
+    let (range, _) = prompt_slot(text, true).ok()??;
+    let (prefix, style_at_slot) = parse_prompt_part(&text[..range.start], Style::default());
+    let (suffix, _) = parse_prompt_part(&text[range.end..], style_at_slot);
+    Some(EditorPromptTemplate { prefix, suffix })
+}
+
+impl PromptTemplates {
+    fn parse(config: &TuiPromptConfig) -> Self {
+        Self {
+            header: config
+                .header
+                .iter()
+                .filter_map(|row| parse_frame_prompt_template(row))
+                .collect(),
+            footer: config
+                .footer
+                .iter()
+                .filter_map(|row| parse_frame_prompt_template(row))
+                .collect(),
+            line: config
+                .line
+                .as_deref()
+                .and_then(parse_editor_prompt_template),
+            single: config
+                .single
+                .as_deref()
+                .and_then(parse_editor_prompt_template),
+            first: config
+                .first
+                .as_deref()
+                .and_then(parse_editor_prompt_template),
+            middle: config
+                .middle
+                .as_deref()
+                .and_then(parse_editor_prompt_template),
+            last: config
+                .last
+                .as_deref()
+                .and_then(parse_editor_prompt_template),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRowPosition {
+    Single,
+    First,
+    Middle,
+    Last,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct EditorGeometry {
+    prefix: StyledText,
+    suffix: StyledText,
+    input_x: usize,
+    capacity: usize,
+}
+
+fn editor_template_geometry(template: &EditorPromptTemplate, width: usize) -> EditorGeometry {
+    if width == 0 {
+        return EditorGeometry::default();
+    }
+    let decor_budget = width.saturating_sub(1);
+    let prefix = template.prefix.clipped_left(decor_budget);
+    let prefix_width = prefix.display_width();
+    let remaining = decor_budget.saturating_sub(prefix_width);
+    let suffix = template.suffix.clipped_right(remaining);
+    let suffix_width = suffix.display_width();
+    EditorGeometry {
+        prefix,
+        suffix,
+        input_x: prefix_width,
+        capacity: width.saturating_sub(prefix_width.saturating_add(suffix_width)),
+    }
+}
+
+fn fallback_prompt_geometry(prompt_text: &StyledText, width: usize) -> EditorGeometry {
+    if width == 0 {
+        return EditorGeometry::default();
+    }
+    let prefix = prompt_text.clipped_left(width.saturating_sub(1));
+    let prefix_width = prefix.display_width();
+    EditorGeometry {
+        prefix,
+        suffix: StyledText::default(),
+        input_x: prefix_width,
+        capacity: width.saturating_sub(prefix_width),
+    }
+}
+
+fn indent_prompt_geometry(width: usize, indent: usize) -> EditorGeometry {
+    if width == 0 {
+        return EditorGeometry::default();
+    }
+    let indent = indent.min(width.saturating_sub(1));
+    EditorGeometry {
+        prefix: styled_spaces(indent),
+        suffix: StyledText::default(),
+        input_x: indent,
+        capacity: width.saturating_sub(indent),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PromptLayoutStyles {
+    single: EditorGeometry,
+    first: EditorGeometry,
+    middle: EditorGeometry,
+    last: EditorGeometry,
+}
+
+impl PromptLayoutStyles {
+    fn geometry(&self, position: PromptRowPosition) -> &EditorGeometry {
+        match position {
+            PromptRowPosition::Single => &self.single,
+            PromptRowPosition::First => &self.first,
+            PromptRowPosition::Middle => &self.middle,
+            PromptRowPosition::Last => &self.last,
+        }
+    }
+}
+
+fn prompt_layout_styles(
+    templates: &PromptTemplates,
+    prompt_text: &StyledText,
+    width: usize,
+) -> PromptLayoutStyles {
+    if width == 0 {
+        return PromptLayoutStyles::default();
+    }
+    let single_raw = templates
+        .single
+        .as_ref()
+        .map(|template| editor_template_geometry(template, width));
+    let line_raw = templates
+        .line
+        .as_ref()
+        .map(|template| editor_template_geometry(template, width));
+    let first_raw = templates
+        .first
+        .as_ref()
+        .map(|template| editor_template_geometry(template, width));
+    let middle_raw = templates
+        .middle
+        .as_ref()
+        .map(|template| editor_template_geometry(template, width));
+    let last_raw = templates
+        .last
+        .as_ref()
+        .map(|template| editor_template_geometry(template, width));
+    let fallback = fallback_prompt_geometry(prompt_text, width);
+    let first = first_raw
+        .clone()
+        .or_else(|| line_raw.clone())
+        .unwrap_or_else(|| fallback.clone());
+    let single = single_raw.unwrap_or_else(|| first.clone());
+    let first_input_column = first.input_x;
+    let continuation_indent = if first_input_column.saturating_add(2) <= width {
+        first_input_column
+    } else {
+        0
+    };
+    let indent = indent_prompt_geometry(width, continuation_indent);
+    let middle = middle_raw
+        .clone()
+        .or_else(|| line_raw.clone())
+        .unwrap_or_else(|| indent.clone());
+    let last = last_raw
+        .or(middle_raw)
+        .or(line_raw)
+        .unwrap_or(indent);
+    PromptLayoutStyles {
+        single,
+        first,
+        middle,
+        last,
+    }
 }
 
 
@@ -5477,6 +5847,12 @@ struct VisualInputRow<'a> {
     char_end: usize,
     indent_width: usize,
     display_width: usize,
+    position: PromptRowPosition,
+}
+
+struct PromptInputLayout<'a> {
+    rows: Vec<VisualInputRow<'a>>,
+    styles: PromptLayoutStyles,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5568,98 +5944,366 @@ fn editor_edit_key(text: &mut String, cursor: &mut usize, key: &KeyEvent) -> Edi
     }
 }
 
-fn input_visual_rows(
-    text: &str,
+fn display_width_before_scalar(text: &str, scalar: usize) -> usize {
+    let mut chars = 0usize;
+    let mut width = 0usize;
+    let line = Line::raw(text);
+    for grapheme in line.styled_graphemes(Style::default()) {
+        if scalar <= chars {
+            break;
+        }
+        let grapheme_chars = grapheme.symbol.chars().count();
+        if scalar < chars.saturating_add(grapheme_chars) {
+            break;
+        }
+        width = width.saturating_add(str_display_width(grapheme.symbol));
+        chars = chars.saturating_add(grapheme_chars);
+    }
+    width
+}
+
+fn scan_input_row(text: &str, capacity: usize) -> (usize, usize, usize) {
+    let mut width = 0usize;
+    let mut chars = 0usize;
+    let mut end = 0usize;
+    let line = Line::raw(text);
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        let grapheme_width = str_display_width(symbol);
+        if chars > 0 && width.saturating_add(grapheme_width) > capacity {
+            break;
+        }
+        width = width.saturating_add(grapheme_width);
+        chars = chars.saturating_add(symbol.chars().count());
+        end = end.saturating_add(symbol.len());
+    }
+    (end, chars, width)
+}
+
+fn prompt_row_fits(text: &str, capacity: usize, cursor_rel: Option<usize>) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+    let mut width = 0usize;
+    let mut chars = 0usize;
+    let mut cursor_col = (cursor_rel == Some(0)).then_some(0);
+    let line = Line::raw(text);
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        let grapheme_width = str_display_width(symbol);
+        let grapheme_chars = symbol.chars().count();
+        if let Some(rel) = cursor_rel {
+            if cursor_col.is_none()
+                && rel > chars
+                && rel <= chars.saturating_add(grapheme_chars)
+            {
+                cursor_col = Some(if rel == chars.saturating_add(grapheme_chars) {
+                    width.saturating_add(grapheme_width)
+                } else {
+                    width
+                });
+            }
+        }
+        width = width.saturating_add(grapheme_width);
+        chars = chars.saturating_add(grapheme_chars);
+        if width > capacity {
+            return false;
+        }
+    }
+    if let Some(rel) = cursor_rel {
+        if rel > chars {
+            cursor_col = Some(width);
+        }
+        match cursor_col {
+            Some(column) => column < capacity,
+            None => false,
+        }
+    } else {
+        true
+    }
+}
+
+fn split_prompt_rest(
+    rest: &str,
+    cursor_rel: Option<usize>,
+    last_capacity: usize,
+) -> Option<(usize, usize, usize)> {
+    let line = Line::raw(rest);
+    let mut entries: Vec<(usize, usize, usize)> = Vec::new();
+    entries.push((0, 0, 0));
+    let mut byte = 0usize;
+    let mut chars = 0usize;
+    let mut width = 0usize;
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        byte = byte.saturating_add(symbol.len());
+        chars = chars.saturating_add(symbol.chars().count());
+        width = width.saturating_add(str_display_width(symbol));
+        entries.push((byte, chars, width));
+    }
+    let total_graphemes = entries.len().saturating_sub(1);
+    if total_graphemes <= 1 {
+        return None;
+    }
+    let cursor_width = cursor_rel.map(|rel| display_width_before_scalar(rest, rel));
+    for split in 1..total_graphemes {
+        let (split_byte, split_chars, prefix_width) = entries[split];
+        let suffix_width = width.saturating_sub(prefix_width);
+        if suffix_width > last_capacity {
+            continue;
+        }
+        if let Some(rel) = cursor_rel {
+            if rel >= split_chars {
+                let cursor_col = cursor_width
+                    .unwrap_or(prefix_width)
+                    .saturating_sub(prefix_width);
+                if cursor_col >= last_capacity {
+                    continue;
+                }
+            }
+        }
+        return Some((split_chars, split_byte, prefix_width));
+    }
+    None
+}
+
+fn layout_prompt_rows<'a>(
+    text: &'a str,
     cursor: usize,
     width: usize,
-    prefix_width: usize,
-) -> Vec<VisualInputRow<'_>> {
+    templates: &PromptTemplates,
+    prompt_text: &StyledText,
+) -> PromptInputLayout<'a> {
+    let styles = prompt_layout_styles(templates, prompt_text, width);
     if width == 0 {
-        return Vec::new();
-    }
-
-    let row0_avail = width.saturating_sub(prefix_width).max(1);
-    let cont_indent = if prefix_width.saturating_add(2) <= width {
-        prefix_width
-    } else {
-        0
-    };
-    let cont_avail = width.saturating_sub(cont_indent).max(1);
-    let mut rows = Vec::new();
-    let mut char_offset = 0;
-    let mut logical_lines = text.split('\n').peekable();
-
-    while let Some(logical_line) = logical_lines.next() {
-        let mut row_start_byte = 0;
-        let mut row_start_char = char_offset;
-        let mut char_index = char_offset;
-        let mut display_width: usize = 0;
-        let mut row_has_chars = false;
-        let mut avail = if rows.is_empty() {
-            row0_avail
-        } else {
-            cont_avail
+        return PromptInputLayout {
+            rows: Vec::new(),
+            styles,
         };
-
-        for (byte_index, ch) in logical_line.char_indices() {
-            let ch_width = char_display_width(ch);
-            if row_has_chars
-                && ch_width > 0
-                && display_width.saturating_add(ch_width) > avail
-            {
-                rows.push(VisualInputRow {
-                    text: &logical_line[row_start_byte..byte_index],
-                    char_start: row_start_char,
-                    char_end: char_index,
-                    indent_width: if rows.is_empty() { 0 } else { cont_indent },
-                    display_width,
-                });
-                row_start_byte = byte_index;
-                row_start_char = char_index;
-                display_width = 0;
-
-                avail = cont_avail;
-            }
-            display_width = display_width.saturating_add(ch_width);
-            char_index += 1;
-            row_has_chars = true;
-        }
-
+    }
+    let total_chars = text.chars().count();
+    let cursor = cursor.min(total_chars);
+    let mut rows = Vec::new();
+    let push_row = |rows: &mut Vec<VisualInputRow<'a>>,
+                    slice: &'a str,
+                    char_start: usize,
+                    char_end: usize,
+                    display_width: usize,
+                    position: PromptRowPosition,
+                    styles: &PromptLayoutStyles| {
         rows.push(VisualInputRow {
-            text: &logical_line[row_start_byte..],
-            char_start: row_start_char,
-            char_end: char_index,
-            indent_width: if rows.is_empty() { 0 } else { cont_indent },
+            text: slice,
+            char_start,
+            char_end,
+            indent_width: styles.geometry(position).input_x,
             display_width,
+            position,
         });
-        if cursor == char_index && display_width >= avail {
-            rows.push(VisualInputRow {
-                text: "",
-                char_start: char_index,
-                char_end: char_index,
-                indent_width: cont_indent,
-                display_width: 0,
-            });
-        }
+    };
 
-        if logical_lines.peek().is_some() {
-            char_index += 1;
-        }
-        char_offset = char_index;
+    let mut line_break = text.find('\n');
+    let mut line_end = line_break.unwrap_or(text.len());
+
+    if line_break.is_none() && prompt_row_fits(text, styles.single.capacity, Some(cursor)) {
+        let (end, chars, row_width) = scan_input_row(text, styles.single.capacity);
+        push_row(
+            &mut rows,
+            &text[..end],
+            0,
+            chars,
+            row_width,
+            PromptRowPosition::Single,
+            &styles,
+        );
+        return PromptInputLayout { rows, styles };
     }
 
-    rows
+    let first_capacity = styles.first.capacity;
+    let first_line = &text[..line_end];
+    let (end, chars, row_width) = scan_input_row(first_line, first_capacity);
+    push_row(
+        &mut rows,
+        &first_line[..end],
+        0,
+        chars,
+        row_width,
+        PromptRowPosition::First,
+        &styles,
+    );
+    let hit_newline = line_break.is_some() && end == first_line.len();
+    let mut byte_pos = end;
+    let mut char_pos = chars;
+    if hit_newline {
+        if cursor == char_pos && row_width >= first_capacity {
+            push_row(
+                &mut rows,
+                "",
+                cursor,
+                cursor,
+                0,
+                PromptRowPosition::Middle,
+                &styles,
+            );
+        }
+        byte_pos = line_end + 1;
+        char_pos += 1;
+        line_break = text[byte_pos..].find('\n').map(|offset| byte_pos + offset);
+        line_end = line_break.unwrap_or(text.len());
+    }
+
+    loop {
+        let has_newline = line_break.is_some();
+        let rest = &text[byte_pos..line_end];
+        let cursor_rel = if cursor >= char_pos {
+            Some(cursor - char_pos)
+        } else {
+            None
+        };
+        if !has_newline && prompt_row_fits(rest, styles.last.capacity, cursor_rel) {
+            let (row_end, row_chars, display_width) =
+                scan_input_row(rest, styles.last.capacity);
+            push_row(
+                &mut rows,
+                &rest[..row_end],
+                char_pos,
+                char_pos + row_chars,
+                display_width,
+                PromptRowPosition::Last,
+                &styles,
+            );
+            break;
+        }
+        let fits_last_width = !has_newline && prompt_row_fits(rest, styles.last.capacity, None);
+        let middle_capacity = styles.middle.capacity;
+        let (row_end, row_chars, display_width) = scan_input_row(rest, middle_capacity);
+        if has_newline && row_end == rest.len() {
+            push_row(
+                &mut rows,
+                &rest[..row_end],
+                char_pos,
+                char_pos + row_chars,
+                display_width,
+                PromptRowPosition::Middle,
+                &styles,
+            );
+            let row_end_char = char_pos + row_chars;
+            if cursor == row_end_char && display_width >= middle_capacity {
+                push_row(
+                    &mut rows,
+                    "",
+                    cursor,
+                    cursor,
+                    0,
+                    PromptRowPosition::Middle,
+                    &styles,
+                );
+            }
+            byte_pos = line_end + 1;
+            char_pos += row_chars + 1;
+            line_break = text[byte_pos..].find('\n').map(|offset| byte_pos + offset);
+            line_end = line_break.unwrap_or(text.len());
+        } else if row_end < rest.len() {
+            push_row(
+                &mut rows,
+                &rest[..row_end],
+                char_pos,
+                char_pos + row_chars,
+                display_width,
+                PromptRowPosition::Middle,
+                &styles,
+            );
+            byte_pos += row_end;
+            char_pos += row_chars;
+        } else if fits_last_width {
+            push_row(
+                &mut rows,
+                rest,
+                char_pos,
+                char_pos + row_chars,
+                display_width,
+                PromptRowPosition::Middle,
+                &styles,
+            );
+            byte_pos += row_end;
+            char_pos += row_chars;
+        } else if let Some((split_chars, split_byte, prefix_width)) =
+            split_prompt_rest(rest, cursor_rel, styles.last.capacity)
+        {
+            push_row(
+                &mut rows,
+                &rest[..split_byte],
+                char_pos,
+                char_pos + split_chars,
+                prefix_width,
+                PromptRowPosition::Middle,
+                &styles,
+            );
+            byte_pos += split_byte;
+            char_pos += split_chars;
+        } else {
+            push_row(
+                &mut rows,
+                rest,
+                char_pos,
+                char_pos + row_chars,
+                display_width,
+                PromptRowPosition::Middle,
+                &styles,
+            );
+            let end_char = char_pos.saturating_add(row_chars);
+            push_row(
+                &mut rows,
+                "",
+                end_char,
+                end_char,
+                0,
+                PromptRowPosition::Last,
+                &styles,
+            );
+            break;
+        }
+    }
+    PromptInputLayout { rows, styles }
+}
+
+fn prompt_cursor_row(
+    rows: &[VisualInputRow<'_>],
+    cursor: usize,
+    styles: &PromptLayoutStyles,
+) -> usize {
+    let Some(last) = rows
+        .iter()
+        .rposition(|row| cursor >= row.char_start && cursor <= row.char_end)
+    else {
+        return rows.len().saturating_sub(1);
+    };
+    let row = &rows[last];
+    if row.text.is_empty()
+        && row.char_start == row.char_end
+        && last > 0
+        && rows[last - 1].char_end == cursor
+    {
+        let previous = &rows[last - 1];
+        if previous.display_width < styles.geometry(previous.position).capacity {
+            return last - 1;
+        }
+    }
+    last
 }
 
 fn editor_vertical_cursor(
     rows: &[VisualInputRow<'_>],
-    prefix_width: usize,
     cursor: usize,
+    styles: &PromptLayoutStyles,
     down: bool,
 ) -> Option<usize> {
-    let current_row_index = rows
-        .iter()
-        .rposition(|row| cursor >= row.char_start && cursor <= row.char_end)?;
+    let current_row_index = prompt_cursor_row(rows, cursor, styles);
+    if rows.is_empty()
+        || !(cursor >= rows[current_row_index].char_start
+            && cursor <= rows[current_row_index].char_end)
+    {
+        return None;
+    }
     let target_row_index = if down {
         current_row_index
             .checked_add(1)
@@ -5670,39 +6314,38 @@ fn editor_vertical_cursor(
 
     let current_row = &rows[current_row_index];
     let target_row = &rows[target_row_index];
-    let current_indent = if current_row_index == 0 {
-        prefix_width
-    } else {
-        current_row.indent_width
-    };
-    let target_indent = if target_row_index == 0 {
-        prefix_width
-    } else {
-        target_row.indent_width
-    };
+    let current_indent = current_row.indent_width;
+    let target_indent = target_row.indent_width;
     let current_char_column = cursor
         .saturating_sub(current_row.char_start)
         .min(current_row.text.chars().count());
-    let current_display_column = current_row
-        .text
-        .chars()
-        .take(current_char_column)
-        .map(char_display_width)
-        .sum::<usize>();
+    let current_display_column =
+        display_width_before_scalar(current_row.text, current_char_column);
     let target_display_column = current_indent
         .saturating_add(current_display_column)
         .saturating_sub(target_indent)
         .min(target_row.display_width);
 
-    let mut target_char_column = 0;
+    let mut target_char_column: usize = 0;
     let mut target_width: usize = 0;
-    for ch in target_row.text.chars() {
-        let next_width = target_width.saturating_add(char_display_width(ch));
+    let line = Line::raw(target_row.text);
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let next_width =
+            target_width.saturating_add(str_display_width(grapheme.symbol));
         if next_width > target_display_column {
             break;
         }
         target_width = next_width;
-        target_char_column += 1;
+        target_char_column =
+            target_char_column.saturating_add(grapheme.symbol.chars().count());
+    }
+    if !down
+        && target_row_index + 1 < rows.len()
+        && rows[target_row_index + 1].char_start
+            == target_row.char_start.saturating_add(target_char_column)
+        && target_char_column > 0
+    {
+        target_char_column -= 1;
     }
     Some(target_row.char_start + target_char_column)
 }
@@ -5711,112 +6354,181 @@ fn move_editor_cursor_vertically(
     text: &str,
     cursor: &mut usize,
     width: usize,
-    prompt_width: usize,
+    templates: &PromptTemplates,
+    prompt_text: &StyledText,
     down: bool,
 ) -> bool {
-    let rows = input_visual_rows(text, *cursor, width, prompt_width);
-    let Some(target) = editor_vertical_cursor(&rows, prompt_width, *cursor, down) else {
+    let layout = layout_prompt_rows(text, *cursor, width, templates, prompt_text);
+    let Some(target) = editor_vertical_cursor(&layout.rows, *cursor, &layout.styles, down) else {
         return false;
     };
     *cursor = target;
     true
 }
 
-fn render_editor_rows(
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-    rows: &[VisualInputRow<'_>],
-    cursor: usize,
-    prompt_spans: &[Span<'_>],
-) {
-    render_editor_rows_with_cursor(frame, area, rows, cursor, prompt_spans, true);
-}
-
-fn render_editor_rows_inactive(
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-    rows: &[VisualInputRow<'_>],
-    cursor: usize,
-    prompt_spans: &[Span<'_>],
-) {
-    render_editor_rows_with_cursor(frame, area, rows, cursor, prompt_spans, false);
-}
-
-fn render_editor_rows_with_cursor(
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-    rows: &[VisualInputRow<'_>],
-    cursor: usize,
-    prompt_spans: &[Span<'_>],
-    show_cursor: bool,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
+fn prompt_scroll_window(
+    total: usize,
+    cursor_row: usize,
+    visible: usize,
+    scroll: usize,
+) -> (usize, usize) {
+    if total == 0 || visible == 0 {
+        return (0, 0);
     }
-    let Some(last_row) = rows.len().checked_sub(1) else {
-        return;
-    };
-    let cursor_row = rows
-        .iter()
-        .rposition(|row| cursor >= row.char_start && cursor <= row.char_end)
-        .unwrap_or(last_row);
-    let visible_lines = usize::from(area.height).min(rows.len());
-    let first_visible_line = cursor_row
-        .saturating_add(1)
-        .saturating_sub(visible_lines)
-        .min(rows.len().saturating_sub(visible_lines));
-    let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
-    let mut lines = Vec::with_capacity(visible_lines);
+    let max_scroll = total.saturating_sub(visible);
+    let mut first = scroll.min(max_scroll);
+    if cursor_row < first {
+        first = cursor_row;
+    } else if cursor_row >= first.saturating_add(visible) {
+        first = cursor_row.saturating_add(1).saturating_sub(visible);
+    }
+    first = first.min(max_scroll);
+    (first, first)
+}
 
-    for (row_index, row) in rows
+fn prompt_frame_line(template: &FramePromptTemplate, width: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    if let Some(fill_char) = template.fill {
+        let prefix_width = template.prefix.display_width();
+        let suffix_width = template.suffix.display_width();
+        if prefix_width.saturating_add(suffix_width) <= width {
+            spans.extend(template.prefix.owned_spans());
+            let fill_count = width.saturating_sub(prefix_width.saturating_add(suffix_width));
+            if fill_count > 0 {
+                let character = if char_display_width(fill_char) == 1 {
+                    fill_char
+                } else {
+                    ' '
+                };
+                spans.push(Span::styled(
+                    character.to_string().repeat(fill_count),
+                    template.fill_style,
+                ));
+            }
+            spans.extend(template.suffix.owned_spans());
+        } else {
+            let prefix = template.prefix.clipped_left(width);
+            let remaining = width.saturating_sub(prefix.display_width());
+            let suffix = template.suffix.clipped_left(remaining);
+            spans.extend(prefix.owned_spans());
+            spans.extend(suffix.owned_spans());
+        }
+    } else {
+        let prefix = template.prefix.clipped_left(width);
+        spans.extend(prefix.owned_spans());
+    }
+    Line::from(spans)
+}
+
+fn render_prompt_editor_lines(
+    layout: &PromptInputLayout<'_>,
+    cursor: usize,
+    visible: usize,
+    first_visible: usize,
+    show_cursor: bool,
+) -> Vec<Line<'static>> {
+    if visible == 0 || layout.rows.is_empty() {
+        return Vec::new();
+    }
+    let cursor_row = prompt_cursor_row(&layout.rows, cursor, &layout.styles);
+    let layout_has_overflow = layout.rows.iter().any(|row| {
+        let geometry = layout.styles.geometry(row.position);
+        let available = geometry
+            .input_x
+            .saturating_add(geometry.capacity)
+            .saturating_add(geometry.suffix.display_width());
+        row.display_width > geometry.capacity && row.display_width <= available
+    });
+    let start = first_visible.min(layout.rows.len());
+    let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+    let mut lines = Vec::new();
+    for (row_index, row) in layout
+        .rows
         .iter()
         .enumerate()
-        .skip(first_visible_line)
-        .take(visible_lines)
+        .skip(start)
+        .take(visible)
     {
-        let mut spans = Vec::with_capacity(5 + prompt_spans.len());
-        if row_index == 0 {
-            spans.extend(prompt_spans.iter().cloned());
-        } else {
-            let continuation_prefix = " ".repeat(row.indent_width);
-            spans.push(Span::raw(continuation_prefix));
-        }
-
-        if show_cursor && row_index == cursor_row {
-            let cursor_column = cursor
+        let stored = layout.styles.geometry(row.position);
+        let row_show_cursor = show_cursor && row_index == cursor_row;
+        let cursor_column = row_show_cursor.then(|| {
+            cursor
                 .saturating_sub(row.char_start)
-                .min(row.text.chars().count());
-            let cursor_byte = row
-                .text
-                .char_indices()
-                .nth(cursor_column)
-                .map_or(row.text.len(), |(byte, _)| byte)
-                .min(row.text.len());
-            spans.push(Span::raw(&row.text[..cursor_byte]));
-            if cursor_byte == row.text.len() {
-                spans.push(Span::styled(" ", cursor_style));
-            } else {
-                let cursor_end = cursor_byte
-                    + row.text[cursor_byte..]
-                        .chars()
-                        .next()
-                        .expect("cursor byte is inside the input line")
-                        .len_utf8();
-                spans.push(Span::styled(
-                    &row.text[cursor_byte..cursor_end],
-                    cursor_style,
-                ));
-                spans.push(Span::raw(&row.text[cursor_end..]));
-            }
+                .min(row.text.chars().count())
+        });
+        let cursor_at_end = cursor_column.is_some_and(|column| column >= row.text.chars().count());
+        let required_width = row
+            .display_width
+            .saturating_add(usize::from(cursor_at_end));
+        let available_width = stored
+            .input_x
+            .saturating_add(stored.capacity)
+            .saturating_add(stored.suffix.display_width());
+        let undecorated = EditorGeometry {
+            prefix: StyledText::default(),
+            suffix: StyledText::default(),
+            input_x: 0,
+            capacity: available_width,
+        };
+        let geometry = if (required_width > stored.capacity && required_width <= available_width)
+            || (layout_has_overflow && row.text.is_empty())
+        {
+            &undecorated
         } else {
-            spans.push(Span::raw(row.text));
+            stored
+        };
+        let mut spans = Vec::with_capacity(
+            geometry.prefix.spans.len() + geometry.suffix.spans.len() + 6,
+        );
+        spans.extend(geometry.prefix.owned_spans());
+        let capacity = geometry.capacity;
+        if capacity > 0 {
+            let mut used_width = 0usize;
+            if row_show_cursor {
+                let cursor_column = cursor_column.unwrap_or(0);
+                let total_chars = row.text.chars().count();
+                if cursor_column >= total_chars {
+                    if !row.text.is_empty() {
+                        spans.push(Span::styled(row.text.to_string(), Style::default()));
+                        used_width = used_width.saturating_add(row.display_width);
+                    }
+                    spans.push(Span::styled(" ", cursor_style));
+                    used_width = used_width.saturating_add(1);
+                } else {
+                    let line = Line::raw(row.text);
+                    let mut chars = 0usize;
+                    for grapheme in line.styled_graphemes(Style::default()) {
+                        let symbol = grapheme.symbol;
+                        let grapheme_chars = symbol.chars().count();
+                        let selected =
+                            cursor_column >= chars && cursor_column < chars.saturating_add(grapheme_chars);
+                        spans.push(Span::styled(
+                            symbol.to_string(),
+                            if selected {
+                                cursor_style
+                            } else {
+                                Style::default()
+                            },
+                        ));
+                        used_width = used_width.saturating_add(str_display_width(symbol));
+                        chars = chars.saturating_add(grapheme_chars);
+                    }
+                }
+            } else if !row.text.is_empty() {
+                spans.push(Span::styled(row.text.to_string(), Style::default()));
+                used_width = row.display_width;
+            }
+            let padding = capacity.saturating_sub(used_width);
+            if padding > 0 {
+                spans.push(Span::styled(" ".repeat(padding), Style::default()));
+            }
+        } else if !row.text.is_empty() {
+            spans.push(Span::styled(row.text.to_string(), Style::default()));
         }
+        spans.extend(geometry.suffix.owned_spans());
         lines.push(Line::from(spans));
     }
-    frame.render_widget(
-        Paragraph::new(lines),
-        transcript_reading::horizontal_content_area(area),
-    );
+    lines
 }
 
 fn render_divider_bar(
@@ -6223,6 +6935,9 @@ struct TuiModel {
     prompt: String,
     prompt_text: Arc<StyledText>,
     prompt_explicit: bool,
+    prompt_config: TuiPromptConfig,
+    prompt_templates: Arc<PromptTemplates>,
+    prompt_scroll: usize,
     highlight: bool,
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
@@ -6243,6 +6958,7 @@ struct TuiModel {
     status_bar: Vec<String>,
     turn_footer: Vec<String>,
     status_items: BTreeMap<String, String>,
+    status_kinds: BTreeMap<String, StatusValueKind>,
     rendered_top_status: Vec<StyledText>,
     rendered_status: Vec<StyledText>,
     divider_color: Color,
@@ -6316,6 +7032,9 @@ impl TuiModel {
             prompt: String::new(),
             prompt_text: Arc::default(),
             prompt_explicit: false,
+            prompt_config: TuiPromptConfig::default(),
+            prompt_templates: Arc::new(PromptTemplates::default()),
+            prompt_scroll: 0,
             highlight: false,
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
@@ -6336,6 +7055,7 @@ impl TuiModel {
             status_bar: Vec::new(),
             turn_footer: shared.turn_footer.clone(),
             status_items: BTreeMap::new(),
+            status_kinds: BTreeMap::new(),
             rendered_top_status: Vec::new(),
             rendered_status: Vec::new(),
             divider_color: validated_divider_color(config),
@@ -6390,6 +7110,11 @@ impl TuiModel {
         let prompt_changed = self.prompt != config.prompt || self.prompt_explicit != prompt_explicit;
         self.set_prompt(&config.prompt, prompt_explicit);
         visual_changed |= prompt_changed;
+        if self.prompt_config != config.tui_prompt {
+            self.prompt_config.clone_from(&config.tui_prompt);
+            self.prompt_templates = Arc::new(PromptTemplates::parse(&config.tui_prompt));
+            visual_changed = true;
+        }
         let hidden_notifications_changed = self.hidden_notifications != config.hidden_notifications;
         let notification_grouping_changed =
             self.notification_grouping != config.notification_grouping;
@@ -6462,8 +7187,15 @@ impl TuiModel {
             visual_changed = true;
         }
         if highlight_changed {
+            let highlight = self.highlight;
+            if let Some(approval) = self.approval.as_mut() {
+                approval.set_highlight(highlight);
+            }
+            for approval in &mut self.inactive_approvals {
+                approval.set_highlight(highlight);
+            }
             self.refresh_projection_highlight();
-            visual_changed |= !transcript_hidden_by_overlay;
+            visual_changed = true;
         }
         let status_bars_changed = top_status_bar_changed || status_bar_changed;
         visual_changed |= status_bars_changed;
@@ -6528,11 +7260,13 @@ impl TuiModel {
         format_status_templates(
             &self.top_status_bar,
             &self.status_items,
+            &self.status_kinds,
             &mut self.rendered_top_status,
         );
         format_status_templates(
             &self.status_bar,
             &self.status_items,
+            &self.status_kinds,
             &mut self.rendered_status,
         );
     }
@@ -6630,6 +7364,10 @@ impl TuiModel {
         if status_items_changed {
             self.status_items.clone_from(view.status_items);
         }
+        let status_kinds_changed = self.status_kinds != view.status_kinds;
+        if status_kinds_changed {
+            self.status_kinds.clone_from(&view.status_kinds);
+        }
         if self.show_thinking != view.show_thinking {
             self.show_thinking = view.show_thinking;
             self.projection.invalidate();
@@ -6642,7 +7380,7 @@ impl TuiModel {
             self.set_tool_result_mode(view.tool_result_mode);
             changed = true;
         }
-        if status_items_changed || status_bars_changed {
+        if status_items_changed || status_kinds_changed || status_bars_changed {
             self.refresh_status_bars();
             changed = true;
         }
@@ -8722,10 +9460,15 @@ impl TuiModel {
         } else {
             usize::MAX
         };
-        let prefix_width = self.input_prefix_width();
         let target = {
-            let rows = self.layout_input(width);
-            editor_vertical_cursor(&rows, prefix_width, self.cursor, down)
+            let layout = layout_prompt_rows(
+                &self.input,
+                self.cursor,
+                width,
+                &self.prompt_templates,
+                &self.prompt_text,
+            );
+            editor_vertical_cursor(&layout.rows, self.cursor, &layout.styles, down)
         };
         let Some(target) = target else {
             return false;
@@ -9363,7 +10106,7 @@ impl TuiModel {
                     old_ranks.push(Some(rank));
                 }
                 None => {
-                    reconciled.push(TuiApproval::new(request.clone()));
+                    reconciled.push(TuiApproval::new(request.clone(), self.highlight));
                     old_ranks.push(None);
                 }
             }
@@ -9489,30 +10232,71 @@ impl TuiModel {
             return;
         }
 
-        let desired_input_height = self
+        let editor_rows_desired = self
             .active_input_row_count(content_width)
-            .clamp(1, MAX_INPUT_LINES) as u16;
-        let input_height = if area.height >= 5 {
-            desired_input_height
-                .min(area.height.saturating_sub(4))
+            .clamp(1, MAX_INPUT_LINES);
+        let desired_prompt_height = editor_rows_desired
+            .saturating_add(self.prompt_templates.header.len())
+            .saturating_add(self.prompt_templates.footer.len());
+        let prompt_height = if area.height >= 5 {
+            desired_prompt_height
+                .min(usize::from(area.height.saturating_sub(4)))
                 .max(1)
         } else {
             1
         };
-        let mut body_height = if area.height >= 5 {
+        let editor_visible_rows = editor_rows_desired.min(prompt_height).max(1);
+        let remaining_prompt_rows = prompt_height.saturating_sub(editor_visible_rows);
+        let header_visible_rows = self
+            .prompt_templates
+            .header
+            .len()
+            .min(remaining_prompt_rows);
+        let footer_visible_rows = self
+            .prompt_templates
+            .footer
+            .len()
+            .min(remaining_prompt_rows.saturating_sub(header_visible_rows));
+        let input_height = prompt_height as u16;
+        let base_body_height = if area.height >= 5 {
             area.height
                 .saturating_sub(input_height)
                 .saturating_sub(3)
         } else {
             area.height.saturating_sub(2)
         };
+        let mut body_height = base_body_height;
         let mut unallocated_height = area
             .height
             .saturating_sub(body_height)
             .saturating_sub(input_height);
         let status_height = if unallocated_height > 0 { 1 } else { 0 };
         unallocated_height = unallocated_height.saturating_sub(status_height);
-        let show_top = !self.top_status_bar.is_empty() && unallocated_height >= 2;
+        let mut show_top = !self.top_status_bar.is_empty() && unallocated_height >= 2;
+        let compact_preview_active = self.approval.as_ref().is_some_and(|approval| {
+            !approval.expanded && approval.request.preview.is_some()
+        });
+        if show_top && compact_preview_active {
+            let probe_unallocated = unallocated_height.saturating_sub(2);
+            let mut probe_body_height = base_body_height.saturating_add(probe_unallocated);
+            let probe_bottom_divider_height = if area.height >= 5 && probe_body_height > 1 {
+                1
+            } else {
+                0
+            };
+            probe_body_height = probe_body_height.saturating_sub(probe_bottom_divider_height);
+            if let Some(approval) = self.approval.as_mut() {
+                approval_panel::collapsed_panel_height(
+                    approval,
+                    usize::from(area.width),
+                    usize::from(probe_body_height),
+                    usize::from(probe_body_height.saturating_sub(1)),
+                );
+                if !approval.compact_preview_body_visible {
+                    show_top = false;
+                }
+            }
+        }
         let header_height = if show_top { 1 } else { 0 };
         let divider_height = if show_top { 1 } else { 0 };
         if show_top {
@@ -9564,7 +10348,14 @@ impl TuiModel {
         );
         self.render_status_items(frame, header_area, &self.rendered_top_status);
         self.render_divider(frame, divider_area);
-        self.render_input(frame, input_area, content_width);
+        self.render_prompt_box(
+            frame,
+            input_area,
+            content_width,
+            editor_visible_rows,
+            header_visible_rows,
+            footer_visible_rows,
+        );
         let panel_top = body_area.y;
         let panel_bottom = bottom_divider_area.y;
         let panel_area = ratatui::layout::Rect::new(
@@ -10698,12 +11489,20 @@ impl TuiModel {
         frame.render_widget(Paragraph::new(Line::from(spans)), content);
     }
 
+    #[cfg(test)]
     fn input_prefix_width(&self) -> usize {
         self.prompt_text.display_width()
     }
 
     fn layout_input(&self, width: usize) -> Vec<VisualInputRow<'_>> {
-        input_visual_rows(&self.input, self.cursor, width, self.input_prefix_width())
+        layout_prompt_rows(
+            &self.input,
+            self.cursor,
+            width,
+            &self.prompt_templates,
+            &self.prompt_text,
+        )
+        .rows
     }
 
     fn active_input_row_count(&self, width: usize) -> usize {
@@ -10712,46 +11511,91 @@ impl TuiModel {
             .as_ref()
             .filter(|approval| approval.mode == ApprovalMode::Advice)
         {
-            input_visual_rows(
+            layout_prompt_rows(
                 &approval.advice,
                 approval.advice_cursor,
                 width,
-                self.input_prefix_width(),
+                &self.prompt_templates,
+                &self.prompt_text,
             )
+            .rows
             .len()
         } else {
             self.layout_input(width).len()
         }
     }
 
-    fn render_input(&self, frame: &mut Frame, area: ratatui::layout::Rect, width: usize) {
-        let prompt_spans: Vec<Span<'_>> = self.prompt_text.spans().collect();
-        if let Some(approval) = self
+    fn render_prompt_box(
+        &mut self,
+        frame: &mut Frame,
+        area: ratatui::layout::Rect,
+        width: usize,
+        editor_visible: usize,
+        header_visible: usize,
+        footer_visible: usize,
+    ) {
+        if area.width == 0 || area.height == 0 || width == 0 {
+            return;
+        }
+        let editor_lines = if let Some(approval) = self
             .approval
             .as_ref()
             .filter(|approval| approval.mode == ApprovalMode::Advice)
         {
-            let rows = input_visual_rows(
+            let layout = layout_prompt_rows(
                 &approval.advice,
                 approval.advice_cursor,
                 width,
-                self.input_prefix_width(),
+                &self.prompt_templates,
+                &self.prompt_text,
             );
-            render_editor_rows(
-                frame,
-                area,
-                &rows,
+            let cursor_row = prompt_cursor_row(&layout.rows, approval.advice_cursor, &layout.styles);
+            let (first_visible, _) =
+                prompt_scroll_window(layout.rows.len(), cursor_row, editor_visible, 0);
+            render_prompt_editor_lines(
+                &layout,
                 approval.advice_cursor,
-                &prompt_spans,
-            );
-            return;
-        }
-        let rows = self.layout_input(width);
-        if self.approval.is_some() {
-            render_editor_rows_inactive(frame, area, &rows, self.cursor, &prompt_spans);
+                editor_visible,
+                first_visible,
+                true,
+            )
         } else {
-            render_editor_rows(frame, area, &rows, self.cursor, &prompt_spans);
+            let layout = layout_prompt_rows(
+                &self.input,
+                self.cursor,
+                width,
+                &self.prompt_templates,
+                &self.prompt_text,
+            );
+            let cursor_row = prompt_cursor_row(&layout.rows, self.cursor, &layout.styles);
+            let (first_visible, new_scroll) = prompt_scroll_window(
+                layout.rows.len(),
+                cursor_row,
+                editor_visible,
+                self.prompt_scroll,
+            );
+            self.prompt_scroll = new_scroll;
+            render_prompt_editor_lines(
+                &layout,
+                self.cursor,
+                editor_visible,
+                first_visible,
+                self.approval.is_none(),
+            )
+        };
+        let mut lines =
+            Vec::with_capacity(header_visible + editor_lines.len() + footer_visible);
+        for template in self.prompt_templates.header.iter().take(header_visible) {
+            lines.push(prompt_frame_line(template, width));
         }
+        lines.extend(editor_lines);
+        for template in self.prompt_templates.footer.iter().take(footer_visible) {
+            lines.push(prompt_frame_line(template, width));
+        }
+        frame.render_widget(
+            Paragraph::new(lines),
+            transcript_reading::horizontal_content_area(area),
+        );
     }
 
     fn render_popup(
@@ -10890,18 +11734,41 @@ impl TuiModel {
             );
         } else {
             let hint_capacity = hint_ranges.len().min(inner_height.saturating_sub(1));
-            let mut candidate_capacity = inner_height.saturating_sub(hint_capacity);
-            for ((row, is_selected), wrapped) in candidate_rows.iter().zip(&candidate_lines) {
-                for range in wrapped.iter().take(candidate_capacity) {
+            let candidate_capacity = inner_height.saturating_sub(hint_capacity);
+            let selected_row = candidate_rows
+                .iter()
+                .position(|(_, is_selected)| *is_selected)
+                .unwrap_or_else(|| candidate_rows.len().saturating_sub(1));
+            let selected_reserve = candidate_lines
+                .get(selected_row)
+                .map(|wrapped| {
+                    if wrapped.is_empty() {
+                        0
+                    } else {
+                        wrapped.len().min(candidate_capacity).max(1)
+                    }
+                })
+                .unwrap_or(0);
+            let mut other_capacity = candidate_capacity.saturating_sub(selected_reserve);
+            for (row_index, ((row, is_selected), wrapped)) in candidate_rows
+                .iter()
+                .zip(&candidate_lines)
+                .enumerate()
+            {
+                let budget = if row_index == selected_row {
+                    selected_reserve
+                } else {
+                    other_capacity.min(wrapped.len())
+                };
+                for range in wrapped.iter().take(budget) {
                     let mut line = styled_text_range_line(row, range);
                     if *is_selected {
                         line = style_selected_item_row(line, wrap_width);
                     }
                     lines.push(line);
                 }
-                candidate_capacity = candidate_capacity.saturating_sub(wrapped.len());
-                if candidate_capacity == 0 {
-                    break;
+                if row_index != selected_row {
+                    other_capacity = other_capacity.saturating_sub(budget);
                 }
             }
             let shown = lines.len();
@@ -11077,7 +11944,8 @@ where
             }));
         }
         let viewport_width = self.model.viewport_width;
-        let prompt_width = self.model.input_prefix_width();
+        let prompt_templates = Arc::clone(&self.model.prompt_templates);
+        let prompt_text = Arc::clone(&self.model.prompt_text);
         let mut event = None;
         let mut changed = false;
         let mut fence = false;
@@ -11251,7 +12119,8 @@ where
                                         &approval.advice,
                                         &mut approval.advice_cursor,
                                         width,
-                                        prompt_width,
+                                        &prompt_templates,
+                                        &prompt_text,
                                         false,
                                     ) {
                                         changed = true;
@@ -11271,7 +12140,8 @@ where
                                         &approval.advice,
                                         &mut approval.advice_cursor,
                                         width,
-                                        prompt_width,
+                                        &prompt_templates,
+                                        &prompt_text,
                                         true,
                                     );
                                 }
@@ -12742,6 +13612,7 @@ mod tests {
         history: &[Arc<str>],
     ) {
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         apply_test_view_with_status(
             model,
             config,
@@ -12749,6 +13620,7 @@ mod tests {
             history,
             false,
             &status_items,
+            &status_kinds,
         );
     }
     fn apply_test_view_with_model_catalog(
@@ -12763,6 +13635,7 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let sessions: &[SessionMeta] = &[];
         let view = UiView {
@@ -12782,6 +13655,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -12803,6 +13677,7 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
             provider_registry: None,
@@ -12821,6 +13696,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -12836,6 +13712,7 @@ mod tests {
         history: &[Arc<str>],
         prompt_explicit: bool,
         status_items: &BTreeMap<String, String>,
+        status_kinds: &BTreeMap<String, StatusValueKind>,
     ) {
         apply_test_view_with_shared_status(
             model,
@@ -12845,6 +13722,7 @@ mod tests {
             history,
             prompt_explicit,
             status_items,
+            status_kinds,
         );
     }
 
@@ -12856,6 +13734,7 @@ mod tests {
         history: &[Arc<str>],
         prompt_explicit: bool,
         status_items: &BTreeMap<String, String>,
+        status_kinds: &BTreeMap<String, StatusValueKind>,
     ) {
         let resolved = ResolvedFrontendConfig {
             cli: config.clone(),
@@ -12881,6 +13760,7 @@ mod tests {
             busy: &busy,
             prompt_explicit,
             status_items,
+            status_kinds: status_kinds.clone(),
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -12916,6 +13796,7 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let resolved = ResolvedFrontendConfig {
             cli: config.clone(),
@@ -12938,6 +13819,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -16342,6 +17224,7 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
             provider_registry: None,
@@ -16360,6 +17243,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -19924,6 +20808,7 @@ mod tests {
         );
 
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let mut explicit_model = TuiModel::new(&config);
         apply_test_view_with_status(
             &mut explicit_model,
@@ -19932,6 +20817,7 @@ mod tests {
             &[],
             true,
             &status_items,
+            &status_kinds,
         );
         let explicit_buffer = render_buffer_at(&mut explicit_model, 40, 8);
         let explicit_prompt_row = (0..explicit_buffer.area.height)
@@ -19955,12 +20841,11 @@ mod tests {
     }
 
     #[test]
-    fn prompt_formatting_supports_tags_and_literal_braces() {
+    fn prompt_literal_fallback_keeps_tags_and_braces_verbatim() {
         let mut config = CliConfig::default();
-        config.prompt =
-            "{{{bold}B{italic}I{dim}D{underline}U{#12aBcD}F{bg:#010203}G{reset}{rust}R}}"
-                .to_string();
+        config.prompt = "raw {bold}{{x}} > ".to_string();
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let mut model = TuiModel::new(&config);
         apply_test_view_with_status(
             &mut model,
@@ -19969,46 +20854,25 @@ mod tests {
             &[],
             true,
             &status_items,
+            &status_kinds,
         );
 
-        let buffer = render_buffer_at(&mut model, 40, 8);
-        let visible_prompt = "{BIDUFGR}";
+        let buffer = render_buffer_at(&mut model, 80, 8);
+        let visible_prompt = "raw {bold}{{x}} > ";
         let prompt_row = (0..buffer.area.height)
             .find(|&y| buffer_row_text(&buffer, y).contains(visible_prompt))
-            .expect("formatted prompt omits tags and expands escaped braces");
+            .expect("literal prompt keeps style tags and doubled braces verbatim");
         assert_eq!(model.prompt_text.text, visible_prompt);
-        assert_eq!(model.prompt_text.display_width(), visible_prompt.len());
-        assert!(buffer
-            .cell((2, prompt_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
-        assert!(buffer
-            .cell((3, prompt_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::ITALIC));
-        assert!(buffer
-            .cell((4, prompt_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::DIM));
-        assert!(buffer
-            .cell((5, prompt_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::UNDERLINED));
         assert_eq!(
-            buffer.cell((6, prompt_row)).unwrap().fg,
-            Color::Rgb(18, 171, 205)
+            model.prompt_text.display_width(),
+            str_display_width(visible_prompt)
         );
-        assert_eq!(
-            buffer.cell((7, prompt_row)).unwrap().bg,
-            Color::Rgb(1, 2, 3)
-        );
-        assert_eq!(
-            buffer.cell((8, prompt_row)).unwrap().fg,
-            Color::Rgb(206, 65, 43)
+        let first = buffer.cell((1, prompt_row)).unwrap();
+        assert!(first.modifier.contains(Modifier::BOLD));
+        assert_ne!(
+            first.fg,
+            Color::Rgb(206, 65, 43),
+            "an explicitly configured prompt has no implicit rust color"
         );
     }
 
@@ -20035,7 +20899,7 @@ mod tests {
             shared_defaults.status_bar,
             vec![
                 "{turn_status}".to_string(),
-                "{background_busy}".to_string(),
+                "{background_busy_count|hide_zero} background busy".to_string(),
                 "{model}".to_string(),
                 "config v{config_version}".to_string(),
                 "cache rate {cache_rate|percent}".to_string(),
@@ -20101,6 +20965,12 @@ mod tests {
                 "first\r\nsecond\u{0085}\tend".to_string(),
             ),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("config_version".to_string(), StatusValueKind::Count),
+            ("model".to_string(), StatusValueKind::Text),
+            ("empty".to_string(), StatusValueKind::Text),
+            ("control".to_string(), StatusValueKind::Text),
+        ]);
         let mut model = TuiModel::new_with_templates(&config, &shared);
         apply_test_view_with_shared_status(
             &mut model,
@@ -20110,6 +20980,7 @@ mod tests {
             &[],
             false,
             &status_items,
+            &status_kinds,
         );
 
         let buffer = render_buffer_at(&mut model, 80, 8);
@@ -20134,6 +21005,8 @@ mod tests {
         updated_shared.status_bar = vec!["{model}".to_string()];
         updated_shared.top_status_bar = vec!["top: {model}".to_string()];
         let updated_items = BTreeMap::from([("model".to_string(), "updated".to_string())]);
+        let updated_kinds =
+            BTreeMap::from([("model".to_string(), StatusValueKind::Text)]);
         apply_test_view_with_shared_status(
             &mut model,
             &updated_config,
@@ -20142,6 +21015,7 @@ mod tests {
             &[],
             false,
             &updated_items,
+            &updated_kinds,
         );
         let updated_buffer = render_buffer_at(&mut model, 80, 8);
         assert_eq!(buffer_row_text(&updated_buffer, 0).trim(), "top: updated");
@@ -20176,6 +21050,21 @@ mod tests {
             ("model".to_string(), "{bold} literal".to_string()),
             ("live_session_count".to_string(), "0".to_string()),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("input_tokens".to_string(), StatusValueKind::Count),
+            ("output_tokens".to_string(), StatusValueKind::Count),
+            (
+                "last_root_turn_duration_ms".to_string(),
+                StatusValueKind::Duration,
+            ),
+            (
+                "last_root_turn_completed_at_ms".to_string(),
+                StatusValueKind::Timestamp,
+            ),
+            ("session".to_string(), StatusValueKind::Text),
+            ("model".to_string(), StatusValueKind::Text),
+            ("live_session_count".to_string(), StatusValueKind::Count),
+        ]);
         let mut model = TuiModel::new_with_templates(&config, &shared);
         apply_test_view_with_shared_status(
             &mut model,
@@ -20185,6 +21074,7 @@ mod tests {
             &[],
             false,
             &status_items,
+            &status_kinds,
         );
         let buffer = render_buffer_at(&mut model, 120, 8);
         let expected = "1,234 · 1.2K · ≥1.9K · 0.042 s · 2024-02-29 12:34:56.789 · 1234 · {bold} literal · 0";
@@ -20204,6 +21094,7 @@ mod tests {
             "{cache_rate|percent}".to_string(),
         ];
         let status_items = BTreeMap::from([("cache_rate".to_string(), "0.145".to_string())]);
+        let status_kinds = BTreeMap::from([("cache_rate".to_string(), StatusValueKind::Ratio)]);
         let mut model = TuiModel::new_with_templates(&config, &shared);
         apply_test_view_with_shared_status(
             &mut model,
@@ -20213,6 +21104,7 @@ mod tests {
             &[],
             false,
             &status_items,
+            &status_kinds,
         );
         let buffer = render_buffer_at(&mut model, 120, 8);
         assert_eq!(buffer_row_text(&buffer, 0).trim(), "top 14.5% · 0.15");
@@ -20259,25 +21151,31 @@ mod tests {
             ("model".to_string(), "({cache_rate|percent})".to_string()),
             ("custom_rate|percent".to_string(), "0.5".to_string()),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("cache_rate".to_string(), StatusValueKind::Ratio),
+            ("input_tokens".to_string(), StatusValueKind::Count),
+            ("output_tokens".to_string(), StatusValueKind::Count),
+            ("model".to_string(), StatusValueKind::Text),
+        ]);
         let templates = vec![
             "known ({cache_rate|percent})".to_string(),
             "zero ({output_tokens})".to_string(),
-            "gone ({turn_cache_rate|percent})".to_string(),
-            "kept before {output_tokens} ({turn_cache_rate|percent}) after".to_string(),
-            "double {output_tokens}  ({turn_cache_rate|percent})".to_string(),
-            "tab {output_tokens}\t({turn_cache_rate|percent})".to_string(),
+            "gone ({input_tokens|percent})".to_string(),
+            "kept before {output_tokens} ({input_tokens|percent}) after".to_string(),
+            "double {output_tokens}  ({input_tokens|percent})".to_string(),
+            "tab {output_tokens}\t({input_tokens|percent})".to_string(),
             "unknown ({custom_missing|percent})".to_string(),
             "unknown value ({custom_rate|percent})".to_string(),
             "unknown {output_tokens} ({custom_missing|percent})".to_string(),
             "literal (text) and ()".to_string(),
-            "text {output_tokens} (rate {turn_cache_rate|percent})".to_string(),
-            "multi ({cache_rate|percent} {turn_cache_rate|percent})".to_string(),
-            "escaped {output_tokens} {{x}} ({turn_cache_rate|percent})".to_string(),
+            "text {output_tokens} (rate {input_tokens|percent})".to_string(),
+            "multi ({cache_rate|percent} {input_tokens|percent})".to_string(),
+            "escaped {output_tokens} {{x}} ({input_tokens|percent})".to_string(),
             "inert {model}".to_string(),
-            "{bold}{output_tokens} ({turn_cache_rate|percent}){reset} tail {{brace}}".to_string(),
+            "{bold}{output_tokens} ({input_tokens|percent}){reset} tail {{brace}}".to_string(),
         ];
         let mut rendered = Vec::new();
-        format_status_templates(&templates, &status_items, &mut rendered);
+        format_status_templates(&templates, &status_items, &status_kinds, &mut rendered);
         let texts: Vec<_> = rendered.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -20299,17 +21197,19 @@ mod tests {
         );
 
         let empty = parse_styled_text(
-            "({turn_cache_rate|percent})",
+            "({cache_rate|percent})",
             Some(&BTreeMap::new()),
+            &status_kinds,
             Style::default(),
         );
         assert_eq!(empty.text, "");
         let prompt = parse_styled_text(
-            "run ({turn_cache_rate|percent})",
+            "run ({cache_rate|percent})",
             None,
+            &status_kinds,
             Style::default(),
         );
-        assert_eq!(prompt.text, "run ({turn_cache_rate|percent})");
+        assert_eq!(prompt.text, "run ({cache_rate|percent})");
         let presentation = parse_presentation("run ({turn_cache_rate|percent})");
         assert_eq!(presentation.text, "run ({turn_cache_rate|percent})");
         let timestamp = parse_presentation(
@@ -20324,8 +21224,9 @@ mod tests {
             Some(Color::Rgb(0x7D, 0xC4, 0xFF))
         );
         let styled = parse_styled_text(
-            "{bold}({turn_cache_rate|percent}){reset} tail {{brace}}",
+            "{bold}({cache_rate|percent}){reset} tail {{brace}}",
             Some(&BTreeMap::new()),
+            &status_kinds,
             Style::default(),
         );
         assert_eq!(styled.text, " tail {brace}");
@@ -20340,6 +21241,14 @@ mod tests {
             ("provider_empty".to_string(), String::new()),
             ("zero".to_string(), "0".to_string()),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("cache_rate".to_string(), StatusValueKind::Ratio),
+            ("empty".to_string(), StatusValueKind::Text),
+            ("model".to_string(), StatusValueKind::Text),
+            ("provider".to_string(), StatusValueKind::Text),
+            ("provider_empty".to_string(), StatusValueKind::Text),
+            ("zero".to_string(), StatusValueKind::Text),
+        ]);
         let bar_templates = vec![
             "absent {missing}".to_string(),
             "empty {empty}".to_string(),
@@ -20353,7 +21262,7 @@ mod tests {
             "{bold}styled literal{reset}".to_string(),
         ];
         let mut rendered = Vec::new();
-        format_status_templates(&bar_templates, &status_items, &mut rendered);
+        format_status_templates(&bar_templates, &status_items, &status_kinds, &mut rendered);
         let texts: Vec<_> = rendered.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -20396,6 +21305,51 @@ mod tests {
             &["literal-only".to_string()]
         )
         .is_none());
+    }
+
+    #[test]
+    fn count_hide_zero_suppresses_only_zero_occurrences() {
+        let status_kinds = BTreeMap::from([
+            (
+                "background_busy_count".to_string(),
+                StatusValueKind::Count,
+            ),
+            ("turn_status".to_string(), StatusValueKind::Text),
+            ("input_tokens".to_string(), StatusValueKind::Count),
+        ]);
+        let templates = vec![
+            "{background_busy_count|hide_zero} background busy".to_string(),
+            "{turn_status} {background_busy_count|hide_zero} busy".to_string(),
+            "{background_busy_count|hide_zero}".to_string(),
+            "{input_tokens|hide_zero} tokens".to_string(),
+        ];
+        let zero = BTreeMap::from([
+            ("background_busy_count".to_string(), "0".to_string()),
+            ("turn_status".to_string(), "turn running".to_string()),
+            ("input_tokens".to_string(), "0".to_string()),
+        ]);
+        let mut rendered = Vec::new();
+        format_status_templates(&templates, &zero, &status_kinds, &mut rendered);
+        assert_eq!(
+            rendered.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+            vec!["turn running  busy"]
+        );
+
+        let nonzero = BTreeMap::from([
+            ("background_busy_count".to_string(), "2".to_string()),
+            ("turn_status".to_string(), "turn running".to_string()),
+            ("input_tokens".to_string(), "5".to_string()),
+        ]);
+        format_status_templates(&templates, &nonzero, &status_kinds, &mut rendered);
+        assert_eq!(
+            rendered.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "2 background busy",
+                "turn running 2 busy",
+                "2",
+                "5 tokens",
+            ]
+        );
     }
 
     #[test]
@@ -20495,12 +21449,22 @@ mod tests {
                 "1700000000000".to_string(),
             ),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("session".to_string(), StatusValueKind::Text),
+            ("model".to_string(), StatusValueKind::Text),
+            ("cache_rate".to_string(), StatusValueKind::Ratio),
+            ("input_tokens".to_string(), StatusValueKind::Count),
+            (
+                "last_root_turn_completed_at_ms".to_string(),
+                StatusValueKind::Timestamp,
+            ),
+        ]);
         let bar_templates: Vec<String> = crate::bindings::STATUS_BAR_GUIDE_EXAMPLE
             .iter()
             .map(|item| (*item).to_string())
             .collect();
         let mut rendered = Vec::new();
-        format_status_templates(&bar_templates, &status_items, &mut rendered);
+        format_status_templates(&bar_templates, &status_items, &status_kinds, &mut rendered);
         let texts: Vec<_> = rendered.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -20514,10 +21478,12 @@ mod tests {
         );
 
         let zero_rate = BTreeMap::from([("cache_rate".to_string(), "0".to_string())]);
+        let zero_kinds = BTreeMap::from([("cache_rate".to_string(), StatusValueKind::Ratio)]);
         let mut zero_rendered = Vec::new();
         format_status_templates(
             &["cache {cache_rate|percent}".to_string()],
             &zero_rate,
+            &zero_kinds,
             &mut zero_rendered,
         );
         assert_eq!(zero_rendered[0].text, "cache 0.0%");
@@ -20559,7 +21525,7 @@ mod tests {
         );
 
         let prompt = parse_prompt(crate::bindings::PROMPT_GUIDE_EXAMPLE, false);
-        assert_eq!(prompt.text, "λ {x} {session} ");
+        assert_eq!(prompt.text, crate::bindings::PROMPT_GUIDE_EXAMPLE);
     }
 
     #[test]
@@ -21034,6 +22000,79 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_up_clamps_shared_endpoint_to_prior_row() {
+        let mut config = CliConfig::default();
+        config.tui_prompt.first = Some("{input}......".to_string());
+        config.tui_prompt.last = Some("....{input}".to_string());
+        let mut model = TuiModel::new(&config);
+        model.input = "abc".to_string();
+        model.cursor = 2;
+        model.viewport_width = 8;
+
+        assert!(model.move_cursor_vertically(false));
+        assert_eq!(model.cursor, 1);
+        assert!(!model.move_cursor_vertically(false));
+    }
+
+    #[test]
+    fn wrapped_prompt_keeps_suffix_and_reserves_last_row_for_cursor() {
+        let mut config = CliConfig::default();
+        config.tui_prompt.line = Some("{input}ABC".to_string());
+        config.tui_prompt.last = Some("{input}XYZ".to_string());
+        let mut model = TuiModel::new(&config);
+        model.input = "ab".to_string();
+        model.cursor = 2;
+
+        let rows = model.layout_input(4);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].position, PromptRowPosition::First);
+        assert_eq!(rows[0].text, "a");
+        assert_eq!(rows[1].position, PromptRowPosition::Middle);
+        assert_eq!(rows[1].text, "b");
+        assert_eq!(rows[2].position, PromptRowPosition::Last);
+        assert_eq!(rows[2].text, "");
+        assert_eq!(rows[2].char_start, 2);
+
+        let buffer = render_buffer_at(&mut model, 6, 12);
+        let texts = (0..buffer.area.height)
+            .map(|row| buffer_row_text(&buffer, row))
+            .collect::<Vec<_>>();
+        assert!(texts.iter().any(|row| row.contains("aABC")));
+        assert!(texts.iter().any(|row| row.contains("bABC")));
+        assert!(texts.iter().any(|row| row.contains("XYZ")));
+    }
+
+    #[test]
+    fn narrow_prompt_drops_decoration_for_wide_glyph_and_keeps_grapheme() {
+        let mut config = CliConfig::default();
+        config.tui_prompt.line = Some(">{input}".to_string());
+        let mut model = TuiModel::new(&config);
+        model.input = "界".to_string();
+        model.cursor = 1;
+
+        let rows = model.layout_input(2);
+        assert_eq!(rows[0].text, "界");
+        let buffer = render_buffer_at(&mut model, 4, 8);
+        let texts = (0..buffer.area.height)
+            .map(|row| buffer_row_text(&buffer, row))
+            .collect::<Vec<_>>();
+        assert!(texts.iter().any(|row| row.contains("界") && !row.contains('>')));
+
+        let mut emoji_config = CliConfig::default();
+        emoji_config.tui_prompt.line = Some("{input}".to_string());
+        let mut emoji_model = TuiModel::new(&emoji_config);
+        let emoji = "👩‍💻";
+        emoji_model.input = emoji.to_string();
+        emoji_model.cursor = emoji.chars().count();
+        let emoji_rows = emoji_model.layout_input(3);
+        assert!(
+            emoji_rows
+                .iter()
+                .all(|row| row.text.is_empty() || row.text == emoji)
+        );
+    }
+
+    #[test]
     fn wrapped_input_navigation_precedes_history_and_preserves_display_columns() {
         let config = CliConfig::default();
         let history = vec![Arc::<str>::from("history-entry")];
@@ -21237,6 +22276,10 @@ mod tests {
             ("config_version".to_string(), "4".to_string()),
             ("session".to_string(), "alpha".to_string()),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("config_version".to_string(), StatusValueKind::Count),
+            ("session".to_string(), StatusValueKind::Text),
+        ]);
         let view = UiView {
             provider_registry: None,
             config: &resolved,
@@ -21254,6 +22297,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -21314,6 +22358,8 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::from([("config_version".to_string(), "7".to_string())]);
+        let status_kinds =
+            BTreeMap::from([("config_version".to_string(), StatusValueKind::Count)]);
         let view = UiView {
             provider_registry: None,
             config: &resolved,
@@ -21331,6 +22377,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: true,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -22101,6 +23148,10 @@ mod tests {
             ("turn_status".to_string(), "running".to_string()),
             ("config_version".to_string(), "1".to_string()),
         ]);
+        let status_kinds = BTreeMap::from([
+            ("turn_status".to_string(), StatusValueKind::Text),
+            ("config_version".to_string(), StatusValueKind::Count),
+        ]);
         let view = UiView {
             provider_registry: None,
             config: &resolved,
@@ -22118,6 +23169,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            status_kinds,
             tool_summaries: &[],
             show_thinking: false,
             tool_result_mode: resolved.cli.tool_result_mode,
@@ -22234,6 +23286,7 @@ mod tests {
         let session_a = sessions[0].session_id.clone();
         let session_b = sessions[1].session_id.clone();
         let status_items = BTreeMap::new();
+        let status_kinds = BTreeMap::new();
         let busy = HashSet::new();
         let mut active_turns = HashMap::new();
         active_turns.insert(session_a.clone(), rcode_protocol::TurnId::new("turn-a"));
@@ -22255,6 +23308,7 @@ mod tests {
                 busy: &busy,
                 prompt_explicit: false,
                 status_items: &status_items,
+                status_kinds: status_kinds.clone(),
                 tool_summaries: &[],
                 show_thinking: false,
                 tool_result_mode: resolved.cli.tool_result_mode,
@@ -22319,6 +23373,7 @@ mod tests {
                 busy: &busy,
                 prompt_explicit: false,
                 status_items: &status_items,
+                status_kinds: status_kinds.clone(),
                 tool_summaries: &[],
                 show_thinking: false,
                 tool_result_mode: resolved.cli.tool_result_mode,
@@ -24997,6 +26052,7 @@ mod tests {
                 command: "echo pty".into(),
                 shell_type: "bash".into(),
             },
+            preview: None,
         };
         let mut surface = TuiSurface::start(config).expect("approval PTY surface starts");
         assert!(pty_raw_mode_enabled(), "approval PTY surface enables raw mode");
@@ -25565,6 +26621,7 @@ mod tests {
                 command: format!("echo {marker} --payload={payload}"),
                 shell_type: "bash".into(),
             },
+            preview: None,
         }
     }
 
@@ -25600,7 +26657,93 @@ mod tests {
                 destination,
                 resolved_destination,
             },
+            preview: None,
         }
+    }
+
+    fn approval_preview_request(
+        request_id: &str,
+        description: &str,
+        operation: rcode_protocol::ApprovalOperation,
+        preview: Option<rcode_protocol::FileApprovalPreview>,
+    ) -> rcode_protocol::ApprovalRequest {
+        use rcode_protocol::{AgentId, ApprovalRequest, SessionId, TurnId};
+        ApprovalRequest {
+            request_id: request_id.into(),
+            session_id: SessionId::new(format!("{request_id}-session")),
+            agent_id: AgentId::new(format!("{request_id}-agent")),
+            turn_id: TurnId::new(format!("{request_id}-turn")),
+            call_id: format!("{request_id}-call"),
+            description: description.into(),
+            operation,
+            preview,
+        }
+    }
+
+    fn approval_real_file_operation(
+        action: rcode_protocol::FileOperation,
+        workspace: &str,
+        path: &str,
+    ) -> rcode_protocol::ApprovalOperation {
+        use rcode_protocol::ApprovalOperation;
+        ApprovalOperation::File {
+            action,
+            workspace_root: workspace.into(),
+            path: path.into(),
+            resolved_path: std::path::Path::new(workspace).join(path),
+            destination: None,
+            resolved_destination: None,
+        }
+    }
+
+    fn approval_virtual_file_operation(
+        action: rcode_protocol::FileOperation,
+        path: &str,
+    ) -> rcode_protocol::ApprovalOperation {
+        rcode_protocol::ApprovalOperation::VirtualFile {
+            action,
+            path: path.into(),
+            destination: None,
+        }
+    }
+
+    fn approval_set_highlight(surface: &mut TuiSurface<TestBackend>, highlight: bool) {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = highlight;
+        surface
+            .model
+            .set_config(&config, &SharedFrontendTemplates::default(), false);
+        surface.draw().unwrap();
+    }
+
+    fn approval_segment_styles(
+        surface: &TuiSurface<TestBackend>,
+        row_needle: &str,
+        segment: &str,
+    ) -> Vec<(Color, Color, Modifier)> {
+        let buffer = surface.terminal.backend().buffer();
+        let rows = approval_rows(surface);
+        let y = rows
+            .iter()
+            .position(|row| row.contains(row_needle))
+            .unwrap_or_else(|| panic!("missing row {row_needle:?}:\n{}", rows.join("\n")));
+        let row = &rows[y];
+        let start_byte = row
+            .find(segment)
+            .unwrap_or_else(|| panic!("missing segment {segment:?} in row {row:?}"));
+        let mut x = str_display_width(&row[..start_byte]) as u16;
+        let mut remaining = str_display_width(segment);
+        let mut styles = Vec::new();
+        while remaining > 0 {
+            let cell = buffer
+                .cell((x, y as u16))
+                .unwrap_or_else(|| panic!("missing cell at ({x}, {y}) for {segment:?}"));
+            let width = str_display_width(cell.symbol()).max(1);
+            styles.push((cell.fg, cell.bg, cell.modifier));
+            x = x.saturating_add(width.min(remaining) as u16);
+            remaining = remaining.saturating_sub(width);
+        }
+        styles
     }
 
     fn approval_panel_text(surface: &TuiSurface<TestBackend>) -> String {
@@ -28334,6 +29477,1092 @@ mod tests {
         assert_eq!(approval_chrome_rows(&surface), chrome_before);
         assert_eq!(approval_input_row(&surface), input_before);
         assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_preview_real_and_virtual_compact_show_actual_content() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let real = approval_preview_request(
+            "preview-real",
+            "write real summary",
+            approval_real_file_operation(
+                FileOperation::Write,
+                "/work/project",
+                "reports/summary.md",
+            ),
+            Some(FileApprovalPreview::Write {
+                content: "REAL-COMPACT-HEAD\nsecond real line".into(),
+            }),
+        );
+        let virtual_batch = approval_preview_request(
+            "preview-virtual",
+            "write batch settings",
+            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            Some(FileApprovalPreview::Write {
+                content: "[config_loader]\nwatch_enabled = true".into(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(90, 28);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_approvals(std::slice::from_ref(&real))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Write · /work/project"), "{compact}");
+        assert!(compact.contains("Write reports/summary.md"), "{compact}");
+        assert!(
+            compact.contains("Resolved target: /work/project/reports/summary.md"),
+            "{compact}"
+        );
+        assert!(compact.contains("Preview: Proposed write"), "{compact}");
+        assert!(compact.contains("REAL-COMPACT-HEAD"), "{compact}");
+        assert!(compact.contains("second real line"), "{compact}");
+        assert_file_panel_has_no_shell_jargon(&compact);
+        assert_eq!(surface.active_approval_id(), Some("preview-real"));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+
+        surface
+            .set_approvals(std::slice::from_ref(&virtual_batch))
+            .await
+            .unwrap();
+        let virtual_compact = approval_panel_text(&surface);
+        assert!(virtual_compact.contains("Write · Virtual target"), "{virtual_compact}");
+        assert!(
+            virtual_compact.contains("Virtual Write config://batch"),
+            "{virtual_compact}"
+        );
+        assert!(virtual_compact.contains("Preview: Proposed write"), "{virtual_compact}");
+        assert!(virtual_compact.contains("[config_loader]"), "{virtual_compact}");
+        assert!(virtual_compact.contains("watch_enabled = true"), "{virtual_compact}");
+        assert!(!virtual_compact.contains("Workspace:"), "{virtual_compact}");
+        assert!(!virtual_compact.contains("Resolved"), "{virtual_compact}");
+        assert_file_panel_has_no_shell_jargon(&virtual_compact);
+        assert_eq!(surface.active_approval_id(), Some("preview-virtual"));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+    }
+
+    #[tokio::test]
+    async fn approval_preview_empty_write_keeps_label_and_blank_body_row() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let request = approval_preview_request(
+            "preview-empty",
+            "write empty file",
+            approval_real_file_operation(FileOperation::Write, "/work/project", "empty.txt"),
+            Some(FileApprovalPreview::Write {
+                content: String::new(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(80, 20);
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Proposed write"), "{compact}");
+        assert!(compact.contains("Write empty.txt"), "{compact}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Description: write empty file"), "{opened}");
+        assert!(opened.contains("Preview: Proposed write"), "{opened}");
+        assert!(opened.contains("Source: session 1 · agent 1"), "{opened}");
+        let rows = approval_rows(&surface);
+        let label_row = rows
+            .iter()
+            .position(|row| row.contains("Preview: Proposed write"))
+            .expect("empty preview label row");
+        assert!(
+            rows[label_row + 1].trim().is_empty(),
+            "empty Write content keeps one blank body row:\n{opened}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_preview_f2_long_scroll_reaches_head_and_tail() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let mut content = String::from("PREVIEW-HEAD-0001\n\n");
+        for index in 0..24 {
+            content.push_str(&format!("body line {index:02}\n"));
+        }
+        content.push_str(&format!("LONG-LINE-START {}\n", "x".repeat(200)));
+        content.push_str("    indented-keep\n");
+        content.push_str("PREVIEW-TAIL-9999");
+        let request = approval_preview_request(
+            "preview-long",
+            "write long notes",
+            approval_real_file_operation(FileOperation::Write, "/work/project", "notes.txt"),
+            Some(FileApprovalPreview::Write { content }),
+        );
+        let (mut surface, _sender) = approval_test_surface(60, 20);
+        surface.draw().unwrap();
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let approval = surface.model.approval.as_ref().unwrap();
+        assert!(approval.overflow, "long preview visibly overflows the compact panel");
+        assert!(approval.max_scroll > 0);
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Proposed write"), "{compact}");
+        assert!(compact.contains("PREVIEW-HEAD-0001"), "{compact}");
+        assert!(
+            compact.contains("… more (F2 details)"),
+            "compact overflow reserves the last detail row for a marker:\n{compact}"
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().expanded);
+        let home_frame = approval_frame(&surface);
+        assert!(home_frame.contains("File approval · full details"), "{home_frame}");
+        assert!(home_frame.contains("Preview: Proposed write"), "{home_frame}");
+        assert!(home_frame.contains("PREVIEW-HEAD-0001"), "{home_frame}");
+        let home_rows = approval_rows(&surface);
+        let head_row = home_rows
+            .iter()
+            .position(|row| row.contains("PREVIEW-HEAD-0001"))
+            .expect("head row");
+        assert!(
+            home_rows[head_row + 1].trim().is_empty(),
+            "blank preview line stays a blank row:\n{home_frame}"
+        );
+        let mut saw_long = false;
+        let mut saw_indent = false;
+        let mut saw_tail = false;
+        for _ in 0..400 {
+            let frame = approval_frame(&surface);
+            saw_long |= frame.contains("LONG-LINE-START");
+            saw_indent |= frame.contains("    indented-keep");
+            saw_tail |= frame.contains("PREVIEW-TAIL-9999");
+            let approval = surface.model.approval.as_ref().unwrap();
+            if approval.popup_scroll == approval.popup_max_scroll {
+                break;
+            }
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+        }
+        let max_scroll = surface.model.approval.as_ref().unwrap().popup_max_scroll;
+        assert!(max_scroll > 0);
+        assert!(saw_long, "scrolling reveals the wrapped very long line");
+        assert!(saw_indent, "scrolling preserves leading whitespace");
+        assert!(saw_tail, "scrolling reaches the final preview line");
+        assert_eq!(
+            surface.model.approval.as_ref().unwrap().popup_scroll,
+            max_scroll
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let top = approval_frame(&surface);
+        assert_eq!(surface.model.approval.as_ref().unwrap().popup_scroll, 0);
+        assert!(top.contains("PREVIEW-HEAD-0001"), "{top}");
+        assert!(!top.contains("PREVIEW-TAIL-9999"), "{top}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let end = approval_frame(&surface);
+        assert_eq!(
+            surface.model.approval.as_ref().unwrap().popup_scroll,
+            max_scroll
+        );
+        assert!(end.contains("PREVIEW-TAIL-9999"), "{end}");
+        assert!(!end.contains("PREVIEW-HEAD-0001"), "{end}");
+        assert!(
+            end.contains("↑↓/PgUp/PgDn/Home/End scroll · Esc back · Ctrl-C reject"),
+            "expanded F2 footer advertises scrolling and Esc:\n{end}"
+        );
+        assert!(
+            !end.contains("rcode> draft"),
+            "expanded F2 owns the screen instead of the collapsed prompt:\n{end}"
+        );
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(!surface.model.approval.as_ref().unwrap().expanded);
+        let collapsed = approval_frame(&surface);
+        assert!(
+            collapsed.contains("rcode> draft"),
+            "Esc restores the original draft prompt:\n{collapsed}"
+        );
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+    }
+
+    #[tokio::test]
+    async fn approval_preview_short_screen_keeps_visible_cue_and_body() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let short_virtual = approval_preview_request(
+            "preview-short-cue",
+            "write short config",
+            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            Some(FileApprovalPreview::Write {
+                content: "[short]".into(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(80, 9);
+        surface.draw().unwrap();
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_approvals(std::slice::from_ref(&short_virtual))
+            .await
+            .unwrap();
+        let short_frame = approval_frame(&surface);
+        assert!(!short_frame.contains('┌'), "{short_frame}");
+        assert!(
+            short_frame.contains("Preview: Proposed write · F2 details"),
+            "unbordered compact preview keeps the F2 cue even when it fits:\n{short_frame}"
+        );
+        assert!(short_frame.contains("Virtual Write config://batch"), "{short_frame}");
+        assert!(short_frame.contains("[short]"), "{short_frame}");
+        assert!(
+            !short_frame.contains("… more"),
+            "fitting preview has no overflow marker:\n{short_frame}"
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(!approval.overflow);
+            assert_eq!(approval.max_scroll, 0);
+        }
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+
+        let mut long = String::from("SHORT-SCREEN-HEAD\n");
+        for index in 0..10 {
+            long.push_str(&format!("short-screen line {index:02}\n"));
+        }
+        long.push_str("SHORT-SCREEN-TAIL");
+        let long_real = approval_preview_request(
+            "preview-short-long",
+            "write short summary",
+            approval_real_file_operation(FileOperation::Write, "/work/project", "report.md"),
+            Some(FileApprovalPreview::Write { content: long }),
+        );
+        surface
+            .set_approvals(std::slice::from_ref(&long_real))
+            .await
+            .unwrap();
+        let long_frame = approval_frame(&surface);
+        assert!(!long_frame.contains('┌'), "{long_frame}");
+        assert!(long_frame.contains("Write report.md"), "{long_frame}");
+        assert!(
+            long_frame.contains("Preview: Proposed write · F2 details"),
+            "long preview label stays visible on an unbordered short screen:\n{long_frame}"
+        );
+        assert!(
+            long_frame.contains("SHORT-SCREEN-HEAD"),
+            "one preview body row stays visible after the label:\n{long_frame}"
+        );
+        assert!(
+            !long_frame.contains("… more"),
+            "no marker row when it would hide the only preview body row:\n{long_frame}"
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.overflow);
+            assert!(approval.max_scroll > 0);
+        }
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let scrolled = approval_frame(&surface);
+        assert!(scrolled.contains("SHORT-SCREEN-TAIL"), "{scrolled}");
+        assert!(!scrolled.contains("SHORT-SCREEN-HEAD"), "{scrolled}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().scroll, 0);
+
+        surface.terminal.backend_mut().resize(80, 18);
+        surface.draw().unwrap();
+        let bordered = approval_frame(&surface);
+        assert!(bordered.contains('┌'), "{bordered}");
+        assert!(bordered.contains("Preview: Proposed write"), "{bordered}");
+        assert!(
+            !bordered.contains("Preview: Proposed write · F2 details"),
+            "bordered compact label stays uncluttered:\n{bordered}"
+        );
+        assert!(
+            bordered.contains("SHORT-SCREEN-HEAD"),
+            "bordered short screen keeps a preview body row after primary and label:\n{bordered}"
+        );
+        assert!(bordered.contains("… more (F2 details)"), "{bordered}");
+
+        surface.terminal.backend_mut().resize(80, 16);
+        surface.draw().unwrap();
+        let tighter = approval_frame(&surface);
+        assert!(tighter.contains('┌'), "{tighter}");
+        assert!(tighter.contains("Preview: Proposed write"), "{tighter}");
+        assert!(
+            tighter.contains("SHORT-SCREEN-HEAD"),
+            "height-13 panel still keeps one preview body row after primary and label:\n{tighter}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_preview_scroll_reaches_beyond_u16_rows() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let mut content = String::with_capacity(720_000);
+        for index in 0..65_600 {
+            content.push_str(&format!("row {index:05}\n"));
+        }
+        content.push_str("ROW-65600-TAIL");
+        let request = approval_preview_request(
+            "preview-huge",
+            "write huge notes",
+            approval_real_file_operation(FileOperation::Write, "/work/project", "huge.txt"),
+            Some(FileApprovalPreview::Write { content }),
+        );
+        let (mut surface, sender) = approval_test_surface(80, 24);
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let approval = surface.model.approval.as_ref().unwrap();
+        assert!(
+            approval.max_scroll > usize::from(u16::MAX),
+            "compact scroll bounds stay usize: {}",
+            approval.max_scroll
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.scroll, approval.max_scroll);
+            assert!(approval.scroll > usize::from(u16::MAX));
+        }
+        let compact_end = approval_panel_text(&surface);
+        assert!(compact_end.contains("ROW-65600-TAIL"), "{compact_end}");
+        assert!(!compact_end.contains("row 00000"), "{compact_end}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().scroll, 0);
+        let compact_home = approval_panel_text(&surface);
+        assert!(compact_home.contains("row 00000"), "{compact_home}");
+        assert!(!compact_home.contains("ROW-65600-TAIL"), "{compact_home}");
+
+        let generation = surface
+            .model
+            .approval_receipt
+            .lock()
+            .expect("approval receipt lock")
+            .expect("armed approval generation");
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        let wired = terminal_input_for_event(Event::Key(f2), None, Some(generation));
+        assert!(
+            matches!(
+                wired,
+                Some(TerminalInput::ApprovalKey { key, generation: wired_generation })
+                    if key == f2 && wired_generation == generation
+            ),
+            "default terminal input wiring tags approval keys with the armed generation"
+        );
+        for key in [
+            KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            sender
+                .send(TerminalInput::ApprovalKey { key, generation })
+                .unwrap();
+        }
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(
+            event,
+            InputEvent::Approval {
+                request_id: "preview-huge".into(),
+                allow: false,
+                advice: None,
+            }
+        );
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.expanded);
+            assert!(
+                approval.popup_max_scroll > usize::from(u16::MAX),
+                "F2 scroll bounds stay usize: {}",
+                approval.popup_max_scroll
+            );
+            assert_eq!(approval.popup_scroll, approval.popup_max_scroll);
+            assert!(approval.popup_scroll > usize::from(u16::MAX));
+        }
+        surface.draw().unwrap();
+        let popup_end = approval_frame(&surface);
+        assert!(popup_end.contains("ROW-65600-TAIL"), "{popup_end}");
+        assert!(!popup_end.contains("row 00000"), "{popup_end}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert_eq!(surface.model.approval.as_ref().unwrap().popup_scroll, 0);
+        let popup_home = approval_frame(&surface);
+        assert!(popup_home.contains("row 00000"), "{popup_home}");
+        assert!(!popup_home.contains("ROW-65600-TAIL"), "{popup_home}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let approval = surface.model.approval.as_ref().unwrap();
+        assert_eq!(approval.popup_scroll, approval.popup_max_scroll);
+        let popup_end_again = approval_frame(&surface);
+        assert!(popup_end_again.contains("ROW-65600-TAIL"), "{popup_end_again}");
+    }
+
+    #[tokio::test]
+    async fn approval_preview_controls_are_inert_and_keep_line_structure() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let content =
+            "first {bold} line\nsecond\u{1b}[2J line\u{7}\n\tthird\rline\nC:\\temp\r";
+        let request = approval_preview_request(
+            "preview-controls",
+            "write hostile text",
+            approval_real_file_operation(FileOperation::Write, "/work/project", "hostile.txt"),
+            Some(FileApprovalPreview::Write {
+                content: content.into(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(100, 28);
+        surface.draw().unwrap();
+        surface
+            .set_approvals(std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Proposed write"), "{compact}");
+        assert!(compact.contains("first {bold} line"), "{compact}");
+        assert!(
+            compact.contains("second\\u{1b}[2J line\\u{7}"),
+            "ESC and BEL use reversible Unicode escapes:\n{compact}"
+        );
+        assert!(
+            compact.contains("\\u{9}third\\u{d}line"),
+            "tabs and CR stay visible escapes instead of spaces:\n{compact}"
+        );
+        assert!(
+            compact.contains("C:\\\\temp\\u{d}"),
+            "literal backslashes double and trailing CR stays a visible escape:\n{compact}"
+        );
+        let rows = approval_rows(&surface);
+        let first_row = rows
+            .iter()
+            .position(|row| row.contains("first {bold} line"))
+            .expect("first line row");
+        let second_row = rows
+            .iter()
+            .position(|row| row.contains("second\\u{1b}[2J line\\u{7}"))
+            .expect("second line row");
+        let third_row = rows
+            .iter()
+            .position(|row| row.contains("\\u{9}third\\u{d}line"))
+            .expect("third line row");
+        let fourth_row = rows
+            .iter()
+            .position(|row| row.contains("C:\\\\temp\\u{d}"))
+            .expect("fourth line row");
+        assert!(
+            first_row < second_row && second_row < third_row && third_row < fourth_row,
+            "{compact}"
+        );
+        let full = approval_frame(&surface);
+        for control in ['\u{1b}', '\u{7}', '\r', '\t'] {
+            assert!(
+                !full.contains(control),
+                "raw control {control:?} leaked:\n{full}"
+            );
+        }
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Preview: Proposed write"), "{opened}");
+        assert!(opened.contains("first {bold} line"), "{opened}");
+        assert!(
+            opened.contains("second\\u{1b}[2J line\\u{7}"),
+            "{opened}"
+        );
+        assert!(opened.contains("\\u{9}third\\u{d}line"), "{opened}");
+        assert!(opened.contains("C:\\\\temp\\u{d}"), "{opened}");
+        assert!(
+            opened.contains("{bold}"),
+            "literal markup stays inert:\n{opened}"
+        );
+        for control in ['\u{1b}', '\u{7}', '\r', '\t'] {
+            assert!(
+                !opened.contains(control),
+                "raw control {control:?} leaked in F2:\n{opened}"
+            );
+        }
+        let opened_rows = approval_rows(&surface);
+        let first_row = opened_rows
+            .iter()
+            .position(|row| row.contains("first {bold} line"))
+            .expect("F2 first line row");
+        let second_row = opened_rows
+            .iter()
+            .position(|row| row.contains("second\\u{1b}[2J line\\u{7}"))
+            .expect("F2 second line row");
+        let third_row = opened_rows
+            .iter()
+            .position(|row| row.contains("\\u{9}third\\u{d}line"))
+            .expect("F2 third line row");
+        let fourth_row = opened_rows
+            .iter()
+            .position(|row| row.contains("C:\\\\temp\\u{d}"))
+            .expect("F2 fourth line row");
+        assert!(
+            first_row < second_row && second_row < third_row && third_row < fourth_row,
+            "{opened}"
+        );
+        assert_eq!(surface.active_approval_id(), Some("preview-controls"));
+    }
+
+    #[tokio::test]
+    async fn approval_preview_read_range_labels_distinguish_default_and_explicit() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let default_read = approval_preview_request(
+            "preview-read-default",
+            "read default slice",
+            approval_real_file_operation(FileOperation::Read, "/work/docs", "readme.md"),
+            Some(FileApprovalPreview::Read {
+                start_line: None,
+                end_line: None,
+                start_char: None,
+                end_char: None,
+            }),
+        );
+        let explicit_read = approval_preview_request(
+            "preview-read-explicit",
+            "read explicit slice",
+            approval_real_file_operation(FileOperation::Read, "/work/docs", "notes.txt"),
+            Some(FileApprovalPreview::Read {
+                start_line: Some(2),
+                end_line: Some(5),
+                start_char: Some(1),
+                end_char: Some(70),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(100, 28);
+        surface
+            .set_approvals(std::slice::from_ref(&default_read))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Read · /work/docs"), "{compact}");
+        assert!(compact.contains("Preview: Read (default selection)"), "{compact}");
+        assert!(compact.contains("First 8,000 characters"), "{compact}");
+        assert!(!compact.contains("Inclusive bounds:"), "{compact}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Preview: Read (default selection)"), "{opened}");
+        assert!(opened.contains("First 8,000 characters"), "{opened}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        surface
+            .set_approvals(std::slice::from_ref(&explicit_read))
+            .await
+            .unwrap();
+        let explicit = approval_panel_text(&surface);
+        assert!(explicit.contains("Preview: Read (explicit range)"), "{explicit}");
+        assert!(
+            explicit.contains(
+                "Inclusive bounds: start_line 2, end_line 5, start_char 1, end_char 70"
+            ),
+            "{explicit}"
+        );
+        assert!(!explicit.contains("Read (default selection)"), "{explicit}");
+        assert_eq!(surface.active_approval_id(), Some("preview-read-explicit"));
+    }
+
+    #[tokio::test]
+    async fn approval_preview_edit_preimage_and_modes_are_proposed_not_applied() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let preimage = approval_preview_request(
+            "preview-edit-preimage",
+            "edit target.txt",
+            approval_real_file_operation(FileOperation::Edit, "/work/project", "target.txt"),
+            Some(FileApprovalPreview::EditPreimage),
+        );
+        let replacement =
+            r#"{"path":"target.txt","old_string":"beta","new_string":"BETA","replace_all":false}"#;
+        let replace = approval_preview_request(
+            "preview-edit-replace",
+            "edit target.txt",
+            approval_real_file_operation(FileOperation::Edit, "/work/project", "target.txt"),
+            Some(FileApprovalPreview::Edit {
+                mode: "replace".into(),
+                changes: replacement.into(),
+            }),
+        );
+        let patch_changes =
+            "*** Begin Patch\n*** Update File: target.txt\n@@\n-old\n+new\n*** End Patch";
+        let apply_patch = approval_preview_request(
+            "preview-edit-patch",
+            "patch target.txt",
+            approval_real_file_operation(FileOperation::Edit, "/work/project", "target.txt"),
+            Some(FileApprovalPreview::Edit {
+                mode: "apply_patch".into(),
+                changes: patch_changes.into(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(100, 28);
+        surface
+            .set_approvals(std::slice::from_ref(&preimage))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Edit preimage"), "{compact}");
+        assert!(
+            compact.contains("Full read of the current file before editing"),
+            "{compact}"
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Preview: Edit preimage"), "{opened}");
+        assert!(
+            opened.contains("Full read of the current file before editing"),
+            "{opened}"
+        );
+        assert!(
+            !opened.to_ascii_lowercase().contains("applied"),
+            "preimage must not claim an applied edit:\n{opened}"
+        );
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        surface
+            .set_approvals(std::slice::from_ref(&replace))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Proposed edit"), "{compact}");
+        assert!(compact.contains("Mode: replace"), "{compact}");
+        assert!(compact.contains(replacement), "{compact}");
+        assert!(!compact.to_ascii_lowercase().contains("applied"), "{compact}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        assert!(opened.contains("Preview: Proposed edit"), "{opened}");
+        assert!(opened.contains("Mode: replace"), "{opened}");
+        assert!(opened.contains(replacement), "{opened}");
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        surface
+            .set_approvals(std::slice::from_ref(&apply_patch))
+            .await
+            .unwrap();
+        let compact = approval_panel_text(&surface);
+        assert!(compact.contains("Preview: Proposed edit"), "{compact}");
+        assert!(compact.contains("Mode: apply_patch"), "{compact}");
+        assert!(compact.contains("… more (F2 details)"), "{compact}");
+        assert!(surface.model.approval.as_ref().unwrap().overflow);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        let opened = approval_frame(&surface);
+        for expected in [
+            "Preview: Proposed edit",
+            "Mode: apply_patch",
+            "*** Begin Patch",
+            "*** Update File: target.txt",
+            "@@",
+            "-old",
+            "+new",
+            "*** End Patch",
+        ] {
+            assert!(
+                opened.contains(expected),
+                "missing {expected:?}:\n{opened}"
+            );
+        }
+        assert!(!opened.to_ascii_lowercase().contains("applied"), "{opened}");
+    }
+
+    #[tokio::test]
+    async fn approval_preview_highlight_toggle_for_config_batch_and_json_edit() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let batch = approval_preview_request(
+            "preview-highlight-batch",
+            "write batch settings",
+            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            Some(FileApprovalPreview::Write {
+                content: "[config_loader]\nwatch_enabled = true\ndebounce_ms = 200".into(),
+            }),
+        );
+        let replacement =
+            r#"{"path":"target.txt","old_string":"beta","new_string":"BETA","replace_all":false}"#;
+        let json_edit = approval_preview_request(
+            "preview-highlight-json",
+            "edit target.txt",
+            approval_real_file_operation(FileOperation::Edit, "/work/project", "target.txt"),
+            Some(FileApprovalPreview::Edit {
+                mode: "replace".into(),
+                changes: replacement.into(),
+            }),
+        );
+        let raw_preview = approval_preview_request(
+            "preview-highlight-raw",
+            "write virtual notes",
+            approval_virtual_file_operation(FileOperation::Write, "notes://plain"),
+            Some(FileApprovalPreview::Write {
+                content: "alpha = beta".into(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(100, 28);
+        surface
+            .set_approvals(std::slice::from_ref(&batch))
+            .await
+            .unwrap();
+        let frame = approval_panel_text(&surface);
+        assert!(frame.contains("Preview: Proposed write"), "{frame}");
+        let enabled = approval_segment_styles(&surface, "debounce_ms = 200", "debounce_ms = 200");
+        assert!(
+            enabled.iter().all(|(fg, bg, modifier)| {
+                *fg != Color::Reset
+                    && *bg == Color::Reset
+                    && !modifier.contains(Modifier::REVERSED)
+            }),
+            "enabled TOML preview uses the code base and token colors:\n{frame}\n{enabled:?}"
+        );
+        assert!(
+            enabled.iter().any(|(fg, _, _)| *fg != Color::Cyan),
+            "config://batch TOML tokens differ from the plain base:\n{frame}\n{enabled:?}"
+        );
+        approval_set_highlight(&mut surface, false);
+        let disabled_frame = approval_panel_text(&surface);
+        let disabled = approval_segment_styles(&surface, "debounce_ms = 200", "debounce_ms = 200");
+        assert!(
+            disabled.iter().all(|(fg, bg, modifier)| {
+                *fg == Color::Reset
+                    && *bg == Color::Reset
+                    && !modifier.contains(Modifier::REVERSED)
+            }),
+            "disabled highlighting falls back to plain style:\n{disabled_frame}\n{disabled:?}"
+        );
+        approval_set_highlight(&mut surface, true);
+        let reenabled = approval_segment_styles(&surface, "debounce_ms = 200", "debounce_ms = 200");
+        assert!(
+            reenabled.iter().any(|(fg, _, _)| *fg != Color::Cyan),
+            "highlight toggle restores token styles"
+        );
+        assert_eq!(surface.active_approval_id(), Some("preview-highlight-batch"));
+
+        surface
+            .set_approvals(std::slice::from_ref(&json_edit))
+            .await
+            .unwrap();
+        let enabled_row =
+            approval_segment_styles(&surface, "{\"path\":\"target.txt\"", replacement);
+        assert!(
+            enabled_row.iter().any(|(fg, _, _)| *fg != Color::Cyan),
+            "JSON edit changes use token styles:\n{}",
+            approval_panel_text(&surface)
+        );
+        approval_set_highlight(&mut surface, false);
+        let disabled_row =
+            approval_segment_styles(&surface, "{\"path\":\"target.txt\"", replacement);
+        assert!(
+            disabled_row.iter().all(|(fg, bg, modifier)| {
+                *fg == Color::Reset
+                    && *bg == Color::Reset
+                    && !modifier.contains(Modifier::REVERSED)
+            }),
+            "JSON edit fallback is plain when highlighting is disabled"
+        );
+        approval_set_highlight(&mut surface, true);
+
+        surface
+            .set_approvals(std::slice::from_ref(&raw_preview))
+            .await
+            .unwrap();
+        let raw = approval_segment_styles(&surface, "alpha = beta", "alpha = beta");
+        assert!(
+            raw.iter().all(|(fg, bg, modifier)| {
+                *fg == Color::Reset
+                    && *bg == Color::Reset
+                    && !modifier.contains(Modifier::REVERSED)
+            }),
+            "unknown preview token uses plain fallback even when highlighting is enabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_preview_preserves_state_and_queue_identity() {
+        use rcode_protocol::{FileApprovalPreview, FileOperation};
+        let mut long = String::from("state-preview-head\n");
+        for index in 0..20 {
+            long.push_str(&format!("state preview line {index:02}\n"));
+        }
+        long.push_str("state-preview-tail");
+        let first = approval_preview_request(
+            "preview-state-one",
+            "write state notes",
+            approval_real_file_operation(FileOperation::Write, "/work/project", "state.txt"),
+            Some(FileApprovalPreview::Write { content: long }),
+        );
+        let second = approval_preview_request(
+            "preview-state-two",
+            "write batch settings",
+            approval_virtual_file_operation(FileOperation::Write, "config://batch"),
+            Some(FileApprovalPreview::Write {
+                content: "[config_loader]\nwatch_enabled = true".into(),
+            }),
+        );
+        let (mut surface, _sender) = approval_test_surface(80, 24);
+        surface.draw().unwrap();
+        let prompt_before = approval_prompt_cursor(&surface, "rcode> ");
+        let chrome_before = approval_chrome_rows(&surface);
+        let input_before = approval_input_row(&surface);
+        surface
+            .set_approvals(&[first.clone(), second.clone()])
+            .await
+            .unwrap();
+        assert_eq!(surface.active_approval_id(), Some("preview-state-one"));
+        assert_eq!(surface.model.approval_position(), (1, 2));
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                surface
+                    .handle_approval_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+                    .unwrap(),
+                None
+            );
+        }
+        let popup_scroll = surface.model.approval.as_ref().unwrap().popup_scroll;
+        assert!(popup_scroll > 0);
+        approval_set_highlight(&mut surface, false);
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert!(approval.expanded);
+            assert_eq!(approval.popup_scroll, popup_scroll);
+            assert_eq!(approval.request.request_id, "preview-state-one");
+        }
+        assert_eq!(surface.active_approval_id(), Some("preview-state-one"));
+        assert_eq!(surface.model.approval_position(), (1, 2));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        let expanded_frame = approval_frame(&surface);
+        assert!(
+            expanded_frame
+                .contains("↑↓/PgUp/PgDn/Home/End scroll · Esc back · Ctrl-C reject"),
+            "expanded F2 keeps its scrolling footer while highlighted:\n{expanded_frame}"
+        );
+        assert!(
+            !expanded_frame.contains("rcode> draft"),
+            "expanded F2 does not show the collapsed prompt:\n{expanded_frame}"
+        );
+        approval_set_highlight(&mut surface, true);
+        assert!(surface.model.approval.as_ref().unwrap().expanded);
+        assert_eq!(surface.model.approval.as_ref().unwrap().popup_scroll, popup_scroll);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        assert!(!surface.model.approval.as_ref().unwrap().expanded);
+        let collapsed_frame = approval_frame(&surface);
+        assert!(
+            collapsed_frame.contains("rcode> draft"),
+            "Esc restores the original draft prompt:\n{collapsed_frame}"
+        );
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap(),
+            None
+        );
+        {
+            let approval = surface.model.approval.as_mut().unwrap();
+            assert!(approval.insert_advice_paste("keep the proposed write"));
+            assert!(approval.insert_advice_text("!"));
+        }
+        let advice_cursor = surface.model.approval.as_ref().unwrap().advice_cursor;
+        let advice = surface.model.approval.as_ref().unwrap().advice.clone();
+        approval_set_highlight(&mut surface, false);
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, advice);
+            assert_eq!(approval.advice_cursor, advice_cursor);
+        }
+        assert_eq!(surface.active_approval_id(), Some("preview-state-one"));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        let advice_frame = approval_frame(&surface);
+        assert!(
+            advice_frame.contains("rcode> keep the proposed write!"),
+            "advice mode shows edited advice in the prompt row:\n{advice_frame}"
+        );
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> ").0, prompt_before.0);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        approval_set_highlight(&mut surface, true);
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(surface.active_approval_id(), Some("preview-state-two"));
+        assert_eq!(surface.model.approval_position(), (2, 2));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+            assert_eq!(approval.scroll, 0);
+            assert!(approval.advice.is_empty());
+        }
+        assert_eq!(
+            surface
+                .handle_approval_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL))
+                .unwrap(),
+            None
+        );
+        assert_eq!(surface.active_approval_id(), Some("preview-state-one"));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, advice);
+            assert_eq!(approval.advice_cursor, advice_cursor);
+        }
+        surface
+            .set_approvals(&[second.clone(), first.clone()])
+            .await
+            .unwrap();
+        assert_eq!(surface.active_approval_id(), Some("preview-state-one"));
+        assert_eq!(surface.model.approval_position(), (2, 2));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Advice);
+            assert_eq!(approval.selected, ApprovalAction::Reject);
+            assert_eq!(approval.advice, advice);
+            assert_eq!(approval.advice_cursor, advice_cursor);
+        }
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface
+            .set_approvals(std::slice::from_ref(&second))
+            .await
+            .unwrap();
+        assert_eq!(surface.active_approval_id(), Some("preview-state-two"));
+        assert_eq!(surface.model.approval_position(), (1, 1));
+        {
+            let approval = surface.model.approval.as_ref().unwrap();
+            assert_eq!(approval.mode, ApprovalMode::Actions);
+            assert_eq!(approval.selected, ApprovalAction::Approve);
+        }
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_approval_chrome_preserved(&surface, &chrome_before, "rcode>");
+        surface.set_approvals(&[]).await.unwrap();
+        assert_eq!(surface.active_approval_id(), None);
+        assert_eq!(approval_chrome_rows(&surface), chrome_before);
+        assert_eq!(approval_input_row(&surface), input_before);
+        assert_eq!(approval_prompt_cursor(&surface, "rcode> "), prompt_before);
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
     }
 
 }

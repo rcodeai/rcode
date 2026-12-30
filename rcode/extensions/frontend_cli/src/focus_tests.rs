@@ -14,8 +14,9 @@ use rcode_protocol::{
     SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
     SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
-    SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent, StoreDeleteOutcome,
-    StoreModelPatchOutcome,
+    safe_status_title, SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent,
+    StatusDisplayInput, StatusValueDemand, StatusValueKind, StatusVariableDeclaration,
+    StoreDeleteOutcome, StoreModelPatchOutcome,
     TurnCancelOutcome,
     TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     LlmResponseChunkEvent, PresentationTarget,
@@ -741,23 +742,56 @@ impl SessionController for TestController {
     async fn read_live_session_status(
         &self,
         session_id: &SessionId,
-        _include_background_busy: bool,
+        include_background_busy: bool,
     ) -> CoreResult<Option<LiveSessionStatus>> {
-        if !self
+        let live_meta = self
             .live
             .lock()
             .expect("live lock")
             .iter()
-            .any(|meta| &meta.session_id == session_id)
-        {
+            .find(|meta| &meta.session_id == session_id)
+            .cloned();
+        let Some(live_meta) = live_meta else {
             return Ok(None);
-        }
-        Ok(self
+        };
+        let mut status = self
             .live_status
             .lock()
             .expect("live status lock")
             .get(session_id)
-            .cloned())
+            .cloned()
+            .unwrap_or_else(|| LiveSessionStatus {
+                scope_id: self.scope.id(),
+                title: live_meta.title.clone(),
+                role: live_meta.main_role().map(str::to_string),
+                created_at_ms: live_meta.created_at_ms,
+                busy: false,
+                turn_active: false,
+                primary_model: None,
+                background_busy_count: None,
+            });
+        if !include_background_busy {
+            status.background_busy_count = None;
+        } else if status.background_busy_count.is_none() {
+            let live_sessions = self.live.lock().expect("live lock").clone();
+            let statuses = self
+                .live_status
+                .lock()
+                .expect("live status lock")
+                .clone();
+            status.background_busy_count = Some(
+                live_sessions
+                    .iter()
+                    .filter(|meta| &meta.session_id != session_id)
+                    .filter(|meta| {
+                        statuses
+                            .get(&meta.session_id)
+                            .is_some_and(|status| status.busy || status.turn_active)
+                    })
+                    .count(),
+            );
+        }
+        Ok(Some(status))
     }
 
     async fn cancel_turn(
@@ -1756,21 +1790,180 @@ fn replay_ui(
     )
 }
 
+fn test_status_declaration(key: &'static str) -> StatusVariableDeclaration {
+    let mut demand = StatusValueDemand::default();
+    let kind = match key {
+        "session" | "role" => {
+            demand.session_metadata = true;
+            StatusValueKind::Text
+        }
+        "session_created_at_ms" => {
+            demand.session_metadata = true;
+            StatusValueKind::Timestamp
+        }
+        "turn_status" | "session_state" | "busy" => {
+            demand.session_activity = true;
+            StatusValueKind::Text
+        }
+        "model" => {
+            demand.primary_model = true;
+            StatusValueKind::Text
+        }
+        "background_busy_count" => {
+            demand.background_busy_count = true;
+            StatusValueKind::Count
+        }
+        "live_session_count" => {
+            demand.live_session_count = true;
+            StatusValueKind::Count
+        }
+        "config_version" => {
+            demand.config_version = true;
+            StatusValueKind::Count
+        }
+        "cache_rate" => {
+            demand.turn_metrics_summary = true;
+            StatusValueKind::Ratio
+        }
+        "recorded_root_turns" | "recorded_subagent_turns" => {
+            demand.turn_metrics_summary = true;
+            StatusValueKind::Count
+        }
+        "context_used_tokens"
+        | "context_window_tokens"
+        | "context_input_tokens"
+        | "context_output_tokens"
+        | "context_input_budget_tokens" => {
+            demand.context = true;
+            StatusValueKind::Count
+        }
+        "session_dir" | "session_dir_name" => {
+            demand.paths = true;
+            StatusValueKind::Text
+        }
+        _ => StatusValueKind::Text,
+    };
+    StatusVariableDeclaration {
+        key,
+        description: "test status",
+        kind,
+        demand,
+    }
+}
+
+fn test_status_registry() -> Arc<StatusBarRegistry> {
+    let registry = Arc::new(StatusBarRegistry::new());
+    for key in [
+        "session",
+        "role",
+        "session_created_at_ms",
+        "turn_status",
+        "session_state",
+        "busy",
+        "model",
+        "background_busy_count",
+        "live_session_count",
+        "config_version",
+        "cache_rate",
+        "recorded_root_turns",
+        "recorded_subagent_turns",
+    ] {
+        registry
+            .register(Arc::new(TestStatus(key)))
+            .expect("status provider registers");
+    }
+    registry
+}
+
 struct TestStatus(&'static str);
 
 impl StatusBarItemProvider for TestStatus {
-    fn key(&self) -> &'static str { self.0 }
+    fn declaration(&self) -> StatusVariableDeclaration {
+        test_status_declaration(self.0)
+    }
 
-    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
-        let id = session_id.map(|id| id.0.as_str()).unwrap_or("no-focus-id");
-        Some(match self.0 {
-            "session" => id.to_string(),
-            "turn_status" if id == "session-full-a" || session_id.is_none() => {
-                format!("turn running in {id}")
+    fn value(&self, input: &StatusDisplayInput<'_>) -> Option<String> {
+        match self.0 {
+            "session" => {
+                let id = input.session_id?;
+                Some(match input.title {
+                    Some(title) => safe_status_title(title, std::iter::once(id))
+                        .map(|title| title.into_owned())
+                        .unwrap_or_else(|| "session".to_string()),
+                    None => "session".to_string(),
+                })
             }
-            "background_busy" if id == "session-full-b" => "1 background session(s) busy".to_string(),
-            _ => String::new(),
-        })
+            "role" => input.role.map(str::to_string),
+            "session_created_at_ms" => input.created_at_ms.map(|value| value.to_string()),
+            "turn_status" => {
+                input.session_id?;
+                if input.busy == Some(true) || input.turn_active == Some(true) {
+                    Some("turn running".to_string())
+                } else if input.busy == Some(false) && input.turn_active == Some(false) {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            }
+            "session_state" => {
+                if input.busy == Some(true) || input.turn_active == Some(true) {
+                    Some("busy".to_string())
+                } else if input.session_id.is_some()
+                    && input.busy == Some(false)
+                    && input.turn_active == Some(false)
+                {
+                    Some("idle".to_string())
+                } else {
+                    None
+                }
+            }
+            "busy" => input.busy.map(|busy| {
+                if busy {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }),
+            "model" => input.primary_model.map(|model| model.to_string()),
+            "background_busy_count" => input
+                .background_busy_count
+                .map(|count| count.to_string()),
+            "live_session_count" => input
+                .live_session_count
+                .map(|count| count.to_string()),
+            "config_version" => input.config_version.map(|version| version.to_string()),
+            "cache_rate" => input.summary.map(|_| "0".to_string()),
+            "recorded_root_turns" => input
+                .summary
+                .map(|summary| summary.root_turns.to_string()),
+            "recorded_subagent_turns" => input
+                .summary
+                .map(|summary| summary.subagent_turns.to_string()),
+            "context_used_tokens" => input
+                .context
+                .and_then(|context| context.used_tokens)
+                .map(|value| value.to_string()),
+            "context_window_tokens" => input
+                .context
+                .and_then(|context| context.observation.as_ref())
+                .and_then(|observation| observation.context_window)
+                .map(|value| value.to_string()),
+            "context_input_tokens" => input
+                .context
+                .and_then(|context| context.observation.as_ref())
+                .and_then(|observation| observation.input_tokens)
+                .map(|value| value.to_string()),
+            "context_output_tokens" => input
+                .context
+                .and_then(|context| context.observation.as_ref())
+                .and_then(|observation| observation.output_tokens)
+                .map(|value| value.to_string()),
+            "context_input_budget_tokens" => input
+                .context
+                .and_then(|context| context.input_budget)
+                .map(|value| value.to_string()),
+            _ => None,
+        }
     }
 }
 
@@ -1927,9 +2120,10 @@ impl Harness {
         if let Some(registry) = registry {
             scope.register_service::<CommandRegistry>(registry).expect("registry registers");
         }
-        if let Some(status) = status {
-            scope.register_service::<StatusBarRegistry>(status).expect("status registers");
-        }
+        let status = status.unwrap_or_else(test_status_registry);
+        scope
+            .register_service::<StatusBarRegistry>(status)
+            .expect("status registers");
         let state = Arc::new(Mutex::new(CliState::default()));
         let log = Arc::new(Mutex::new(SurfaceLog::default()));
         let (input, input_rx) = mpsc::unbounded_channel();
@@ -3003,23 +3197,99 @@ async fn tui_status_projection_hides_ids_and_preserves_shared_values() {
     let a = meta("session-full-a", None);
     let b = meta("session-full-b", Some("friendly title"));
     let registry = Arc::new(StatusBarRegistry::new());
-    for key in ["session", "turn_status", "background_busy"] {
-        registry.register(Arc::new(TestStatus(key))).expect("status provider registers");
+    for key in [
+        "session",
+        "turn_status",
+        "session_state",
+        "background_busy_count",
+    ] {
+        registry
+            .register(Arc::new(TestStatus(key)))
+            .expect("status provider registers");
     }
-    let mut harness = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], None, None, None, Some(registry.clone())).await;
-    assert_eq!(harness.initial.status.get("session").map(String::as_str), Some("session"));
-    assert_eq!(harness.initial.status.get("turn_status").map(String::as_str), Some(""));
-    assert_eq!(harness.initial.status.get("session_state").map(String::as_str), Some("idle"));
-    assert!(!harness.initial.status.values().any(|value| value.contains(a.session_id.0.as_str())));
-    let shared = registry.items(&harness.scope, Some(&a.session_id));
-    assert_eq!(shared.get("session").map(String::as_str), Some("session-full-a"));
-    assert_eq!(shared.get("turn_status").map(String::as_str), Some("turn running in session-full-a"));
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        None,
+        Some(registry),
+    )
+    .await;
+    harness
+        .set_templates(
+            vec!["{session}".to_string(), "{session_state}".to_string()],
+            vec![
+                "{turn_status}".to_string(),
+                "{background_busy_count|hide_zero} background busy".to_string(),
+            ],
+        )
+        .await;
+    let initial = harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view.status.get("session").map(String::as_str) == Some("session")
+                && view
+                    .status
+                    .get("session_state")
+                    .map(String::as_str)
+                    == Some("idle")
+        })
+        .await;
+    assert_eq!(
+        initial.status.get("session").map(String::as_str),
+        Some("session")
+    );
+    assert_eq!(
+        initial.status.get("turn_status").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        initial.status.get("session_state").map(String::as_str),
+        Some("idle")
+    );
+    assert!(!initial
+        .status
+        .values()
+        .any(|value| value.contains(a.session_id.0.as_str())));
+    assert!(!initial.status.contains_key("background_busy"));
+    assert!(!initial.status.contains_key("context"));
+
+    let mut b_status = live_status(harness.scope.id());
+    b_status.title = Some("friendly title".to_string());
+    b_status.background_busy_count = Some(1);
+    harness
+        .controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .insert(b.session_id.clone(), b_status);
     harness.send("/session sw session-full-b");
-    let idle = harness.next_view(|view| view.focused.as_ref() == Some(&b.session_id)).await;
+    let idle = harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&b.session_id)
+                && view.status.get("session").map(String::as_str) == Some("friendly title")
+                && view
+                    .status
+                    .get("background_busy_count")
+                    .map(String::as_str)
+                    == Some("1")
+        })
+        .await;
     assert_eq!(idle.status.get("session").map(String::as_str), Some("friendly title"));
     assert_eq!(idle.status.get("turn_status").map(String::as_str), Some(""));
     assert_eq!(idle.status.get("session_state").map(String::as_str), Some("idle"));
-    assert_eq!(idle.status.get("background_busy").map(String::as_str), Some("1 background session(s) busy"));
+    assert_eq!(
+        idle.status
+            .get("background_busy_count")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(!idle
+        .status
+        .values()
+        .any(|value| value.contains(b.session_id.0.as_str())));
     harness.finish().await;
 }
 
@@ -3865,6 +4135,282 @@ async fn status_hydration_is_demand_driven_and_refreshes_only_requested_data() {
 }
 
 #[tokio::test]
+async fn focused_background_busy_count_refreshes_for_other_session_transitions_and_close() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-busy-focus", None);
+    let b = meta("session-busy-background", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    harness
+        .set_templates(Vec::new(), vec!["{background_busy_count}".to_string()])
+        .await;
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view
+                    .status
+                    .get("background_busy_count")
+                    .map(String::as_str)
+                    == Some("0")
+        })
+        .await;
+    let baseline_metrics = harness.metric_reads();
+
+    let mut b_status = live_status(harness.scope.id());
+    b_status.busy = true;
+    harness
+        .controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .insert(b.session_id.clone(), b_status);
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_STARTED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            rcode_protocol::TurnStartedEvent {
+                session_id: b.session_id.clone(),
+                agent_id: AgentId::new("agent-b"),
+                turn_id: TurnId::new("turn-b-1"),
+                config_version: 0,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("background turn start publishes");
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view
+                    .status
+                    .get("background_busy_count")
+                    .map(String::as_str)
+                    == Some("1")
+        })
+        .await;
+
+    harness
+        .controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .get_mut(&b.session_id)
+        .expect("background status exists")
+        .busy = false;
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_COMPLETED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            rcode_protocol::TurnCompletedEvent {
+                session_id: b.session_id.clone(),
+                agent_id: AgentId::new("agent-b"),
+                turn_id: TurnId::new("turn-b-1"),
+                status: TurnCompletionStatus::Completed,
+                final_content: None,
+                error: None,
+                total_usage: rcode_protocol::TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("background turn completion publishes");
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view
+                    .status
+                    .get("background_busy_count")
+                    .map(String::as_str)
+                    == Some("0")
+        })
+        .await;
+
+    harness
+        .controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .get_mut(&b.session_id)
+        .expect("background status exists")
+        .busy = true;
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_STARTED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            rcode_protocol::TurnStartedEvent {
+                session_id: b.session_id.clone(),
+                agent_id: AgentId::new("agent-b"),
+                turn_id: TurnId::new("turn-b-2"),
+                config_version: 0,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("second background turn start publishes");
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view
+                    .status
+                    .get("background_busy_count")
+                    .map(String::as_str)
+                    == Some("1")
+        })
+        .await;
+
+    harness
+        .controller
+        .live
+        .lock()
+        .expect("live lock")
+        .retain(|meta| meta.session_id != b.session_id);
+    harness
+        .controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .remove(&b.session_id);
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CLOSED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            SessionClosedEvent {
+                session_id: b.session_id.clone(),
+                reason: "background close".to_string(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("background close publishes");
+    let closed = harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view
+                    .status
+                    .get("background_busy_count")
+                    .map(String::as_str)
+                    == Some("0")
+        })
+        .await;
+    assert_eq!(closed.focused, Some(a.session_id.clone()));
+    assert_eq!(harness.metric_reads(), baseline_metrics);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn focused_attach_hint_refreshes_summary_without_unrelated_requeries() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-attach-hint", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    harness.set_metrics(&a.session_id.0, metric_summary(4, 0));
+    harness
+        .set_templates(
+            vec!["{session}".to_string()],
+            vec!["{recorded_root_turns}".to_string()],
+        )
+        .await;
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view.status.get("recorded_root_turns").map(String::as_str) == Some("4")
+        })
+        .await;
+    let baseline_metrics = harness.metric_reads();
+    assert_eq!(baseline_metrics.last(), Some(&a.session_id));
+
+    harness.set_metrics(&a.session_id.0, metric_summary(8, 0));
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::STATUS_BAR_UPDATED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: Some(a.session_id.clone()),
+                key: None,
+            },
+        )
+        .await
+        .expect("attach hint publishes");
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view.status.get("recorded_root_turns").map(String::as_str) == Some("8")
+        })
+        .await;
+    let attach_metrics = harness.metric_reads();
+    assert_eq!(attach_metrics.len(), baseline_metrics.len() + 1);
+    assert_eq!(attach_metrics.last(), Some(&a.session_id));
+
+    harness.set_metrics(&a.session_id.0, metric_summary(15, 0));
+    let current = harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view.status.get("recorded_root_turns").map(String::as_str) == Some("8")
+        })
+        .await;
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::STATUS_BAR_UPDATED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: Some(a.session_id.clone()),
+                key: Some("model".to_string()),
+            },
+        )
+        .await
+        .expect("unrelated status event publishes");
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view.sync_count > current.sync_count
+        })
+        .await;
+    assert_eq!(harness.metric_reads(), attach_metrics);
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn status_hydration_ignores_styles_escapes_and_unknown_placeholders() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-status-demand", None);
@@ -4056,7 +4602,11 @@ async fn focus_switch_commits_seeded_transcript_and_projected_status_before_noti
     let a = meta("focus-a", Some("Alpha"));
     let b = meta("focus-b", Some("Bravo"));
     let registry = Arc::new(StatusBarRegistry::new());
-    registry.register(Arc::new(TestStatus("session"))).expect("status provider registers");
+    for key in ["session", "recorded_root_turns"] {
+        registry
+            .register(Arc::new(TestStatus(key)))
+            .expect("status provider registers");
+    }
     let mut harness = Harness::start(
         directory.path(),
         vec![a.clone(), b.clone()],
@@ -4078,7 +4628,10 @@ async fn focus_switch_commits_seeded_transcript_and_projected_status_before_noti
 
     harness.send("/session sw focus-b");
     let committed = harness
-        .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&b.session_id)
+                && view.status.get("session").map(String::as_str) == Some("Bravo")
+        })
         .await;
     assert_eq!(committed.status.get("session").map(String::as_str), Some("Bravo"));
     assert_eq!(committed.status.get("recorded_root_turns"), None);

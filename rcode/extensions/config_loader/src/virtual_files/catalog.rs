@@ -10,12 +10,13 @@ use super::{VirtualFileRouteKind, VirtualFileTokenKind};
 use crate::provenance::AcceptedProof;
 use crate::{LoaderCore, Scope};
 use rcode_config_contract::{
-    parse_editor_path, BindingGraph, BindingRegistry, DisplayRole, Disclosure, InputSyntax,
-    MapKeyCompletion, PersistenceSensitivity, PresentationBatch, PresentationMetadata,
+    parse_editor_path, BindingGraph, BindingRegistry, DisplayRole, Disclosure, GuideSource,
+    InputSyntax, MapKeyCompletion, PersistenceSensitivity, PresentationBatch, PresentationMetadata,
     PresentationRequest, PresentationView, ProtectedPath, ProtectedPathSegment, SafeDisplayValue,
     UnknownFields,
 };
 use rcode_core::ConfigPath;
+use rcode_protocol::{StatusValueDemand, StatusValueKind, StatusVariableDeclaration};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -122,14 +123,19 @@ fn render_canonical_segment(output: &mut String, segment: &str) {
     output.push('"');
 }
 
+/// Whether one decoded public path segment is nonblank and control-free (`CFG-API-11`).
+pub(super) fn valid_public_segment(segment: &str) -> bool {
+    !segment.trim().is_empty() && !segment.chars().any(char::is_control)
+}
+
 /// Parses one canonical TOML dotted key/prefix; rejects blank segments, control characters,
 /// noncanonical quote aliases, whitespace, and noncanonical routes (`CFG-API-11`).
 pub(super) fn parse_canonical_key(raw: &str) -> Option<ConfigPath> {
     let path = parse_editor_path(raw).ok()?;
-    if path
+    if !path
         .segments()
         .iter()
-        .any(|segment| segment.trim().is_empty() || segment.chars().any(char::is_control))
+        .all(|segment| valid_public_segment(segment))
     {
         return None;
     }
@@ -141,8 +147,10 @@ pub(super) fn parse_canonical_prefix(raw: &str) -> Option<Vec<String>> {
     parse_canonical_key(raw).map(|path| path.segments().to_vec())
 }
 
-fn metadata_at(graph: &BindingGraph, path: &ConfigPath) -> Option<PresentationMetadata> {
-    let selected = path.segments();
+fn exact_metadata_at(
+    graph: &BindingGraph,
+    selected: &[String],
+) -> Option<PresentationMetadata> {
     graph
         .select_presentation_metadata(selected)
         .into_iter()
@@ -156,6 +164,15 @@ fn metadata_at(graph: &BindingGraph, path: &ConfigPath) -> Option<PresentationMe
                     .zip(selected)
                     .all(|(declared, segment)| *declared == segment.as_str())
         })
+}
+
+fn metadata_at(graph: &BindingGraph, path: &ConfigPath) -> Option<PresentationMetadata> {
+    exact_metadata_at(graph, path.segments())
+}
+
+/// Whether the exact decoded path is a verified public presentation key (`CFG-API-11`).
+pub(super) fn has_exact_public_key(graph: &BindingGraph, segments: &[String]) -> bool {
+    exact_metadata_at(graph, segments).is_some()
 }
 
 /// Deterministic JSON array of verified public `{key,path,description}` metadata under `prefix`,
@@ -192,7 +209,8 @@ pub(super) fn groups_json(graph: &BindingGraph, prefix: &[String]) -> String {
 pub(super) fn definition_json(graph: &BindingGraph, path: &ConfigPath) -> Option<String> {
     let metadata = metadata_at(graph, path)?;
     let syntax = metadata.syntax().map(syntax_json).unwrap_or_else(|| "null".into());
-    let guide_uri = metadata.guide().map(|_| {
+    let has_guide = metadata.guide().is_some() || !metadata.guide_sources().is_empty();
+    let guide_uri = has_guide.then(|| {
         format!(
             "config://guides/{}",
             canonical_dotted(metadata.key().path().segments())
@@ -212,10 +230,256 @@ pub(super) fn definition_json(graph: &BindingGraph, path: &ConfigPath) -> Option
     ))
 }
 
-/// Exact static public Markdown guide for one verified public presentation key, or `None` when
-/// the key is absent, unregistered, nonpublic, or has no guide (`CFG-API-11`, `CQC-API-02`).
-pub(super) fn guide_text(graph: &BindingGraph, path: &ConfigPath) -> Option<&'static str> {
-    metadata_at(graph, path)?.guide()
+/// Verified guide declaration for one exact verified public presentation key (`CFG-API-11`).
+pub(super) struct GuideSpec {
+    pub(super) static_guide: Option<&'static str>,
+    pub(super) sources: &'static [GuideSource],
+}
+
+/// Public Protocol registry metadata resolved only for declared guide sources (`CFG-API-11`,
+/// `CQC-API-02`).
+#[derive(Default)]
+pub(super) struct PublicGuideSources {
+    pub(super) status_variables: Vec<StatusVariableDeclaration>,
+    pub(super) tool_names: Vec<String>,
+    pub(super) virtual_prefixes: Vec<String>,
+}
+
+/// Canonical paths of all verified public presentation keys that currently expose a guide
+/// (static guidance or declared guide sources), used to bound guide token cache entries to
+/// current public metadata (`CFG-API-11`).
+pub(super) fn guide_keys(graph: &BindingGraph) -> Vec<String> {
+    graph
+        .select_presentation_metadata(&[])
+        .into_iter()
+        .filter(|metadata| metadata.guide().is_some() || !metadata.guide_sources().is_empty())
+        .map(|metadata| canonical_dotted(metadata.key().path().segments()))
+        .collect()
+}
+
+/// Exact verified guide declaration for one canonical key, or `None` when the key is absent,
+/// unregistered, nonpublic, or has neither static guidance nor declared guide sources.
+pub(super) fn guide_spec(graph: &BindingGraph, path: &ConfigPath) -> Option<GuideSpec> {
+    let metadata = metadata_at(graph, path)?;
+    let static_guide = metadata.guide();
+    let sources = metadata.guide_sources();
+    if static_guide.is_none() && sources.is_empty() {
+        return None;
+    }
+    Some(GuideSpec {
+        static_guide,
+        sources,
+    })
+}
+
+/// Composes the static guide (if any) followed by deterministic, Markdown/terminal-escaped
+/// appendices resolved only from the declared closed guide sources (`CFG-API-11`, `CFG-ACC-43`).
+pub(super) fn compose_guide(spec: &GuideSpec, public: &PublicGuideSources) -> String {
+    let mut sections = Vec::new();
+    if let Some(static_guide) = spec.static_guide {
+        sections.push(static_guide.to_string());
+    }
+    let mut status_variables = false;
+    let mut tool_names = false;
+    let mut virtual_prefixes = false;
+    for source in spec.sources {
+        match *source {
+            GuideSource::StatusVariables if !status_variables => {
+                status_variables = true;
+                sections.push(status_variables_markdown(&public.status_variables));
+            }
+            GuideSource::ToolNames if !tool_names => {
+                tool_names = true;
+                sections.push(tool_names_markdown(&public.tool_names));
+            }
+            GuideSource::VirtualPrefixes if !virtual_prefixes => {
+                virtual_prefixes = true;
+                sections.push(virtual_prefixes_markdown(&public.virtual_prefixes));
+            }
+            _ => {}
+        }
+    }
+    sections.join("\n\n")
+}
+
+fn status_variables_markdown(declarations: &[StatusVariableDeclaration]) -> String {
+    let mut out = String::from("## Registered status variables\n\n");
+    let mut sorted = declarations.to_vec();
+    sorted.sort_by(|left, right| left.key.cmp(right.key));
+    if sorted.is_empty() {
+        out.push_str("No public status variables are registered.\n");
+        return out;
+    }
+    out.push_str("| Key | Kind | Demand | Description |\n");
+    out.push_str("| --- | --- | --- | --- |\n");
+    for declaration in sorted {
+        out.push_str("| ");
+        out.push_str(&markdown_table_code_span(declaration.key));
+        out.push_str(" | ");
+        out.push_str(&markdown_code_span(status_kind_name(declaration.kind)));
+        out.push_str(" | ");
+        out.push_str(&status_demand_markdown(declaration.demand));
+        out.push_str(" | ");
+        out.push_str(&markdown_escape_text(declaration.description));
+        out.push_str(" |\n");
+    }
+    out
+}
+
+fn status_kind_name(kind: StatusValueKind) -> &'static str {
+    match kind {
+        StatusValueKind::Count => "count",
+        StatusValueKind::Duration => "duration",
+        StatusValueKind::Ratio => "ratio",
+        StatusValueKind::Timestamp => "timestamp",
+        StatusValueKind::Text => "text",
+    }
+}
+
+fn status_demand_markdown(demand: StatusValueDemand) -> String {
+    let mut fields = Vec::new();
+    if demand.session_metadata {
+        fields.push("session_metadata");
+    }
+    if demand.session_activity {
+        fields.push("session_activity");
+    }
+    if demand.background_busy_count {
+        fields.push("background_busy_count");
+    }
+    if demand.primary_model {
+        fields.push("primary_model");
+    }
+    if demand.config_version {
+        fields.push("config_version");
+    }
+    if demand.live_session_count {
+        fields.push("live_session_count");
+    }
+    if demand.turn_metrics_summary {
+        fields.push("turn_metrics_summary");
+    }
+    if demand.context {
+        fields.push("context");
+    }
+    if demand.paths {
+        fields.push("paths");
+    }
+    if fields.is_empty() {
+        "none".to_string()
+    } else {
+        fields
+            .into_iter()
+            .map(markdown_code_span)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn tool_names_markdown(names: &[String]) -> String {
+    let mut out = String::from("## Registered tool names\n\n");
+    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        out.push_str("No public tool names are registered.\n");
+        return out;
+    }
+    for name in sorted {
+        out.push_str("- ");
+        out.push_str(&markdown_code_span(name));
+        out.push('\n');
+    }
+    out
+}
+
+fn virtual_prefixes_markdown(prefixes: &[String]) -> String {
+    let mut out = String::from("## Registered virtual file prefixes\n\n");
+    let mut sorted: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        out.push_str("No public virtual file prefixes are registered.\n");
+        return out;
+    }
+    for prefix in sorted {
+        out.push_str("- ");
+        out.push_str(&markdown_code_span(prefix));
+        out.push('\n');
+    }
+    out
+}
+
+fn encode_control_characters(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+            out.push_str("\\u{");
+            out.push_str(&format!("{:x}", character as u32));
+            out.push('}');
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn markdown_escape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+            out.push_str("\\u{");
+            out.push_str(&format!("{:x}", character as u32));
+            out.push('}');
+        } else {
+            if matches!(
+                character,
+                '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+'
+                    | '-' | '.' | '!' | '|' | '>' | '<' | '~' | '&'
+            ) {
+                out.push('\\');
+            }
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn markdown_code_span(value: &str) -> String {
+    let sanitized = encode_control_characters(value);
+    markdown_code_span_text(&sanitized)
+}
+
+fn markdown_table_code_span(value: &str) -> String {
+    let sanitized = encode_control_characters(value);
+    let mut escaped = String::with_capacity(sanitized.len());
+    for character in sanitized.chars() {
+        if character == '|' {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    markdown_code_span_text(&escaped)
+}
+
+fn markdown_code_span_text(sanitized: &str) -> String {
+    if sanitized.is_empty() {
+        return "` `".to_string();
+    }
+    let longest_run = sanitized
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest_run + 1);
+    let needs_padding = sanitized.starts_with('`')
+        || sanitized.ends_with('`')
+        || (sanitized.starts_with(' ') && sanitized.ends_with(' '));
+    if needs_padding {
+        format!("{fence} {sanitized} {fence}")
+    } else {
+        format!("{fence}{sanitized}{fence}")
+    }
 }
 
 fn json_value<T: serde::Serialize + ?Sized>(value: &T) -> String {
@@ -1170,6 +1434,63 @@ mod tests {
         assert!(!secret.to_string().contains("hidden"));
         assert!(definition_json(&fixture.graph, &path(&["catalog_fixture", "missing"])).is_none());
         assert!(definition_json(&fixture.graph, &path(&["catalog_fixture"])).is_none());
+    }
+
+    #[test]
+    fn composed_guides_append_sorted_escaped_public_declarations() {
+        let spec = GuideSpec {
+            static_guide: Some("# Static guide"),
+            sources: &[
+                GuideSource::StatusVariables,
+                GuideSource::ToolNames,
+                GuideSource::VirtualPrefixes,
+            ],
+        };
+        let public = PublicGuideSources {
+            status_variables: vec![
+                StatusVariableDeclaration {
+                    key: "zz_key",
+                    description: "desc *with* <markup> \u{1b}",
+                    kind: StatusValueKind::Text,
+                    demand: StatusValueDemand {
+                        paths: true,
+                        config_version: true,
+                        ..Default::default()
+                    },
+                },
+                StatusVariableDeclaration {
+                    key: "aa_key",
+                    description: "simple",
+                    kind: StatusValueKind::Count,
+                    demand: StatusValueDemand::default(),
+                },
+            ],
+            tool_names: vec!["zeta".to_string(), "alpha".to_string(), "alpha".to_string()],
+            virtual_prefixes: vec!["zz".to_string(), "aa".to_string()],
+        };
+        let body = compose_guide(&spec, &public);
+        assert!(body.starts_with("# Static guide\n\n## Registered status variables"));
+        let aa = body.find("aa_key").expect("aa status key");
+        let zz = body.find("zz_key").expect("zz status key");
+        assert!(aa < zz, "status declarations sorted by key");
+        assert!(body.contains("`config_version`, `paths`"));
+        assert!(body.contains("desc \\*with\\* \\<markup\\> \\u{1b}"));
+        assert!(!body.contains('\u{1b}'), "control characters are escaped");
+        let alpha = body.find("- `alpha`").expect("alpha tool");
+        let zeta = body.find("- `zeta`").expect("zeta tool");
+        assert!(alpha < zeta, "tool names sorted");
+        assert_eq!(body.matches("- `alpha`").count(), 1, "tool names deduped");
+        let prefix_aa = body.find("- `aa`").expect("aa prefix");
+        let prefix_zz = body.find("- `zz`").expect("zz prefix");
+        assert!(prefix_aa < prefix_zz, "virtual prefixes sorted");
+
+        let source_only = GuideSpec {
+            static_guide: None,
+            sources: &[GuideSource::ToolNames],
+        };
+        let body = compose_guide(&source_only, &PublicGuideSources::default());
+        assert!(body.starts_with("## Registered tool names"));
+        assert!(body.contains("No public tool names are registered."));
     }
 
     #[test]

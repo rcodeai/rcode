@@ -9,6 +9,7 @@
 use super::{apply, display::EditDisplay, policy, route, virtual_source::VirtualSource, EditState};
 use crate::policy as tool_policy;
 use crate::tools::checked_io::PreimageExpectation;
+use crate::tools::fs::{self, AuthorizedFile, FileApprovalPreviewSource};
 use crate::virtual_access::RouteChain;
 use omp_edit::EditUnit;
 use omp_edit::diff_string::{BlockContextSource, generate_diff_string};
@@ -337,15 +338,83 @@ fn hashline_tag_valid(
     Ok(())
 }
 
+/// Authorizes and reads one direct-disk duplicate target's preimage through an independent
+/// `Read` authorization carrying the internal `EditPreimage` preview, bound to the duplicate's
+/// edit authorization before any content I/O.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-03, PROTO-API-04
+async fn read_direct_duplicate_preimage(
+    scope: &Scope,
+    workspace_policy: &WorkspacePolicy,
+    call_id: &str,
+    description: Option<&str>,
+    edit_auth: &AuthorizedFile,
+    path: &str,
+) -> CoreResult<Option<VirtualFileSnapshot>> {
+    edit_auth.revalidate().await?;
+    let exists = match tokio::fs::metadata(&edit_auth.resolved_path).await {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(policy::io_error(
+                "inspect edit target",
+                &edit_auth.resolved_path,
+                error,
+            ))
+        }
+    };
+    if !exists {
+        return Ok(None);
+    }
+    let read_auth = fs::authorize(
+        scope,
+        workspace_policy,
+        FileOperation::Read,
+        edit_auth.requested_path(),
+        None,
+        call_id,
+        description,
+        FileApprovalPreviewSource::EditPreimage,
+    )
+    .await?;
+    read_auth.revalidate().await?;
+    if read_auth.resolved_path != edit_auth.resolved_path || !edit_auth.same_target(&read_auth) {
+        return Err(policy::tool_error(format!(
+            "file path identity is unstable: '{}' changed between edit and read authorization",
+            edit_auth.requested_path().display()
+        )));
+    }
+    let bytes = match read_auth.read_validated().await {
+        Ok(bytes) => bytes,
+        Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(map_disk_error(path, "read preimage", error)),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        policy::tool_error(format!(
+            "edit target '{path}': read preimage failed: file content is not valid UTF-8"
+        ))
+    })?;
+    Ok(Some(VirtualFileSnapshot {
+        text,
+        version: VirtualFileVersion(String::new()),
+        feedback: None,
+    }))
+}
+
 /// Independently validates a duplicate unit's own chain preimage and hashline credit before any
 /// shared content operation runs, and stages its own rendered view without committing.
 pub(super) async fn validate_duplicate(
     state: &EditState,
     scope: &Scope,
+    workspace_policy: &WorkspacePolicy,
     path: &str,
     destination: Option<&str>,
     unit: &EditUnit<'_>,
     tag: Option<&str>,
+    call_id: &str,
+    description: Option<&str>,
     authorization: DuplicateAuthorization,
 ) -> CoreResult<DuplicatePreview> {
     let path_policy = PathPolicy {
@@ -472,31 +541,15 @@ pub(super) async fn validate_duplicate(
             })
         }
         DuplicateAuthorization::Disk(authorization) => {
-            authorization.revalidate().await?;
-            let read = match authorization.read_checked().await {
-                Ok(read) => Some(read),
-                Err(CoreError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    None
-                }
-                Err(error) => return Err(map_disk_error(path, "read preimage", error)),
-            };
-            let snapshot = match read {
-                Some(read) => {
-                    let text = String::from_utf8(read.bytes).map_err(|_| {
-                        policy::tool_error(format!(
-                            "edit target '{path}': read preimage failed: file content is not valid UTF-8"
-                        ))
-                    })?;
-                    Some(VirtualFileSnapshot {
-                        text,
-                        version: VirtualFileVersion(String::new()),
-                        feedback: None,
-                    })
-                }
-                None => None,
-            };
+            let snapshot = read_direct_duplicate_preimage(
+                scope,
+                workspace_policy,
+                call_id,
+                description,
+                &authorization,
+                path,
+            )
+            .await?;
             let location = Location::Disk(authorization.resolved_path.clone());
             hashline_tag_valid(&store, &location, snapshot.as_ref(), path, tag)?;
             let mut files = DiskSnapshotSource {
