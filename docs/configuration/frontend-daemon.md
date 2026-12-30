@@ -7,7 +7,7 @@ description: Configure daemon transports, request limits, and scheduled prompts.
 
 `[frontend.daemon]` controls the daemon's JSON-RPC transport, connection and request limits, and optional scheduled prompts. If the section is absent, the daemon uses its built-in defaults.
 
-**If you include `[frontend.daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override.
+Every field is optional. In a present table, each omitted field uses its default and `schedules` defaults to empty; malformed explicit values are rejected. The default transport is loopback TCP port `7878`.
 
 Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend). The daemon's shared-template status reads return those templates unchanged with raw unformatted projection values; display formats and timezone choices belong to the receiving client.
 
@@ -15,7 +15,7 @@ Shared status-bar and turn-footer templates are configured in `[frontend]`; see 
 
 ## Transport examples
 
-Each example is a complete `[frontend.daemon]` section, including all required limits.
+Each example is a valid `[frontend.daemon]` section; omitted fields use their defaults.
 
 ### Loopback TCP (default)
 
@@ -34,7 +34,7 @@ Use `port = 0` when the operating system should select an ephemeral loopback por
 transport = { type = "tcp_loopback", port = 0 }
 ```
 
-Replace the `transport` line in the complete section above with this value; keep the four limit fields.
+Replace the `transport` line in the section above with this value.
 
 ### Standard input/output (NDJSON)
 
@@ -60,7 +60,21 @@ max_requests_per_second = 20
 max_request_burst = 40
 ```
 
-This transport is supported on Unix systems only.
+This transport is supported on Unix systems only. A leading `~` or `~/` expands against the process home; `~user` and relative paths remain literal. Empty paths, trailing separators, and final `.` or `..` components are rejected.
+
+## Live transport changes
+
+`transport` is the committed target; the active bound endpoint is the address or socket path actually accepting connections, including the resolved port for `port = 0` and the resolved path for `~/`.
+
+Only changing the connection type (`tcp_loopback`, `unix_socket`, `stdio_ndjson`) requires a restart. It reports `frontend.daemon.transport` pending and leaves the active transport and clients unchanged until restart or until the configured type matches the active type again. Same-type TCP port or Unix socket path changes are hot and report no pending path.
+
+A successful same-type commit applies without restart. The daemon prepares the new listener asynchronously while the old listener keeps accepting; on success it switches accepts atomically, stops old accepts, and preserves every established connection, its state, and the shared connection limit. It removes an old Unix socket only if the daemon still owns that exact socket.
+
+On bind failure, the committed target remains recorded, the active endpoint and clients stay usable, and the daemon logs and reports the bind error while retrying asynchronously. Retries never block accepts, RPC, config reload, or shutdown, and a newer committed target supersedes them. Startup bind failure aborts startup.
+
+## Limits and durations
+
+`max_connections`, `max_requests_per_second`, and `max_request_burst` are integers of at least `1`; `max_frame_bytes` is an integer of at least `1024` or a strict size string such as `1024B`, `1KiB`, or `1MB`. Schedule `interval_secs` is a whole number of seconds or a strict duration string using `ms`, `s`, `m`, `h`, or `d` (for example `1h`); non-whole-second durations such as `500ms` are rejected. Malformed, signed, fractional, or out-of-range values are rejected.
 
 ## Scheduled prompts
 
@@ -82,13 +96,13 @@ prompt = "Review the latest activity and summarize anything that needs attention
 enabled = true
 ```
 
-Each schedule requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). A scheduled prompt normally targets an existing session.
+Each schedule requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1` or exact whole-second duration string such as `"1h"`), `prompt` (string), and `enabled` (boolean). A scheduled prompt normally targets an existing session.
 
 If its `session_id` does not exist, behavior follows `agent_runtime.auto_create_session`, which defaults to `false`; create the session first or enable automatic session creation in the agent runtime configuration.
 
 ## Private configuration inspection
 
-For private `/config show` inspection, the daemon owner's declared typed fields are public by default: the configured `transport` type with its applicable path or port (never a live resolved endpoint), `max_connections`, `max_frame_bytes`, `max_requests_per_second`, and `max_request_burst`.
+For private `/config show` inspection, the daemon owner's declared typed fields are public by default: the configured `transport` target—its type with applicable path or port, never the live bound endpoint—and `max_connections`, `max_frame_bytes`, `max_requests_per_second`, and `max_request_burst`.
 
 Each `schedules` entry's known typed fields `id`, `session_id`, `interval_secs`, `prompt`, and `enabled` are also public.
 

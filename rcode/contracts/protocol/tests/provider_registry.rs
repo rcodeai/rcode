@@ -454,6 +454,210 @@ fn targeted_group_refresh_does_not_refresh_replaced_later_member() {
 }
 
 #[test]
+fn dynamic_owner_publishes_and_replaces_with_revision_fencing() {
+    let root = Scope::new_root(ConfigDocument::new());
+    let registry = Arc::new(ProviderRegistry::new(&root));
+    let owner = registry.claim_dynamic_owner("runtime").unwrap();
+    assert_eq!(owner.revision(), 0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let wake_calls = calls.clone();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { wake_calls.fetch_add(1, Ordering::SeqCst); });
+    registry.watch_model_catalog(&wake);
+
+    let first = provider("dyn");
+    assert_eq!(poll_ready(owner.replace_all(0, vec![first.clone()])).unwrap(), 1);
+    assert_eq!(owner.revision(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(registry.list(), vec!["dyn"]);
+    let admission = registry.capture_owners("dyn", "dyn").unwrap();
+    assert!(Arc::ptr_eq(&registry.get("dyn").unwrap(), &first));
+    assert!(Arc::ptr_eq(&registry.admit(&admission).unwrap(), &first));
+    assert!(Arc::ptr_eq(&registry.admit_pinned(&admission).unwrap(), &first));
+
+    assert_eq!(poll_ready(owner.replace_all(1, vec![first.clone()])).unwrap(), 2);
+    assert_eq!(owner.revision(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&registry.admit(&admission).unwrap(), &first));
+    assert!(Arc::ptr_eq(&registry.admit_pinned(&admission).unwrap(), &first));
+
+    assert!(poll_ready(owner.replace_all(1, vec![])).is_err());
+    assert_eq!(owner.revision(), 2);
+    assert!(Arc::ptr_eq(&registry.get("dyn").unwrap(), &first));
+
+    let second = provider("dyn");
+    assert_eq!(poll_ready(owner.replace_all(2, vec![second.clone()])).unwrap(), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(registry.admit(&admission).is_none());
+    assert!(registry.admit_pinned(&admission).is_none());
+    assert!(Arc::ptr_eq(&registry.get("dyn").unwrap(), &second));
+    let current = registry.capture_owners("dyn", "dyn").unwrap();
+    assert!(Arc::ptr_eq(&registry.admit_pinned(&current).unwrap(), &second));
+
+    assert_eq!(poll_ready(owner.replace_all(3, vec![])).unwrap(), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(registry.get("dyn").is_none());
+    assert!(registry.admit(&admission).is_none());
+    assert!(registry.admit_pinned(&current).is_none());
+    assert_eq!(poll_ready(owner.replace_all(4, vec![])).unwrap(), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn dynamic_owner_rejects_invalid_ids_and_collisions_without_mutation() {
+    let root = Scope::new_root(ConfigDocument::new());
+    let registry = ProviderRegistry::new(&root);
+    let static_owner = registry.claim_owner("static", ProviderDeclaration::fixed(vec!["reserved".into(), "disabled".into()])).unwrap();
+    registry.publish_initial().unwrap();
+    static_owner.replace_all(registry.generation(), vec![provider("reserved")]).unwrap();
+    assert!(registry.get("disabled").is_none());
+
+    let first = registry.claim_dynamic_owner("first").unwrap();
+    let second = registry.claim_dynamic_owner("second").unwrap();
+    assert!(registry.claim_dynamic_owner("first").is_err());
+    assert!(registry.claim_owner("first", ProviderDeclaration::fixed(Vec::new())).is_err());
+
+    assert!(poll_ready(first.replace_all(0, vec![provider("")])).is_err());
+    assert!(poll_ready(first.replace_all(0, vec![provider("reserved")])).is_err());
+    assert!(poll_ready(first.replace_all(0, vec![provider("disabled")])).is_err());
+    assert!(poll_ready(first.replace_all(0, vec![provider("shared"), provider("shared")])).is_err());
+    assert_eq!(first.revision(), 0);
+    assert!(registry.get("shared").is_none());
+
+    let shared = provider("shared");
+    assert_eq!(poll_ready(first.replace_all(0, vec![shared.clone()])).unwrap(), 1);
+    let published = registry.get("shared").unwrap();
+    assert!(poll_ready(second.replace_all(0, vec![provider("shared")])).is_err());
+    assert_eq!(second.revision(), 0);
+    assert!(Arc::ptr_eq(&registry.get("shared").unwrap(), &published));
+    assert_eq!(poll_ready(first.replace_all(1, vec![shared.clone()])).unwrap(), 2);
+    assert_eq!(poll_ready(first.replace_all(2, vec![])).unwrap(), 3);
+    assert!(registry.get("shared").is_none());
+    assert_eq!(poll_ready(second.replace_all(0, vec![shared.clone()])).unwrap(), 1);
+    assert!(Arc::ptr_eq(&registry.get("shared").unwrap(), &shared));
+}
+
+#[test]
+fn static_reload_and_dynamic_updates_validate_joint_graph() {
+    let (root, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
+    let registry = ProviderRegistry::new(&root);
+    let _static_owner = registry.claim_owner("static", ProviderDeclaration::physical(|snapshot| {
+        let claim = snapshot.raw_section("claim").and_then(|value| value.as_str());
+        Ok(claim.map(|id| vec![(id.to_string(), id.to_string())]).unwrap_or_default())
+    })).unwrap();
+    let group = registry.claim_owner("group", ProviderDeclaration::virtual_groups(
+        |snapshot| {
+            let revision = snapshot.raw_section("revision").and_then(|value| value.as_str()).unwrap_or("one");
+            Ok(vec![("group".into(), revision.into())])
+        },
+        |snapshot, graph| {
+            if snapshot.raw_section("require").and_then(|value| value.as_str()) == Some("dyn")
+                && !graph.get("dyn").is_some_and(|(_, virtual_id)| !*virtual_id)
+            {
+                return Err(CoreError::Config("missing dynamic graph member".into()));
+            }
+            if graph.contains_key("conflict") { return Err(CoreError::Config("dynamic graph collision".into())); }
+            Ok(())
+        },
+    )).unwrap();
+    group.install_router(Arc::new(TestRouter)).unwrap();
+    registry.publish_initial().unwrap();
+    let dynamic = registry.claim_dynamic_owner("runtime").unwrap();
+
+    assert!(poll_ready(dynamic.replace_all(0, vec![provider("conflict")])).is_err());
+    assert_eq!(dynamic.revision(), 0);
+    assert!(registry.get("conflict").is_none());
+    assert!(poll_ready(dynamic.replace_all(0, vec![provider("group")])).is_err());
+    assert_eq!(dynamic.revision(), 0);
+
+    assert_eq!(poll_ready(dynamic.replace_all(0, vec![provider("dyn")])).unwrap(), 1);
+    root.config_store().freeze_startup().unwrap();
+    let mut required = ConfigDocument::new();
+    required.insert("claim".into(), "static".into());
+    required.insert("require".into(), "dyn".into());
+    required.insert("revision".into(), "one".into());
+    poll_ready(authority.propose_reload(&root, required)).unwrap();
+    assert!(registry.get("dyn").is_some());
+
+    let generation = registry.generation();
+    let mut collision = ConfigDocument::new();
+    collision.insert("claim".into(), "dyn".into());
+    collision.insert("revision".into(), "one".into());
+    assert!(poll_ready(authority.propose_reload(&root, collision)).is_err());
+    assert_eq!(registry.generation(), generation);
+    assert!(registry.get("dyn").is_some());
+    assert!(poll_ready(dynamic.replace_all(1, vec![provider("dyn"), provider("static")])).is_err());
+    assert_eq!(dynamic.revision(), 1);
+    assert!(registry.get("static").is_none());
+}
+
+#[test]
+fn static_and_dynamic_ownership_follow_first_committed_win() {
+    let (root, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
+    let registry = ProviderRegistry::new(&root);
+    let _static_owner = registry.claim_owner("static", ProviderDeclaration::physical(|snapshot| {
+        Ok(snapshot.raw_section("declare").and_then(|value| value.as_str())
+            .map(|id| vec![(id.to_string(), id.to_string())]).unwrap_or_default())
+    })).unwrap();
+    registry.publish_initial().unwrap();
+    let dynamic = registry.claim_dynamic_owner("runtime").unwrap();
+    root.config_store().freeze_startup().unwrap();
+
+    let mut initial = ConfigDocument::new();
+    initial.insert("declare".into(), "one".into());
+    poll_ready(authority.propose_reload(&root, initial)).unwrap();
+    assert!(registry.get("one").is_none());
+    assert!(poll_ready(dynamic.replace_all(0, vec![provider("one")])).is_err());
+
+    let mut cleared = ConfigDocument::new();
+    cleared.insert("declare".into(), "two".into());
+    poll_ready(authority.propose_reload(&root, cleared)).unwrap();
+    assert_eq!(poll_ready(dynamic.replace_all(0, vec![provider("one")])).unwrap(), 1);
+    let generation = registry.generation();
+    let mut reclaim = ConfigDocument::new();
+    reclaim.insert("declare".into(), "one".into());
+    assert!(poll_ready(authority.propose_reload(&root, reclaim)).is_err());
+    assert_eq!(registry.generation(), generation);
+    let published = registry.get("one").unwrap();
+    assert_eq!(published.id(), "one");
+}
+
+#[test]
+fn dynamic_update_preserves_static_activation_and_static_reload_preserves_dynamic() {
+    let (root, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
+    let registry = ProviderRegistry::new(&root);
+    let static_owner = registry.claim_owner("static", ProviderDeclaration::fixed(vec!["static".into()])).unwrap();
+    registry.publish_initial().unwrap();
+    let static_provider = provider("static");
+    static_owner.replace_all(registry.generation(), vec![static_provider.clone()]).unwrap();
+    let dynamic = registry.claim_dynamic_owner("runtime").unwrap();
+    let first_dynamic = provider("dyn");
+    assert_eq!(poll_ready(dynamic.replace_all(0, vec![first_dynamic.clone()])).unwrap(), 1);
+    let static_admission = registry.capture_owners("static", "static").unwrap();
+    let dynamic_admission = registry.capture_owners("dyn", "dyn").unwrap();
+
+    root.config_store().freeze_startup().unwrap();
+    let mut unrelated = ConfigDocument::new();
+    unrelated.insert("unrelated".into(), true.into());
+    poll_ready(authority.propose_reload(&root, unrelated)).unwrap();
+    assert!(Arc::ptr_eq(&registry.admit(&static_admission).unwrap(), &static_provider));
+    assert!(Arc::ptr_eq(&registry.admit(&dynamic_admission).unwrap(), &first_dynamic));
+
+    let second_dynamic = provider("dyn");
+    assert_eq!(poll_ready(dynamic.replace_all(1, vec![second_dynamic.clone()])).unwrap(), 2);
+    assert!(Arc::ptr_eq(&registry.admit(&static_admission).unwrap(), &static_provider));
+    assert!(registry.admit(&dynamic_admission).is_none());
+    let current_dynamic = registry.capture_owners("dyn", "dyn").unwrap();
+    assert!(Arc::ptr_eq(&registry.admit_pinned(&current_dynamic).unwrap(), &second_dynamic));
+
+    let replacement_static = provider("static");
+    static_owner.replace_all(registry.generation(), vec![replacement_static.clone()]).unwrap();
+    assert!(registry.admit(&static_admission).is_none());
+    assert!(Arc::ptr_eq(&registry.admit_pinned(&static_admission).unwrap(), &static_provider));
+    assert!(Arc::ptr_eq(&registry.get("static").unwrap(), &replacement_static));
+    assert!(Arc::ptr_eq(&registry.admit_pinned(&current_dynamic).unwrap(), &second_dynamic));
+}
+
+#[test]
 fn model_discovery_capability_defaults_to_unsupported_and_round_trips() {
     use rcode_protocol::ModelDiscoveryCapability;
 

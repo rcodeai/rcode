@@ -38,6 +38,12 @@ Configuration is rejected for any of the following:
 
 `kind = "openai"` selects OpenAI Responses, not Chat Completions. If an existing `openai` entry targeted a Chat Completions endpoint, change its kind to `openai_compat`, set that endpoint's `base_url`, and set `chat_protocol` only when selecting a DeepSeek or Kimi Chat dialect. Omitting `chat_protocol` selects generic Chat Completions.
 
+## Provider lifecycle and hot reload
+
+All `llm_providers` fields, including complete provider-map membership, are hot-reloadable; no provider configuration requires a restart and there are no pending provider reservations. Third-party and extension-registered providers use the same live ownership model (`PROTO-API-05`): runtime owners claim a dynamic owner and publish their complete active provider handle set with revision-fenced replacement. Unrelated configuration reloads preserve unchanged provider handles, activation, and model-catalog identity, including for providers not declared in configuration.
+
+A configuration reload or dynamic publication rejects collisions with any static declaration (including disabled or unavailable entries) or another dynamic owner without mutating existing state; first committed ownership wins. Custom providers support live declaration changes and must not depend on restart-only fields. No legacy provider-list configuration is supported; the Codex extension's `openai_codex.active_providers` key is retired and rejected as unknown.
+
 ## Usage limits
 
 ```text
@@ -246,7 +252,7 @@ When omitted, supported native dialects use an automatically managed identity: O
 
 The automatic scope is an opaque keyed identity based on provider, route, and credential identity rcode can observe; it is not a raw credential or a direct credential hash. The requested model is bound separately in the continuation.
 
-When the optional Vault service is composed, the random installation key used for automatic identity is kept in Vault and remains stable across restarts.
+When the optional Vault service is composed, the random installation key used for automatic identity is kept in Vault and remains stable across restarts. Existing provider `api_key` configuration and legacy credential stores are not imported or migrated into Vault.
 
 Vault registers at startup without storage I/O and opens only on first use. Its single `redb` database defaults to `<DataRoot>/local/vault.db` (`~/.rcode/local/vault.db` under the default data root; configured by `vault.store_path`), and its master key is kept in the OS credential service or, in file custody, the private key file at `<DataRoot>/local/vault.key` (`~/.rcode/local/vault.key` under the default root; `vault.key_path`).
 

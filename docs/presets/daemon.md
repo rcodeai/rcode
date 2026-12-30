@@ -23,6 +23,8 @@ Chatbot and daemon include the shared `/provider` command, but the command itsel
 
 Replace placeholders with listed IDs. Subscribe before the action to receive eligible global `provider.auth.action`, `provider.auth.challenge`, and `provider.auth.result` messages; delivery is best-effort and not replayed. Query `/provider ls` for current status and outstanding instructions instead of relying on notifications (`PCM-API-02`, `PAU-API-03`).
 
+Account-backed providers publish their complete active provider handle set live through the shared dynamic provider owner; login, logout, removal, and recovery take effect without restarting, and no provider-list configuration key is used. Unrelated configuration reloads preserve unchanged active provider handles and catalog identity.
+
 The daemon does not authenticate peers. Authorization instructions can contain a URL and user code and are visible to global subscribers, so allow only trusted clients to access endpoints, streams, and subscriptions.
 
 ## Build and run
@@ -118,11 +120,19 @@ Choose the transport with `frontend.daemon.transport` as described in the [front
 | --- | --- | --- |
 | `tcp_loopback` | `{ type = "tcp_loopback", port = 7878 }` | Default. Binds only to `127.0.0.1`. Set `port = 0` to ask the operating system for an ephemeral port. |
 | `stdio_ndjson` | `{ type = "stdio_ndjson" }` | Reads and writes one JSON-RPC frame per line on standard input/output. **Standard output is reserved exclusively for protocol frames.** Logs go to stderr by default, or to the path set by `observability.log_file` (see [observability configuration](/configuration/observability)). |
-| `unix_socket` | `{ type = "unix_socket", path = "/tmp/rcode-daemon.sock" }` | Available on Unix systems. The socket file is cleaned up when the daemon exits. |
+| `unix_socket` | `{ type = "unix_socket", path = "/tmp/rcode-daemon.sock" }` | Available on Unix systems; a leading `~` or `~/` expands against the process home. The socket file is cleaned up when the daemon exits. |
+
+### Live transport changes
+
+The configured `transport` is the committed target; the active bound endpoint is the address or socket path actually accepting connections, including the resolved port for `port = 0` and the resolved path for `~/`.
+
+A same-type TCP port or Unix socket path change is hot and reports no pending path. Only changing the connection type (`tcp_loopback`, `unix_socket`, `stdio_ndjson`) requires a restart; it reports `frontend.daemon.transport` pending until restart or until the configured type matches the active type again. The daemon prepares the new listener asynchronously and preserves existing connections, their state, and the shared connection limit.
+
+On bind failure, the commit succeeds without a pending path, the old endpoint keeps serving existing and new clients, and the daemon logs and reports the error while retrying asynchronously. A newer committed target supersedes the retry, and startup bind failure aborts startup.
 
 ## `frontend.daemon` configuration
 
-> **Important:** if you define a `[frontend.daemon]` table, provide all five fields shown below. Only `schedules` is optional. Omitting a field such as `max_connections` from a present table makes that configuration invalid. If the whole `[frontend.daemon]` section is absent, the daemon uses its built-in defaults.
+> **Defaults:** every field is optional. If `[frontend.daemon]` is absent, all built-in defaults apply. In a present table, omitted fields use their defaults—for example, omitting `max_connections` keeps `64`—and malformed explicit values are rejected.
 
 This complete example uses the default transport and limits:
 
@@ -135,11 +145,11 @@ max_requests_per_second = 20
 max_request_burst = 40
 ```
 
-To choose another transport, replace the `transport` value with one of the values in the table above. These fields set the connection limit, maximum size of one incoming frame, per-connection request refill rate, and per-connection burst limit, respectively.
+To choose another transport, replace the `transport` value with one of the values in the table above. These fields set the connection limit, maximum size of one incoming frame, per-connection request refill rate, and per-connection burst limit, respectively. `max_frame_bytes` also accepts strict size strings such as `1MiB`.
 
 ## Scheduled triggers
 
-Add one `[[frontend.daemon.schedules]]` table for each periodic prompt. Each table requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). Add the schedule after the complete `[frontend.daemon]` settings above:
+Add one `[[frontend.daemon.schedules]]` table for each periodic prompt. Each table requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1` or exact whole-second duration string such as `"1h"`), `prompt` (string), and `enabled` (boolean). Add the schedule after the complete `[frontend.daemon]` settings above:
 
 ```toml
 [[frontend.daemon.schedules]]

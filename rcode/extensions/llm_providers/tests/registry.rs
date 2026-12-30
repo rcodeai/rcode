@@ -22,7 +22,8 @@ use rcode_llm_providers::{
     ThinkingSource,
 };
 use rcode_protocol::{
-    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ProviderRegistry,
+    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelDiscoveryCapability,
+    ProviderModelInfo, ProviderRegistry,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -55,6 +56,47 @@ impl LlmProvider for MockProvider {
         Err(CoreError::External {
             extension: "rcode-llm-providers-tests".to_string(),
             message: "mock provider is registry-only".to_string(),
+        })
+    }
+}
+
+struct DynamicCatalogProvider {
+    id: String,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for DynamicCatalogProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn model_discovery(&self) -> ModelDiscoveryCapability {
+        ModelDiscoveryCapability::AutoDiscover
+    }
+
+    async fn list_models(&self, _scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        Ok(Some(vec![ProviderModelInfo {
+            id: "dynamic-model".to_string(),
+            display_name: None,
+            context_window: None,
+            max_output_tokens: None,
+            thinking_levels: None,
+            vision: None,
+            tool_calling: None,
+        }]))
+    }
+
+    async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "rcode-llm-providers-tests".to_string(),
+            message: "dynamic provider is registry-only".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "rcode-llm-providers-tests".to_string(),
+            message: "dynamic provider is registry-only".to_string(),
         })
     }
 }
@@ -266,6 +308,110 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
         registry.list(),
         vec!["custom".to_string(), "late".to_string()]
     );
+}
+
+#[tokio::test]
+async fn external_dynamic_provider_catalog_is_stable_across_unrelated_reload() {
+    let extension = Arc::new(LlmProvidersExtension::with_env(environment()).expect("extension"));
+    let mut initial = config(&[]);
+    initial.insert("unrelated".to_string(), json!({"mode": "a"}));
+    let (scope, authority) = Scope::new_root_with_config_source(initial.clone());
+    extension.init(&scope).await.expect("initialize extension");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
+    let dynamic = registry
+        .claim_dynamic_owner("external")
+        .expect("claim dynamic owner");
+    assert_eq!(dynamic.revision(), 0);
+    validate_startup(&scope)
+        .await
+        .expect("validate startup configuration");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    extension.post_init(&scope).await.expect("activate providers");
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(DynamicCatalogProvider {
+        id: "external-dynamic".to_string(),
+    });
+    let revision = dynamic
+        .replace_all(0, vec![Arc::clone(&provider)])
+        .await
+        .expect("publish dynamic provider");
+    assert_eq!(revision, 1);
+    assert_eq!(dynamic.revision(), 1);
+    assert!(Arc::ptr_eq(
+        &registry.get("external-dynamic").expect("dynamic provider"),
+        &provider
+    ));
+
+    let snapshot = registry
+        .refresh_model_catalog(&scope, Some("external-dynamic"))
+        .await
+        .expect("refresh dynamic provider catalog");
+    let row = snapshot
+        .providers
+        .iter()
+        .find(|row| row.provider_id == "external-dynamic")
+        .expect("dynamic catalog row");
+    assert_eq!(
+        row.models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+        vec!["dynamic-model"]
+    );
+    let catalog_generation = row.generation;
+    let refreshed_at_ms = row.refreshed_at_ms;
+    assert!(catalog_generation.is_some());
+
+    let runner = Arc::clone(&extension);
+    let run_scope = scope.clone();
+    let handle = tokio::spawn(async move { runner.run(run_scope).await });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    let mut changed = initial;
+    changed.insert("unrelated".to_string(), json!({"mode": "b"}));
+    let outcome = authority
+        .propose_reload(&scope, changed)
+        .await
+        .expect("unrelated configuration reload");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(scope.config().version(), outcome.version);
+    assert_eq!(registry.generation(), outcome.version);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        dynamic.revision(),
+        revision,
+        "unrelated reload must not republish the dynamic provider set"
+    );
+    assert!(Arc::ptr_eq(
+        &registry
+            .get("external-dynamic")
+            .expect("preserved dynamic provider"),
+        &provider
+    ));
+    let snapshot = registry.model_catalog_snapshot();
+    let row = snapshot
+        .providers
+        .iter()
+        .find(|row| row.provider_id == "external-dynamic")
+        .expect("preserved dynamic catalog row");
+    assert_eq!(row.generation, catalog_generation);
+    assert_eq!(row.refreshed_at_ms, refreshed_at_ms);
+    assert_eq!(
+        row.models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+        vec!["dynamic-model"]
+    );
+
+    scope.cancel();
+    handle
+        .await
+        .expect("join extension run task")
+        .expect("run exits cleanly on root cancellation");
 }
 
 #[tokio::test]

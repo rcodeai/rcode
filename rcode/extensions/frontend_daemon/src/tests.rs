@@ -7,7 +7,7 @@
 
 use crate::{
     create_extension, lock_or_recover, BoundEndpoint, DaemonConfig, DaemonTransport,
-    FrontendDaemonExtension, MonotonicClock, ScheduledTrigger, TestDispatchGate,
+    FrontendDaemonExtension, MonotonicClock, ScheduledTrigger, TestDispatchGate, TransportStatus,
 };
 use rcode_core::{
     ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloadedEvent,
@@ -6810,13 +6810,13 @@ async fn pending_transport_change_does_not_replenish_or_invoke_the_observer() {
     assert_admitted(&mut client, 5).await;
     clock.advance(Duration::from_millis(100));
     let pending = DaemonConfig {
-        transport: DaemonTransport::TcpLoopback { port: 1 },
+        transport: DaemonTransport::StdioNdjson,
         ..config.clone()
     };
     let outcome = authority
         .propose_reload(&scope, document(&pending))
         .await
-        .expect("a schema-valid transport change is pending");
+        .expect("a schema-valid connection-type change is pending");
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.version, 1);
     assert_eq!(outcome.pending_paths, vec![transport_path()]);
@@ -7239,6 +7239,98 @@ async fn assert_connection_refused(mut client: TcpJsonClient) {
             panic!("connection beyond max_connections was admitted and answered: {frame}")
         }
         Err(_) => panic!("refused connection was not closed promptly"),
+    }
+}
+
+/// Binds an occupied loopback listener and returns its address port (`DMN-ACC-23`).
+fn bind_occupied_tcp_listener() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind occupied loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("occupied listener address")
+        .port();
+    (listener, port)
+}
+
+/// Reserves then releases an ephemeral loopback port for a live target switch.
+fn free_tcp_port() -> u16 {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind free port probe");
+    let port = listener
+        .local_addr()
+        .expect("free port probe address")
+        .port();
+    drop(listener);
+    port
+}
+
+fn loopback_endpoint(port: u16) -> BoundEndpoint {
+    BoundEndpoint::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+/// Waits for the committed target to report a bind failure while the old endpoint stays active.
+async fn wait_for_transport_failure(
+    extension: &FrontendDaemonExtension,
+    target: &DaemonTransport,
+    bound: &BoundEndpoint,
+) -> TransportStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = extension.transport_status() {
+            if &status.target == target
+                && status.bound.as_ref() == Some(bound)
+                && status.error.is_some()
+            {
+                return status;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon never reported a bind failure for {target:?}: {:?}",
+            extension.transport_status()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits for asynchronous retry/activation to publish `bound` with the error cleared.
+async fn wait_for_transport_bound(
+    extension: &FrontendDaemonExtension,
+    target: &DaemonTransport,
+    bound: &BoundEndpoint,
+) -> TransportStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = extension.transport_status() {
+            if &status.target == target
+                && status.bound.as_ref() == Some(bound)
+                && status.error.is_none()
+            {
+                return status;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon never activated {bound:?}: {:?}",
+            extension.transport_status()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until a switched-away TCP listener refuses new connections.
+async fn wait_until_tcp_refuses(addr: SocketAddr) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(addr).await.is_err() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "old TCP listener at {addr} kept accepting connections"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -16334,14 +16426,24 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
         "an absent section and an explicit default-valued section must be restart-equivalent"
     );
 
-    let other_transport = DaemonConfig {
+    let other_port = DaemonConfig {
         transport: DaemonTransport::TcpLoopback { port: 7879 },
         ..DaemonConfig::default()
     };
     assert!(
-        !crate::transport_comparator(&absent, &document(&other_transport), &path)
+        crate::transport_comparator(&absent, &document(&other_port), &path)
             .expect("valid transports compare"),
-        "a different typed transport must be restart-pending"
+        "a same-type TCP port change must not be restart-pending"
+    );
+
+    let different_type = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    assert!(
+        !crate::transport_comparator(&absent, &document(&different_type), &path)
+            .expect("valid transports compare"),
+        "a different connection type must be restart-pending"
     );
 
     let mut missing_transport = serde_json::to_value(DaemonConfig::default())
@@ -16387,7 +16489,7 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
 
 #[cfg(unix)]
 #[test]
-fn transport_comparator_compares_unix_paths_lexically_without_io() {
+fn transport_comparator_compares_only_connection_type_without_io() {
     let path = transport_path();
     let directory = tempfile::tempdir().expect("unique tempdir");
     let active_path = directory.path().join("daemon.sock");
@@ -16416,17 +16518,26 @@ fn transport_comparator_compares_unix_paths_lexically_without_io() {
     };
     assert!(
         !active_path.exists(),
-        "the spelling comparison must not require the socket path to exist"
+        "the comparison must not require the socket path to exist"
     );
     assert!(
         crate::transport_comparator(&document(&active), &document(&equivalent), &path)
-            .expect("nonexistent lexical path spellings compare without I/O"),
-        "component-equivalent Unix paths must be restart-equivalent"
+            .expect("nonexistent paths compare without I/O"),
+        "same-type Unix paths compare equivalent without I/O"
     );
     assert!(
-        !crate::transport_comparator(&document(&active), &document(&alias), &path)
-            .expect("lexically different paths compare"),
-        "a lexical alias, including a symlink target spelling, must remain restart-pending"
+        crate::transport_comparator(&document(&active), &document(&alias), &path)
+            .expect("different Unix path spellings are the same connection type"),
+        "a symlink alias spelling is the same connection type and not restart-pending"
+    );
+    let tcp = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    assert!(
+        !crate::transport_comparator(&document(&active), &document(&tcp), &path)
+            .expect("different connection types compare"),
+        "unix_socket to tcp_loopback is a restart-pending connection-type change"
     );
     let trailing_separator = DaemonConfig {
         transport: DaemonTransport::UnixSocket {
@@ -16549,13 +16660,13 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
         .expect("subscribe config.restart_required");
 
     let desired = DaemonConfig {
-        transport: DaemonTransport::TcpLoopback { port: 1 },
+        transport: DaemonTransport::StdioNdjson,
         ..config.clone()
     };
     let outcome = authority
         .propose_reload(&scope, document(&desired))
         .await
-        .expect("a schema-valid transport change is pending, not rejected");
+        .expect("a schema-valid connection-type change is pending, not rejected");
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.version, 1);
     assert_eq!(outcome.pending_paths, vec![transport_path()]);
@@ -16614,7 +16725,7 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
 #[tokio::test]
 async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
     let active = DaemonConfig {
-        transport: DaemonTransport::TcpLoopback { port: 0 },
+        transport: DaemonTransport::StdioNdjson,
         max_connections: 4,
         max_frame_bytes: 4096,
         schedules: Vec::new(),
@@ -16626,13 +16737,13 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
     let bound = extension.bound_endpoint().expect("bound endpoint");
 
     let desired = DaemonConfig {
-        transport: DaemonTransport::TcpLoopback { port: 1 },
+        transport: DaemonTransport::TcpLoopback { port: 0 },
         ..active.clone()
     };
     let pending = authority
         .propose_reload(&scope, document(&desired))
         .await
-        .expect("a transport change must remain restart-pending");
+        .expect("a connection-type change must remain restart-pending");
     assert_eq!(pending.status, ConfigReloadStatus::Partial);
     assert_eq!(pending.pending_paths, vec![transport_path()]);
 
@@ -16672,7 +16783,7 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
     let applied = root_document(json!({
         "frontend": {
             "daemon": {
-                "transport": { "type": "tcp_loopback", "port": 0 },
+                "transport": { "type": "stdio_ndjson" },
                 "max_connections": 9,
             }
         }
@@ -16736,7 +16847,7 @@ async fn post_init_keeps_the_latest_committed_hot_configuration() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
+async fn unix_same_type_path_changes_apply_without_activating_before_run() {
     let directory = tempfile::tempdir().expect("unique tempdir");
     let path = directory.path().join("rcode-daemon.sock");
     let config = DaemonConfig {
@@ -16784,6 +16895,11 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         path.exists(),
         "an equivalent spelling must not rebind, create, or unlink the socket"
     );
+    let status = extension
+        .transport_status()
+        .expect("transport status after post_init");
+    assert_eq!(status.bound, Some(BoundEndpoint::Unix(path.clone())));
+    assert!(status.error.is_none());
 
     let alias = directory.path().join("rcode-daemon-alias.sock");
     std::os::unix::fs::symlink(&path, &alias).expect("create symlink alias");
@@ -16797,19 +16913,26 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     let outcome = authority
         .propose_reload(&scope, candidate)
         .await
-        .expect("a schema-valid alias transport is pending, not rejected");
-    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
-    assert_eq!(outcome.version, 2);
-    assert_eq!(outcome.pending_paths, vec![transport_path()]);
+        .expect("a same-type alias path applies without restart");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 3);
+    assert!(outcome.pending_paths.is_empty());
     assert_eq!(
         extension.bound_endpoint(),
-        Some(BoundEndpoint::Unix(path.clone()))
+        Some(BoundEndpoint::Unix(path.clone())),
+        "same-type activation starts only in run, not before"
     );
-    assert!(path.exists());
     assert_eq!(
         std::fs::read_link(&alias).expect("alias target"),
         path,
-        "the symlink alias must not be canonicalized into restart equivalence"
+        "the symlink alias must not be canonicalized into the target"
+    );
+    assert_eq!(
+        extension
+            .transport_status()
+            .expect("transport status")
+            .target,
+        DaemonTransport::UnixSocket { path: alias.clone() }
     );
 
     let other = directory.path().join("rcode-daemon-other.sock");
@@ -16823,36 +16946,17 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     let outcome = authority
         .propose_reload(&scope, candidate)
         .await
-        .expect("another schema-valid path stays pending, not rejected");
-    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
-    assert_eq!(outcome.version, 2);
-    assert_eq!(outcome.pending_paths, vec![transport_path()]);
+        .expect("another same-type path applies without restart");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 4);
+    assert!(outcome.pending_paths.is_empty());
     assert_eq!(
         extension.bound_endpoint(),
         Some(BoundEndpoint::Unix(path.clone()))
     );
     assert!(
         !other.exists(),
-        "a pending transport must not create or bind its socket path"
-    );
-
-    let mut revert = document(&config);
-    daemon_section_mut(&mut revert)
-        .get_mut("transport")
-        .expect("transport object")
-        .as_object_mut()
-        .expect("transport object")
-        .insert("path".to_string(), json!(lexical_equivalent.to_string_lossy()));
-    let outcome = authority
-        .propose_reload(&scope, revert)
-        .await
-        .expect("reverting to the active raw spelling clears pending");
-    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
-    assert_eq!(outcome.version, 2);
-    assert!(outcome.pending_paths.is_empty());
-    assert_eq!(
-        extension.bound_endpoint(),
-        Some(BoundEndpoint::Unix(path.clone()))
+        "pre-run commits must not create or bind the new socket path"
     );
     assert!(path.exists());
 
@@ -16862,6 +16966,726 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         std::fs::symlink_metadata(&alias).is_ok(),
         "shutdown must not touch a symlink alias"
     );
+}
+
+// --- DMN-ACC-23 / DMN-API-04: same-type live transport activation ---
+
+#[tokio::test]
+async fn same_type_tcp_port_switch_retains_clients_subscriptions_and_shared_limits() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 2,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 10,
+        max_request_burst: 10,
+        schedules: Vec::new(),
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let clock = Arc::new(TestClock::default());
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    let clock_for_daemon: Arc<dyn MonotonicClock> = clock.clone();
+    extension.set_clock_for_test(clock_for_daemon);
+    initialize_daemon(&extension, &scope).await;
+    let old_bound = extension.bound_endpoint().expect("startup bound endpoint");
+    let old_addr = tcp_endpoint(extension.as_ref());
+    assert_eq!(
+        extension
+            .transport_status()
+            .expect("startup transport status")
+            .bound,
+        Some(old_bound.clone())
+    );
+    let run_task = spawn_run(&extension, &scope);
+
+    let mut retained = tcp_client(old_addr).await;
+    let mut second = tcp_client(old_addr).await;
+    let (session_id, _, create_notifications) =
+        retained.create_session_with_response("retained").await;
+    assert!(create_notifications.is_empty());
+    let (subscribe, subscribe_notifications) = retained
+        .subscribe_session_events(&session_id, &["session.closed"])
+        .await;
+    assert_eq!(
+        subscribe["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert!(subscribe_notifications.is_empty());
+    // create + subscribe + 3 health = 5 of 10 tokens consumed on the retained connection.
+    assert_admitted(&mut retained, 3).await;
+    assert_eq!(
+        second.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    await_active_connections(&extension, 2).await;
+
+    let new_port = free_tcp_port();
+    let target = DaemonTransport::TcpLoopback { port: new_port };
+    let mut restart_required = scope
+        .event_bus()
+        .subscribe(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("subscribe config.restart_required");
+    let desired = DaemonConfig {
+        transport: target.clone(),
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("same-type TCP port change applies live");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), restart_required.recv())
+            .await
+            .is_err(),
+        "a same-type TCP port change must not report restart pending"
+    );
+
+    let new_bound = loopback_endpoint(new_port);
+    let status = wait_for_transport_bound(&extension, &target, &new_bound).await;
+    assert_eq!(status.bound, Some(new_bound.clone()));
+    assert_eq!(status.error, None);
+    assert_eq!(extension.bound_endpoint(), Some(new_bound.clone()));
+    let new_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), new_port);
+
+    // Preserved connection-local token bucket: 5 remain, the 6th is denied.
+    assert_admitted(&mut retained, 5).await;
+    assert_rate_limited(&mut retained).await;
+    assert_eq!(
+        second.health().await["result"]["status"].as_str(),
+        Some("ok"),
+        "the second established connection must remain usable"
+    );
+
+    // max_connections remains shared across old and new listeners.
+    assert_connection_refused(tcp_client(new_addr).await).await;
+    await_active_connections(&extension, 2).await;
+
+    drop(second);
+    await_active_connections(&extension, 1).await;
+    let mut recovered = tcp_client(new_addr).await;
+    // A fresh connection on the new listener starts with the full effective burst.
+    assert_admitted(&mut recovered, 10).await;
+    assert_rate_limited(&mut recovered).await;
+    clock.advance(Duration::from_secs(1));
+    await_active_connections(&extension, 2).await;
+
+    // The old listener stops accepting new connections after handoff.
+    wait_until_tcp_refuses(old_addr).await;
+
+    // The subscription installed on the retained connection survives the listener switch.
+    let close_id = recovered
+        .send_request(
+            "session.close",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (close, _) = recovered.read_until_response(close_id).await;
+    assert_eq!(close["result"]["outcome"]["closed"], json!(true));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain session close notification");
+    let notification = retained.read_next_frame().await;
+    assert_session_notification(&notification, "session.closed", &session_id);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+#[tokio::test]
+async fn occupied_tcp_target_keeps_old_listener_serving_and_retries_until_released() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 8,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let old_bound = extension.bound_endpoint().expect("startup bound endpoint");
+    let old_addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut retained = tcp_client(old_addr).await;
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    let (blocker, occupied_port) = bind_occupied_tcp_listener();
+    let target = DaemonTransport::TcpLoopback {
+        port: occupied_port,
+    };
+    let mut restart_required = scope
+        .event_bus()
+        .subscribe(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("subscribe config.restart_required");
+    let desired = DaemonConfig {
+        transport: target.clone(),
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("an occupied same-type target still commits");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), restart_required.recv())
+            .await
+            .is_err(),
+        "a bind failure must not report a restart-pending path"
+    );
+
+    let status = wait_for_transport_failure(&extension, &target, &old_bound).await;
+    assert_eq!(status.target, target);
+    assert_eq!(status.bound, Some(old_bound.clone()));
+    let error = status.error.expect("bind failure error");
+    assert!(!error.is_empty());
+    assert!(
+        error.contains(&occupied_port.to_string()),
+        "bind error must name the attempted endpoint: {error}"
+    );
+    assert_eq!(extension.bound_endpoint(), Some(old_bound.clone()));
+
+    // Existing and newly accepted clients on the old listener stay usable during the failure.
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    let mut old_listener_client = tcp_client(old_addr).await;
+    assert_eq!(
+        old_listener_client.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    drop(blocker);
+    let new_bound = loopback_endpoint(occupied_port);
+    let status = wait_for_transport_bound(&extension, &target, &new_bound).await;
+    assert_eq!(status.target, target);
+    assert_eq!(status.bound, Some(new_bound.clone()));
+    assert_eq!(status.error, None);
+    assert_eq!(extension.bound_endpoint(), Some(new_bound.clone()));
+
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    assert_eq!(
+        old_listener_client.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    let new_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), occupied_port);
+    let mut fresh = tcp_client(new_addr).await;
+    assert_eq!(
+        fresh.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    wait_until_tcp_refuses(old_addr).await;
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+#[tokio::test]
+async fn newer_same_type_target_supersedes_failing_retry() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 8,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let old_bound = extension.bound_endpoint().expect("startup bound endpoint");
+    let old_addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut retained = tcp_client(old_addr).await;
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    let (blocker_a, port_a) = bind_occupied_tcp_listener();
+    let mut blocker_b = bind_occupied_tcp_listener();
+    while blocker_b.1 == port_a {
+        drop(blocker_b.0);
+        blocker_b = bind_occupied_tcp_listener();
+    }
+    let (blocker_b_listener, port_b) = blocker_b;
+    let target_a = DaemonTransport::TcpLoopback { port: port_a };
+    let desired_a = DaemonConfig {
+        transport: target_a.clone(),
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired_a))
+        .await
+        .expect("first occupied same-type target commits");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    wait_for_transport_failure(&extension, &target_a, &old_bound).await;
+
+    let target_b = DaemonTransport::TcpLoopback { port: port_b };
+    let desired_b = DaemonConfig {
+        transport: target_b.clone(),
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired_b))
+        .await
+        .expect("newer same-type target supersedes the failing retry");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 3);
+    let status = wait_for_transport_failure(&extension, &target_b, &old_bound).await;
+    let error = status.error.expect("second bind failure error");
+    assert!(
+        error.contains(&port_b.to_string()),
+        "superseding failure must report the current target endpoint: {error}"
+    );
+    assert_eq!(status.target, target_b);
+
+    drop(blocker_b_listener);
+    let new_bound = loopback_endpoint(port_b);
+    let status = wait_for_transport_bound(&extension, &target_b, &new_bound).await;
+    assert_eq!(status.target, target_b);
+    assert_eq!(status.bound, Some(new_bound.clone()));
+    assert_eq!(status.error, None);
+    assert_eq!(extension.bound_endpoint(), Some(new_bound.clone()));
+
+    // Free the obsolete target and allow several retry intervals: it must never activate.
+    drop(blocker_a);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let status = extension.transport_status().expect("transport status");
+    assert_eq!(status.target, target_b);
+    assert_eq!(status.bound, Some(new_bound));
+    assert_eq!(status.error, None);
+    let obsolete_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a);
+    assert!(
+        TcpStream::connect(obsolete_addr).await.is_err(),
+        "the superseded target must not activate after its obstacle is released"
+    );
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+#[tokio::test]
+async fn stop_ingress_cancels_pending_transport_retry() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 8,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let old_bound = extension.bound_endpoint().expect("startup bound endpoint");
+    let old_addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut retained = tcp_client(old_addr).await;
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    let (blocker, occupied_port) = bind_occupied_tcp_listener();
+    let target = DaemonTransport::TcpLoopback {
+        port: occupied_port,
+    };
+    let desired = DaemonConfig {
+        transport: target.clone(),
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("occupied same-type target commits");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    let failed = wait_for_transport_failure(&extension, &target, &old_bound).await;
+    let reported_error = failed.error.expect("bind failure error");
+    assert!(!reported_error.is_empty());
+
+    extension
+        .quiesce(&scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress");
+    let after_stop = extension.transport_status().expect("transport status");
+    assert_eq!(after_stop.target, target);
+    assert_eq!(after_stop.bound, Some(old_bound.clone()));
+    assert_eq!(after_stop.error, Some(reported_error.clone()));
+
+    drop(blocker);
+    // More than several 50ms retry intervals: a cancelled retry must not activate.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = extension.transport_status().expect("transport status");
+    assert_eq!(status.target, target);
+    assert_eq!(status.bound, Some(old_bound.clone()));
+    assert_eq!(status.error, Some(reported_error));
+    assert_eq!(extension.bound_endpoint(), Some(old_bound.clone()));
+    let new_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), occupied_port);
+    assert!(
+        TcpStream::connect(new_addr).await.is_err(),
+        "StopIngress must cancel pending transport retries"
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+#[tokio::test]
+async fn stop_ingress_before_run_prevents_committed_same_type_activation() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 8,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let old_bound = extension.bound_endpoint().expect("startup bound endpoint");
+
+    let new_port = free_tcp_port();
+    let target = DaemonTransport::TcpLoopback { port: new_port };
+    let desired = DaemonConfig {
+        transport: target.clone(),
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("same-type commit before run is accepted");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    let status = extension.transport_status().expect("transport status");
+    assert_eq!(status.target, target);
+    assert_eq!(status.bound, Some(old_bound.clone()));
+    assert_eq!(status.error, None);
+    assert_eq!(extension.bound_endpoint(), Some(old_bound.clone()));
+    let new_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), new_port);
+    assert!(
+        TcpStream::connect(new_addr).await.is_err(),
+        "passive start must not activate a committed replacement before run"
+    );
+
+    extension
+        .quiesce(&scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress before run");
+    let run_task = spawn_run(&extension, &scope);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+
+    let status = extension.transport_status().expect("transport status");
+    assert_eq!(status.target, target);
+    assert_eq!(
+        status.bound,
+        Some(old_bound.clone()),
+        "StopIngress must prevent future listener activation"
+    );
+    assert_eq!(status.error, None);
+    assert_eq!(extension.bound_endpoint(), Some(old_bound.clone()));
+    assert!(
+        TcpStream::connect(new_addr).await.is_err(),
+        "a sealed ingress must not publish the committed target"
+    );
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+    assert_eq!(extension.transport_status(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_type_unix_socket_switch_retries_failed_bind_and_unlinks_old_socket() {
+    let directory = tempfile::tempdir().expect("unique tempdir");
+    let path_a = directory.path().join("rcode-daemon-a.sock");
+    let path_b = directory.path().join("rcode-daemon-b.sock");
+    let config = DaemonConfig {
+        transport: DaemonTransport::UnixSocket {
+            path: path_a.clone(),
+        },
+        max_connections: 8,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+        ..DaemonConfig::default()
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    assert_eq!(
+        extension.bound_endpoint(),
+        Some(BoundEndpoint::Unix(path_a.clone()))
+    );
+    assert!(path_a.exists(), "post_init binds the configured unix socket");
+    let run_task = spawn_run(&extension, &scope);
+
+    let stream_a = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&path_a))
+        .await
+        .expect("unix connect timed out")
+        .expect("connect unix daemon");
+    let (reader_a, writer_a) = tokio::io::split(stream_a);
+    let mut retained = JsonClient::new(reader_a, writer_a);
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    let (session_id, _, create_notifications) =
+        retained.create_session_with_response("unix-retained").await;
+    assert!(create_notifications.is_empty());
+    let (subscribe, subscribe_notifications) = retained
+        .subscribe_session_events(&session_id, &["session.closed"])
+        .await;
+    assert_eq!(
+        subscribe["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert!(subscribe_notifications.is_empty());
+
+    std::fs::write(&path_b, b"occupied").expect("occupy target unix socket path");
+    let target_b = DaemonTransport::UnixSocket {
+        path: path_b.clone(),
+    };
+    let desired = DaemonConfig {
+        transport: target_b.clone(),
+        ..config.clone()
+    };
+    let mut restart_required = scope
+        .event_bus()
+        .subscribe(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("subscribe config.restart_required");
+    let outcome = authority
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("same-type unix path change applies live");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), restart_required.recv())
+            .await
+            .is_err(),
+        "a same-type unix path change must not report restart pending"
+    );
+
+    let old_unix_bound = BoundEndpoint::Unix(path_a.clone());
+    let status = wait_for_transport_failure(&extension, &target_b, &old_unix_bound).await;
+    let error = status.error.expect("bind failure error");
+    assert!(!error.is_empty());
+    assert!(
+        error.contains(&path_b.display().to_string()),
+        "bind error must name the attempted socket path: {error}"
+    );
+    assert_eq!(extension.bound_endpoint(), Some(old_unix_bound));
+    assert!(path_a.exists());
+    assert_eq!(
+        std::fs::read(&path_b).expect("occupied path file"),
+        b"occupied"
+    );
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    std::fs::remove_file(&path_b).expect("release target unix socket path");
+    let new_bound = BoundEndpoint::Unix(path_b.clone());
+    let status = wait_for_transport_bound(&extension, &target_b, &new_bound).await;
+    assert_eq!(status.target, target_b);
+    assert_eq!(status.bound, Some(new_bound.clone()));
+    assert_eq!(status.error, None);
+    assert_eq!(extension.bound_endpoint(), Some(new_bound));
+    assert!(path_b.exists(), "new unix socket must be bound");
+    assert!(
+        !path_a.exists(),
+        "old daemon-owned unix socket must be unlinked after handoff"
+    );
+
+    assert_eq!(
+        retained.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    let old_connect =
+        tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&path_a))
+            .await
+            .expect("old unix socket connect timed out");
+    assert!(
+        old_connect.is_err(),
+        "old unix listener must stop accepting after handoff"
+    );
+    let new_stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&path_b))
+        .await
+        .expect("new unix socket connect timed out")
+        .expect("connect new unix daemon socket");
+    let (reader_b, writer_b) = tokio::io::split(new_stream);
+    let mut fresh = JsonClient::new(reader_b, writer_b);
+    assert_eq!(
+        fresh.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+    let close_id = fresh
+        .send_request(
+            "session.close",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (close, _) = fresh.read_until_response(close_id).await;
+    assert_eq!(close["result"]["outcome"]["closed"], json!(true));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain session close notification");
+    let notification = retained.read_next_frame().await;
+    assert_session_notification(&notification, "session.closed", &session_id);
+
+    // A foreign replacement file at the old path must survive daemon teardown.
+    std::fs::write(&path_a, b"replacement").expect("write foreign file at old socket path");
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+    assert!(
+        !path_b.exists(),
+        "active daemon unix socket must be cleaned after run"
+    );
+    assert_eq!(
+        std::fs::read(&path_a).expect("foreign file preserved"),
+        b"replacement"
+    );
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+    assert_eq!(
+        std::fs::read(&path_a).expect("foreign file preserved after shutdown"),
+        b"replacement"
+    );
+    assert!(!path_b.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connection_type_change_stays_pending_without_creating_unix_socket() {
+    let directory = tempfile::tempdir().expect("unique tempdir");
+    let target_path = directory.path().join("pending.sock");
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 8,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+    };
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let old_bound = extension.bound_endpoint().expect("startup bound endpoint");
+    let old_addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(old_addr).await;
+    assert_eq!(
+        client.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    let mut reloaded = scope
+        .event_bus()
+        .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let mut restart_required = scope
+        .event_bus()
+        .subscribe(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("subscribe config.restart_required");
+    let target = DaemonTransport::UnixSocket {
+        path: target_path.clone(),
+    };
+    let desired = DaemonConfig {
+        transport: target,
+        ..config.clone()
+    };
+    let outcome = authority
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("a connection-type change is pending, not rejected");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 1);
+    assert_eq!(outcome.pending_paths, vec![transport_path()]);
+    let event = tokio::time::timeout(Duration::from_millis(100), restart_required.recv())
+        .await
+        .expect("pending connection type must emit config.restart_required")
+        .expect("restart channel open");
+    assert_eq!(event.payload.pending_paths, vec![transport_path()]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), reloaded.recv())
+            .await
+            .is_err(),
+        "a pending connection-type change must not emit config.reloaded"
+    );
+    assert_eq!(extension.bound_endpoint(), Some(old_bound.clone()));
+    let status = extension.transport_status().expect("transport status");
+    assert_eq!(
+        status.target, config.transport,
+        "pending connection-type change keeps the active committed target"
+    );
+    assert_eq!(status.bound, Some(old_bound.clone()));
+    assert_eq!(status.error, None);
+    assert!(
+        !target_path.exists(),
+        "a pending connection type must not create its unix socket"
+    );
+    assert_eq!(
+        client.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    let outcome = authority
+        .propose_reload(&scope, document(&config))
+        .await
+        .expect("reverting clears the pending connection-type change");
+    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    assert_eq!(outcome.version, 1);
+    assert!(outcome.pending_paths.is_empty());
+    let event = tokio::time::timeout(Duration::from_millis(100), restart_required.recv())
+        .await
+        .expect("reverting must publish the cleared pending set")
+        .expect("restart channel open");
+    assert!(event.payload.pending_paths.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), reloaded.recv())
+            .await
+            .is_err(),
+        "reverting to the active connection type changes no effective state"
+    );
+    assert_eq!(extension.bound_endpoint(), Some(old_bound));
+    assert!(!target_path.exists());
+    assert_eq!(
+        client.health().await["result"]["status"].as_str(),
+        Some("ok")
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
 }
 
 #[test]
@@ -18421,7 +19245,7 @@ fn interval_duration_units_must_convert_exactly_to_whole_seconds() {
 
 #[cfg(unix)]
 #[test]
-fn transport_comparator_stays_lexical_and_ignores_hot_unit_string_fields() {
+fn transport_comparator_ignores_unix_path_spelling_and_hot_unit_string_fields() {
     let path = transport_path();
     let raw_home = json!({
         "transport": { "type": "unix_socket", "path": "~/daemon.sock" },
@@ -18449,17 +19273,25 @@ fn transport_comparator_stays_lexical_and_ignores_hot_unit_string_fields() {
             &path,
         )
         .expect("hot unit-string changes must not break transport comparison"),
-        "raw spelling is equal and hot fields must be ignored"
+        "same-type transport ignores hot fields"
     );
 
     assert!(
-        !crate::transport_comparator(
+        crate::transport_comparator(
             &raw_home,
             &raw_daemon_document(absolute_spelling),
             &path,
         )
-        .expect("raw path spellings compare lexically"),
-        "the comparator must not expand a leading home reference"
+        .expect("connection-type comparator ignores path spelling"),
+        "the comparator must ignore Unix path spelling for restart equivalence"
+    );
+    let different_type = raw_daemon_document(json!({
+        "transport": { "type": "tcp_loopback", "port": 0 }
+    }));
+    assert!(
+        !crate::transport_comparator(&raw_home, &different_type, &path)
+            .expect("different connection types compare"),
+        "connection-type changes remain restart-pending"
     );
 }
 

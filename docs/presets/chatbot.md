@@ -27,6 +27,8 @@ The shared `/provider` command manages account handlers registered in the compos
 
 Login with a family creates or authorizes an account; login with an account reauthorizes that exact account. Cancel addresses the family's pending attempt. Logout signs out one account while retaining its registration for reauthorization. Reconcile is available when the handler supports registration recovery.
 
+Account-backed providers publish their complete active provider handle set live through the shared dynamic provider owner; login, logout, removal, and recovery take effect without restarting, and no provider-list configuration key is used. Unrelated configuration reloads preserve unchanged active provider handles and catalog identity.
+
 Where supported, `/provider rm` removes one active or signed-out local registration, signing it out as part of the same action. It does not delete the upstream account. Remote revocation may be unconfirmed even when local removal succeeds.
 
 Listing distinguishes active, signed-out, and pending recovery states and shows outstanding instructions. Active entries may include optional profile details. Completion descriptions use concise identifying labels and insert only the account ID; logout completion offers active accounts, while removal offers supported unambiguous active or signed-out targets.

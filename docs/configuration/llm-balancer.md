@@ -47,6 +47,8 @@ Patterns match complete case-sensitive IDs: `*` matches any sequence and `?` one
 
 For an alias, exact IDs win over patterns, then more literal characters and fewer wildcards; conflicting equal-ranked mappings are rejected. Unmapped model names pass through. Virtual providers cannot be members.
 
+Group validation runs against the complete declared provider graph, including disabled or unavailable static declarations and committed dynamically registered provider IDs. A configuration reload or dynamic provider publication that creates an alias collision for any candidate member is rejected without changing existing providers, groups, assignments, or cooldowns. Dynamically registered providers participate in wildcard membership, alias routing, and catalog projection, and adding or removing them reconciles membership without restarting.
+
 Usage rules require a limit ID pattern and exactly one of `remaining_ratio_below` (0–1) or `remaining_below` (nonnegative, in the limit's unit). Thresholds are strict.
 
 Missing, unsupported, expired, or failed observations do not imply exhaustion; model-scoped limits affect only applicable models (`BAL-API-04`). See [Usage limits](/configuration/llm-providers#usage-limits) for physical quota reporting.

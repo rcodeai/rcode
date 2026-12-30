@@ -26,10 +26,11 @@ impl ProviderDeclaration {
     }
 }
 #[derive(Clone)]
-struct Declared { owner: String, identity: String, virtual_id: bool, epoch: u64, revision: u64 }
+struct Declared { owner: String, identity: String, virtual_id: bool, epoch: u64, revision: u64, dynamic: bool }
 #[derive(Default)]
 struct State {
     owners: HashMap<String, ProviderDeclaration>, declarations: HashMap<String, Declared>,
+    dynamic_revisions: HashMap<String, u64>, declaration_version: u64,
     providers: HashMap<String, Arc<dyn LlmProvider>>, activations: HashMap<String, u64>,
     generation: u64, next_epoch: u64, next_revision: u64, next_activation: u64,
     routers: HashMap<String, Arc<dyn ProviderRouter>>, catalog: Option<Weak<dyn ModelCatalogProducer>>,
@@ -42,6 +43,8 @@ struct Inner { store: ConfigStore, state: RwLock<State> }
 pub struct ProviderRegistry { inner: Arc<Inner> }
 /// Non-cloneable authority for one declared provider owner.
 pub struct ProviderOwner { inner: Weak<Inner>, owner: String }
+/// Non-cloneable authority for one runtime provider owner.
+pub struct DynamicProviderOwner { inner: Weak<Inner>, owner: String }
 /// Captured logical and physical ownership for one candidate dispatch.
 pub struct ProviderAdmission {
     registry: Weak<Inner>,
@@ -76,42 +79,79 @@ struct CatalogView {
     producer: Option<Weak<dyn ModelCatalogProducer>>,
 }
 fn error(message: &'static str) -> CoreError { CoreError::Config(message.to_string()) }
-fn evaluate(inner: &Inner, snapshot: &ConfigSnapshot) -> CoreResult<HashMap<String, Declared>> {
-    let owners: Vec<_> = inner.state.read().unwrap_or_else(PoisonError::into_inner).owners.iter().map(|(id, d)| (id.clone(), d.clone())).collect();
+fn validation_inputs(inner: &Inner) -> (Vec<(String, ProviderDeclaration)>, HashMap<String, Vec<String>>) {
+    let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+    let owners = state.owners.iter().map(|(id, d)| (id.clone(), d.clone())).collect();
+    let mut dynamic: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, declaration) in &state.declarations {
+        if declaration.dynamic { dynamic.entry(declaration.owner.clone()).or_default().push(id.clone()); }
+    }
+    (owners, dynamic)
+}
+fn evaluate_with_dynamic(snapshot: &ConfigSnapshot, owners: &[(String, ProviderDeclaration)], dynamic: &HashMap<String, Vec<String>>) -> CoreResult<HashMap<String, Declared>> {
     let mut result = HashMap::new();
     let mut graph = HashMap::new();
-    for (owner, declaration) in &owners {
+    for (owner, declaration) in owners {
         for (id, identity) in (declaration.callback)(snapshot)? {
-            if id.is_empty() || result.contains_key(&id) { return Err(error("provider declarations contain empty or duplicate IDs")); }
+            if id.is_empty() || graph.contains_key(&id) { return Err(error("provider declarations contain empty or duplicate IDs")); }
             graph.insert(id.clone(), (owner.clone(), declaration.virtual_ids));
-            result.insert(id, Declared { owner: owner.clone(), identity, virtual_id: declaration.virtual_ids, epoch: 0, revision: 0 });
+            result.insert(id, Declared { owner: owner.clone(), identity, virtual_id: declaration.virtual_ids, epoch: 0, revision: 0, dynamic: false });
         }
     }
-    for (_, declaration) in owners { if let Some(validate) = declaration.validator { validate(snapshot, &graph)?; } }
+    let mut dynamic_owners: Vec<_> = dynamic.iter().collect();
+    dynamic_owners.sort_by(|a, b| a.0.cmp(b.0));
+    for (owner, ids) in dynamic_owners {
+        for id in ids {
+            if id.is_empty() || graph.contains_key(id) { return Err(error("provider declarations contain empty or duplicate IDs")); }
+            graph.insert(id.clone(), (owner.clone(), false));
+        }
+    }
+    for (_, declaration) in owners { if let Some(validate) = &declaration.validator { validate(snapshot, &graph)?; } }
     Ok(result)
+}
+fn evaluate(inner: &Inner, snapshot: &ConfigSnapshot) -> CoreResult<HashMap<String, Declared>> {
+    let (owners, dynamic) = validation_inputs(inner);
+    evaluate_with_dynamic(snapshot, &owners, &dynamic)
 }
 fn publish(inner: &Inner, snapshot: &ConfigSnapshot, mut declarations: HashMap<String, Declared>) -> CoreResult<()> {
     let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner);
     if state.generation == snapshot.version() { return Ok(()); }
+    if declarations.keys().any(|id| state.declarations.get(id).is_some_and(|declaration| declaration.dynamic)) {
+        return Err(error("provider declaration conflicts with a dynamic owner"));
+    }
+    let previous: HashMap<String, Declared> = state.declarations.iter()
+        .filter(|(_, declaration)| !declaration.dynamic)
+        .map(|(id, declaration)| (id.clone(), declaration.clone()))
+        .collect();
     for (id, declaration) in &mut declarations {
-        declaration.epoch = match state.declarations.get(id) {
+        declaration.dynamic = false;
+        declaration.epoch = match previous.get(id) {
             Some(old) if old.owner == declaration.owner && old.virtual_id == declaration.virtual_id => old.epoch,
             _ => { state.next_epoch = state.next_epoch.checked_add(1).expect("provider ownership epoch exhausted"); state.next_epoch }
         };
-        declaration.revision = match state.declarations.get(id) {
+        declaration.revision = match previous.get(id) {
             Some(old) if old.epoch == declaration.epoch && old.identity == declaration.identity => old.revision,
             _ => { state.next_revision = state.next_revision.checked_add(1).expect("provider declaration revision exhausted"); state.next_revision }
         };
     }
-    let previous = std::mem::replace(&mut state.declarations, declarations);
-    let retired_ids: Vec<String> = state.providers.keys().filter(|id| match (previous.get(*id), state.declarations.get(*id)) {
-        (Some(old), Some(new)) => old.owner != new.owner || old.identity != new.identity || new.virtual_id,
-        _ => true,
+    let retired_ids: Vec<String> = state.providers.keys().filter(|id| {
+        if state.declarations.get(*id).is_some_and(|declaration| declaration.dynamic) { return false; }
+        match (previous.get(*id), declarations.get(*id)) {
+            (Some(old), Some(new)) => old.owner != new.owner || old.identity != new.identity || new.virtual_id,
+            _ => true,
+        }
     }).cloned().collect();
     for id in retired_ids {
         state.activations.remove(&id);
         if let Some(provider) = state.providers.remove(&id) { state.retired.push(provider); }
     }
+    let mut merged: HashMap<String, Declared> = state.declarations.iter()
+        .filter(|(_, declaration)| declaration.dynamic)
+        .map(|(id, declaration)| (id.clone(), declaration.clone()))
+        .collect();
+    merged.extend(declarations);
+    state.declarations = merged;
+    state.declaration_version = state.declaration_version.checked_add(1).expect("provider declaration version exhausted");
     state.generation = snapshot.version();
     drop(state);
     // Commit-time callbacks are signal-only and must never reread the registry inline.
@@ -175,9 +215,16 @@ impl ProviderRegistry {
     pub fn claim_owner(&self, owner: &str, declaration: ProviderDeclaration) -> CoreResult<ProviderOwner> {
         let mut state = self.inner.state.write().unwrap_or_else(PoisonError::into_inner);
         if self.inner.store.is_startup_frozen() { return Err(CoreError::ConfigStoreStartupClosed { operation: "claim_owner" }); }
-        if owner.is_empty() || state.owners.contains_key(owner) { return Err(error("provider owner must be unique and nonempty")); }
+        if owner.is_empty() || state.owners.contains_key(owner) || state.dynamic_revisions.contains_key(owner) { return Err(error("provider owner must be unique and nonempty")); }
         state.owners.insert(owner.to_string(), declaration);
         Ok(ProviderOwner { inner: Arc::downgrade(&self.inner), owner: owner.to_string() })
+    }
+    pub fn claim_dynamic_owner(&self, owner: &str) -> CoreResult<DynamicProviderOwner> {
+        let mut state = self.inner.state.write().unwrap_or_else(PoisonError::into_inner);
+        if self.inner.store.is_startup_frozen() { return Err(CoreError::ConfigStoreStartupClosed { operation: "claim_dynamic_owner" }); }
+        if owner.is_empty() || state.owners.contains_key(owner) || state.dynamic_revisions.contains_key(owner) { return Err(error("provider owner must be unique and nonempty")); }
+        state.dynamic_revisions.insert(owner.to_string(), 0);
+        Ok(DynamicProviderOwner { inner: Arc::downgrade(&self.inner), owner: owner.to_string() })
     }
     pub fn publish_initial(&self) -> CoreResult<()> {
         let snapshot = self.inner.store.current();
@@ -327,7 +374,7 @@ impl ProviderRegistry {
                 || (!logical.virtual_id && !state.providers.contains_key(&candidate.logical_id))
             { return None; }
             let current = state.providers.get(&candidate.physical_id)?;
-            if fresh && (logical.revision != candidate.logical_revision || physical.revision != candidate.physical_revision || state.activations.get(&candidate.physical_id) != Some(&candidate.activation) || !Arc::ptr_eq(current, &candidate.provider)) { return None; }
+            if (fresh || logical.dynamic || physical.dynamic) && (logical.revision != candidate.logical_revision || physical.revision != candidate.physical_revision || state.activations.get(&candidate.physical_id) != Some(&candidate.activation) || !Arc::ptr_eq(current, &candidate.provider)) { return None; }
             Some(candidate.provider.clone())
         }).ok().flatten()
     }
@@ -465,9 +512,9 @@ impl ProviderOwner {
             let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner);
             if generation == 0 || state.generation != generation { return Err(error("stale provider declaration generation")); }
             for id in replacements.keys() {
-                match state.declarations.get(id) { Some(d) if d.owner == self.owner && !d.virtual_id => (), _ => return Err(error("provider is not declared by this owner")) }
+                match state.declarations.get(id) { Some(d) if d.owner == self.owner && !d.virtual_id && !d.dynamic => (), _ => return Err(error("provider is not declared by this owner")) }
             }
-            let owned: Vec<_> = state.declarations.iter().filter(|(_, d)| d.owner == self.owner && !d.virtual_id).map(|(id, _)| id.clone()).collect();
+            let owned: Vec<_> = state.declarations.iter().filter(|(_, d)| d.owner == self.owner && !d.virtual_id && !d.dynamic).map(|(id, _)| id.clone()).collect();
             let changed = owned.iter().any(|id| match (state.providers.get(id), replacements.get(id)) {
                 (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
                 (None, None) => false,
@@ -499,4 +546,92 @@ impl ProviderOwner {
     }
     pub fn install_router(&self, router: Arc<dyn ProviderRouter>) -> CoreResult<()> { let inner = self.inner.upgrade().ok_or_else(|| error("provider registry no longer exists"))?; let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner); if !state.owners.get(&self.owner).is_some_and(|d| d.virtual_ids) || state.routers.contains_key(&self.owner) { return Err(error("router owner is invalid or already installed")); } state.routers.insert(self.owner.clone(), router); drop(state); notify(&inner); Ok(()) }
     pub fn install_catalog(&self, producer: Weak<dyn ModelCatalogProducer>) -> CoreResult<()> { let inner = self.inner.upgrade().ok_or_else(|| error("provider registry no longer exists"))?; if producer.upgrade().is_none() { return Err(error("model catalog producer is unavailable")); } let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner); if inner.store.is_startup_frozen() { return Err(CoreError::ConfigStoreStartupClosed { operation: "install_catalog" }); } if state.catalog.is_some() { return Err(error("model catalog producer already installed")); } state.catalog = Some(producer); drop(state); notify(&inner); Ok(()) }
+}
+impl DynamicProviderOwner {
+    pub fn revision(&self) -> u64 {
+        self.inner.upgrade().map(|inner| inner.state.read().unwrap_or_else(PoisonError::into_inner).dynamic_revisions.get(&self.owner).copied().unwrap_or(0)).unwrap_or(0)
+    }
+    pub async fn replace_all(&self, expected_revision: u64, providers: Vec<Arc<dyn LlmProvider>>) -> CoreResult<u64> {
+        let inner = self.inner.upgrade().ok_or_else(|| error("provider registry no longer exists"))?;
+        drain_retired(&inner);
+        let mut replacements = HashMap::new();
+        for provider in providers {
+            let id = provider.id().to_owned();
+            if id.is_empty() || replacements.insert(id, provider).is_some() { return Err(error("provider IDs must be nonempty and unique")); }
+        }
+        let owner = self.owner.clone();
+        let closure_inner = inner.clone();
+        let (new_revision, changed, retired) = inner.store.with_reload_guard(move |snapshot| loop {
+            let (revision, owners, mut dynamic, declaration_version) = {
+                let state = closure_inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                let Some(&revision) = state.dynamic_revisions.get(&owner) else { return Err(error("provider dynamic owner is invalid")); };
+                if revision != expected_revision { return Err(error("stale provider dynamic revision")); }
+                let owners: Vec<(String, ProviderDeclaration)> = state.owners.iter().map(|(id, declaration)| (id.clone(), declaration.clone())).collect();
+                let mut dynamic: HashMap<String, Vec<String>> = HashMap::new();
+                for (id, declaration) in &state.declarations {
+                    if declaration.dynamic { dynamic.entry(declaration.owner.clone()).or_default().push(id.clone()); }
+                }
+                (revision, owners, dynamic, state.declaration_version)
+            };
+            dynamic.insert(owner.clone(), replacements.keys().cloned().collect());
+            evaluate_with_dynamic(snapshot, &owners, &dynamic)?;
+            let mut state = closure_inner.state.write().unwrap_or_else(PoisonError::into_inner);
+            if state.declaration_version != declaration_version || state.dynamic_revisions.get(&owner) != Some(&revision) {
+                drop(state);
+                continue;
+            }
+            for id in replacements.keys() {
+                if let Some(existing) = state.declarations.get(id) {
+                    if !existing.dynamic || existing.owner != owner { return Err(error("provider declaration conflicts with a dynamic owner")); }
+                }
+            }
+            let new_revision = revision.checked_add(1).ok_or_else(|| error("provider dynamic revision exhausted"))?;
+            let old_ids: Vec<String> = state.declarations.iter()
+                .filter(|(_, declaration)| declaration.dynamic && declaration.owner == owner)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let old_declarations: HashMap<String, Declared> = old_ids.iter()
+                .filter_map(|id| state.declarations.get(id).cloned().map(|declaration| (id.clone(), declaration)))
+                .collect();
+            let mut changed = false;
+            let mut retired = Vec::new();
+            for id in &old_ids {
+                if replacements.contains_key(id) { continue; }
+                changed = true;
+                state.declarations.remove(id);
+                state.activations.remove(id);
+                if let Some(previous) = state.providers.remove(id) { retired.push(previous); }
+            }
+            for (id, provider) in &replacements {
+                let old_declaration = old_declarations.get(id);
+                let unchanged = old_declaration.is_some_and(|declaration| declaration.dynamic && declaration.owner == owner && !declaration.virtual_id)
+                    && state.providers.get(id).is_some_and(|current| Arc::ptr_eq(current, provider));
+                if unchanged { continue; }
+                changed = true;
+                let epoch = match old_declaration {
+                    Some(declaration) if declaration.dynamic && declaration.owner == owner && !declaration.virtual_id => declaration.epoch,
+                    _ => { state.next_epoch = state.next_epoch.checked_add(1).expect("provider ownership epoch exhausted"); state.next_epoch }
+                };
+                state.next_revision = state.next_revision.checked_add(1).expect("provider declaration revision exhausted");
+                let revision = state.next_revision;
+                state.next_activation = state.next_activation.checked_add(1).expect("provider activation epoch exhausted");
+                let activation = state.next_activation;
+                if let Some(previous) = state.providers.insert(id.clone(), provider.clone()) { retired.push(previous); }
+                state.activations.insert(id.clone(), activation);
+                state.declarations.insert(id.clone(), Declared {
+                    owner: owner.clone(), identity: activation.to_string(), virtual_id: false,
+                    epoch, revision, dynamic: true,
+                });
+            }
+            if changed {
+                state.declaration_version = state.declaration_version.checked_add(1).expect("provider declaration version exhausted");
+            }
+            state.dynamic_revisions.insert(owner.clone(), new_revision);
+            drop(state);
+            return Ok((new_revision, changed, retired));
+        }).await?;
+        if changed { notify(&inner); }
+        drop(retired);
+        Ok(new_revision)
+    }
 }

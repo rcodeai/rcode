@@ -7,8 +7,9 @@ use rcode_core::{
     Extension, Scope,
 };
 use rcode_protocol::{
-    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelSpec, ProviderDeclaration,
-    ProviderOwner, ProviderRegistry, RouteRequest, SessionId, ThinkingLevel,
+    DynamicProviderOwner, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelSpec,
+    ProviderDeclaration, ProviderOwner, ProviderRegistry, RouteRequest, SessionId,
+    ThinkingLevel,
 };
 use serde_json::{json, Value};
 
@@ -45,6 +46,7 @@ struct Harness {
     authority: ConfigSourceAuthority,
     registry: Arc<ProviderRegistry>,
     physical_owner: ProviderOwner,
+    dynamic_owner: DynamicProviderOwner,
     _disabled_virtual_owner: Option<ProviderOwner>,
     _extension: Arc<dyn Extension>,
 }
@@ -89,6 +91,9 @@ impl Harness {
                 .declare_restart_required(path)
                 .expect("declare restart-required test path");
         }
+        let dynamic_owner = registry
+            .claim_dynamic_owner("test-dynamic")
+            .expect("claim dynamic provider owner");
         scope.config_store().freeze_startup().expect("freeze owner roster");
         extension.post_init(&scope).await.expect("publish initial declarations");
         Self {
@@ -96,6 +101,7 @@ impl Harness {
             authority,
             registry,
             physical_owner,
+            dynamic_owner,
             _disabled_virtual_owner: disabled_virtual_owner,
             _extension: extension,
         }
@@ -105,6 +111,15 @@ impl Harness {
         self.physical_owner
             .replace_all(self.registry.generation(), providers)
             .expect("activate declared physical providers");
+    }
+
+    async fn publish_dynamic(
+        &self,
+        providers: Vec<Arc<dyn LlmProvider>>,
+    ) -> CoreResult<u64> {
+        self.dynamic_owner
+            .replace_all(self.dynamic_owner.revision(), providers)
+            .await
     }
 
     fn members(&self, group: &str) -> Vec<String> {
@@ -308,6 +323,74 @@ async fn physical_and_virtual_owners_can_transfer_an_id_but_not_overlap() {
     assert!(Arc::ptr_eq(&harness.registry.get("shared").unwrap(), &new_shared));
     assert!(harness.registry.admit(&old_physical).is_none());
     assert!(harness.registry.admit(&old_virtual).is_none());
+}
+
+#[tokio::test]
+async fn dynamic_alias_collision_is_rejected_without_mutating_state() {
+    let groups = json!({
+        "pool": {
+            "members": ["dyn-*"],
+            "models": {
+                "route": {
+                    "dyn-a*": "left",
+                    "dyn-*a": "right",
+                    "dyn-b": "b-model"
+                }
+            }
+        }
+    });
+    let harness = Harness::new(document(&[], groups), false, None).await;
+    let revision = harness.dynamic_owner.revision();
+
+    let colliding = provider("dyn-a");
+    let error = harness
+        .publish_dynamic(vec![Arc::clone(&colliding)])
+        .await
+        .expect_err("alias collision must reject dynamic publication");
+    assert!(
+        matches!(error, CoreError::Config(_)),
+        "expected value-free configuration rejection, got {error:?}"
+    );
+    assert_eq!(harness.dynamic_owner.revision(), revision);
+    assert!(harness.registry.get("dyn-a").is_none());
+    assert!(harness.members("pool").is_empty());
+
+    let allowed = provider("dyn-b");
+    let next = harness
+        .publish_dynamic(vec![Arc::clone(&allowed)])
+        .await
+        .expect("non-conflicting dynamic provider");
+    assert_eq!(next, revision + 1);
+    assert_eq!(harness.dynamic_owner.revision(), next);
+    assert!(Arc::ptr_eq(&harness.registry.get("dyn-b").unwrap(), &allowed));
+    assert_eq!(harness.members("pool"), vec!["dyn-b".to_string()]);
+    assert_eq!(harness.routed_model("pool", "route", "dyn-b").await, "b-model");
+
+    let before = harness.scope.config().document().clone();
+    let generation = harness.registry.generation();
+    let conflict = json!({
+        "pool": {
+            "members": ["dyn-*"],
+            "models": {
+                "route": {
+                    "dyn-b*": "left",
+                    "dyn-*b": "right"
+                }
+            }
+        }
+    });
+    assert_rejected(
+        harness
+            .authority
+            .propose_reload(&harness.scope, document(&[], conflict))
+            .await
+            .expect_err("alias collision with a dynamic member must reject the reload"),
+    );
+    assert_eq!(harness.scope.config().document(), &before);
+    assert_eq!(harness.registry.generation(), generation);
+    assert_eq!(harness.dynamic_owner.revision(), next);
+    assert!(Arc::ptr_eq(&harness.registry.get("dyn-b").unwrap(), &allowed));
+    assert_eq!(harness.routed_model("pool", "route", "dyn-b").await, "b-model");
 }
 
 #[tokio::test]

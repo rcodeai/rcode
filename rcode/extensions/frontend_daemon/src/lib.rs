@@ -216,6 +216,32 @@ pub enum BoundEndpoint {
     Unix(PathBuf),
 }
 
+/// Committed target and observable activation state for the daemon transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportStatus {
+    /// Latest committed effective target; same-type endpoint updates replace it without restart.
+    pub target: DaemonTransport,
+    /// Actual endpoint currently accepting new connections; unchanged by a failed switch.
+    pub bound: Option<BoundEndpoint>,
+    /// Latest failed activation for `target`, with the attempted endpoint and bind error;
+    /// cleared on success or supersession.
+    pub error: Option<String>,
+}
+
+fn target_matches_bound(target: &DaemonTransport, bound: Option<&BoundEndpoint>) -> bool {
+    match (target, bound) {
+        (DaemonTransport::StdioNdjson, Some(BoundEndpoint::Stdio)) => true,
+        (DaemonTransport::TcpLoopback { port }, Some(BoundEndpoint::Tcp(address))) => {
+            address.port() == *port && address.ip().is_loopback()
+        }
+        #[cfg(unix)]
+        (DaemonTransport::UnixSocket { path }, Some(BoundEndpoint::Unix(bound_path))) => {
+            path == bound_path
+        }
+        _ => false,
+    }
+}
+
 /// One declarative periodic trigger owned by the daemon (`DMN-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTrigger {
@@ -330,13 +356,26 @@ fn daemon_section(frontend: Option<&Value>) -> CoreResult<Option<&Value>> {
 /// (`DMN-API-04`, `DMN-DEC-06`).
 ///
 /// An absent or partial `[frontend.daemon]` section uses per-field defaults. Explicit malformed
-/// transport values remain invalid; serde ignores unknown fields and tag/field order.
+/// transport values remain invalid; serde ignores unknown fields and tag/field order. Only the
+/// parsed connection-type discriminant is compared: endpoints and raw spellings are ignored with
+/// no path expansion, filesystem, or socket I/O.
 fn transport_comparator(
     active: &ConfigDocument,
     desired: &ConfigDocument,
     path: &ConfigPath,
 ) -> CoreResult<bool> {
-    Ok(normalized_transport(active, path)? == normalized_transport(desired, path)?)
+    let active = normalized_transport(active, path)?;
+    let desired = normalized_transport(desired, path)?;
+    Ok(transport_connection_type(&active) == transport_connection_type(&desired))
+}
+
+fn transport_connection_type(transport: &DaemonTransport) -> u8 {
+    match transport {
+        DaemonTransport::StdioNdjson => 0,
+        #[cfg(unix)]
+        DaemonTransport::UnixSocket { .. } => 1,
+        DaemonTransport::TcpLoopback { .. } => 2,
+    }
 }
 
 fn config_diagnostic(
@@ -872,6 +911,17 @@ impl IngressGate {
         lock_or_recover(&self.inner.state).closed
     }
 
+    /// Runs `action` while the ingress latch is open, holding the latch lock so a concurrent
+    /// `close` cannot interleave with the action. Returns `None` when the latch is already
+    /// closed (`DMN-API-04`, `DMN-API-05`).
+    pub(crate) fn with_open<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let state = lock_or_recover(&self.inner.state);
+        if state.closed {
+            return None;
+        }
+        Some(action())
+    }
+
     /// Reserves one unit of external work that needs no per-frame token debit (`DMN-API-05`).
     /// The check and count increment are linearized with [`Self::close`], so
     /// `DrainProducers` cannot observe zero while admitted setup or scheduled work is active.
@@ -1025,6 +1075,11 @@ impl FrontendDaemonExtension {
         self.inner.bound_endpoint()
     }
 
+    /// Reports the committed target, actual bound endpoint, and latest transport activation failure.
+    pub fn transport_status(&self) -> Option<TransportStatus> {
+        self.inner.transport_status()
+    }
+
     /// Replaces the monotonic clock before clients connect; test-only deterministic time source.
     #[cfg(test)]
     pub(crate) fn set_clock_for_test(&self, clock: Arc<dyn MonotonicClock>) {
@@ -1117,7 +1172,7 @@ impl Extension for FrontendDaemonExtension {
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         if lock_or_recover(&self.inner.prepared).is_some()
             || lock_or_recover(&self.inner.reload_rx).is_some()
-            || lock_or_recover(&self.inner.bound).is_some()
+            || self.inner.bound_endpoint().is_some()
         {
             return Err(CoreError::External {
                 extension: EXTENSION_NAME.to_string(),
@@ -1126,6 +1181,7 @@ impl Extension for FrontendDaemonExtension {
         }
         scope.get_or_init_service::<OperationIdIssuer, _>(|| Arc::new(OperationIdIssuer::new()));
         self.inner.ingress().reopen();
+        self.inner.reset_transport_shutdown();
         let context = self.inner.config_context();
         let bindings =
             config_bindings::DaemonConfigBindings::register(scope, context.as_ref())?;
@@ -1165,7 +1221,7 @@ impl Extension for FrontendDaemonExtension {
     // candidate before this callback; no endpoint or transport resource is published in init.
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
         if lock_or_recover(&self.inner.prepared).is_some()
-            || lock_or_recover(&self.inner.bound).is_some()
+            || self.inner.bound_endpoint().is_some()
         {
             return Err(CoreError::External {
                 extension: EXTENSION_NAME.to_string(),
@@ -1185,30 +1241,37 @@ impl Extension for FrontendDaemonExtension {
         let graph = bindings
             .verify()
             .map_err(|error| CoreError::Config(error.to_string()))?;
-        let config = Arc::new(bindings.evaluate(&graph, scope.config())?);
-        config
-            .validate()
-            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
-        let (prepared, endpoint) = transport::PreparedListener::bind(&config.transport)?;
-        match scope.config_store().admit(|snapshot| {
-            let current = bindings.evaluate(&graph, Arc::new(snapshot.clone()))?;
-            current
+        loop {
+            let config = Arc::new(bindings.evaluate(&graph, scope.config())?);
+            config
                 .validate()
                 .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
-            self.inner.set_config(Arc::new(current));
-            Ok(())
-        }) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) | Err(error) => {
-                #[cfg(unix)]
-                if let BoundEndpoint::Unix(path) = &endpoint {
-                    remove_unix_socket(path);
+            let (prepared, endpoint) = transport::PreparedListener::bind(&config.transport)?;
+            let target = config.transport.clone();
+            let admission_bindings = bindings.clone();
+            let graph_ref = &graph;
+            let inner = Arc::clone(&self.inner);
+            let published = match scope.config_store().admit(move |snapshot| {
+                let current = admission_bindings.evaluate(graph_ref, Arc::new(snapshot.clone()))?;
+                current
+                    .validate()
+                    .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
+                if current.transport != target {
+                    drop(prepared);
+                    return Ok(false);
                 }
-                return Err(error);
+                inner.set_config(Arc::new(current));
+                inner.publish_initial_transport(target, endpoint);
+                *lock_or_recover(&inner.prepared) = Some(prepared);
+                Ok(true)
+            }) {
+                Ok(Ok(published)) => published,
+                Ok(Err(error)) | Err(error) => return Err(error),
+            };
+            if published {
+                break;
             }
         }
-        *lock_or_recover(&self.inner.bound) = Some(endpoint);
-        *lock_or_recover(&self.inner.prepared) = Some(prepared);
         Ok(())
     }
 
@@ -1289,17 +1352,14 @@ impl Extension for FrontendDaemonExtension {
 
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
         // Spec: DMN-API-05. Seal the durable latch so a late accept or frame read cannot
-        // restart work, then stop accepting by dropping any listener that was never handed to
-        // `run` and unlink a created Unix socket file (`DMN-API-01`, `DMN-ACC-04`).
+        // restart work, cancel pending activation/retry, close prepared and active listeners,
+        // and let each Unix listener owner unlink only its own socket (`DMN-API-01`,
+        // `DMN-API-04`, `DMN-ACC-04`).
         self.inner.ingress().close();
+        self.inner.request_transport_shutdown();
         drop(lock_or_recover(&self.inner.prepared).take());
-        let endpoint = lock_or_recover(&self.inner.bound).take();
-        #[cfg(unix)]
-        if let Some(BoundEndpoint::Unix(path)) = endpoint {
-            remove_unix_socket(&path);
-        }
-        #[cfg(not(unix))]
-        let _ = endpoint;
+        self.inner.wait_active_listeners_released().await;
+        self.inner.clear_transport_state();
         Ok(())
     }
 }
@@ -1363,6 +1423,14 @@ fn validate_daemon_reload<'a>(
     })
 }
 
+/// Committed and active transport state kept coherent across commits and activation.
+struct TransportState {
+    target: Option<DaemonTransport>,
+    active_target: Option<DaemonTransport>,
+    bound: Option<BoundEndpoint>,
+    error: Option<String>,
+}
+
 /// Shared daemon state. One `Arc` is held by the extension and every serve/schedule task.
 pub(crate) struct DaemonInner {
     config: RwLock<Arc<DaemonConfig>>,
@@ -1371,7 +1439,15 @@ pub(crate) struct DaemonInner {
     config_bindings: Mutex<Option<config_bindings::DaemonConfigBindings>>,
     clock: RwLock<Arc<dyn MonotonicClock>>,
     prepared: Mutex<Option<transport::PreparedListener>>,
-    bound: Mutex<Option<BoundEndpoint>>,
+    transport_state: Mutex<TransportState>,
+    /// Wakes the run-time activation loop when a commit changes the transport target.
+    transport_changed: tokio::sync::Notify,
+    /// Set by `shutdown` so an active accept loop releases its listener promptly.
+    transport_shutdown: std::sync::atomic::AtomicBool,
+    transport_shutdown_notify: tokio::sync::Notify,
+    /// Number of active accept listeners; zero allows `shutdown` to finish cleanup.
+    active_listeners: AtomicUsize,
+    listener_released: tokio::sync::Notify,
     reload_rx: Mutex<Option<EventReceiver<ConfigReloadedEvent>>>,
     active_connections: AtomicUsize,
     /// Live per-connection token buckets; dead entries are pruned at each commit boundary
@@ -1405,7 +1481,17 @@ impl DaemonInner {
             config_bindings: Mutex::new(None),
             clock: RwLock::new(Arc::new(SystemClock::new())),
             prepared: Mutex::new(None),
-            bound: Mutex::new(None),
+            transport_state: Mutex::new(TransportState {
+                target: None,
+                active_target: None,
+                bound: None,
+                error: None,
+            }),
+            transport_changed: tokio::sync::Notify::new(),
+            transport_shutdown: std::sync::atomic::AtomicBool::new(false),
+            transport_shutdown_notify: tokio::sync::Notify::new(),
+            active_listeners: AtomicUsize::new(0),
+            listener_released: tokio::sync::Notify::new(),
             reload_rx: Mutex::new(None),
             active_connections: AtomicUsize::new(0),
             buckets: Mutex::new(Vec::new()),
@@ -1574,6 +1660,9 @@ impl DaemonInner {
         let boundary = self.clock().now();
         self.set_config(Arc::clone(&effective_config));
         self.apply_rate_boundary(&previous_config, &effective_config, boundary);
+        if self.commit_transport_target(effective_config.transport.clone()) {
+            self.transport_changed.notify_one();
+        }
     }
 
     /// Applies the reload boundary to every live connection bucket, idle ones included.
@@ -1599,8 +1688,170 @@ impl DaemonInner {
     }
 
     pub(crate) fn bound_endpoint(&self) -> Option<BoundEndpoint> {
-        let bound = lock_or_recover(&self.bound);
-        bound.clone()
+        lock_or_recover(&self.transport_state).bound.clone()
+    }
+
+    pub(crate) fn transport_status(&self) -> Option<TransportStatus> {
+        let state = lock_or_recover(&self.transport_state);
+        let bound = state.bound.clone()?;
+        let target = state.target.as_ref()?.clone();
+        Some(TransportStatus {
+            target,
+            bound: Some(bound),
+            error: state.error.clone(),
+        })
+    }
+
+    pub(crate) fn publish_initial_transport(
+        &self,
+        target: DaemonTransport,
+        endpoint: BoundEndpoint,
+    ) {
+        let mut state = lock_or_recover(&self.transport_state);
+        state.target = Some(target.clone());
+        state.active_target = Some(target);
+        state.bound = Some(endpoint);
+        state.error = None;
+    }
+
+    /// Records a committed effective target and clears a superseded failure without listener I/O.
+    fn commit_transport_target(&self, target: DaemonTransport) -> bool {
+        let mut state = lock_or_recover(&self.transport_state);
+        if state.target.as_ref() == Some(&target) {
+            return false;
+        }
+        state.target = Some(target);
+        state.error = None;
+        true
+    }
+
+    /// Returns the committed target when runtime activation still needs to bind or retry.
+    ///
+    /// A target whose concrete endpoint already equals the active bound endpoint is a no-op:
+    /// it becomes the active target and any activation error clears without binding.
+    pub(crate) fn transport_activation_target(&self) -> Option<DaemonTransport> {
+        let mut state = lock_or_recover(&self.transport_state);
+        let target = state.target.clone()?;
+        if state.active_target.as_ref() == Some(&target) {
+            state.error = None;
+            return None;
+        }
+        if target_matches_bound(&target, state.bound.as_ref()) {
+            state.active_target = Some(target);
+            state.error = None;
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Atomically, with respect to `StopIngress`, validates the committed target, swaps the
+    /// active accept listener, and publishes the bound endpoint (`DMN-API-04`, `DMN-API-05`).
+    ///
+    /// Returns the retired listener to drop outside all locks. When `None` is returned,
+    /// `new_listener` still holds the prepared listener for the caller to close outside locks.
+    pub(crate) fn publish_transport_activation(
+        &self,
+        attempted: &DaemonTransport,
+        endpoint: BoundEndpoint,
+        active_listener: &mut transport::Listener,
+        new_listener: &mut Option<transport::Listener>,
+    ) -> Option<transport::Listener> {
+        self.ingress
+            .with_open(|| {
+                let mut state = lock_or_recover(&self.transport_state);
+                if state.target.as_ref() != Some(attempted) {
+                    return None;
+                }
+                let replacement = new_listener.take()?;
+                let retired = std::mem::replace(active_listener, replacement);
+                state.active_target = Some(attempted.clone());
+                state.bound = Some(endpoint);
+                state.error = None;
+                Some(retired)
+            })
+            .flatten()
+    }
+
+    /// Records a bind failure only for the still-current target while ingress is open.
+    ///
+    /// Returns `Some(true)` when this is a new or changed failure message, `Some(false)` when
+    /// the same failure repeats for an ongoing retry, and `None` when stale.
+    pub(crate) fn record_transport_failure(
+        &self,
+        attempted: &DaemonTransport,
+        message: String,
+    ) -> Option<bool> {
+        self.ingress
+            .with_open(|| {
+                let mut state = lock_or_recover(&self.transport_state);
+                if state.target.as_ref() != Some(attempted) {
+                    return None;
+                }
+                let changed = state.error.as_deref() != Some(message.as_str());
+                state.error = Some(message);
+                Some(changed)
+            })
+            .flatten()
+    }
+
+    fn clear_transport_state(&self) {
+        let mut state = lock_or_recover(&self.transport_state);
+        state.target = None;
+        state.active_target = None;
+        state.bound = None;
+        state.error = None;
+    }
+
+    pub(crate) async fn wait_transport_change(&self) {
+        self.transport_changed.notified().await;
+    }
+
+    fn reset_transport_shutdown(&self) {
+        self.transport_shutdown.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn request_transport_shutdown(&self) {
+        if !self.transport_shutdown.swap(true, Ordering::AcqRel) {
+            self.transport_shutdown_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn transport_shutdown_requested(&self) -> bool {
+        self.transport_shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_transport_shutdown(&self) {
+        loop {
+            let notified = self.transport_shutdown_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.transport_shutdown_requested() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn mark_active_listener(&self) {
+        self.active_listeners.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn release_active_listener(&self) {
+        if self.active_listeners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.listener_released.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait_active_listeners_released(&self) {
+        loop {
+            let notified = self.listener_released.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.active_listeners.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn take_prepared(&self) -> Option<transport::PreparedListener> {
@@ -1648,17 +1899,6 @@ impl Drop for ConnectionPermit {
 /// Mints a fresh UUIDv4-backed `turn-<uuid>` identifier (`DMN-API-02`, `DMN-API-03`).
 pub(crate) fn next_turn_id() -> TurnId {
     TurnId::new(format!("turn-{}", uuid::Uuid::new_v4()))
-}
-
-#[cfg(unix)]
-pub(crate) fn remove_unix_socket(path: &std::path::Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "failed to remove daemon unix socket");
-        }
-    }
 }
 
 pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

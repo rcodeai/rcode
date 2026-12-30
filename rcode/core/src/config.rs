@@ -1,5 +1,5 @@
 //! Versioned configuration store, restart registry, observers, atomic reload, hooks/events.
-//! Spec: CORE-API-07, CORE-API-08, CTR-EVT-02, CTR-HOOK-02, CORE-INV-05..08
+//! Spec: CORE-API-07, CORE-API-08, CTR-EVT-02, CTR-HOOK-02, CORE-INV-05..08, CORE-INV-10
 use crate::error::{CoreError, CoreResult};
 use crate::keys::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, HookOutcome};
 use crate::scope::Scope;
@@ -385,6 +385,20 @@ impl ConfigStore {
         }
         let snapshot = self.current();
         Ok(admission(&snapshot))
+    }
+    /// Runs a short synchronous fallible closure while excluding an entire reload transaction,
+    /// including asynchronous validation (`CORE-INV-10`). Rejects a terminal store with its
+    /// latched error before invoking `guard`; ordinary snapshot reads stay lock-independent.
+    pub async fn with_reload_guard<T>(
+        &self,
+        guard: impl FnOnce(&ConfigSnapshot) -> CoreResult<T> + Send,
+    ) -> CoreResult<T> {
+        let _serialized = self.inner.reload.lock().await;
+        if let Some(error) = self.terminal_error() {
+            return Err(error);
+        }
+        let snapshot = self.current();
+        guard(&snapshot)
     }
     /// Terminal latch set by a panicking commit observer (`CORE-INV-08`).
     pub fn terminal_error(&self) -> Option<CoreError> {

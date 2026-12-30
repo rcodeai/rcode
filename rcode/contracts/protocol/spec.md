@@ -724,6 +724,7 @@ Defines the root-scoped provider, catalog, quota and routing contracts without c
 | `ProviderRegistry` | Opaque | Root-bound provider registry. |
 | `ProviderOwner` | Opaque | Non-cloneable capability for one extension's current declared set. |
 | `ProviderDeclaration` | Pure candidate callback | Returns the owner's complete physical or virtual ID declarations and activation identities for one exact configuration candidate. |
+| `DynamicProviderOwner` | Opaque | Non-cloneable capability for one runtime owner's complete provider set and revision. |
 
 - `fn native_continuation_prefix_bytes(effective_request: &LlmRequest, prefix_len: usize) -> Result<Vec<u8>, NativeContinuationPrefixError>` — Builds deterministic, domain-separated bytes for a prefix of an effective `LlmRequest`. Pure and zero-I/O; returns the canonical preimage and does not compute SHA-256.
 - `fn native_continuation_replay_prefix_bytes(effective_request: &LlmRequest, prefix_len: usize) -> Result<Vec<u8>, NativeContinuationPrefixError>` — Builds the continuation proof preimage, binding an effective native compaction layer when present.
@@ -762,6 +763,7 @@ Optional owner for process-wide catalog snapshots and asynchronous refreshes.
 | :--- | :--- |
 | `new(root: &Scope) -> Self` | Binds this registry to the supplied root's ConfigStore. Call only with the composition root. |
 | `claim_owner(&self, owner: &str, declaration: ProviderDeclaration) -> CoreResult<ProviderOwner>` | Claim a unique owner before root freeze without activating resources. |
+| `claim_dynamic_owner(&self, owner: &str) -> CoreResult<DynamicProviderOwner>` | Claim a unique runtime owner before root freeze without a configuration declaration or ID reservation. |
 | `get(&self, id: &str) -> Option<Arc<dyn LlmProvider>>` | Resolve enabled physical providers only. |
 | `resolve_route` | Resolve a logical target to an eligible physical dispatch through the owning resolver, or directly for physical providers. |
 | `list(&self) -> Vec<String>` | Returns enabled provider IDs only, sorted ascending. |
@@ -778,6 +780,13 @@ Optional owner for process-wide catalog snapshots and asynchronous refreshes.
 | `install_router` | Bind the owner's routing service for its virtual entries only; no authority over physical members. |
 | `install_catalog(&self, producer: Weak<dyn ModelCatalogProducer>) -> CoreResult<()>` | Installs the single catalog producer through this configured-provider owner; the owner retains its strong handle. |
 
+**`DynamicProviderOwner`**
+
+| Signature | Contract |
+| :--- | :--- |
+| `revision(&self) -> u64` | Current committed revision; starts at `0`. |
+| `async replace_all(&self, expected_revision: u64, providers: Vec<Arc<dyn LlmProvider>>) -> CoreResult<u64>` | Validate under `ConfigStore::with_reload_guard` and atomically publish this owner's complete set. IDs come from `LlmProvider::id()`. Reject stale revision, empty or duplicate IDs, and collisions with any existing committed effective static declaration (including disabled or unavailable entries) or other dynamic owner without mutation. Same `Arc` identity is unchanged; omitted IDs are removed. First committed ownership wins. Returns the new revision; failure leaves `revision()` unchanged. |
+
 #### Registry ownership and discovery
 
 `ProviderRegistry::new` MUST be called exactly once for the composition on its root `Scope`; it captures a clone of `root.config_store()` and retains no `Scope`. Register the resulting `Arc<ProviderRegistry>` only in root `Services`. Child scopes inherit that service and MUST NOT construct or shadow a registry. A standalone composition constructs its registry from its actual root scope, so the declaration cutoff is bound to that root's own `ConfigStore`. The registry and its opaque owner handles use only `std`; handles retain a `Weak` reference to private registry state, avoiding an ownership cycle. No registry mutation accepts a replacement `Scope` or `ConfigStore`.
@@ -791,6 +800,8 @@ Freeze the owner roster, not ID sets, under the root startup-freeze check. Rejec
 After startup validation install the complete ownership map at `post_init`. On committed reload publish one complete map under `CTR-INV-04`, preserving unchanged activations and retiring removed, reassigned or changed identities before admitting new work. Pure declaration evaluation must reproduce the validated result without external reads. Entries needing asynchronous activation remain unavailable until a matching generation is ready. Owners cannot change declarations through activation. Readers see coherent generations; admitted calls retain their captured handles. Do not retain the root scope or publish callbacks under locks.
 
 During startup and each reload validation, collect all owner declarations first, then run pure cross-validation against the complete declared graph, including disabled entries. Validate every group against that graph. Publish only the effective generation. Catalog wakes issued inside the commit gate may only signal; never reread through `admit` inline.
+
+`DynamicProviderOwner` is an additive runtime-owner capability. Publication uses the existing watcher notifications, and dynamic-owner dispatch requires the currently published handle. It does not change static declaration ownership (including disabled and unavailable entries), static activation, `ProviderRegistry::generation()` (the effective configuration version), catalog or static pinning semantics; uncommitted desired configuration candidates never reserve IDs. Configuration owners, including custom providers, MUST support live declaration changes and cannot depend on restart-only fields. Validate the complete merged graph, including virtual group rules, on both paths: each configuration candidate includes the committed dynamic sets, and each dynamic transaction includes the effective static graph. Run pure validation outside registry locks. A no-op replacement must not notify discovery or change activation identity. Verify conflict rejection, stale revisions, lifecycle fencing and stable identity on unrelated reloads.
 
 #### Usage, dispatch and administration
 

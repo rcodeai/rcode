@@ -47,7 +47,7 @@ For each alias or pass-through model, a configured group `context_window` overri
 For a group-routed attempt, the effective window used for context observation and budgeting is this logical model's window, including its explicit override; never replace it with the selected member's window. The observation still identifies the selected physical provider and model. Direct physical selections use their physical catalog window. Resolve the logical window for each routed attempt from its admitted catalog generation; unknown stays unknown.
 The router captures this effective window on `RouteSelection`, including the explicit override for a routable pass-through model absent from the presentation catalog. Without an override it uses the all-eligible-members minimum only when every mapped physical window is known; otherwise it returns unknown. The catalog remains presentation data, not a routing allowlist.
 
-Run group validation against all declarations, including disabled IDs, through `PROTO-API-05`. Resolve aliases at dispatch, never by mutating a catalog entry.
+Run group validation against all static declarations, including disabled and unavailable IDs, and committed dynamic-owner IDs through `PROTO-API-05`. Resolve aliases at dispatch, never by mutating a catalog entry.
 
 ### `BAL-API-03` Affinity and lifecycle
 

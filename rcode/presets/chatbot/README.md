@@ -17,6 +17,12 @@
 
 The plain line-oriented CLI is enabled by default. TUI support is opt-in with `--features tui`, which forwards the feature to `rcode-frontend-cli`.
 
+## Data root
+
+Bootstrap resolves one immutable `DataRoot` before configuration sources are prepared, in this order: `--data-dir <path>` (also `--data-dir=<path>`) > `RCODE_DATA_DIR` (an empty value is treated as absent) > an injected `DataRoot` service > `<home>/.rcode` (`HOME` on Unix, `USERPROFILE` on Windows). A leading `~` expands only from the actual home; `~user`, relative paths, an unresolved `~`, or an empty `--data-dir` value fail startup value-free. An explicit root that resolves differently from an already injected `DataRoot` fails startup. Without a root or home, `DataRoot::resolve` yields no root and consumers keep their missing-home behavior; there is no working-directory fallback.
+
+There is no `[data_store]` configuration section and no data-root TOML field; the removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown. The root is restart-only and selects a location: nothing is moved, copied, migrated, or deleted from an older location, and there is no legacy directory compatibility layer. The default configuration file is `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root).
+
 ## Local encrypted vault
 
 The preset discovers `rcode-vault` and replaces its zero-argument factory instance before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows).
@@ -25,13 +31,13 @@ Startup registers the typed service and captures the optional `[vault]` configur
 
 Storage is created or opened only on the first vault operation; no consumer means no database bootstrap, and provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
 
-`[vault]` is optional; unknown fields and invalid types are rejected, and all fields require restart. Paths accept only absolute paths or injected-home `~/` paths, are validated lexically before use, and must not be identical.
+`[vault]` is optional; unknown fields and invalid types are rejected, and all fields require restart. Explicit paths accept only absolute paths or injected-home `~/` paths, are validated lexically before use, and must not be identical. Omitted paths follow the bootstrap-selected data root; explicit `~/` paths resolve from the home directory, not the data root.
 
 | Field | Type | Omitted |
 | --- | --- | --- |
 | `system_storage` | Boolean | Automatic; `true` requires system custody, `false` selects file custody without a system probe |
-| `store_path` | File path | `~/.rcode/local/vault.db` |
-| `key_path` | File path | `~/.rcode/local/vault.key` |
+| `store_path` | File path | `<DataRoot>/local/vault.db` (`~/.rcode/local/vault.db` under the default root) |
+| `key_path` | File path | `<DataRoot>/local/vault.key` (`~/.rcode/local/vault.key` under the default root) |
 
 A path change selects a location; it never moves, searches for, or deletes files. Existing databases and records remain readable.
 
@@ -65,13 +71,13 @@ The encrypted database protects a database copy that is separated from its key. 
 
 ## Configuration, data storage, and graceful drain
 
-Before initialization, the preset registers one `PresetDefaults` service containing only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It omits `data_dir`, allowing user TOML and `RCODE__*` environment overrides to take precedence.
+Before initialization, the preset registers one `PresetDefaults` service containing only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It leaves `session_store.data_dir` unset, allowing user TOML and `RCODE__*` environment overrides to take precedence.
 
 The preset also explicitly selects the discovered `config_loader` instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`. Only that instance receives the private store-bound source authority for startup replacement and full source-mode reloads.
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions also cannot change restart-required configuration.
 
-`rcode-data-store` is auto-discovered and owns the root `DataStore` service plus the shared/local global data roots. `data_store.shared_dir` defaults to `~/.rcode/shared` and `data_store.local_dir` defaults to `~/.rcode/local`; both are restart-required. The preset adds no `data_store` default override and does not migrate data between directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
+`rcode-data-store` is auto-discovered and owns the root `DataStore` service over the bootstrap-selected `DataRoot`, plus fixed `<DataRoot>/shared` and `<DataRoot>/local` subtrees for global namespaced small data and owner-managed extension directories. It has no configuration section or restart-required path declarations; the preset adds no storage override and does not reuse, migrate, or search legacy `shared_dir`/`local_dir` directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
 
 The preset configures a 30,000 ms dedicated graceful-drain timeout, separate from the 5,000 ms ordinary run-task shutdown timeout. Graceful `/exit`, EOF, `SIGTERM`, or an unhandled `SIGINT` requests graceful shutdown intent; extensions perform owner-local persistence in `quiesce`, and no global snapshot/capture/restore exists. Interrupted turns and children are never automatically replayed. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work.
 
@@ -263,6 +269,10 @@ The Loader also ignores extension contributions that attempt to change restart-r
 ## Provider accounts
 
 The shared `/provider` command manages accounts supplied by registered handlers, independently of inference routes (`PCM-API-01`, `PAU-API-01`). See the [chatbot guide](../../../docs/presets/chatbot.md#provider-accounts) for commands and examples. The stock command does not itself add a provider account handler.
+
+## Provider lifecycle and reload
+
+All configured providers, including custom and account-backed providers, support live declaration changes and hot reload; no provider configuration is restart-only and there are no pending provider reservations. External runtime owners publish their complete active provider handle set through `DynamicProviderOwner` (`PROTO-API-05`). Unrelated configuration reloads preserve unchanged provider instances, activation, and model-catalog identity. A publication is revision-fenced, rejects stale revisions and collisions with any static declaration (including disabled entries) or other dynamic owner without mutation, and first committed ownership wins. There is no legacy provider-list configuration: `openai_codex.active_providers` is retired and `[openai_codex]` accepts only `device_client_id`.
 
 ## Usage and virtual providers
 

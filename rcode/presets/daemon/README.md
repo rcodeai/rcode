@@ -10,6 +10,8 @@ The daemon does not authenticate peers or grant access by connection origin. Eve
 
 The shared `/provider` command manages accounts from registered handlers through `command.list`, `command.complete`, and `command.execute` (`PCM-API-01`). The command itself does not add a handler. Authorization instructions may contain a URL and user code; expose endpoints and global notifications only to trusted clients. See the [daemon guide](../../../docs/presets/daemon.md#provider-accounts).
 
+All configured providers, including custom and account-backed providers, support live declaration changes and hot reload; no provider configuration is restart-only and there are no pending provider reservations. External runtime owners publish their complete active provider handle set through `DynamicProviderOwner` (`PROTO-API-05`). Unrelated configuration reloads preserve unchanged provider instances, activation, and model-catalog identity. A publication is revision-fenced, rejects stale revisions and collisions with any static declaration (including disabled entries) or other dynamic owner without mutation, and first committed ownership wins. There is no legacy provider-list configuration: `openai_codex.active_providers` is retired and `[openai_codex]` accepts only `device_client_id`.
+
 Daemon clients can call `provider.usage`, `balance.show`, and `balance.rebalance` directly; see the [daemon methods reference](../../../docs/presets/daemon.md#methods), [usage limits](../../../docs/configuration/llm-providers.md#usage-limits), and [LLM balancer](../../../docs/configuration/llm-balancer.md).
 
 `Presentation` templates returned by `command.execute` or `frontend.presentation` may contain inline `{ts:<unix_ms>[|<pattern>[|<zone>]]}` directives for client-local formatting, while `content` provides the plain UTC (with `Z`) or fixed-offset fallback (`PROTO-API-09`).
@@ -61,7 +63,7 @@ It never returns actual configured values, dynamic state, inferred schemas, or d
 
 `/config status` output stays value-free. Global `config.extension.conflict` and `config.extension.restart_rejected` Loader warnings require an explicit global `events.subscribe` before publication and are not replayed to later connections (see [operation-message notifications](/configuration/frontend#operation-message-notifications)).
 
-The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Configure another transport in `~/.rcode/shared/config.toml` (or select a file explicitly with `RCODE_CONFIG`) when needed:
+The daemon frontend defaults to loopback TCP port `7878`. Every `[frontend.daemon]` field is optional, and omitted fields use built-in defaults. Configure another transport in `<DataRoot>/shared/config.toml` (`~/.rcode/shared/config.toml` under the default root; or select a file explicitly with `RCODE_CONFIG`) when needed:
 
 ```toml
 [frontend.daemon]
@@ -76,13 +78,19 @@ max_request_burst = 40
 
 With `StdioNdjson`, stdout is reserved exclusively for newline-delimited JSON-RPC frames. Keep application and tracing logs on stderr (the default) or configure `observability.log_file`; never write logs to stdout.
 
-Before lifecycle initialization, the preset registers `PresetDefaults` with only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It leaves `data_dir` unset, so TOML and environment overrides remain authoritative.
+Same-type TCP port or Unix socket path changes are hot and preserve existing connections; a Unix path may start with `~` or `~/`, expanded against the process home. Only changing the connection type requires a restart. A failed live bind keeps the current endpoint serving existing and new clients and retries asynchronously, exposing the committed target, bound endpoint, and error.
+
+Before lifecycle initialization, the preset resolves one immutable `DataRoot` and registers it on root services: `--data-dir <path>` (also `--data-dir=<path>`) > `RCODE_DATA_DIR` (an empty value is treated as absent) > an injected `DataRoot` service > `<home>/.rcode` (`HOME` on Unix, `USERPROFILE` on Windows). A leading `~` expands only from the actual home; `~user`, relative paths, an unresolved `~`, or an empty `--data-dir` value fail startup value-free. An explicit root that resolves differently from an already injected `DataRoot` fails startup. Without a root or home, `DataRoot::resolve` yields no root and consumers keep their missing-home behavior; there is no working-directory fallback.
+
+There is no `[data_store]` configuration section and no data-root TOML field; the removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown. The root is restart-only and selects a location: nothing is moved, copied, migrated, or deleted from an older location, and there is no legacy directory compatibility layer. The default configuration file is `<DataRoot>/shared/config.toml`.
+
+The preset registers `PresetDefaults` with only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It leaves `session_store.data_dir` unset, so TOML and environment overrides remain authoritative.
 
 The preset explicitly selects the discovered `config_loader` instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`. Only that instance receives the private store-bound source authority for startup replacement and full source-mode reloads.
 
 All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions also cannot change restart-required configuration.
 
-The preset auto-discovers `rcode-data-store`, which owns the root `DataStore` service and shared/local global data roots. `data_store.shared_dir` defaults to `~/.rcode/shared` and `data_store.local_dir` defaults to `~/.rcode/local`; both are restart-required. The preset adds no `data_store` default override and does not migrate data between directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
+The preset auto-discovers `rcode-data-store`, which owns the root `DataStore` service over the bootstrap-selected `DataRoot`, plus fixed `<DataRoot>/shared` and `<DataRoot>/local` subtrees for global namespaced small data and owner-managed extension directories. It has no configuration section or restart-required path declarations; the preset adds no storage override and does not reuse, migrate, or search legacy `shared_dir`/`local_dir` directories. Session small data belongs exclusively to `rcode-session-store` and its `SessionLease`.
 
 The preset configures a 30,000 ms dedicated graceful-drain deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. No global snapshot/capture/restore exists; extensions perform owner-local persistence in `quiesce`, and interrupted turns or children are never automatically replayed. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
 
@@ -126,13 +134,13 @@ Startup registers the typed service and captures the optional `[vault]` configur
 
 Storage is created or opened only on the first vault operation; no consumer means no database bootstrap, and provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
 
-`[vault]` is optional; unknown fields and invalid types are rejected, and all fields require restart. Paths accept only absolute paths or injected-home `~/` paths, are validated lexically before use, and must not be identical.
+`[vault]` is optional; unknown fields and invalid types are rejected, and all fields require restart. Explicit paths accept only absolute paths or injected-home `~/` paths, are validated lexically before use, and must not be identical. Omitted paths follow the bootstrap-selected data root; explicit `~/` paths resolve from the home directory, not the data root.
 
 | Field | Type | Omitted |
 | --- | --- | --- |
 | `system_storage` | Boolean | Automatic; `true` requires system custody, `false` selects file custody without a system probe |
-| `store_path` | File path | `~/.rcode/local/vault.db` |
-| `key_path` | File path | `~/.rcode/local/vault.key` |
+| `store_path` | File path | `<DataRoot>/local/vault.db` (`~/.rcode/local/vault.db` under the default root) |
+| `key_path` | File path | `<DataRoot>/local/vault.key` (`~/.rcode/local/vault.key` under the default root) |
 
 A path change selects a location; it never moves, searches for, or deletes files. Existing databases and records remain readable.
 
