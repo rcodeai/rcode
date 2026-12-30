@@ -276,6 +276,26 @@ fn notification_transcript_rows(surface: &TuiSurface<TestBackend>, width: usize)
         .collect()
 }
 
+fn projected_fg_at(line: &ratatui::text::Line<'_>, needle: &str) -> Color {
+    let text = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    let offset = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("projected row contains {needle:?}: {text:?}"));
+    let mut cursor = 0;
+    for span in &line.spans {
+        let end = cursor + span.content.len();
+        if offset >= cursor && offset < end {
+            return span.style.fg.unwrap_or(Color::Reset);
+        }
+        cursor = end;
+    }
+    panic!("projected row spans cover {needle:?}");
+}
+
 fn rendered(rows: &[String]) -> String {
     rows.join("\n")
 }
@@ -1498,7 +1518,9 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
         None
     );
     assert!(surface.model.private_feedback.is_none());
-    assert_eq!(rendered(&draw_rows(&mut surface)).matches(receipt).count(), 2);
+    let closed_screen = rendered(&draw_rows(&mut surface));
+    assert_eq!(closed_screen.matches(receipt).count(), 1);
+    assert!(closed_screen.contains(&format!("{receipt} (2x)")));
 }
 
 #[tokio::test]
@@ -2467,6 +2489,316 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
             "filtering hides projection without deleting the retained notification"
         );
     }
+}
+
+#[tokio::test]
+async fn repeated_operation_notices_fold_with_gray_counts_and_preserve_styles() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 12);
+    let prefix_len = "[you · tui]".len();
+    for _ in 0..2 {
+        surface
+            .write_operation(
+                OutputKind::Notice,
+                "[you · tui] MODEL-BODY",
+                false,
+                "model.catalog.refresh",
+                ActivityStatus::Succeeded,
+                prefix_len,
+            )
+            .await
+            .expect("writes model notice");
+    }
+    for _ in 0..3 {
+        surface
+            .write_operation(
+                OutputKind::Error,
+                "[you · tui] CONFIG-BODY",
+                false,
+                "config.reload",
+                ActivityStatus::Failed,
+                prefix_len,
+            )
+            .await
+            .expect("writes config notice");
+    }
+
+    let rows = surface.model.transcript_visual_lines(80);
+    let texts = rows
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            "[you · tui] MODEL-BODY (2x)",
+            "[you · tui] CONFIG-BODY (3x)",
+            "",
+        ]
+    );
+    assert_eq!(projected_fg_at(&rows[0], "[you · tui]"), Color::Yellow);
+    assert_eq!(projected_fg_at(&rows[0], "MODEL-BODY"), Color::Indexed(108));
+    assert_eq!(projected_fg_at(&rows[0], " (2x)"), Color::DarkGray);
+    assert!(rows[0].spans.iter().any(|span| span.content == " (2x)"));
+    assert_eq!(projected_fg_at(&rows[1], "[you · tui]"), Color::Red);
+    assert_eq!(projected_fg_at(&rows[1], "CONFIG-BODY"), Color::Indexed(210));
+    assert_eq!(projected_fg_at(&rows[1], " (3x)"), Color::DarkGray);
+    assert!(rows[1].spans.iter().any(|span| span.content == " (3x)"));
+
+    let retained = surface
+        .model
+        .lines
+        .iter()
+        .filter(|line| line.block.is_some())
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retained,
+        vec![
+            "[you · tui] MODEL-BODY",
+            "[you · tui] MODEL-BODY",
+            "[you · tui] CONFIG-BODY",
+            "[you · tui] CONFIG-BODY",
+            "[you · tui] CONFIG-BODY",
+        ]
+    );
+    assert_eq!(
+        surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.operation.is_some())
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn operation_folding_survives_hidden_members_with_grouping_none() {
+    let mut config = CliConfig::default();
+    config.notification_grouping = NotificationGrouping::None;
+    config.hidden_notifications = vec!["internal.*".to_string()];
+    let (mut surface, _sender) = test_surface(&config, 80, 12);
+    let prefix_len = "[you · tui]".len();
+    for (kind, body) in [
+        ("visible.kind", "[you · tui] REPEATED-FILTERED"),
+        ("internal.hidden", "[you · tui] HIDDEN-MIDDLE"),
+        ("visible.kind", "[you · tui] REPEATED-FILTERED"),
+    ] {
+        surface
+            .write_operation(
+                OutputKind::Notice,
+                body,
+                false,
+                kind,
+                ActivityStatus::Succeeded,
+                prefix_len,
+            )
+            .await
+            .expect("writes filtered notice");
+    }
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec!["[you · tui] REPEATED-FILTERED (2x)", ""]
+    );
+    assert_eq!(
+        surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.block.is_some())
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "[you · tui] REPEATED-FILTERED",
+            "[you · tui] HIDDEN-MIDDLE",
+            "[you · tui] REPEATED-FILTERED",
+        ]
+    );
+
+    let mut unfiltered = config.clone();
+    unfiltered.hidden_notifications.clear();
+    surface
+        .model
+        .set_config(&unfiltered, &SharedFrontendTemplates::default(), false);
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            "[you · tui] REPEATED-FILTERED",
+            "",
+            "[you · tui] HIDDEN-MIDDLE",
+            "",
+            "[you · tui] REPEATED-FILTERED",
+            "",
+        ]
+    );
+    assert_eq!(
+        surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.block.is_some())
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn operation_folding_stops_at_status_kind_and_content_boundaries() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
+    let prefix_len = "[you · tui]".len();
+    for (notification_kind, status, body) in [
+        (
+            "kind.one",
+            ActivityStatus::Succeeded,
+            "[you · tui] SAME-BODY",
+        ),
+        (
+            "kind.one",
+            ActivityStatus::Succeeded,
+            "[you · tui] SAME-BODY",
+        ),
+        (
+            "kind.two",
+            ActivityStatus::Succeeded,
+            "[you · tui] SAME-BODY",
+        ),
+        (
+            "kind.two",
+            ActivityStatus::Succeeded,
+            "[you · tui] SAME-BODY",
+        ),
+        (
+            "kind.two",
+            ActivityStatus::NoOp,
+            "[you · tui] SAME-BODY",
+        ),
+        (
+            "kind.two",
+            ActivityStatus::NoOp,
+            "[you · tui] OTHER-BODY",
+        ),
+    ] {
+        surface
+            .write_operation(
+                OutputKind::Notice,
+                body,
+                false,
+                notification_kind,
+                status,
+                prefix_len,
+            )
+            .await
+            .expect("writes boundary notice");
+    }
+
+    let rows = surface.model.transcript_visual_lines(80);
+    let texts = rows
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            "[you · tui] SAME-BODY (2x)",
+            "[you · tui] SAME-BODY (2x)",
+            "[you · tui] SAME-BODY",
+            "[you · tui] OTHER-BODY",
+            "",
+        ]
+    );
+    assert_eq!(projected_fg_at(&rows[2], "SAME-BODY"), Color::Indexed(248));
+}
+
+#[tokio::test]
+async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 14, 10);
+    let prefix_len = "[you · tui]".len();
+    for _ in 0..2 {
+        surface
+            .write_operation(
+                OutputKind::Notice,
+                "[you · tui] WRAPBODYWRAP",
+                false,
+                "wrap.kind",
+                ActivityStatus::Succeeded,
+                prefix_len,
+            )
+            .await
+            .expect("writes wrapping notice");
+    }
+
+    let rows = surface.model.transcript_visual_lines(12);
+    let texts = rows
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("WRAPBODYWRAP"))
+            .count(),
+        1
+    );
+    let suffix_row = texts
+        .iter()
+        .position(|text| text.contains("(2x)"))
+        .expect("suffix is visible after narrow wrapping");
+    assert_eq!(texts[suffix_row].trim(), "(2x)");
+    assert!(!texts[suffix_row].contains("WRAPBODYWRAP"));
+    assert_eq!(projected_fg_at(&rows[suffix_row], "(2x)"), Color::DarkGray);
+    assert!(texts.iter().all(|text| text.chars().count() <= 12));
+
+    let retained = surface
+        .model
+        .lines
+        .iter()
+        .filter(|line| line.operation.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 2);
+    let displayed_block = retained[0].block.expect("first folded member block");
+    let folded = retained[1];
+    surface.model.reading = transcript_reading::TranscriptReading::Manual(
+        transcript_reading::TranscriptAnchor {
+            block: folded.block.expect("folded member block"),
+            source_line: folded.source_line,
+            visual_row: 0,
+        },
+    );
+    let narrow_screen = rendered(&draw_rows(&mut surface));
+    assert_eq!(narrow_screen.matches("WRAPBODYWRAP").count(), 1);
+    assert!(narrow_screen.contains("(2x)"));
+    let anchor = match surface.model.reading {
+        transcript_reading::TranscriptReading::Manual(anchor) => anchor,
+        reading => panic!("folded anchor maps to the displayed run: {reading:?}"),
+    };
+    assert_eq!(anchor.block, displayed_block);
+
+    surface.terminal.backend_mut().resize(80, 12);
+    let wide_screen = rendered(&draw_rows(&mut surface));
+    assert_eq!(wide_screen.matches("WRAPBODYWRAP").count(), 1);
+    assert!(wide_screen.contains("(2x)"));
+    assert!(matches!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(anchor) if anchor.block == displayed_block
+    ));
 }
 
 #[tokio::test]

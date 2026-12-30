@@ -1875,9 +1875,69 @@ fn own_visual_line(line: Line<'_>) -> Line<'static> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FoldedMember {
+    block: u64,
+    source_line: usize,
+}
+
+#[derive(Default)]
+struct OperationFolding {
+    runs: HashMap<u64, Vec<FoldedMember>>,
+    membership: HashMap<u64, (u64, usize)>,
+}
+
+impl OperationFolding {
+    fn is_folded(&self, block: u64) -> bool {
+        self.membership.contains_key(&block)
+    }
+
+    fn members(&self, block: u64) -> &[FoldedMember] {
+        self.runs.get(&block).map_or(&[], Vec::as_slice)
+    }
+
+    fn target(
+        &self,
+        anchor: transcript_reading::TranscriptAnchor,
+    ) -> transcript_reading::TranscriptAnchor {
+        self.membership
+            .get(&anchor.block)
+            .map_or(anchor, |&(block, source_line)| {
+                transcript_reading::TranscriptAnchor {
+                    block,
+                    source_line,
+                    visual_row: anchor.visual_row,
+                }
+            })
+    }
+}
+
+fn operation_blocks_match(
+    lines: &[TuiLine],
+    blocks: &HashMap<u64, Vec<usize>>,
+    left: u64,
+    right: u64,
+) -> bool {
+    let (Some(left_indices), Some(right_indices)) = (blocks.get(&left), blocks.get(&right)) else {
+        return false;
+    };
+    if left_indices.len() != right_indices.len() {
+        return false;
+    }
+    left_indices.iter().zip(right_indices).all(|(&left, &right)| {
+        let left = &lines[left];
+        let right = &lines[right];
+        left.text == right.text
+            && left.kind == right.kind
+            && left.notification_kind == right.notification_kind
+            && left.operation == right.operation
+    })
+}
+
 struct ProjectedVisualRow {
     index: usize,
     anchor: Option<transcript_reading::TranscriptAnchor>,
+    aliases: Vec<transcript_reading::TranscriptAnchor>,
     full_width: bool,
     line: Line<'static>,
 }
@@ -1923,6 +1983,16 @@ impl VisualBuffer {
         full_width: bool,
         build: impl FnOnce() -> Line<'a>,
     ) {
+        self.push_row(anchor, Vec::new(), full_width, build);
+    }
+
+    fn push_row<'a>(
+        &mut self,
+        anchor: Option<transcript_reading::TranscriptAnchor>,
+        aliases: Vec<transcript_reading::TranscriptAnchor>,
+        full_width: bool,
+        build: impl FnOnce() -> Line<'a>,
+    ) {
         let index = self.total;
         self.total = self.total.saturating_add(1);
         if let Some(anchor) = anchor {
@@ -1956,6 +2026,7 @@ impl VisualBuffer {
             self.rows.push_back(ProjectedVisualRow {
                 index,
                 anchor,
+                aliases,
                 full_width,
                 line: own_visual_line(build()),
             });
@@ -1985,6 +2056,7 @@ impl VisualBuffer {
             self.rows.push_back(ProjectedVisualRow {
                 index,
                 anchor,
+                aliases,
                 full_width,
                 line: own_visual_line(build()),
             });
@@ -1997,19 +2069,72 @@ impl VisualBuffer {
         source_line: usize,
         build: impl FnOnce() -> Line<'a>,
     ) {
+        self.push_source_with_aliases(block, source_line, &[], build);
+    }
+
+    fn push_source_with_aliases<'a>(
+        &mut self,
+        block: u64,
+        source_line: usize,
+        folded: &[FoldedMember],
+        build: impl FnOnce() -> Line<'a>,
+    ) {
         let visual_row = self
             .last_anchor
             .filter(|anchor| anchor.block == block && anchor.source_line == source_line)
             .map_or(0, |anchor| anchor.visual_row.saturating_add(1));
-        self.push(
+        let aliases = folded
+            .iter()
+            .map(|member| transcript_reading::TranscriptAnchor {
+                block: member.block,
+                source_line: member.source_line,
+                visual_row,
+            })
+            .collect();
+        self.push_row(
             Some(transcript_reading::TranscriptAnchor {
                 block,
                 source_line,
                 visual_row,
             }),
+            aliases,
             false,
             build,
         );
+    }
+
+    fn append_fold_suffix(
+        &mut self,
+        block: u64,
+        source_line: usize,
+        count: usize,
+        last_row_width: usize,
+        width: usize,
+    ) {
+        if width == 0 {
+            return;
+        }
+        let style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM);
+        let suffix = format!(" ({}x)", count);
+        if last_row_width.saturating_add(str_display_width(&suffix)) <= width {
+            if let Some(row) = self.rows.back_mut() {
+                if row.index == self.total.saturating_sub(1)
+                    && row.anchor.is_some_and(|anchor| {
+                        anchor.block == block && anchor.source_line == source_line
+                    })
+                {
+                    row.line.spans.push(Span::styled(suffix, style));
+                }
+            }
+            return;
+        }
+        for text in wrap_str_verbatim(&suffix, width) {
+            self.push_source(block, source_line, || {
+                Line::from(Span::styled(text.to_string(), style))
+            });
+        }
     }
 
     fn emit_layout_blank(&mut self, last_is_layout: &mut bool) {
@@ -2081,6 +2206,7 @@ fn push_projected_transcript_row<'a>(
     block: u64,
     source_line: usize,
     user: bool,
+    folded: &[FoldedMember],
     build: impl FnOnce() -> Line<'a>,
 ) {
     if user {
@@ -2092,7 +2218,7 @@ fn push_projected_transcript_row<'a>(
             last_is_layout,
         );
     }
-    visual_lines.push_source(block, source_line, move || {
+    visual_lines.push_source_with_aliases(block, source_line, folded, move || {
         let row = build();
         if user {
             style_user_message_row(row)
@@ -9340,6 +9466,67 @@ impl TuiModel {
         self.transcript_visual_lines_limited(width, None).1
     }
 
+    fn operation_folding(&self, ordered: &[usize]) -> OperationFolding {
+        let mut folds = OperationFolding::default();
+        let mut hinted_turns: HashSet<&str> = HashSet::new();
+        let mut operation_lines: Option<HashMap<u64, Vec<usize>>> = None;
+        let mut run: Option<(u64, usize)> = None;
+        for index in 0..self.lines.len() {
+            let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+            if line.notification_kind.is_some_and(|kind| {
+                notification_is_hidden(&self.hidden_notifications, kind)
+            }) {
+                continue;
+            }
+            if line.block.is_none() {
+                continue;
+            }
+            if line.kind == LineKind::Thinking && !self.show_thinking {
+                let Some(turn) = line.turn.as_deref().map(|turn| turn.0.as_str()) else {
+                    continue;
+                };
+                if hinted_turns.insert(turn) {
+                    run = None;
+                }
+                continue;
+            }
+            if line.hidden {
+                continue;
+            }
+            let block = line.block.expect("block line");
+            if line.operation.is_some() && line.notification_kind.is_some() {
+                let lines_by_block = operation_lines.get_or_insert_with(|| {
+                    let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
+                    for (line_index, line) in self.lines.iter().enumerate() {
+                        if line.operation.is_some() {
+                            if let Some(block) = line.block {
+                                map.entry(block).or_default().push(line_index);
+                            }
+                        }
+                    }
+                    map
+                });
+                match run {
+                    Some((rep_block, rep_source_line))
+                        if operation_blocks_match(&self.lines, lines_by_block, rep_block, block) =>
+                    {
+                        folds.runs.entry(rep_block).or_default().push(FoldedMember {
+                            block,
+                            source_line: line.source_line,
+                        });
+                        folds.membership.insert(block, (rep_block, rep_source_line));
+                    }
+                    _ => {
+                        run = Some((block, line.source_line));
+                    }
+                }
+            } else {
+                run = None;
+            }
+        }
+        folds
+    }
+
     fn transcript_visual_projection(
         &self,
         layout: impl Into<transcript_reading::TranscriptLayout>,
@@ -9361,7 +9548,6 @@ impl TuiModel {
             content_width,
             frame_width,
         } = layout;
-        let mut visual_lines = VisualBuffer::for_projection(limit, target, window_start);
         let mut hinted_turns: HashSet<&str> = HashSet::new();
         let mut block_prompts: HashMap<u64, Option<&StyledText>> = HashMap::new();
         let mut block_emitted: HashMap<u64, usize> = HashMap::new();
@@ -9413,6 +9599,9 @@ impl TuiModel {
             owners.sort_unstable_by_key(|&(depth, block)| (std::cmp::Reverse(depth), block));
         }
         let ordered = &order.indices;
+        let operation_folds = self.operation_folding(ordered);
+        let target = target.map(|anchor| operation_folds.target(anchor));
+        let mut visual_lines = VisualBuffer::for_projection(limit, target, window_start);
         for index in 0..self.lines.len() {
             let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
             if active_user.is_some_and(|(active_block, _)| line.block != Some(active_block)) {
@@ -9466,6 +9655,10 @@ impl TuiModel {
             if line.hidden {
                 continue;
             }
+            if operation_folds.is_folded(block) {
+                continue;
+            }
+            let folded_members = operation_folds.members(block);
             let user = line.user;
             let category = notification_category(line);
             if let Some(category) = category {
@@ -9632,11 +9825,18 @@ impl TuiModel {
                 .or_insert_with(|| line.prompt.as_deref());
             let mut answer_visible = false;
             let mut visible_text = false;
+            let mut last_row_width = None;
             if let Some(items) = &line.rows {
                 for item in items {
                     match item {
                         markdown::Item::Line(row) => {
                             for spans in wrap_row_visual_lines(row, content_width, self.highlight) {
+                                last_row_width = Some(
+                                    spans
+                                        .iter()
+                                        .map(|span| str_display_width(span.content.as_ref()))
+                                        .sum(),
+                                );
                                 if spans.iter().any(|span| {
                                     span.content.chars().any(|ch| !ch.is_whitespace())
                                 }) {
@@ -9652,6 +9852,7 @@ impl TuiModel {
                                     block,
                                     line.source_line,
                                     user,
+                                    folded_members,
                                     || Line::from(spans),
                                 );
                                 *emitted += 1;
@@ -9669,6 +9870,7 @@ impl TuiModel {
                             if *emitted == 0 && prompt.is_some() && !prefix_fits {
                                 let prompt = prompt.expect("table prompt exists");
                                 for text in wrap_str_words(&prompt.text, content_width) {
+                                    last_row_width = Some(str_display_width(text));
                                     if !text.trim().is_empty() {
                                         visible_text = true;
                                     }
@@ -9679,6 +9881,7 @@ impl TuiModel {
                                         block,
                                         line.source_line,
                                         user,
+                                        folded_members,
                                         || styled_text_line(prompt, text),
                                     );
                                     *emitted += 1;
@@ -9694,6 +9897,11 @@ impl TuiModel {
                                             }
                                         }
                                         let first_visual = *emitted == 0;
+                                        last_row_width = Some(
+                                            str_display_width(text).saturating_add(
+                                                if prefix_fits { prefix_width } else { 0 },
+                                            ),
+                                        );
                                         push_projected_transcript_row(
                                             &mut visual_lines,
                                             &mut active_user,
@@ -9701,6 +9909,7 @@ impl TuiModel {
                                             block,
                                             line.source_line,
                                             user,
+                                            folded_members,
                                             || {
                                                 let spans =
                                                     owned_row_spans(&row, text, self.highlight);
@@ -9741,6 +9950,7 @@ impl TuiModel {
                     let offset = text.as_ptr() as usize - line.text.as_ptr() as usize;
                     let range = formatted_range.start + offset
                         ..formatted_range.start + offset + text.len();
+                    last_row_width = Some(str_display_width(text));
                     push_projected_transcript_row(
                         &mut visual_lines,
                         &mut active_user,
@@ -9748,6 +9958,7 @@ impl TuiModel {
                         block,
                         line.source_line,
                         user,
+                        folded_members,
                         || styled_text_range_line(formatted, &range),
                     );
                     *emitted += 1;
@@ -9761,6 +9972,7 @@ impl TuiModel {
                             answer_visible = true;
                         }
                     }
+                    last_row_width = Some(str_display_width(text));
                     push_projected_transcript_row(
                         &mut visual_lines,
                         &mut active_user,
@@ -9768,9 +9980,21 @@ impl TuiModel {
                         block,
                         line.source_line,
                         user,
+                        folded_members,
                         || Line::from(vec![Span::styled(text, transcript_line_style(line))]),
                     );
                     *emitted += 1;
+                }
+            }
+            if !folded_members.is_empty() {
+                if let Some(last_row_width) = last_row_width {
+                    visual_lines.append_fold_suffix(
+                        block,
+                        line.source_line,
+                        folded_members.len() + 1,
+                        last_row_width,
+                        content_width,
+                    );
                 }
             }
             if line.answer && answer_visible {

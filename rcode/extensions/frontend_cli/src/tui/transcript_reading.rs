@@ -150,12 +150,24 @@ impl TranscriptProjection {
             if let Some(anchor) = row.anchor {
                 self.anchor_indices.entry(anchor).or_insert(row.index);
             }
+            for &alias in &row.aliases {
+                self.anchor_indices.entry(alias).or_insert(row.index);
+            }
         }
-        self.rows.extend(rows.into_iter().map(|row| CachedVisualRow {
-            index: row.index,
-            anchor: row.anchor,
-            full_width: row.full_width,
-            line: row.line,
+        self.rows.extend(rows.into_iter().map(|row| {
+            let ProjectedVisualRow {
+                index,
+                anchor,
+                full_width,
+                line,
+                ..
+            } = row;
+            CachedVisualRow {
+                index,
+                anchor,
+                full_width,
+                line,
+            }
         }));
         self.deferred_anchor = None;
         self.fallback_anchor = None;
@@ -500,9 +512,13 @@ impl TuiModel {
             self.refill_transcript_window(layout, height, start);
         }
         if let TranscriptReading::Manual(anchor) = self.reading {
-            if self.projection.row_index(anchor) != Some(start)
-                && self.projection.deferred_anchor() != Some(anchor)
-            {
+            if self.projection.row_index(anchor) == Some(start) {
+                if let Some(primary) = self.projection.row_anchor(start) {
+                    if primary != anchor {
+                        self.reading = TranscriptReading::Manual(primary);
+                    }
+                }
+            } else if self.projection.deferred_anchor() != Some(anchor) {
                 if let Some(anchor) = self.projection.row_anchor(start) {
                     self.reading = TranscriptReading::Manual(anchor);
                 } else {
