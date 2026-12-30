@@ -12,12 +12,15 @@ use rcode_protocol::{
 use rcode_skills::{create_extension, SkillsExtension};
 use rcode_skills_contract::{
     hooks as skill_hooks, keys as skill_keys, topics, SkillActivationOrigin, SkillActivationService,
-    SkillId, SkillOmissionReason, SkillScopePolicy, SkillSourceRef, SkillTrustGate, SkillTrustState,
+    SkillContent, SkillContentProvider, SkillFuture, SkillId, SkillMetadata, SkillOmissionReason,
+    SkillRegistry, SkillResourceKind, SkillScopePolicy, SkillSourceId, SkillSourceKind,
+    SkillSourceRef, SkillTrustGate, SkillTrustState, SkillVersion, SkillVisibility,
 };
 use rcode_system_prompt_contract::{
     PromptContext, PromptPlacement, SystemPromptRegistry,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -389,6 +392,399 @@ async fn config_validation_accepts_inline_skill_and_resolves_paths() {
     assert!(usage.contains("beta"));
     assert!(!usage.contains("Read this body lazily."));
     assert!(usage.len() <= 4096);
+}
+
+struct ExtensionProvider;
+
+impl SkillContentProvider for ExtensionProvider {
+    fn load<'a>(
+        &'a self,
+        _scope: &'a Scope,
+        entry: &'a SkillMetadata,
+        resource: &'a SkillResourceKind,
+    ) -> SkillFuture<'a, rcode_core::CoreResult<Option<SkillContent>>> {
+        Box::pin(async move {
+            let (text, media_type) = match resource {
+                SkillResourceKind::Meta => (
+                    format!(
+                        "{{\"id\":\"{}\",\"source_id\":\"{}\"}}",
+                        entry.id.as_str(),
+                        entry.source.source_id.as_str()
+                    ),
+                    "application/json",
+                ),
+                SkillResourceKind::Body => (
+                    "# Extension body\n\nServed lazily by the independent extension.\n".to_string(),
+                    "text/markdown",
+                ),
+            };
+            Ok(Some(SkillContent {
+                text,
+                version: entry.version.clone(),
+                media_type,
+            }))
+        })
+    }
+}
+
+fn extension_metadata(
+    id: &str,
+    source_id: &str,
+    trusted_origin: bool,
+    enabled: bool,
+    has_resources: bool,
+) -> SkillMetadata {
+    SkillMetadata {
+        id: SkillId::new(id).expect("skill id"),
+        source: SkillSourceRef {
+            source_id: SkillSourceId::new(source_id).expect("source id"),
+            kind: SkillSourceKind::Extension,
+            trusted_origin,
+            origin_label: Some("test extension".to_string()),
+        },
+        version: SkillVersion::new("ext-v1").expect("version"),
+        name: "Extension Skill".to_string(),
+        description: "Independent extension skill".to_string(),
+        tags: Vec::new(),
+        when_to_use: None,
+        allowed_tools: None,
+        metadata: Default::default(),
+        has_resources,
+        enabled,
+        visibility: SkillVisibility::Listed,
+    }
+}
+
+#[tokio::test]
+async fn default_action_is_canonical_and_reads_enforce_live_authorization() {
+    let h = harness(
+        json!({
+            "skills": {
+                "items": {
+                    "alpha": {
+                        "name": "Alpha",
+                        "description": "Enabled config skill",
+                        "body": "Alpha body"
+                    },
+                    "dupe": {
+                        "name": "Dupe",
+                        "description": "Ambiguous id",
+                        "body": "Config dupe body"
+                    },
+                    "disabled": {
+                        "name": "Disabled",
+                        "description": "Disabled config skill",
+                        "body": "Disabled body",
+                        "enabled": false
+                    }
+                }
+            }
+        }),
+        true,
+        false,
+    )
+    .await;
+    let caller = install_caller(&h.scope);
+    let provider = vfs(&h.scope);
+    let registry = h
+        .scope
+        .require_service::<SkillRegistry>()
+        .expect("skill registry");
+    let extension_registration = registry
+        .register_source(SkillSourceId::new("extension").expect("source id"))
+        .expect("register extension source");
+    registry
+        .replace_source(
+            &extension_registration,
+            1,
+            vec![
+                extension_metadata("extbody", "extension", true, true, true),
+                extension_metadata("dupe", "extension", true, true, false),
+            ],
+            4096,
+            Arc::new(ExtensionProvider),
+        )
+        .expect("publish extension source");
+    let untrusted_registration = registry
+        .register_source(SkillSourceId::new("untrustedext").expect("source id"))
+        .expect("register untrusted source");
+    registry
+        .replace_source(
+            &untrusted_registration,
+            1,
+            vec![extension_metadata(
+                "untrustedext",
+                "untrustedext",
+                false,
+                true,
+                false,
+            )],
+            4096,
+            Arc::new(ExtensionProvider),
+        )
+        .expect("publish untrusted source");
+
+    // default_action classifies only canonical read route syntax and intent. Configured,
+    // extension-owned, unknown, disabled, ambiguous, and untrusted skill paths all pass
+    // preflight without consulting catalog, config, or scope.
+    for path in [
+        "index",
+        "skills/alpha/meta.json",
+        "skills/alpha/SKILL.md",
+        "skills/alpha/files/doc.txt",
+        "skills/disabled/SKILL.md",
+        "skills/disabled/files/doc.txt",
+        "skills/missing/meta.json",
+        "skills/missing/SKILL.md",
+        "skills/ghost/files/doc.txt",
+        "skills/extbody/meta.json",
+        "skills/extbody/SKILL.md",
+        "skills/extbody/files/doc.txt",
+        "skills/dupe/SKILL.md",
+        "skills/untrustedext/SKILL.md",
+    ] {
+        assert_eq!(
+            provider
+                .default_action(&request(&caller, path, FileOperation::Read))
+                .await,
+            FileAction::Allow,
+            "valid read path {path} should preflight Allow"
+        );
+    }
+
+    for (path, intent) in [
+        ("index", FileOperation::Write),
+        ("index", FileOperation::Edit),
+        ("skills/alpha/SKILL.md", FileOperation::Write),
+        ("skills/alpha/SKILL.md", FileOperation::Edit),
+        ("skills/alpha/files/doc.txt", FileOperation::Write),
+        ("skills/missing/meta.json", FileOperation::Edit),
+    ] {
+        assert_eq!(
+            provider
+                .default_action(&request(&caller, path, intent))
+                .await,
+            FileAction::Deny,
+            "mutation {intent:?} on {path} must Deny"
+        );
+    }
+
+    for malformed in [
+        "",
+        "unknown/route",
+        "skills",
+        "skills/",
+        "skills/alpha",
+        "skills//meta.json",
+        "skills/Alpha/meta.json",
+        "skills/alpha/other.json",
+        "skills/alpha/meta.json/extra",
+        "skills/alpha/files",
+        "skills/alpha/files/",
+        "skills/alpha/files//b",
+        "skills/alpha/files/../secret",
+        "skills/alpha/files/a/./b",
+        "skills/alpha/files/a/../b",
+        "skills/alpha/files/a\\\\b",
+        "skills/alpha/files/a%2Fb",
+    ] {
+        assert_eq!(
+            provider
+                .default_action(&request(&caller, malformed, FileOperation::Read))
+                .await,
+            FileAction::Deny,
+            "malformed path {malformed:?} must Deny"
+        );
+    }
+
+    // A trusted independent extension skill body and metadata are readable by default.
+    let extension_route = provider
+        .route(
+            &h.scope,
+            &request(&caller, "skills/extbody/SKILL.md", FileOperation::Read),
+        )
+        .await
+        .expect("extension body route");
+    assert_eq!(extension_route, VirtualFileRoute::Local);
+    let extension_body = provider
+        .read(
+            &h.scope,
+            &request(&caller, "skills/extbody/SKILL.md", FileOperation::Read),
+        )
+        .await
+        .expect("extension body read")
+        .expect("extension body exists");
+    assert_eq!(
+        extension_body.text,
+        "# Extension body\n\nServed lazily by the independent extension.\n"
+    );
+    assert!(extension_body.version.0.contains("-extension-"));
+    let extension_meta = provider
+        .read(
+            &h.scope,
+            &request(&caller, "skills/extbody/meta.json", FileOperation::Read),
+        )
+        .await
+        .expect("extension meta read")
+        .expect("extension meta exists");
+    assert!(extension_meta.text.contains("\"id\":\"extbody\""));
+    assert!(extension_meta.text.contains("\"source_id\":\"extension\""));
+
+    // Auxiliary resource forwarding remains config-only even for a trusted extension source.
+    let extension_files = provider
+        .route(
+            &h.scope,
+            &request(&caller, "skills/extbody/files/doc.txt", FileOperation::Read),
+        )
+        .await
+        .expect_err("extension-owned resources must not forward");
+    assert_unavailable(extension_files);
+
+    // Unknown, disabled, ambiguous, and untrusted entries fail closed in route/read/commit
+    // even though default_action allowed their valid read route.
+    for path in [
+        "skills/missing/meta.json",
+        "skills/missing/SKILL.md",
+        "skills/disabled/meta.json",
+        "skills/disabled/SKILL.md",
+        "skills/disabled/files/doc.txt",
+        "skills/dupe/meta.json",
+        "skills/dupe/SKILL.md",
+        "skills/untrustedext/meta.json",
+        "skills/untrustedext/SKILL.md",
+    ] {
+        let route_error = provider
+            .route(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("route must fail closed");
+        assert_unavailable(route_error);
+        let read_error = provider
+            .read(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("read must fail closed");
+        assert_unavailable(read_error);
+    }
+    let commit_error = provider
+        .commit(
+            &h.scope,
+            &request(&caller, "skills/disabled/SKILL.md", FileOperation::Write),
+            VirtualFileCommit {
+                expected: VirtualFileExpected::Missing,
+                change: VirtualFileChange::Put {
+                    text: "blocked".to_string(),
+                },
+            },
+        )
+        .await
+        .expect_err("commit must reject mutations");
+    assert_read_only(commit_error);
+
+    // Live scope policy denial blocks configured and extension-owned reads after Allow.
+    let mut denied = BTreeSet::new();
+    denied.insert(SkillId::new("alpha").expect("id"));
+    denied.insert(SkillId::new("extbody").expect("id"));
+    h.scope.set_local(
+        &skill_keys::SKILLS_SCOPE_POLICY,
+        SkillScopePolicy {
+            allowed_ids: None,
+            denied_ids: denied,
+            allow_hidden_activation: false,
+        },
+    );
+    for path in [
+        "skills/alpha/meta.json",
+        "skills/alpha/SKILL.md",
+        "skills/extbody/meta.json",
+        "skills/extbody/SKILL.md",
+    ] {
+        assert_eq!(
+            provider
+                .default_action(&request(&caller, path, FileOperation::Read))
+                .await,
+            FileAction::Allow
+        );
+        let route_error = provider
+            .route(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("scope-denied route must fail");
+        assert_unavailable(route_error);
+        let read_error = provider
+            .read(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("scope-denied read must fail");
+        assert_unavailable(read_error);
+    }
+}
+
+#[tokio::test]
+async fn live_trust_gate_blocks_route_read_after_default_allow() {
+    let h = harness(
+        json!({
+            "skills": {
+                "trusted_roots": ["trusted"],
+                "items": {
+                    "alpha": {
+                        "name": "Alpha",
+                        "description": "Trust gated skill",
+                        "body": "Alpha body",
+                        "resources_dir": "trusted/alpha"
+                    }
+                }
+            }
+        }),
+        false,
+        true,
+    )
+    .await;
+    h.scope
+        .register_service::<dyn SkillTrustGate>(Arc::new(DenyTrustGate))
+        .expect("register trust gate");
+    let caller = install_caller(&h.scope);
+    let provider = vfs(&h.scope);
+
+    for path in [
+        "index",
+        "skills/alpha/meta.json",
+        "skills/alpha/SKILL.md",
+        "skills/alpha/files/doc.txt",
+    ] {
+        assert_eq!(
+            provider
+                .default_action(&request(&caller, path, FileOperation::Read))
+                .await,
+            FileAction::Allow
+        );
+    }
+    for path in [
+        "skills/alpha/meta.json",
+        "skills/alpha/SKILL.md",
+        "skills/alpha/files/doc.txt",
+    ] {
+        let route_error = provider
+            .route(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("untrusted route must fail");
+        assert_unavailable(route_error);
+        let read_error = provider
+            .read(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("untrusted read must fail");
+        assert_unavailable(read_error);
+    }
+    let commit_error = provider
+        .commit(
+            &h.scope,
+            &request(&caller, "skills/alpha/SKILL.md", FileOperation::Write),
+            VirtualFileCommit {
+                expected: VirtualFileExpected::Missing,
+                change: VirtualFileChange::Put {
+                    text: "blocked".to_string(),
+                },
+            },
+        )
+        .await
+        .expect_err("commit must reject mutations");
+    assert_read_only(commit_error);
 }
 
 #[tokio::test]

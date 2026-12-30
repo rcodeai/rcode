@@ -8223,3 +8223,6 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
 
 #[path = "virtual_files_tests.rs"]
 mod virtual_files;
+
+#[path = "config_skill_tests.rs"]
+mod config_skill;

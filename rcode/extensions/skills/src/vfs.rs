@@ -383,54 +383,14 @@ impl VirtualFileProvider for SkillVirtualFiles {
     }
 
     async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
+        // Classification only: never consult catalog, config, scope, or filesystem. A valid
+        // canonical read route passes preflight; route/read/commit still authorize live.
         if request.intent != FileOperation::Read {
             return FileAction::Deny;
         }
-        let Ok(route) = parse_route(&request.path) else {
-            return FileAction::Deny;
-        };
-        if matches!(&route, ParsedRoute::Index) {
-            return FileAction::Allow;
-        }
-        let Some(state) = self.shared.current() else {
-            return FileAction::Deny;
-        };
-        match route {
-            ParsedRoute::Index => FileAction::Allow,
-            ParsedRoute::Meta(raw_id) | ParsedRoute::Body(raw_id) => {
-                let Ok(id) = SkillId::new(raw_id.to_owned()) else {
-                    return FileAction::Deny;
-                };
-                match state.config.item(&id) {
-                    Some(item)
-                        if item.metadata.enabled && item.metadata.source.trusted_origin =>
-                    {
-                        FileAction::Allow
-                    }
-                    _ => FileAction::Deny,
-                }
-            }
-            ParsedRoute::Files(raw_id, _rel) => {
-                let Ok(id) = SkillId::new(raw_id.to_owned()) else {
-                    return FileAction::Deny;
-                };
-                let Some(item) = state.config.item(&id) else {
-                    return FileAction::Deny;
-                };
-                if !item.metadata.enabled || !item.metadata.source.trusted_origin {
-                    return FileAction::Deny;
-                }
-                let Some(resources_dir) = item.resources_dir.as_ref() else {
-                    return FileAction::Deny;
-                };
-                if !resources_dir.is_absolute()
-                    || state.config.trusted_roots.is_empty()
-                    || most_specific_root(&state.config.trusted_roots, resources_dir).is_none()
-                {
-                    return FileAction::Deny;
-                }
-                FileAction::Allow
-            }
+        match parse_route(&request.path) {
+            Ok(_) => FileAction::Allow,
+            Err(_) => FileAction::Deny,
         }
     }
 

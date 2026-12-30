@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod config_skill;
 mod editor;
 mod editor_read;
 mod provenance;
@@ -402,6 +403,8 @@ struct LoaderState {
     debounce_deadline: Option<Instant>,
     /// Stable per-accepted-epoch opaque tokens for the `config://` provider (`CFG-API-11`).
     virtual_files: virtual_files::VirtualFileTokenCache,
+    /// Retained built-in configuration skill source token (`CFG-API-12`).
+    config_skill: Option<config_skill::RegisteredSkillSource>,
 }
 
 #[cfg(test)]
@@ -870,6 +873,7 @@ impl LoaderCore {
                 pending_save: None,
                 debounce_deadline: None,
                 virtual_files: virtual_files::VirtualFileTokenCache::default(),
+                config_skill: None,
             })),
             reload_idle: Arc::new(Notify::new()),
             ingress,
@@ -1972,13 +1976,31 @@ impl LoaderCore {
         drop(watcher);
     }
 
-    /// Releases the watcher and retained root scope on shutdown, breaking the service/scope
-    /// reference cycle once reloads are no longer meaningful.
+    /// Registers and retains the built-in configuration skill source (`CFG-API-12`).
+    fn install_config_skill(&self, scope: &Scope) -> CoreResult<()> {
+        let registered = config_skill::register(scope)?;
+        let previous = lock(&self.state).config_skill.replace(registered);
+        if let Some(previous) = previous {
+            previous.unregister();
+        }
+        Ok(())
+    }
+
+    /// Releases the watcher, retained root scope, and built-in skill source on shutdown or
+    /// failed initialization, breaking service/scope reference cycles once reloads are no
+    /// longer meaningful.
     fn shutdown_cleanup(&self) {
-        let (watcher, scope) = {
+        let (watcher, scope, config_skill) = {
             let mut state = lock(&self.state);
-            (state.watcher.take(), state.scope.take())
+            (
+                state.watcher.take(),
+                state.scope.take(),
+                state.config_skill.take(),
+            )
         };
+        if let Some(config_skill) = config_skill {
+            config_skill.unregister();
+        }
         drop(watcher);
         drop(scope);
     }
@@ -2386,6 +2408,12 @@ impl Extension for ConfigLoaderExtension {
 
         let status_registry = scope.get_or_init_service(|| Arc::new(StatusBarRegistry::default()));
         if let Err(error) = status_registry.register(Arc::new(ConfigVersionProvider)) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+        // CFG-API-12: publish the built-in configuration skill on the canonical root registry
+        // before the final fallible `config://` provider registration step.
+        if let Err(error) = self.core.install_config_skill(scope) {
             self.core.shutdown_cleanup();
             return Err(error);
         }

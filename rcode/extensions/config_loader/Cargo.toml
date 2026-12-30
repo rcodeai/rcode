@@ -13,6 +13,7 @@ entry = "create_extension"
 rcode-config-contract = { path = "../../contracts/config", features = ["editor"] }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }
+rcode-skills-contract = { path = "../../contracts/skills" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

@@ -2985,6 +2985,7 @@ dependencies = [
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
+ "rcode-skills-contract",
  "rustix",
  "serde",
  "serde_json",
