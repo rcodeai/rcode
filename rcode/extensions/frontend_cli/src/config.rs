@@ -246,6 +246,7 @@ impl fmt::Display for ConfigReadError {
     }
 }
 
+#[cfg(test)]
 /// Reads the parent `[frontend]` table and resolves its optional CLI child.
 pub(crate) fn read_section(
     section: Option<&Value>,
