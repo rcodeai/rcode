@@ -169,6 +169,7 @@ fn assert_complex_guide_coverage(graph: &rcode_config_contract::BindingGraph) {
         "frontend.cli.keybindings.scroll_up",
         "frontend.cli.keybindings.submit",
         "frontend.cli.local_state_dir",
+        "frontend.cli.merge_notifications",
         "frontend.cli.notification_grouping",
         "frontend.cli.prompt",
         "frontend.cli.show_thinking",

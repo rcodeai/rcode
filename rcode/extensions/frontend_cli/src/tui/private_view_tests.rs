@@ -300,6 +300,50 @@ fn rendered(rows: &[String]) -> String {
     rows.join("\n")
 }
 
+const RECEIPT_BASE_MS: i64 = 1_700_000_000_000;
+const RECEIPT_STEP_MS: i64 = 3_723_000;
+
+fn receipt_ms(step: i64) -> u64 {
+    u64::try_from(RECEIPT_BASE_MS + step * RECEIPT_STEP_MS).expect("receipt time is nonnegative")
+}
+
+fn receipt_timestamp(step: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(receipt_ms(step) as i64).expect("valid receipt timestamp")
+}
+
+fn receipt_prefix(step: i64) -> String {
+    let ms = receipt_ms(step);
+    let hms = super::status_format::format_presentation_timestamp_at(
+        rcode_protocol::PresentationTimestamp {
+            unix_ms: ms,
+            pattern: Some("HH:mm:ss"),
+            zone: None,
+        },
+        receipt_timestamp(step),
+    );
+    format!("{hms} ")
+}
+
+fn set_receipt_time(surface: &mut TuiSurface<TestBackend>, step: i64) {
+    surface.model.receipt_time_override = Some(receipt_timestamp(step));
+}
+
+async fn write_operation_at(
+    surface: &mut TuiSurface<TestBackend>,
+    step: i64,
+    kind: OutputKind,
+    content: &str,
+    notification_kind: &'static str,
+    status: ActivityStatus,
+    prefix_len: usize,
+) {
+    set_receipt_time(surface, step);
+    surface
+        .write_operation(kind, content, false, notification_kind, status, prefix_len)
+        .await
+        .expect("writes typed operation notice");
+}
+
 fn colored_separator_rows(buffer: &Buffer, color: Color) -> Vec<usize> {
     (0..usize::from(buffer.area.height))
         .filter(|&row| {
@@ -1472,18 +1516,17 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
     let rows_before_receipts = draw_rows(&mut surface);
     let receipt = "[you · tui] session settings updated";
 
-    for _ in 0..2 {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                receipt,
-                false,
-                "session.model.update",
-                ActivityStatus::Succeeded,
-                "[you · tui]".len(),
-            )
-            .await
-            .expect("writes a typed operation receipt");
+    for step in 1..=2 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            receipt,
+            "session.model.update",
+            ActivityStatus::Succeeded,
+            "[you · tui]".len(),
+        )
+        .await;
     }
 
     assert!(surface.model.private_feedback.is_some());
@@ -1520,13 +1563,14 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
     assert!(surface.model.private_feedback.is_none());
     let closed_screen = rendered(&draw_rows(&mut surface));
     assert_eq!(closed_screen.matches(receipt).count(), 1);
-    assert!(closed_screen.contains(&format!("{receipt} (2x)")));
+    assert!(closed_screen.contains(&format!("{}{receipt} (2x)", receipt_prefix(2))));
+    assert!(!closed_screen.contains(&receipt_prefix(1)));
 }
 
 #[tokio::test]
 async fn operation_messages_preserve_manual_reading_and_session_isolation() {
     let config = CliConfig::default();
-    let (mut surface, _sender) = test_surface(&config, 44, 16);
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
     let focused = SessionId::new("private-row-focused");
     let parked = SessionId::new("private-row-parked");
     surface.model.focus_session(Some(&focused));
@@ -1555,7 +1599,7 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
         transcript_reading::TranscriptReading::Manual(_)
     ));
 
-    for (kind, text, notification_kind, status, prefix_len) in [
+    for (step, (kind, text, notification_kind, status, prefix_len)) in [
         (
             OutputKind::Notice,
             "[you · tui] config reloaded: v1 -> v2",
@@ -1577,11 +1621,20 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
             ActivityStatus::Failed,
             "[file watcher]".len(),
         ),
-    ] {
-        surface
-            .write_operation(kind, text, false, notification_kind, status, prefix_len)
-            .await
-            .expect("writes a typed global operation message");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_operation_at(
+            &mut surface,
+            step as i64 + 1,
+            kind,
+            text,
+            notification_kind,
+            status,
+            prefix_len,
+        )
+        .await;
         assert!(surface.model.private_feedback.is_none());
     }
     let operation_lines = surface
@@ -2106,17 +2159,16 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
         .write(OutputKind::Content, "BEFORE-NOTIFICATION", false)
         .await
         .expect("writes transcript before notification");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "HIDDEN-TRANSCRIPT-NOTIFICATION",
-            false,
-            "config.reload",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes typed notification");
+    write_operation_at(
+        &mut surface,
+        1,
+        OutputKind::Notice,
+        "HIDDEN-TRANSCRIPT-NOTIFICATION",
+        "config.reload",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
     surface
         .write(OutputKind::Content, "AFTER-NOTIFICATION", false)
         .await
@@ -2158,28 +2210,26 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
     )
     .await;
     let overlay_before = draw_rows(&mut surface);
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "HIDDEN-OVERLAY-NOTIFICATION",
-            false,
-            "config.set",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes hidden typed notification to chat");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "VISIBLE-OVERLAY-NOTIFICATION",
-            false,
-            "session.create",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes visible typed notification to chat");
+    write_operation_at(
+        &mut surface,
+        2,
+        OutputKind::Notice,
+        "HIDDEN-OVERLAY-NOTIFICATION",
+        "config.set",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
+    write_operation_at(
+        &mut surface,
+        3,
+        OutputKind::Notice,
+        "VISIBLE-OVERLAY-NOTIFICATION",
+        "session.create",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
     let rows = draw_rows(&mut surface);
     assert_eq!(rows, overlay_before, "operation notices never redraw the overlay");
     assert!(rendered(&rows).contains("FILTER-OVERLAY"));
@@ -2223,39 +2273,36 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
         .write(OutputKind::Content, "CONTENT-BEFORE", false)
         .await
         .expect("writes content before global notifications");
-    surface
-        .write_operation(
-            OutputKind::Error,
-            "R-GLOBAL",
-            false,
-            "test.global",
-            ActivityStatus::Failed,
-            0,
-        )
-        .await
-        .expect("writes red global notification");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "Y-GLOBAL-1",
-            false,
-            "test.global",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes first yellow global notification");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "Y-GLOBAL-2",
-            false,
-            "test.global",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes second yellow global notification");
+    write_operation_at(
+        &mut surface,
+        1,
+        OutputKind::Error,
+        "R-GLOBAL",
+        "test.global",
+        ActivityStatus::Failed,
+        0,
+    )
+    .await;
+    write_operation_at(
+        &mut surface,
+        2,
+        OutputKind::Notice,
+        "Y-GLOBAL-1",
+        "test.global",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
+    write_operation_at(
+        &mut surface,
+        3,
+        OutputKind::Notice,
+        "Y-GLOBAL-2",
+        "test.global",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
     surface
         .write(OutputKind::Content, "CONTENT-AFTER", false)
         .await
@@ -2264,13 +2311,13 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
     assert_eq!(
         notification_transcript_rows(&surface, 80),
         vec![
-            "CONTENT-BEFORE",
-            "",
-            "R-GLOBAL",
-            "Y-GLOBAL-1",
-            "Y-GLOBAL-2",
-            "",
-            "CONTENT-AFTER",
+            "CONTENT-BEFORE".to_string(),
+            String::new(),
+            format!("{}R-GLOBAL", receipt_prefix(1)),
+            format!("{}Y-GLOBAL-1", receipt_prefix(2)),
+            format!("{}Y-GLOBAL-2", receipt_prefix(3)),
+            String::new(),
+            "CONTENT-AFTER".to_string(),
         ]
     );
 
@@ -2317,39 +2364,36 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
 async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_authored_blanks() {
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 80, 20);
-    surface
-        .write_operation(
-            OutputKind::Error,
-            "R-GLOBAL-1",
-            false,
-            "global.visible",
-            ActivityStatus::Failed,
-            0,
-        )
-        .await
-        .expect("writes first global notification");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "H-HIDDEN-GLOBAL",
-            false,
-            "global.hidden",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes a filterable global notification");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "Y-GLOBAL-2",
-            false,
-            "global.visible",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes second global notification");
+    write_operation_at(
+        &mut surface,
+        1,
+        OutputKind::Error,
+        "R-GLOBAL-1",
+        "global.visible",
+        ActivityStatus::Failed,
+        0,
+    )
+    .await;
+    write_operation_at(
+        &mut surface,
+        2,
+        OutputKind::Notice,
+        "H-HIDDEN-GLOBAL",
+        "global.hidden",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
+    write_operation_at(
+        &mut surface,
+        3,
+        OutputKind::Notice,
+        "Y-GLOBAL-2",
+        "global.visible",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
     surface
         .write(
             OutputKind::Notice,
@@ -2362,17 +2406,16 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
         .write(OutputKind::Error, "E-NORMAL-2", false)
         .await
         .expect("writes a normal error notification");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "Y-GLOBAL-3",
-            false,
-            "global.visible",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes a final global notification");
+    write_operation_at(
+        &mut surface,
+        4,
+        OutputKind::Notice,
+        "Y-GLOBAL-3",
+        "global.visible",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
 
     let retained_before = surface
         .model
@@ -2395,67 +2438,68 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
         ]
     );
 
-    let cases: [(NotificationGrouping, &[&str]); 4] = [
+    let prefixed = |step: i64, text: &str| format!("{}{text}", receipt_prefix(step));
+    let cases: [(NotificationGrouping, Vec<String>); 4] = [
         (
             NotificationGrouping::Global,
-            &[
-                "R-GLOBAL-1",
-                "Y-GLOBAL-2",
-                "",
-                "N-NORMAL-1",
-                "",
-                "N-NORMAL-MIDDLE",
-                "",
-                "E-NORMAL-2",
-                "",
-                "Y-GLOBAL-3",
-                "",
+            vec![
+                prefixed(1, "R-GLOBAL-1"),
+                prefixed(3, "Y-GLOBAL-2"),
+                String::new(),
+                "N-NORMAL-1".to_string(),
+                String::new(),
+                "N-NORMAL-MIDDLE".to_string(),
+                String::new(),
+                "E-NORMAL-2".to_string(),
+                String::new(),
+                prefixed(4, "Y-GLOBAL-3"),
+                String::new(),
             ],
         ),
         (
             NotificationGrouping::Normal,
-            &[
-                "R-GLOBAL-1",
-                "",
-                "Y-GLOBAL-2",
-                "",
-                "N-NORMAL-1",
-                "",
-                "N-NORMAL-MIDDLE",
-                "E-NORMAL-2",
-                "",
-                "Y-GLOBAL-3",
-                "",
+            vec![
+                prefixed(1, "R-GLOBAL-1"),
+                String::new(),
+                prefixed(3, "Y-GLOBAL-2"),
+                String::new(),
+                "N-NORMAL-1".to_string(),
+                String::new(),
+                "N-NORMAL-MIDDLE".to_string(),
+                "E-NORMAL-2".to_string(),
+                String::new(),
+                prefixed(4, "Y-GLOBAL-3"),
+                String::new(),
             ],
         ),
         (
             NotificationGrouping::All,
-            &[
-                "R-GLOBAL-1",
-                "Y-GLOBAL-2",
-                "N-NORMAL-1",
-                "",
-                "N-NORMAL-MIDDLE",
-                "E-NORMAL-2",
-                "Y-GLOBAL-3",
-                "",
+            vec![
+                prefixed(1, "R-GLOBAL-1"),
+                prefixed(3, "Y-GLOBAL-2"),
+                "N-NORMAL-1".to_string(),
+                String::new(),
+                "N-NORMAL-MIDDLE".to_string(),
+                "E-NORMAL-2".to_string(),
+                prefixed(4, "Y-GLOBAL-3"),
+                String::new(),
             ],
         ),
         (
             NotificationGrouping::None,
-            &[
-                "R-GLOBAL-1",
-                "",
-                "Y-GLOBAL-2",
-                "",
-                "N-NORMAL-1",
-                "",
-                "N-NORMAL-MIDDLE",
-                "",
-                "E-NORMAL-2",
-                "",
-                "Y-GLOBAL-3",
-                "",
+            vec![
+                prefixed(1, "R-GLOBAL-1"),
+                String::new(),
+                prefixed(3, "Y-GLOBAL-2"),
+                String::new(),
+                "N-NORMAL-1".to_string(),
+                String::new(),
+                "N-NORMAL-MIDDLE".to_string(),
+                String::new(),
+                "E-NORMAL-2".to_string(),
+                String::new(),
+                prefixed(4, "Y-GLOBAL-3"),
+                String::new(),
             ],
         ),
     ];
@@ -2469,7 +2513,7 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
 
         assert_eq!(
             notification_transcript_rows(&surface, 80),
-            expected.iter().map(|row| (*row).to_string()).collect::<Vec<_>>(),
+            expected,
             "unexpected projection for {grouping:?}"
         );
         let retained_after = surface
@@ -2496,31 +2540,29 @@ async fn repeated_operation_notices_fold_with_gray_counts_and_preserve_styles() 
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 80, 12);
     let prefix_len = "[you · tui]".len();
-    for _ in 0..2 {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                "[you · tui] MODEL-BODY",
-                false,
-                "model.catalog.refresh",
-                ActivityStatus::Succeeded,
-                prefix_len,
-            )
-            .await
-            .expect("writes model notice");
+    for step in 1..=2 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            "[you · tui] MODEL-BODY",
+            "model.catalog.refresh",
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
     }
-    for _ in 0..3 {
-        surface
-            .write_operation(
-                OutputKind::Error,
-                "[you · tui] CONFIG-BODY",
-                false,
-                "config.reload",
-                ActivityStatus::Failed,
-                prefix_len,
-            )
-            .await
-            .expect("writes config notice");
+    for step in 3..=5 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Error,
+            "[you · tui] CONFIG-BODY",
+            "config.reload",
+            ActivityStatus::Failed,
+            prefix_len,
+        )
+        .await;
     }
 
     let rows = surface.model.transcript_visual_lines(80);
@@ -2536,19 +2578,50 @@ async fn repeated_operation_notices_fold_with_gray_counts_and_preserve_styles() 
     assert_eq!(
         texts,
         vec![
-            "[you · tui] MODEL-BODY (2x)",
-            "[you · tui] CONFIG-BODY (3x)",
-            "",
+            format!("{}[you · tui] MODEL-BODY (2x)", receipt_prefix(2)),
+            format!("{}[you · tui] CONFIG-BODY (3x)", receipt_prefix(5)),
+            String::new(),
         ]
     );
+    let model_prefix = receipt_prefix(2);
+    let config_prefix = receipt_prefix(5);
+    let hms = model_prefix.trim_end();
+    assert_eq!(hms.len(), 8, "the receipt prefix is 24-hour HH:mm:ss");
+    assert_eq!(&hms[2..3], ":");
+    assert_eq!(&hms[5..6], ":");
+    assert!(hms
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| index == 2 || index == 5 || byte.is_ascii_digit()));
+    assert!(hms[..2].parse::<u8>().expect("hour digits") <= 23);
+    assert_eq!(projected_fg_at(&rows[0], &model_prefix), Color::DarkGray);
     assert_eq!(projected_fg_at(&rows[0], "[you · tui]"), Color::Yellow);
     assert_eq!(projected_fg_at(&rows[0], "MODEL-BODY"), Color::Indexed(108));
     assert_eq!(projected_fg_at(&rows[0], " (2x)"), Color::DarkGray);
     assert!(rows[0].spans.iter().any(|span| span.content == " (2x)"));
+    assert_eq!(projected_fg_at(&rows[1], &config_prefix), Color::DarkGray);
     assert_eq!(projected_fg_at(&rows[1], "[you · tui]"), Color::Red);
     assert_eq!(projected_fg_at(&rows[1], "CONFIG-BODY"), Color::Indexed(210));
     assert_eq!(projected_fg_at(&rows[1], " (3x)"), Color::DarkGray);
     assert!(rows[1].spans.iter().any(|span| span.content == " (3x)"));
+    assert_eq!(
+        texts.iter().filter(|text| text.contains(&model_prefix)).count(),
+        1,
+        "the latest model receipt time is prefixed once at the first position"
+    );
+    assert_eq!(
+        texts.iter().filter(|text| text.contains(&config_prefix)).count(),
+        1,
+        "the latest config receipt time is prefixed once at the first position"
+    );
+    assert!(texts.iter().all(|text| !text.contains(&receipt_prefix(1))));
+    assert!(texts.iter().all(|text| !text.contains(&receipt_prefix(3))));
+    assert!(texts.iter().all(|text| !text.contains(&receipt_prefix(4))));
+
+    let first_render = draw_rows(&mut surface);
+    let second_render = draw_rows(&mut surface);
+    assert_eq!(first_render, second_render, "receipt times are stable on redraw");
+    assert!(rendered(&second_render).contains(&format!("{}[you · tui] MODEL-BODY (2x)", receipt_prefix(2))));
 
     let retained = surface
         .model
@@ -2585,27 +2658,32 @@ async fn operation_folding_survives_hidden_members_with_grouping_none() {
     config.hidden_notifications = vec!["internal.*".to_string()];
     let (mut surface, _sender) = test_surface(&config, 80, 12);
     let prefix_len = "[you · tui]".len();
-    for (kind, body) in [
-        ("visible.kind", "[you · tui] REPEATED-FILTERED"),
-        ("internal.hidden", "[you · tui] HIDDEN-MIDDLE"),
-        ("visible.kind", "[you · tui] REPEATED-FILTERED"),
+    for (step, kind, body) in [
+        (1, "visible.kind", "[you · tui] REPEATED-FILTERED"),
+        (4, "internal.hidden", "[you · tui] HIDDEN-MIDDLE"),
+        (3, "visible.kind", "[you · tui] REPEATED-FILTERED"),
     ] {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                body,
-                false,
-                kind,
-                ActivityStatus::Succeeded,
-                prefix_len,
-            )
-            .await
-            .expect("writes filtered notice");
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            body,
+            kind,
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
     }
     assert_eq!(
         notification_transcript_rows(&surface, 80),
-        vec!["[you · tui] REPEATED-FILTERED (2x)", ""]
+        vec![
+            format!("{}[you · tui] REPEATED-FILTERED (2x)", receipt_prefix(3)),
+            String::new(),
+        ]
     );
+    let filtered = notification_transcript_rows(&surface, 80);
+    assert!(!rendered(&filtered).contains(&receipt_prefix(4)));
+    assert!(!rendered(&filtered).contains(&receipt_prefix(1)));
     assert_eq!(
         surface
             .model
@@ -2629,12 +2707,10 @@ async fn operation_folding_survives_hidden_members_with_grouping_none() {
     assert_eq!(
         notification_transcript_rows(&surface, 80),
         vec![
-            "[you · tui] REPEATED-FILTERED",
-            "",
-            "[you · tui] HIDDEN-MIDDLE",
-            "",
-            "[you · tui] REPEATED-FILTERED",
-            "",
+            format!("{}[you · tui] REPEATED-FILTERED (2x)", receipt_prefix(3)),
+            String::new(),
+            format!("{}[you · tui] HIDDEN-MIDDLE", receipt_prefix(4)),
+            String::new(),
         ]
     );
     assert_eq!(
@@ -2653,49 +2729,70 @@ async fn operation_folding_stops_at_status_kind_and_content_boundaries() {
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 80, 16);
     let prefix_len = "[you · tui]".len();
-    for (notification_kind, status, body) in [
+    for (step, notification_kind, status, body) in [
         (
+            1,
             "kind.one",
             ActivityStatus::Succeeded,
             "[you · tui] SAME-BODY",
         ),
         (
+            2,
             "kind.one",
             ActivityStatus::Succeeded,
             "[you · tui] SAME-BODY",
         ),
         (
+            3,
             "kind.two",
             ActivityStatus::Succeeded,
             "[you · tui] SAME-BODY",
         ),
         (
+            4,
             "kind.two",
             ActivityStatus::Succeeded,
             "[you · tui] SAME-BODY",
         ),
         (
+            5,
             "kind.two",
             ActivityStatus::NoOp,
             "[you · tui] SAME-BODY",
         ),
         (
+            6,
             "kind.two",
             ActivityStatus::NoOp,
             "[you · tui] OTHER-BODY",
         ),
     ] {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                body,
-                false,
-                notification_kind,
-                status,
-                prefix_len,
-            )
-            .await
-            .expect("writes boundary notice");
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            body,
+            notification_kind,
+            status,
+            prefix_len,
+        )
+        .await;
+    }
+    surface
+        .write(OutputKind::Content, "BOUNDARY-ROW", false)
+        .await
+        .expect("writes visible content between regions");
+    for step in 7..=8 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            "[you · tui] SAME-BODY",
+            "kind.one",
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
     }
 
     let rows = surface.model.transcript_visual_lines(80);
@@ -2711,33 +2808,52 @@ async fn operation_folding_stops_at_status_kind_and_content_boundaries() {
     assert_eq!(
         texts,
         vec![
-            "[you · tui] SAME-BODY (2x)",
-            "[you · tui] SAME-BODY (2x)",
-            "[you · tui] SAME-BODY",
-            "[you · tui] OTHER-BODY",
-            "",
+            format!("{}[you · tui] SAME-BODY (2x)", receipt_prefix(2)),
+            format!("{}[you · tui] SAME-BODY (2x)", receipt_prefix(4)),
+            format!("{}[you · tui] SAME-BODY", receipt_prefix(5)),
+            format!("{}[you · tui] OTHER-BODY", receipt_prefix(6)),
+            String::new(),
+            "BOUNDARY-ROW".to_string(),
+            String::new(),
+            format!("{}[you · tui] SAME-BODY (2x)", receipt_prefix(8)),
+            String::new(),
         ]
     );
+    assert_eq!(projected_fg_at(&rows[2], &receipt_prefix(5)), Color::DarkGray);
     assert_eq!(projected_fg_at(&rows[2], "SAME-BODY"), Color::Indexed(248));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("(2x)"))
+            .count(),
+        3,
+        "metadata differences and visible content both delimit folded runs"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("[you · tui] SAME-BODY"))
+            .count(),
+        4
+    );
 }
 
 #[tokio::test]
 async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
     let config = CliConfig::default();
-    let (mut surface, _sender) = test_surface(&config, 14, 10);
+    let (mut surface, _sender) = test_surface(&config, 14, 20);
     let prefix_len = "[you · tui]".len();
-    for _ in 0..2 {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                "[you · tui] WRAPBODYWRAP",
-                false,
-                "wrap.kind",
-                ActivityStatus::Succeeded,
-                prefix_len,
-            )
-            .await
-            .expect("writes wrapping notice");
+    for step in 1..=2 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            "[you · tui] WRAPBODYWRAP",
+            "wrap.kind",
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
     }
 
     let rows = surface.model.transcript_visual_lines(12);
@@ -2750,21 +2866,41 @@ async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
                 .collect::<String>()
         })
         .collect::<Vec<_>>();
+    let prefix = receipt_prefix(2);
+    assert!(
+        texts[0].starts_with(&prefix),
+        "the first wrapped visual row carries the gray receipt time: {texts:?}"
+    );
     assert_eq!(
         texts
             .iter()
-            .filter(|text| text.contains("WRAPBODYWRAP"))
+            .filter(|text| text.contains(prefix.trim()))
             .count(),
-        1
+        1,
+        "the receipt time prefixes only the first wrapped row"
+    );
+    assert_eq!(projected_fg_at(&rows[0], prefix.trim()), Color::DarkGray);
+    let compact = texts.concat().replace(' ', "");
+    assert_eq!(
+        compact.matches("WRAPBODYWRAP").count(),
+        1,
+        "narrow wrapping keeps the body content intact once: {texts:?}"
     );
     let suffix_row = texts
         .iter()
         .position(|text| text.contains("(2x)"))
         .expect("suffix is visible after narrow wrapping");
-    assert_eq!(texts[suffix_row].trim(), "(2x)");
-    assert!(!texts[suffix_row].contains("WRAPBODYWRAP"));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("(2x)"))
+            .count(),
+        1,
+        "the fold suffix appears once after narrow wrapping"
+    );
     assert_eq!(projected_fg_at(&rows[suffix_row], "(2x)"), Color::DarkGray);
     assert!(texts.iter().all(|text| text.chars().count() <= 12));
+    assert!(texts.iter().all(|text| !text.contains(&receipt_prefix(1))));
 
     let retained = surface
         .model
@@ -2783,8 +2919,10 @@ async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
         },
     );
     let narrow_screen = rendered(&draw_rows(&mut surface));
-    assert_eq!(narrow_screen.matches("WRAPBODYWRAP").count(), 1);
+    let narrow_compact = narrow_screen.replace([' ', '\n'], "");
+    assert_eq!(narrow_compact.matches("WRAPBODYWRAP").count(), 1);
     assert!(narrow_screen.contains("(2x)"));
+    assert!(narrow_screen.contains(prefix.trim()));
     let anchor = match surface.model.reading {
         transcript_reading::TranscriptReading::Manual(anchor) => anchor,
         reading => panic!("folded anchor maps to the displayed run: {reading:?}"),
@@ -2795,6 +2933,7 @@ async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
     let wide_screen = rendered(&draw_rows(&mut surface));
     assert_eq!(wide_screen.matches("WRAPBODYWRAP").count(), 1);
     assert!(wide_screen.contains("(2x)"));
+    assert!(wide_screen.contains(&format!("{}[you · tui] WRAPBODYWRAP (2x)", prefix)));
     assert!(matches!(
         surface.model.reading,
         transcript_reading::TranscriptReading::Manual(anchor) if anchor.block == displayed_block
@@ -2802,21 +2941,456 @@ async fn operation_folding_wraps_suffix_and_keeps_folded_anchor() {
 }
 
 #[tokio::test]
+async fn intervening_normal_notices_and_errors_fold_at_first_position_with_latest_time() {
+    let mut config = CliConfig::default();
+    assert!(
+        config.merge_notifications,
+        "merge_notifications defaults to true"
+    );
+    config.notification_grouping = NotificationGrouping::All;
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
+    let prefix_len = "[you · tui]".len();
+    write_operation_at(
+        &mut surface,
+        1,
+        OutputKind::Notice,
+        "[you · tui] ALPHA",
+        "op.alpha",
+        ActivityStatus::Succeeded,
+        prefix_len,
+    )
+    .await;
+    for _ in 0..2 {
+        surface
+            .write(OutputKind::Notice, "ORDINARY-NOTICE", false)
+            .await
+            .expect("writes an ordinary notice");
+    }
+    for _ in 0..2 {
+        surface
+            .write(OutputKind::Error, "ORDINARY-ERROR", false)
+            .await
+            .expect("writes an ordinary error");
+    }
+    write_operation_at(
+        &mut surface,
+        2,
+        OutputKind::Notice,
+        "[you · tui] BETA",
+        "op.beta",
+        ActivityStatus::Succeeded,
+        prefix_len,
+    )
+    .await;
+    write_operation_at(
+        &mut surface,
+        3,
+        OutputKind::Notice,
+        "[you · tui] ALPHA",
+        "op.alpha",
+        ActivityStatus::Succeeded,
+        prefix_len,
+    )
+    .await;
+
+    let rows = surface.model.transcript_visual_lines(80);
+    let texts = rows
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            format!("{}[you · tui] ALPHA (2x)", receipt_prefix(3)),
+            "ORDINARY-NOTICE".to_string(),
+            "ORDINARY-NOTICE".to_string(),
+            "ORDINARY-ERROR".to_string(),
+            "ORDINARY-ERROR".to_string(),
+            format!("{}[you · tui] BETA", receipt_prefix(2)),
+            String::new(),
+        ],
+        "intervening normal notices and errors neither split nor reorder folding"
+    );
+    assert_eq!(projected_fg_at(&rows[0], &receipt_prefix(3)), Color::DarkGray);
+    assert_eq!(projected_fg_at(&rows[0], "[you · tui]"), Color::Yellow);
+    assert_eq!(projected_fg_at(&rows[0], "ALPHA"), Color::Indexed(108));
+    assert_eq!(projected_fg_at(&rows[1], "ORDINARY-NOTICE"), Color::Yellow);
+    assert_eq!(projected_fg_at(&rows[3], "ORDINARY-ERROR"), Color::Red);
+    assert!(texts.iter().all(|text| !text.contains(&receipt_prefix(1))));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "ORDINARY-NOTICE")
+            .count(),
+        2,
+        "ordinary notices are retained and never folded"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "ORDINARY-ERROR")
+            .count(),
+        2,
+        "ordinary errors are retained and never folded"
+    );
+    assert!(texts.iter().all(|text| {
+        text.as_str() == "ORDINARY-NOTICE"
+            || text.as_str() == "ORDINARY-ERROR"
+            || text.is_empty()
+            || text.contains(&receipt_prefix(3))
+            || text.contains(&receipt_prefix(2))
+    }));
+
+    let first_render = draw_rows(&mut surface);
+    let second_render = draw_rows(&mut surface);
+    assert_eq!(first_render, second_render, "receipt times are stable on redraw");
+    assert!(rendered(&second_render)
+        .contains(&format!("{}[you · tui] ALPHA (2x)", receipt_prefix(3))));
+
+    let retained = surface
+        .model
+        .lines
+        .iter()
+        .filter(|line| line.block.is_some())
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retained,
+        vec![
+            "[you · tui] ALPHA",
+            "ORDINARY-NOTICE",
+            "ORDINARY-NOTICE",
+            "ORDINARY-ERROR",
+            "ORDINARY-ERROR",
+            "[you · tui] BETA",
+            "[you · tui] ALPHA",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn hidden_members_do_not_split_or_donate_times_and_visible_content_splits_regions() {
+    let mut config = CliConfig::default();
+    config.hidden_notifications = vec!["internal.hidden".to_string()];
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
+    let prefix_len = "[you · tui]".len();
+    for (step, kind, body) in [
+        (1, "op.visible", "[you · tui] CROSS"),
+        (4, "internal.hidden", "[you · tui] IGNORED"),
+        (2, "op.visible", "[you · tui] CROSS"),
+    ] {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            body,
+            kind,
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
+    }
+    let first_region = notification_transcript_rows(&surface, 80);
+    assert_eq!(
+        first_region,
+        vec![
+            format!("{}[you · tui] CROSS (2x)", receipt_prefix(2)),
+            String::new(),
+        ],
+        "hidden members neither split the region nor supply the displayed time"
+    );
+    assert!(!rendered(&first_region).contains(&receipt_prefix(4)));
+    assert!(!rendered(&first_region).contains(&receipt_prefix(1)));
+
+    surface
+        .write(OutputKind::Content, "VISIBLE-BOUNDARY", false)
+        .await
+        .expect("writes visible content after the first region");
+    write_operation_at(
+        &mut surface,
+        3,
+        OutputKind::Notice,
+        "[you · tui] CROSS",
+        "op.visible",
+        ActivityStatus::Succeeded,
+        prefix_len,
+    )
+    .await;
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            format!("{}[you · tui] CROSS (2x)", receipt_prefix(2)),
+            String::new(),
+            "VISIBLE-BOUNDARY".to_string(),
+            String::new(),
+            format!("{}[you · tui] CROSS", receipt_prefix(3)),
+            String::new(),
+        ],
+        "visible non-notification content starts a fresh fold region"
+    );
+    assert_eq!(
+        surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.operation.is_some())
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn merge_notifications_hot_toggles_expand_and_fold_independently_of_grouping() {
+    let config = CliConfig::default();
+    assert!(config.merge_notifications);
+    let (mut surface, _sender) = test_surface(&config, 80, 12);
+    let prefix_len = "[you · tui]".len();
+    for step in 1..=2 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            "[you · tui] REPEAT",
+            "op.repeat",
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
+    }
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            format!("{}[you · tui] REPEAT (2x)", receipt_prefix(2)),
+            String::new(),
+        ]
+    );
+
+    let mut disabled = config.clone();
+    disabled.merge_notifications = false;
+    surface
+        .model
+        .set_config(&disabled, &SharedFrontendTemplates::default(), false);
+    let expanded = notification_transcript_rows(&surface, 80);
+    assert_eq!(
+        expanded,
+        vec![
+            format!("{}[you · tui] REPEAT", receipt_prefix(1)),
+            format!("{}[you · tui] REPEAT", receipt_prefix(2)),
+            String::new(),
+        ],
+        "disabling merge retains each original receipt time and expands in order"
+    );
+    assert!(expanded.iter().all(|row| !row.contains("(2x)")));
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        expanded,
+        "retained receipt times are stable across reprojection"
+    );
+
+    let mut disabled_none = disabled.clone();
+    disabled_none.notification_grouping = NotificationGrouping::None;
+    surface
+        .model
+        .set_config(&disabled_none, &SharedFrontendTemplates::default(), false);
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            format!("{}[you · tui] REPEAT", receipt_prefix(1)),
+            String::new(),
+            format!("{}[you · tui] REPEAT", receipt_prefix(2)),
+            String::new(),
+        ],
+        "grouping changes spacing without merging while merge_notifications is off"
+    );
+
+    let mut enabled_none = disabled_none.clone();
+    enabled_none.merge_notifications = true;
+    surface
+        .model
+        .set_config(&enabled_none, &SharedFrontendTemplates::default(), false);
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            format!("{}[you · tui] REPEAT (2x)", receipt_prefix(2)),
+            String::new(),
+        ],
+        "merge_notifications folds independently of grouping none"
+    );
+
+    let mut enabled_global = enabled_none.clone();
+    enabled_global.notification_grouping = NotificationGrouping::Global;
+    surface
+        .model
+        .set_config(&enabled_global, &SharedFrontendTemplates::default(), false);
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            format!("{}[you · tui] REPEAT (2x)", receipt_prefix(2)),
+            String::new(),
+        ],
+        "grouping toggles leave an already folded region unchanged"
+    );
+
+    let retained = surface
+        .model
+        .lines
+        .iter()
+        .filter(|line| line.block.is_some())
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(retained, vec!["[you · tui] REPEAT", "[you · tui] REPEAT"]);
+    assert_eq!(
+        surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.operation.is_some())
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn merge_notifications_hot_toggle_preserves_manual_transcript_anchor() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 12);
+    let prefix_len = "[you · tui]".len();
+    for step in 1..=2 {
+        write_operation_at(
+            &mut surface,
+            step,
+            OutputKind::Notice,
+            "[you · tui] ANCHOR-NOTICE",
+            "op.anchor",
+            ActivityStatus::Succeeded,
+            prefix_len,
+        )
+        .await;
+    }
+    let tail = (0..24)
+        .map(|index| format!("TAIL-{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    surface
+        .write(OutputKind::Content, &format!("ANCHOR-ROW\n{tail}"), false)
+        .await
+        .expect("writes transcript content below the notifications");
+    let _ = draw_rows(&mut surface);
+
+    let anchor_line = surface
+        .model
+        .lines
+        .iter()
+        .find(|line| line.text == "ANCHOR-ROW")
+        .expect("retains the anchor row");
+    let anchor = transcript_reading::TranscriptAnchor {
+        block: anchor_line.block.expect("anchor has a transcript block"),
+        source_line: anchor_line.source_line,
+        visual_row: 0,
+    };
+    let layout = transcript_reading::TranscriptLayout::from_surface_width(80);
+    let (_, _, _, target_index, _) = surface
+        .model
+        .transcript_visual_projection(layout, None, Some(anchor), None);
+    let target_index = target_index.expect("anchor appears in the transcript projection");
+    assert!(surface.model.scroll_transcript(ScrollMotion::First));
+    for _ in 0..target_index {
+        assert!(surface.model.scroll_transcript(ScrollMotion::LineDown));
+    }
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(anchor)
+    );
+
+    let mut disabled = config.clone();
+    disabled.merge_notifications = false;
+    surface
+        .model
+        .set_config(&disabled, &SharedFrontendTemplates::default(), false);
+    let expanded = draw_rows(&mut surface);
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(anchor),
+        "disabling merge preserves the manual reading anchor"
+    );
+    assert!(rendered(&expanded).contains("ANCHOR-ROW"));
+
+    surface
+        .model
+        .set_config(&config, &SharedFrontendTemplates::default(), false);
+    let folded = draw_rows(&mut surface);
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(anchor),
+        "re-enabling merge preserves the manual reading anchor"
+    );
+    assert!(rendered(&folded).contains("ANCHOR-ROW"));
+
+    surface
+        .model
+        .set_config(&disabled, &SharedFrontendTemplates::default(), false);
+    let _ = draw_rows(&mut surface);
+    let (displayed_block, member_anchor) = {
+        let retained = surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.operation.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(retained.len(), 2);
+        let displayed_block = retained[0].block.expect("first folded member block");
+        let folded = retained[1];
+        (
+            displayed_block,
+            transcript_reading::TranscriptAnchor {
+                block: folded.block.expect("folded member block"),
+                source_line: folded.source_line,
+                visual_row: 0,
+            },
+        )
+    };
+    surface.model.reading =
+        transcript_reading::TranscriptReading::Manual(member_anchor);
+    let _ = draw_rows(&mut surface);
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(member_anchor),
+        "the folded-away member is visible while merge is disabled"
+    );
+
+    surface
+        .model
+        .set_config(&config, &SharedFrontendTemplates::default(), false);
+    let _ = draw_rows(&mut surface);
+    assert!(
+        matches!(
+            surface.model.reading,
+            transcript_reading::TranscriptReading::Manual(anchor) if anchor.block == displayed_block
+        ),
+        "a manual anchor on a folded member maps to the displayed run"
+    );
+}
+
+#[tokio::test]
 async fn notification_grouping_reprojection_preserves_manual_transcript_anchor() {
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 80, 12);
     for index in 0..8 {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                &format!("GLOBAL-{index:02}"),
-                false,
-                "global.visible",
-                ActivityStatus::Succeeded,
-                0,
-            )
-            .await
-            .expect("writes global notification");
+        write_operation_at(
+            &mut surface,
+            index as i64 + 1,
+            OutputKind::Notice,
+            &format!("GLOBAL-{index:02}"),
+            "global.visible",
+            ActivityStatus::Succeeded,
+            0,
+        )
+        .await;
         surface
             .write(OutputKind::Notice, &format!("NORMAL-{index:02}"), false)
             .await
@@ -2890,17 +3464,16 @@ async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
         .write(OutputKind::Content, "TRANSCRIPT-PREFIX", false)
         .await
         .expect("writes transcript prefix");
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "TOP-ANCHOR-NOTIFICATION",
-            false,
-            "config.reload",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("writes typed top notification");
+    write_operation_at(
+        &mut surface,
+        1,
+        OutputKind::Notice,
+        "TOP-ANCHOR-NOTIFICATION",
+        "config.reload",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
     let transcript = (0..36)
         .map(|line| format!("TRANSCRIPT-ROW-{line:02}"))
         .collect::<Vec<_>>()
@@ -2986,17 +3559,16 @@ async fn operation_notices_leave_private_popup_reading_unchanged_across_filterin
     };
     let baseline = draw_rows(&mut surface);
     for index in 0..24 {
-        surface
-            .write_operation(
-                OutputKind::Notice,
-                &format!("END-CLAMP-NOTIFICATION-{index:02}"),
-                false,
-                "config.reload",
-                ActivityStatus::Succeeded,
-                0,
-            )
-            .await
-            .expect("writes typed notification to chat");
+        write_operation_at(
+            &mut surface,
+            index as i64 + 1,
+            OutputKind::Notice,
+            &format!("END-CLAMP-NOTIFICATION-{index:02}"),
+            "config.reload",
+            ActivityStatus::Succeeded,
+            0,
+        )
+        .await;
     }
     let rows = draw_rows(&mut surface);
     assert_eq!(rows, baseline, "chat notices never enter the popup");
@@ -4289,17 +4861,16 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
     assert_eq!(surface.model.reading, parent_reading);
     assert_eq!(surface.model.input, "unchanged parent draft");
 
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "INDEPENDENT-NOTIFICATION",
-            false,
-            "config.reload",
-            ActivityStatus::Succeeded,
-            0,
-        )
-        .await
-        .expect("delivers an independent notification");
+    write_operation_at(
+        &mut surface,
+        1,
+        OutputKind::Notice,
+        "INDEPENDENT-NOTIFICATION",
+        "config.reload",
+        ActivityStatus::Succeeded,
+        0,
+    )
+    .await;
     surface.show_subagent(&view);
     assert!(!rendered(&draw_rows(&mut surface)).contains("INDEPENDENT-NOTIFICATION"));
     let mut stopped_view = view.clone();

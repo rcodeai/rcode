@@ -40,7 +40,9 @@ use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::{OnceCell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1368,7 +1370,15 @@ fn validated_divider_color(config: &CliConfig) -> Color {
     )
 }
 
+pub(super) fn format_receipt_hms(timestamp: jiff::Timestamp) -> String {
+    status_format::format_receipt_hms(timestamp)
+}
+
 fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
+    wrap_str_words_with_lead(text, max_width, 0)
+}
+
+fn wrap_str_words_with_lead(text: &str, max_width: usize, lead_width: usize) -> Vec<&str> {
     if max_width == 0 {
         return Vec::new();
     }
@@ -1378,9 +1388,10 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
 
     let mut lines = Vec::new();
     let mut line_start = 0;
-    let mut current_width: usize = 0;
+    let mut current_width: usize = lead_width;
     let mut has_non_whitespace = false;
     let mut last_ws: Option<(usize, usize, usize)> = None;
+    let mut lead_active = lead_width > 0;
 
     for (index, ch) in text.char_indices() {
         let char_end = index + ch.len_utf8();
@@ -1397,6 +1408,7 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
                 current_width = 0;
                 has_non_whitespace = false;
                 last_ws = None;
+                lead_active = false;
                 consume = false;
                 break;
             }
@@ -1405,6 +1417,7 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
                 line_start = ws_end;
                 current_width = width_after_ws;
                 has_non_whitespace = index > ws_end;
+                lead_active = false;
                 continue;
             }
             if index > line_start {
@@ -1413,6 +1426,17 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
                 current_width = 0;
                 has_non_whitespace = false;
                 last_ws = None;
+                lead_active = false;
+                break;
+            }
+            if lead_active {
+                lines.push("");
+                line_start = index;
+                current_width = 0;
+                has_non_whitespace = false;
+                last_ws = None;
+                lead_active = false;
+                continue;
             }
             break;
         }
@@ -1441,20 +1465,33 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
 }
 
 fn wrap_str_verbatim(text: &str, max_width: usize) -> Vec<&str> {
+    wrap_str_verbatim_with_lead(text, max_width, 0)
+}
+
+fn wrap_str_verbatim_with_lead(text: &str, max_width: usize, lead_width: usize) -> Vec<&str> {
     if max_width == 0 {
         return Vec::new();
     }
     let mut lines = Vec::new();
     let mut start = 0;
-    let mut width: usize = 0;
+    let mut width: usize = lead_width;
+    let mut lead_active = lead_width > 0;
     let mut offset = 0;
     let line = Line::raw(text);
     for grapheme in line.styled_graphemes(Style::default()) {
         let grapheme_width = str_display_width(grapheme.symbol);
-        if offset > start && width.saturating_add(grapheme_width) > max_width {
-            lines.push(&text[start..offset]);
-            start = offset;
-            width = 0;
+        if width.saturating_add(grapheme_width) > max_width {
+            if offset > start {
+                lines.push(&text[start..offset]);
+                start = offset;
+                width = 0;
+                lead_active = false;
+            } else if lead_active {
+                lines.push("");
+                start = offset;
+                width = 0;
+                lead_active = false;
+            }
         }
         width = width.saturating_add(grapheme_width);
         offset += grapheme.symbol.len();
@@ -1571,6 +1608,8 @@ struct TuiLine {
     hidden: bool,
     notification_kind: Option<&'static str>,
     operation: Option<OperationMeta>,
+    // Captured local `HH:mm:ss` receipt clock retained once per operation notice.
+    receipt_time: Option<Arc<str>>,
     formatted: Option<Arc<StyledText>>,
     formatted_range: Option<Range<usize>>,
 
@@ -1601,6 +1640,7 @@ impl TuiLine {
             hidden: false,
             notification_kind: None,
             operation: None,
+            receipt_time: None,
             formatted: None,
             formatted_range: None,
         }
@@ -1623,6 +1663,7 @@ impl TuiLine {
             hidden: false,
             notification_kind: None,
             operation: None,
+            receipt_time: None,
             formatted: None,
             formatted_range: None,
         }
@@ -1751,11 +1792,16 @@ fn quote_prefix_spans(
     (spans, width)
 }
 
-fn wrap_row_text<'a>(row: &markdown::Row, text: &'a str, width: usize) -> Vec<&'a str> {
+fn wrap_row_text_with_lead<'a>(
+    row: &markdown::Row,
+    text: &'a str,
+    width: usize,
+    first_lead_width: usize,
+) -> Vec<&'a str> {
     if row.preserve_whitespace {
-        wrap_str_verbatim(text, width)
+        wrap_str_verbatim_with_lead(text, width, first_lead_width)
     } else {
-        wrap_str_words(text, width)
+        wrap_str_words_with_lead(text, width, first_lead_width)
     }
 }
 
@@ -1764,11 +1810,20 @@ fn wrap_row_visual_lines(
     width: usize,
     highlight: bool,
 ) -> Vec<Vec<Span<'static>>> {
+    wrap_row_visual_lines_with_lead(row, width, highlight, 0)
+}
+
+fn wrap_row_visual_lines_with_lead(
+    row: &markdown::Row,
+    width: usize,
+    highlight: bool,
+    first_lead_width: usize,
+) -> Vec<Vec<Span<'static>>> {
     if width == 0 {
         return Vec::new();
     }
     let Some((quote_start, quote_end)) = locate_quote_prefix(row) else {
-        return wrap_row_text(row, &row.text, width)
+        return wrap_row_text_with_lead(row, &row.text, width, first_lead_width)
             .into_iter()
             .map(|text| owned_row_spans(row, text, highlight))
             .collect();
@@ -1789,13 +1844,14 @@ fn wrap_row_visual_lines(
     if lead_width
         .saturating_add(quote_width)
         .saturating_add(body_min_width)
+        .saturating_add(first_lead_width)
         <= width
     {
         let budget = width - lead_width - quote_width;
         let mut lines = Vec::new();
         let mut first_prefix = Some(owned_row_spans(row, &row.text[..quote_end], highlight));
         let indent = " ".repeat(lead_width);
-        for text in wrap_row_text(row, body, budget) {
+        for text in wrap_row_text_with_lead(row, body, budget, first_lead_width) {
             let mut spans = match first_prefix.take() {
                 Some(prefix) => prefix,
                 None => {
@@ -1814,15 +1870,17 @@ fn wrap_row_visual_lines(
         return lines;
     }
     let mut lines = Vec::new();
+    let mut remaining_lead = first_lead_width;
     if !lead.is_empty() {
-        for text in wrap_row_text(row, lead, width) {
+        for text in wrap_row_text_with_lead(row, lead, width, remaining_lead) {
             lines.push(owned_row_spans(row, text, highlight));
         }
+        remaining_lead = 0;
     }
-    let max_prefix = width.saturating_sub(body_min_width);
+    let max_prefix = width.saturating_sub(body_min_width.saturating_add(remaining_lead));
     let (quote_spans, clamped) = quote_prefix_spans(&row.quote_prefix, max_prefix);
     let budget = width.saturating_sub(clamped).max(1);
-    for text in wrap_row_text(row, body, budget) {
+    for text in wrap_row_text_with_lead(row, body, budget, remaining_lead) {
         let mut spans = Vec::with_capacity(quote_spans.len() + 1);
         spans.extend(
             quote_spans
@@ -1885,6 +1943,7 @@ struct FoldedMember {
 struct OperationFolding {
     runs: HashMap<u64, Vec<FoldedMember>>,
     membership: HashMap<u64, (u64, usize)>,
+    display_times: HashMap<u64, Arc<str>>,
 }
 
 impl OperationFolding {
@@ -1894,6 +1953,10 @@ impl OperationFolding {
 
     fn members(&self, block: u64) -> &[FoldedMember] {
         self.runs.get(&block).map_or(&[], Vec::as_slice)
+    }
+
+    fn display_time(&self, block: u64) -> Option<&str> {
+        self.display_times.get(&block).map(|time| &**time)
     }
 
     fn target(
@@ -1910,6 +1973,51 @@ impl OperationFolding {
                 }
             })
     }
+}
+
+fn activity_status_key(status: ActivityStatus) -> u8 {
+    match status {
+        ActivityStatus::Succeeded => 0,
+        ActivityStatus::NoOp => 1,
+        ActivityStatus::Partial => 2,
+        ActivityStatus::Failed => 3,
+        ActivityStatus::Cancelled => 4,
+    }
+}
+
+fn line_kind_key(kind: LineKind) -> u8 {
+    match kind {
+        LineKind::Text => 0,
+        LineKind::Notice => 1,
+        LineKind::Error => 2,
+        LineKind::Thinking => 3,
+    }
+}
+
+/// Hashes the rendered identity of one operation-notice block, excluding receipt time.
+fn operation_block_hash(
+    lines: &[TuiLine],
+    blocks: &HashMap<u64, Vec<usize>>,
+    block: u64,
+) -> Option<u64> {
+    let indices = blocks.get(&block)?;
+    let mut hasher = DefaultHasher::new();
+    indices.len().hash(&mut hasher);
+    for &index in indices {
+        let line = &lines[index];
+        line.text.hash(&mut hasher);
+        line_kind_key(line.kind).hash(&mut hasher);
+        line.notification_kind.hash(&mut hasher);
+        match line.operation {
+            Some(operation) => {
+                1u8.hash(&mut hasher);
+                activity_status_key(operation.status).hash(&mut hasher);
+                operation.prefix_len.hash(&mut hasher);
+            }
+            None => 0u8.hash(&mut hasher),
+        }
+    }
+    Some(hasher.finish())
 }
 
 fn operation_blocks_match(
@@ -6161,10 +6269,13 @@ struct TuiModel {
     tool_summaries: Vec<ToolPresentation>,
     hidden_notifications: Vec<String>,
     notification_grouping: NotificationGrouping,
+    merge_notifications: bool,
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
     tool_spinner_frame: usize,
     tool_spinner_visible: bool,
     has_rendered: bool,
+    #[cfg(test)]
+    receipt_time_override: Option<jiff::Timestamp>,
     #[cfg(test)]
     render_count: usize,
     #[cfg(test)]
@@ -6251,10 +6362,13 @@ impl TuiModel {
             tool_summaries: Vec::new(),
             hidden_notifications: config.hidden_notifications.clone(),
             notification_grouping: config.notification_grouping,
+            merge_notifications: config.merge_notifications,
             filter_anchor: None,
             tool_spinner_frame: 0,
             tool_spinner_visible: false,
             has_rendered: false,
+            #[cfg(test)]
+            receipt_time_override: None,
             #[cfg(test)]
             render_count: 0,
             #[cfg(test)]
@@ -6279,7 +6393,10 @@ impl TuiModel {
         let hidden_notifications_changed = self.hidden_notifications != config.hidden_notifications;
         let notification_grouping_changed =
             self.notification_grouping != config.notification_grouping;
-        if hidden_notifications_changed || notification_grouping_changed {
+        let merge_notifications_changed =
+            self.merge_notifications != config.merge_notifications;
+        if hidden_notifications_changed || notification_grouping_changed || merge_notifications_changed
+        {
             if self.filter_anchor.is_none() {
                 self.filter_anchor = match self.reading {
                     transcript_reading::TranscriptReading::Manual(anchor) => Some(anchor),
@@ -6294,7 +6411,15 @@ impl TuiModel {
         if notification_grouping_changed {
             self.notification_grouping = config.notification_grouping;
         }
-        if hidden_notifications_changed || notification_grouping_changed {
+        if merge_notifications_changed {
+            self.merge_notifications = config.merge_notifications;
+            if let Some(inspection) = self.subagent_inspection.as_mut() {
+                inspection.transcript.merge_notifications = self.merge_notifications;
+                inspection.transcript.projection.invalidate();
+            }
+        }
+        if hidden_notifications_changed || notification_grouping_changed || merge_notifications_changed
+        {
             self.projection.invalidate();
             visual_changed |= !transcript_hidden_by_overlay;
         }
@@ -6596,6 +6721,7 @@ impl TuiModel {
                 self.show_tool_output,
                 self.tool_result_mode,
                 self.notification_grouping,
+                self.merge_notifications,
                 &self.hidden_notifications,
                 &self.turn_footer,
             );
@@ -7165,6 +7291,18 @@ impl TuiModel {
         );
         self.projection.invalidate();
     }
+    #[cfg(test)]
+    fn receipt_now(&self) -> jiff::Timestamp {
+        self.receipt_time_override
+            .clone()
+            .unwrap_or_else(jiff::Timestamp::now)
+    }
+
+    #[cfg(not(test))]
+    fn receipt_now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+
     fn push_operation(
         &mut self,
         kind: OutputKind,
@@ -7177,6 +7315,7 @@ impl TuiModel {
         if content.is_empty() {
             return false;
         }
+        let receipt: Arc<str> = Arc::from(format_receipt_hms(self.receipt_now()));
         let line_kind = match kind {
             OutputKind::Content => LineKind::Text,
             OutputKind::Notice => LineKind::Notice,
@@ -7195,13 +7334,33 @@ impl TuiModel {
             Some(OperationMeta { status, prefix_len }),
         );
         let last_block = self.streams.next_block;
-        for line in &mut self.lines {
+        let scan_start = if existing_block.is_some() {
+            0
+        } else {
+            let mut start = self.lines.len();
+            while start > 0 {
+                let line = &self.lines[start - 1];
+                let recent = line.block.is_some_and(|block| block >= first_block)
+                    || (line.block.is_none()
+                        && line.display_order.1 == 2
+                        && line.display_order.0 >= first_block);
+                if !recent {
+                    break;
+                }
+                start -= 1;
+            }
+            start
+        };
+        for line in &mut self.lines[scan_start..] {
             if line.block.is_some_and(|block| (first_block..=last_block).contains(&block))
                 || (line.block.is_none()
                     && line.display_order.1 == 2
                     && (first_block..=last_block).contains(&line.display_order.0))
             {
                 line.notification_kind = Some(notification_kind);
+                if line.block.is_some() {
+                    line.receipt_time = Some(Arc::clone(&receipt));
+                }
             }
         }
         true
@@ -9474,9 +9633,11 @@ impl TuiModel {
         let mut folds = OperationFolding::default();
         let mut hinted_turns: HashSet<&str> = HashSet::new();
         let mut operation_lines: Option<HashMap<u64, Vec<usize>>> = None;
-        let mut run: Option<(u64, usize)> = None;
-        for index in 0..self.lines.len() {
-            let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+        let mut processed_blocks: HashSet<u64> = HashSet::new();
+        let mut region_reps: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
+        for position in 0..self.lines.len() {
+            let index = ordered.get(position).copied().unwrap_or(position);
+            let line = &self.lines[index];
             if line.notification_kind.is_some_and(|kind| {
                 notification_is_hidden(&self.hidden_notifications, kind)
             }) {
@@ -9490,7 +9651,7 @@ impl TuiModel {
                     continue;
                 };
                 if hinted_turns.insert(turn) {
-                    run = None;
+                    region_reps.clear();
                 }
                 continue;
             }
@@ -9498,8 +9659,27 @@ impl TuiModel {
                 continue;
             }
             let block = line.block.expect("block line");
-            if line.operation.is_some() && line.notification_kind.is_some() {
-                let lines_by_block = operation_lines.get_or_insert_with(|| {
+            if notification_category(line).is_none() {
+                if self.merge_notifications {
+                    region_reps.clear();
+                }
+                continue;
+            }
+            if line.operation.is_none() || line.notification_kind.is_none() {
+                continue;
+            }
+            if !processed_blocks.insert(block) {
+                continue;
+            }
+            let receipt = line.receipt_time.clone();
+            if !self.merge_notifications {
+                if let Some(receipt) = receipt {
+                    folds.display_times.insert(block, receipt);
+                }
+                continue;
+            }
+            let lines_by_block: &HashMap<u64, Vec<usize>> =
+                operation_lines.get_or_insert_with(|| {
                     let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
                     for (line_index, line) in self.lines.iter().enumerate() {
                         if line.operation.is_some() {
@@ -9510,22 +9690,37 @@ impl TuiModel {
                     }
                     map
                 });
-                match run {
-                    Some((rep_block, rep_source_line))
-                        if operation_blocks_match(&self.lines, lines_by_block, rep_block, block) =>
-                    {
-                        folds.runs.entry(rep_block).or_default().push(FoldedMember {
-                            block,
-                            source_line: line.source_line,
-                        });
-                        folds.membership.insert(block, (rep_block, rep_source_line));
-                    }
-                    _ => {
-                        run = Some((block, line.source_line));
-                    }
+            let hash = operation_block_hash(&self.lines, lines_by_block, block);
+            let matching_rep = hash.and_then(|hash| {
+                region_reps.get(&hash).and_then(|candidates| {
+                    candidates.iter().copied().find(|&(rep_block, _)| {
+                        operation_blocks_match(&self.lines, lines_by_block, rep_block, block)
+                    })
+                })
+            });
+            if let Some((rep_block, rep_source_line)) = matching_rep {
+                folds
+                    .runs
+                    .entry(rep_block)
+                    .or_default()
+                    .push(FoldedMember {
+                        block,
+                        source_line: line.source_line,
+                    });
+                folds.membership.insert(block, (rep_block, rep_source_line));
+                if let Some(receipt) = receipt {
+                    folds.display_times.insert(rep_block, receipt);
                 }
             } else {
-                run = None;
+                if let Some(hash) = hash {
+                    region_reps
+                        .entry(hash)
+                        .or_default()
+                        .push((block, line.source_line));
+                }
+                if let Some(receipt) = receipt {
+                    folds.display_times.insert(block, receipt);
+                }
             }
         }
         folds
@@ -9663,6 +9858,17 @@ impl TuiModel {
                 continue;
             }
             let folded_members = operation_folds.members(block);
+            let receipt_prefix = (line.operation.is_some() && line.notification_kind.is_some())
+                .then(|| operation_folds.display_time(block))
+                .flatten()
+                .map(|hms| format!("{hms} "));
+            let receipt_width = receipt_prefix
+                .as_deref()
+                .map(str_display_width)
+                .unwrap_or(0);
+            let receipt_style = Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::DIM);
             let user = line.user;
             let category = notification_category(line);
             if let Some(category) = category {
@@ -9834,7 +10040,23 @@ impl TuiModel {
                 for item in items {
                     match item {
                         markdown::Item::Line(row) => {
-                            for spans in wrap_row_visual_lines(row, content_width, self.highlight) {
+                            let starts_block = *emitted == 0;
+                            let lead = if starts_block { receipt_width } else { 0 };
+                            let wrapped = wrap_row_visual_lines_with_lead(
+                                row,
+                                content_width,
+                                self.highlight,
+                                lead,
+                            );
+                            for (row_position, mut spans) in wrapped.into_iter().enumerate() {
+                                if starts_block && row_position == 0 {
+                                    if let Some(prefix) = receipt_prefix.as_deref() {
+                                        spans.insert(
+                                            0,
+                                            Span::styled(prefix.to_string(), receipt_style),
+                                        );
+                                    }
+                                }
                                 last_row_width = Some(
                                     spans
                                         .iter()
@@ -9893,7 +10115,10 @@ impl TuiModel {
                             }
                             for row_index in 0..table.row_count() {
                                 for row in table.layout_row(row_index, table_width) {
-                                    for text in wrap_str_verbatim(&row.text, table_width) {
+                                    let lead = if *emitted == 0 { receipt_width } else { 0 };
+                                    for text in
+                                        wrap_str_verbatim_with_lead(&row.text, table_width, lead)
+                                    {
                                         if !text.trim().is_empty() {
                                             visible_text = true;
                                             if line.answer {
@@ -9901,10 +10126,28 @@ impl TuiModel {
                                             }
                                         }
                                         let first_visual = *emitted == 0;
+                                        let receipt_span = if first_visual {
+                                            receipt_prefix.as_deref().map(|prefix| {
+                                                Span::styled(
+                                                    prefix.to_string(),
+                                                    receipt_style,
+                                                )
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let receipt_extra = receipt_span
+                                            .as_ref()
+                                            .map(|span| str_display_width(span.content.as_ref()))
+                                            .unwrap_or(0);
                                         last_row_width = Some(
-                                            str_display_width(text).saturating_add(
-                                                if prefix_fits { prefix_width } else { 0 },
-                                            ),
+                                            str_display_width(text)
+                                                .saturating_add(if prefix_fits {
+                                                    prefix_width
+                                                } else {
+                                                    0
+                                                })
+                                                .saturating_add(receipt_extra),
                                         );
                                         push_projected_transcript_row(
                                             &mut visual_lines,
@@ -9917,7 +10160,7 @@ impl TuiModel {
                                             || {
                                                 let spans =
                                                     owned_row_spans(&row, text, self.highlight);
-                                                if let Some(prompt) =
+                                                let mut line = if let Some(prompt) =
                                                     prompt.filter(|_| prefix_fits)
                                                 {
                                                     let mut prefixed = Vec::with_capacity(
@@ -9934,7 +10177,11 @@ impl TuiModel {
                                                     Line::from(prefixed)
                                                 } else {
                                                     Line::from(spans)
+                                                };
+                                                if let Some(span) = receipt_span {
+                                                    line.spans.insert(0, span);
                                                 }
+                                                line
                                             },
                                         );
                                         *emitted += 1;
@@ -9947,14 +10194,30 @@ impl TuiModel {
             } else if let (Some(formatted), Some(formatted_range)) =
                 (&line.formatted, &line.formatted_range)
             {
-                for text in wrap_str_words(line.text.as_str(), content_width) {
+                let starts_block = *emitted == 0;
+                let lead = if starts_block { receipt_width } else { 0 };
+                let wrapped =
+                    wrap_str_words_with_lead(line.text.as_str(), content_width, lead);
+                for (row_position, text) in wrapped.into_iter().enumerate() {
                     if !text.trim().is_empty() {
                         visible_text = true;
                     }
                     let offset = text.as_ptr() as usize - line.text.as_ptr() as usize;
                     let range = formatted_range.start + offset
                         ..formatted_range.start + offset + text.len();
-                    last_row_width = Some(str_display_width(text));
+                    let receipt_span = if starts_block && row_position == 0 {
+                        receipt_prefix
+                            .as_deref()
+                            .map(|prefix| Span::styled(prefix.to_string(), receipt_style))
+                    } else {
+                        None
+                    };
+                    let receipt_extra = receipt_span
+                        .as_ref()
+                        .map(|span| str_display_width(span.content.as_ref()))
+                        .unwrap_or(0);
+                    last_row_width =
+                        Some(str_display_width(text).saturating_add(receipt_extra));
                     push_projected_transcript_row(
                         &mut visual_lines,
                         &mut active_user,
@@ -9963,20 +10226,41 @@ impl TuiModel {
                         line.source_line,
                         user,
                         folded_members,
-                        || styled_text_range_line(formatted, &range),
+                        || {
+                            let mut line = styled_text_range_line(formatted, &range);
+                            if let Some(span) = receipt_span {
+                                line.spans.insert(0, span);
+                            }
+                            line
+                        },
                     );
                     *emitted += 1;
                 }
             } else {
-                let wrapped = wrap_str_words(line.text.as_str(), content_width);
-                for text in wrapped {
+                let starts_block = *emitted == 0;
+                let lead = if starts_block { receipt_width } else { 0 };
+                let wrapped =
+                    wrap_str_words_with_lead(line.text.as_str(), content_width, lead);
+                for (row_position, text) in wrapped.into_iter().enumerate() {
                     if !text.trim().is_empty() {
                         visible_text = true;
                         if line.answer {
                             answer_visible = true;
                         }
                     }
-                    last_row_width = Some(str_display_width(text));
+                    let receipt_span = if starts_block && row_position == 0 {
+                        receipt_prefix
+                            .as_deref()
+                            .map(|prefix| Span::styled(prefix.to_string(), receipt_style))
+                    } else {
+                        None
+                    };
+                    let receipt_extra = receipt_span
+                        .as_ref()
+                        .map(|span| str_display_width(span.content.as_ref()))
+                        .unwrap_or(0);
+                    last_row_width =
+                        Some(str_display_width(text).saturating_add(receipt_extra));
                     push_projected_transcript_row(
                         &mut visual_lines,
                         &mut active_user,
@@ -9985,7 +10269,14 @@ impl TuiModel {
                         line.source_line,
                         user,
                         folded_members,
-                        || Line::from(vec![Span::styled(text, transcript_line_style(line))]),
+                        || {
+                            let mut spans = Vec::with_capacity(2);
+                            if let Some(span) = receipt_span {
+                                spans.push(span);
+                            }
+                            spans.push(Span::styled(text, transcript_line_style(line)));
+                            Line::from(spans)
+                        },
                     );
                     *emitted += 1;
                 }

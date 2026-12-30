@@ -113,12 +113,15 @@ TUI-only list of patterns hiding matching global operation-message notices from 
 Synthetic example (illustrative, not a default): `hidden_notifications = ["model.catalog.refresh", "config.*"]`.
 "##;
 
-const NOTIFICATION_GROUPING_GUIDE: &str = r##"### Values
-TUI transcript spacing policy for adjacent notifications after `hidden_notifications` filtering. Each visible `operation.message` is a global notification; other notice and error blocks are normal notifications. `global` groups adjacent global notifications; `normal` groups adjacent normal notifications; `all` groups any adjacent notifications including mixed categories; `none` puts every notification in its own group. Ineligible content breaks a group. Group members have no blank line between them, with one blank at group boundaries and none synthetically before the first content.
+const NOTIFICATION_VIEW_GUIDE: &str = r##"### Grouping
+`frontend.cli.notification_grouping` is a TUI transcript spacing policy for adjacent notifications after `hidden_notifications` filtering. Each visible `operation.message` is a global notification; other notice and error blocks are normal notifications. `global` groups adjacent global notifications; `normal` groups adjacent normal notifications; `all` groups any adjacent notifications including mixed categories; `none` puts every notification in its own group. Ineligible content breaks a group. Group members have no blank line between them, with one blank at group boundaries and none synthetically before the first content. Any value other than `global`, `normal`, `all`, or `none` rejects the candidate.
 
-Changes are hot-reloadable and immediately reproject retained TUI chat while preserving reading position; retention, filtering, overlay layout, Plain output, and daemon delivery are unchanged. Any value other than `global`, `normal`, `all`, or `none` rejects the candidate.
+### Repetition folding
+`frontend.cli.merge_notifications` is a strict boolean (default `true`) that folds repeated visible operation notices within each notification region. TUI operation notices carry a gray local `HH:mm:ss ` receipt timestamp captured once on receipt. After visibility filtering and before spacing and wrapping, each maximal sequence of visible notifications forms one region; only visible non-notification content ends a region, while normal notices and errors neither change nor split it. When enabled, operation notices with identical rendered label, complete body, kind, and status appear once per region at the first occurrence's position with the last occurrence's receipt time; N > 1 appends a separate gray ` (Nx)` count span. Timestamps are excluded from equality. When disabled, each original notice keeps its own time.
 
-Synthetic example (illustrative, not a default): `notification_grouping = "all"`.
+Both changes are hot-reloadable and immediately reproject retained TUI chat while preserving reading position. Grouping changes only generated spacing; folding preserves label and body styles, source notices, and folded members' anchors independently of grouping, including `none`. Neither field alters filtering, the other's policy, timestamps, retention, overlay layout, Plain output, or daemon delivery.
+
+Synthetic examples (illustrative, not defaults): `notification_grouping = "all"`, `merge_notifications = false`.
 "##;
 
 const TOOL_OUTPUT_GUIDE: &str = r##"### Scope and interaction
@@ -611,6 +614,18 @@ const NOTIFICATION_GROUPING_PRESENTATION: PresentationKey = PresentationKey::new
     "frontend.cli.notification_grouping",
     PATH_NOTIFICATION_GROUPING,
 );
+const FIELD_MERGE_NOTIFICATIONS: FieldKey =
+    FieldKey::new("frontend.cli.merge_notifications");
+const PATH_MERGE_NOTIFICATIONS: FieldPath =
+    FieldPath::new(&["frontend", "cli", "merge_notifications"]);
+const MERGE_NOTIFICATIONS_DEFAULT: FactKey<bool> =
+    FactKey::new("frontend.cli.merge_notifications.default");
+const MERGE_NOTIFICATIONS_FINAL: FactKey<bool> =
+    FactKey::new("frontend.cli.merge_notifications.final");
+const MERGE_NOTIFICATIONS_PRESENTATION: PresentationKey = PresentationKey::new(
+    "frontend.cli.merge_notifications",
+    PATH_MERGE_NOTIFICATIONS,
+);
 
 #[cfg(feature = "tui")]
 const FIELD_KEYBINDING_SUBMIT: FieldKey = FieldKey::new("frontend.cli.keybindings.submit");
@@ -847,6 +862,7 @@ impl CliBindings {
                 show_subagent_tree: *cli.get(&SUBAGENT_TREE_FINAL)?,
                 hidden_notifications: (*cli.get(&HIDDEN_NOTIFICATIONS_FINAL)?).clone(),
                 notification_grouping: *cli.get(&NOTIFICATION_GROUPING_FINAL)?,
+                merge_notifications: *cli.get(&MERGE_NOTIFICATIONS_FINAL)?,
                 show_tool_output: *cli.get(&TOOL_OUTPUT_FINAL)?,
                 tool_result_mode: *cli.get(&TOOL_RESULT_MODE_FINAL)?,
                 show_thinking: *cli.get(&SHOW_THINKING_FINAL)?,
@@ -983,6 +999,15 @@ fn cli_declaration() -> OwnerDeclaration {
             PATH_NOTIFICATION_GROUPING,
             NOTIFICATION_GROUPING_DEFAULT.id(),
             NOTIFICATION_GROUPING_FINAL.id(),
+            FieldNull::Reject,
+            safe,
+            ordinary,
+        ),
+        declared_field(
+            FIELD_MERGE_NOTIFICATIONS,
+            PATH_MERGE_NOTIFICATIONS,
+            MERGE_NOTIFICATIONS_DEFAULT.id(),
+            MERGE_NOTIFICATIONS_FINAL.id(),
             FieldNull::Reject,
             safe,
             ordinary,
@@ -1390,6 +1415,15 @@ declare_string_facts!(
     "frontend.cli.divider_color",
     CliConfig::default().divider_color
 );
+declare_bool_facts!(
+    default_merge_notifications,
+    final_merge_notifications,
+    MERGE_NOTIFICATIONS_DEFAULT,
+    FIELD_MERGE_NOTIFICATIONS,
+    "frontend.cli.merge_notifications",
+    CliConfig::default().merge_notifications
+);
+
 fn default_notification_grouping(
     _: &Candidate<'_>,
     _: &DeclaredInputs<'_>,
@@ -1747,6 +1781,15 @@ fn register_cli_facts(
         default_notification_grouping,
         final_notification_grouping
     );
+    register_string_or_bool_pair!(
+        owner,
+        context,
+        MERGE_NOTIFICATIONS_DEFAULT,
+        MERGE_NOTIFICATIONS_FINAL,
+        FIELD_MERGE_NOTIFICATIONS,
+        default_merge_notifications,
+        final_merge_notifications
+    );
 
     #[cfg(feature = "tui")]
     {
@@ -1919,7 +1962,17 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         NOTIFICATION_GROUPING_DEFAULT,
         NOTIFICATION_GROUPING_FINAL,
         FIELD_NOTIFICATION_GROUPING,
-        NOTIFICATION_GROUPING_GUIDE
+        NOTIFICATION_VIEW_GUIDE
+    );
+    register_presentation!(
+        owner,
+        MERGE_NOTIFICATIONS_PRESENTATION,
+        "fold repeated visible TUI operation notifications within each region",
+        InputSyntax::Bool,
+        MERGE_NOTIFICATIONS_DEFAULT,
+        MERGE_NOTIFICATIONS_FINAL,
+        FIELD_MERGE_NOTIFICATIONS,
+        NOTIFICATION_VIEW_GUIDE
     );
     register_presentation!(
         owner,
@@ -2412,6 +2465,16 @@ fn present_cli_config(
             PATH_NOTIFICATION_GROUPING,
             render_notification_grouping,
         )?;
+    } else if key == MERGE_NOTIFICATIONS_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &MERGE_NOTIFICATIONS_DEFAULT,
+            &MERGE_NOTIFICATIONS_FINAL,
+            PATH_MERGE_NOTIFICATIONS,
+            render_bool,
+        )?;
     } else if key == HIDDEN_NOTIFICATIONS_PRESENTATION {
         register_presentation_row(
             payload,
@@ -2599,12 +2662,20 @@ mod tests {
             "frontend.cli.divider_color",
             "frontend.cli.hidden_notifications",
             "frontend.cli.notification_grouping",
+            "frontend.cli.merge_notifications",
             "frontend.cli.show_tool_output",
             "frontend.cli.tool_result_mode",
             "frontend.cli.show_thinking",
         ] {
             assert!(find(key).guide().is_some(), "{key} needs a guide");
         }
+        let grouping_guide = find("frontend.cli.notification_grouping")
+            .guide()
+            .expect("grouping guide");
+        let merge_guide = find("frontend.cli.merge_notifications")
+            .guide()
+            .expect("merge guide");
+        assert_eq!(grouping_guide, merge_guide);
         for key in [
             "frontend.cli.enable_syntax_highlighting",
             "frontend.cli.enable_mouse_scroll",
@@ -2625,7 +2696,7 @@ mod tests {
             "frontend.cli.keybindings.quit",
         ] {
             let guide = find(key).guide().expect("keybinding guide");
-            assert!(std::ptr::eq(guide.as_ptr(), KEYBINDING_GUIDE.as_ptr()));
+            assert_eq!(guide, KEYBINDING_GUIDE);
         }
     }
 
@@ -3120,6 +3191,121 @@ mod tests {
         ));
         assert!(matches!(&row.pending, Disclosure::Known(None)));
         assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
+    }
+
+    #[tokio::test]
+    async fn merge_notifications_binding_and_config_editor_projection_are_registered() {
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&owner_scope, &test_context())
+            .expect("CLI bindings register");
+
+        let defaults = bindings
+            .resolve(owner_scope.config())
+            .expect("default CLI config resolves");
+        assert!(defaults.cli.merge_notifications);
+        assert_eq!(
+            defaults.cli.notification_grouping,
+            NotificationGrouping::Global
+        );
+
+        let graph = bindings.verify().expect("owner graph verifies");
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &MERGE_NOTIFICATIONS_PRESENTATION)
+            .expect("merge notifications presentation is registered")
+            .clone();
+        assert_eq!(
+            metadata.key().path().segments(),
+            PATH_MERGE_NOTIFICATIONS.segments()
+        );
+        assert_eq!(
+            metadata.description(),
+            "fold repeated visible TUI operation notifications within each region"
+        );
+        assert_eq!(metadata.syntax(), Some(InputSyntax::Bool));
+        assert!(metadata.restart_paths().is_empty());
+        let grouping_metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &NOTIFICATION_GROUPING_PRESENTATION)
+            .expect("notification grouping presentation is registered");
+        let merge_guide = metadata.guide().expect("merge guide is registered");
+        let grouping_guide = grouping_metadata.guide().expect("grouping guide is registered");
+        assert_eq!(merge_guide, grouping_guide);
+
+        let snapshot = scope_with_frontend(json!({
+            "cli": { "merge_notifications": false }
+        }))
+        .config();
+        let configured = bindings
+            .resolve(Arc::clone(&snapshot))
+            .expect("configured merge_notifications resolves");
+        assert!(!configured.cli.merge_notifications);
+        assert_eq!(
+            configured.cli.notification_grouping,
+            NotificationGrouping::Global,
+            "merge_notifications changes independently of notification_grouping"
+        );
+
+        let field_sources = metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence {
+                path: *field.path(),
+                source: SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        let evidence = PresentationEvidence::from_exact_view(
+            Arc::clone(&snapshot),
+            EvidenceSet::new(
+                field_sources,
+                Some(PendingObservation::from_core_admission(
+                    Arc::clone(&snapshot),
+                    Vec::new(),
+                )),
+            ),
+        );
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            Arc::clone(&snapshot),
+            evidence,
+        );
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata,
+        };
+        let batch = PresentationBatch::new(vec![(request, input)], graph)
+            .expect("effective request binds to graph");
+        let rows = batch
+            .dispatch(&owner_scope)
+            .await
+            .expect("merge notifications config projects safely");
+        let row = rows
+            .first()
+            .expect("merge notifications row is projected");
+
+        assert!(matches!(
+            &row.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "true"
+        ));
+        assert!(matches!(
+            &row.effective,
+            Disclosure::Known(value) if value.as_str() == "false"
+        ));
+        assert!(matches!(
+            &row.apply,
+            Disclosure::Known(ApplyTiming::Immediate)
+        ));
+        assert!(matches!(&row.pending, Disclosure::Known(None)));
+        assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
+
+        let invalid = scope_with_frontend(json!({
+            "cli": { "merge_notifications": "true" }
+        }))
+        .config();
+        assert!(bindings.resolve(invalid).is_err());
     }
 
     #[tokio::test]

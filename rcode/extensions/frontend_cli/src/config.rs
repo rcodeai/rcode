@@ -197,7 +197,8 @@ fn cli_field_guidance(path: &'static str) -> &'static str {
         | "frontend.cli.enable_mouse_scroll"
         | "frontend.cli.show_subagent_tree"
         | "frontend.cli.show_tool_output"
-        | "frontend.cli.show_thinking" => "use true or false",
+        | "frontend.cli.show_thinking"
+        | "frontend.cli.merge_notifications" => "use true or false",
         "frontend.cli.hidden_notifications" => "use an array of strings",
         "frontend.cli.notification_grouping" => {
             "use one of global, normal, all, or none"
@@ -343,6 +344,7 @@ fn validate_cli_field_types(section: &Value) -> Result<(), ConfigReadError> {
         ("show_subagent_tree", "frontend.cli.show_subagent_tree"),
         ("show_tool_output", "frontend.cli.show_tool_output"),
         ("show_thinking", "frontend.cli.show_thinking"),
+        ("merge_notifications", "frontend.cli.merge_notifications"),
     ] {
         match object.get(key) {
             None | Some(Value::Bool(_)) => {}
@@ -528,6 +530,9 @@ pub struct CliConfig {
     pub hidden_notifications: Vec<String>,
     /// TUI transcript grouping policy; valid values are `global`, `normal`, `all`, and `none`.
     pub notification_grouping: NotificationGrouping,
+    /// Default true; folds repeated visible TUI operation notices within each notification
+    /// region (`CLI-API-02`, `CLI-API-06`).
+    pub merge_notifications: bool,
     /// Renders tool start/completion notices and raw tool output chunks.
     pub show_tool_output: bool,
     /// TUI-only final tool result frame detail; `show_tool_output` remains the master switch.
@@ -552,6 +557,7 @@ impl Default for CliConfig {
             show_subagent_tree: true,
             hidden_notifications: Vec::new(),
             notification_grouping: NotificationGrouping::default(),
+            merge_notifications: true,
             show_tool_output: true,
             tool_result_mode: ToolResultMode::default(),
             show_thinking: false,
@@ -805,6 +811,49 @@ mod tests {
                 value
             );
         }
+    }
+
+    #[test]
+    fn merge_notifications_defaults_to_true_and_only_accepts_booleans() {
+        let absent =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert!(absent.cli.merge_notifications);
+
+        let omitted = read(json!({}), Some("/home/user")).expect("omitted field defaults");
+        assert!(omitted.cli.merge_notifications);
+
+        let serialized =
+            serde_json::to_value(CliConfig::default()).expect("CLI config serializes");
+        assert_eq!(serialized["merge_notifications"], true);
+
+        let disabled = read(
+            json!({ "merge_notifications": false }),
+            Some("/home/user"),
+        )
+        .expect("explicit false deserializes");
+        assert!(!disabled.cli.merge_notifications);
+        assert_eq!(
+            disabled.cli.notification_grouping,
+            NotificationGrouping::Global,
+            "disabling merging leaves grouping unchanged"
+        );
+
+        for value in [json!("true"), json!(1), json!(null), json!([])] {
+            let error = read(
+                json!({ "merge_notifications": value }),
+                Some("/home/user"),
+            )
+            .expect_err("non-boolean merging rejects");
+            let ConfigReadError::CliField("frontend.cli.merge_notifications") = error else {
+                panic!("invalid merge_notifications must be a typed CLI field error");
+            };
+        }
+        let diagnostic =
+            ConfigReadError::CliField("frontend.cli.merge_notifications").into_diagnostic();
+        assert_eq!(diagnostic.owner(), CLI_OWNER);
+        assert_eq!(diagnostic.field(), "frontend.cli.merge_notifications");
+        assert_eq!(diagnostic.code(), "invalid_type");
+        assert_eq!(diagnostic.guidance(), "use true or false");
     }
 
     #[test]

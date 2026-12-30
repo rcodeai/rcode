@@ -304,7 +304,7 @@ Transient session errors and turn notices are separate local TUI notification ro
 
 For catalog discovery, a successful provider result is merged into and committed to the safe snapshot before `models.updated` is published. For an admitted explicit refresh, the single aggregate `operation.message` with kind `model.catalog.refresh` follows the selected providers' successful `models.updated` publication attempts.
 
-An automatic successful provider load likewise publishes its per-provider update before its summary.
+Automatic discovery groups the provider loads admitted by one scheduling pass into one batch. After all batch members terminate and all successful per-provider `models.updated` attempts finish, the producer makes one aggregate `operation.message` with kind `model.catalog.refresh`, trusted source `internal`, and no operation ID. It reports the number of successful and failed providers and the summed model count of successful updates only. Cancelled or superseded outcomes are not counted, and an empty or entirely cancelled/superseded batch is silent.
 
 Failed, cancelled, stale, or superseded discovery does not publish `models.updated`; an admitted explicit refresh still has one terminal summary. These are publisher-attempt ordering rules, not a replay or cross-topic delivery guarantee. `models.updated` is only a wake-up hint; read the catalog again to get model rows.
 

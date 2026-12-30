@@ -538,6 +538,24 @@ pub(super) fn format_presentation_timestamp(
     format_presentation_timestamp_at(ts, Timestamp::now())
 }
 
+/// Formats an instant as the local 24-hour `HH:mm:ss` receipt clock (`CLI-API-06`).
+///
+/// Reuses the presentation timestamp local-zone projection so receipt clocks and inline
+/// timestamps agree on the client timezone and fallback behavior.
+pub(super) fn format_receipt_hms(timestamp: Timestamp) -> String {
+    let Ok(unix_ms) = u64::try_from(timestamp.as_millisecond()) else {
+        return String::new();
+    };
+    format_presentation_timestamp_at(
+        rcode_protocol::PresentationTimestamp {
+            unix_ms,
+            pattern: Some("HH:mm:ss"),
+            zone: None,
+        },
+        timestamp,
+    )
+}
+
 /// Formats an inline presentation timestamp directive relative to `now`.
 ///
 /// Spec: PROTO-API-09, CLI-API-07

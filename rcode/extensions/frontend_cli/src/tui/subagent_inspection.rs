@@ -351,6 +351,7 @@ impl SubagentInspection {
         show_tool_output: bool,
         tool_result_mode: ToolResultMode,
         notification_grouping: NotificationGrouping,
+        merge_notifications: bool,
         hidden_notifications: &[String],
         turn_footer: &[String],
     ) -> bool {
@@ -374,6 +375,11 @@ impl SubagentInspection {
         self.transcript.show_tool_output = show_tool_output;
         if self.transcript.notification_grouping != notification_grouping {
             self.transcript.notification_grouping = notification_grouping;
+            self.transcript.projection.invalidate();
+            changed = true;
+        }
+        if self.transcript.merge_notifications != merge_notifications {
+            self.transcript.merge_notifications = merge_notifications;
             self.transcript.projection.invalidate();
             changed = true;
         }
@@ -405,6 +411,7 @@ impl SubagentInspection {
             parent.tool_result_mode = tool_result_mode;
             parent.config_tool_result_mode = tool_result_mode;
             parent.notification_grouping = notification_grouping;
+            parent.merge_notifications = merge_notifications;
             parent.hidden_notifications.clear();
             parent
                 .hidden_notifications
@@ -563,6 +570,7 @@ fn new_child_transcript(parent: &TuiModel) -> Box<TuiModel> {
     transcript.tool_result_mode = parent.tool_result_mode;
     transcript.config_tool_result_mode = parent.config_tool_result_mode;
     transcript.notification_grouping = parent.notification_grouping;
+    transcript.merge_notifications = parent.merge_notifications;
     transcript.hidden_notifications.clone_from(&parent.hidden_notifications);
     transcript.turn_footer.clone_from(&parent.turn_footer);
     transcript.tool_spinner_frame = parent.tool_spinner_frame;

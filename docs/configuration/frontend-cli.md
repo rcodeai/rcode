@@ -57,6 +57,7 @@ show_thinking = false
 
 hidden_notifications = []
 notification_grouping = "all"
+merge_notifications = true
 
 [frontend.cli.keybindings]
 submit = "enter"
@@ -86,6 +87,16 @@ Notifications outside the selected category remain individual groups. Group memb
 Grouping changes generated spacing only: it preserves authored blank rows, message content, order, colors, and the reading anchor. A hot-reload change immediately reprojects retained TUI rows while preserving the reading position. It does not alter filtering or retention, result-overlay layout, Plain output, or daemon delivery.
 
 For example, set `notification_grouping = "all"` to group adjacent notifications across both categories. (`CLI-API-02`, `CLI-API-07`.)
+
+## TUI notification merging
+
+`merge_notifications` is a strict boolean defaulting to `true`. It affects TUI operation notices only and works independently of `notification_grouping`, including when grouping is `none`.
+
+Each TUI operation notice captures its local receipt time once and prefixes its first line with a gray 24-hour `HH:mm:ss `, unchanged on redraw. After visibility filtering and before spacing and wrapping, each maximal sequence of visible notifications forms one region. Only visible non-notification content ends a region; normal notices and errors remain unchanged and neither create nor split a region.
+
+When `merge_notifications = true`, operation notices with identical rendered label, complete body, kind, and status appear once per region in the first occurrence's position with the last occurrence's receipt time. Timestamps are excluded from equality. For more than one occurrence, a separate gray ` (Nx)` span is appended with the decimal total. When `false`, each original notice is displayed with its own time. Label and body styles, source notices, and folded members' anchors are preserved.
+
+Both `merge_notifications` and `notification_grouping` are hot-reloadable and immediately reproject retained TUI rows while preserving the manual reading position. Changing `merge_notifications` does not alter filtering, grouping spacing, timestamps, or retention, and Plain output and daemon delivery are unchanged. (`CLI-API-02`, `CLI-API-06`, `CLI-API-07`.)
 
 Transient session errors and turn notices render in TUI as `[session · <source>] <message>`, where `<source>` is `llm` or `turn`, using the global notification prefix/body palette and Markdown rules. The same projection applies to child LLM errors in subagent inspection (`CLI-API-06`).
 
@@ -597,7 +608,7 @@ Prompt and template literals are public for private inspection even when persona
 The frontend owner's public fields are:
 
 - the shared `frontend.top_status_bar`, `frontend.status_bar`, and `frontend.turn_footer` templates;
-- the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `tool_result_mode`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`;
+- the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `tool_result_mode`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`, `merge_notifications`;
 - TUI keybindings when built with TUI.
 
 The same selector and protected policy apply with or without the Loader, and without the Loader only owner-attested source-independent built-in defaults can be shown.

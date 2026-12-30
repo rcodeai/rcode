@@ -98,6 +98,7 @@ pub(super) struct TranscriptProjection {
     show_tool_output: bool,
     tool_result_mode: ToolResultMode,
     notification_grouping: NotificationGrouping,
+    merge_notifications: bool,
     total: usize,
     start: usize,
     rows: Vec<CachedVisualRow>,
@@ -120,6 +121,7 @@ impl TranscriptProjection {
             && self.show_tool_output == model.show_tool_output
             && self.tool_result_mode == model.tool_result_mode
             && self.notification_grouping == model.notification_grouping
+            && self.merge_notifications == model.merge_notifications
     }
 
     fn install(
@@ -131,6 +133,7 @@ impl TranscriptProjection {
         show_tool_output: bool,
         tool_result_mode: ToolResultMode,
         notification_grouping: NotificationGrouping,
+        merge_notifications: bool,
         total: usize,
         rows: Vec<ProjectedVisualRow>,
     ) {
@@ -141,6 +144,7 @@ impl TranscriptProjection {
         self.show_tool_output = show_tool_output;
         self.tool_result_mode = tool_result_mode;
         self.notification_grouping = notification_grouping;
+        self.merge_notifications = merge_notifications;
         self.total = total;
         self.start = rows.first().map_or(total, |row| row.index);
         self.rows.clear();
@@ -259,6 +263,7 @@ impl TuiModel {
                     self.show_tool_output,
                     self.tool_result_mode,
                     self.notification_grouping,
+                    self.merge_notifications,
                     total,
                     rows,
                 );
@@ -287,6 +292,7 @@ impl TuiModel {
                     self.show_tool_output,
                     self.tool_result_mode,
                     self.notification_grouping,
+                    self.merge_notifications,
                     total,
                     rows,
                 );
@@ -311,6 +317,7 @@ impl TuiModel {
             self.show_tool_output,
             self.tool_result_mode,
             self.notification_grouping,
+            self.merge_notifications,
             total,
             rows,
         );
@@ -407,6 +414,7 @@ impl TuiModel {
             self.show_tool_output,
             self.tool_result_mode,
             self.notification_grouping,
+            self.merge_notifications,
             total,
             rows,
         );
