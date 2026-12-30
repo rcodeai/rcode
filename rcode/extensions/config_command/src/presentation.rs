@@ -8,7 +8,7 @@ use rcode_config_contract::{
     SourceFlags,
 };
 use rcode_core::{ConfigDiagnostic, ConfigPath, CoreError, Scope};
-use rcode_protocol::{CommandSpec, Presentation};
+use rcode_protocol::{CommandInvocation, CommandSpec, Presentation};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ const LOADER_DEFAULTS_UNAVAILABLE: &str =
     "Configuration loader is unavailable; only owner-attested defaults can be shown.";
 const NO_SAFE_SETTINGS: &str = "No safely presentable settings.";
 const NO_REGISTERED_SETTINGS: &str = "No settings are registered for safe display.";
+const NO_FILTER_MATCH: &str = "No safely presentable settings match the requested filters.";
 const NO_SAFE_SETTING: &str =
     "No safe setting is registered for that path. Use /config show without a path to browse registered settings.";
 const REGISTERED_BUT_WITHHELD: &str =
@@ -86,6 +87,160 @@ impl Rendered {
             presentation: Presentation::popup(String::new()),
             is_error: false,
         }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ShowFilters {
+    source: Option<SourceFilter>,
+    apply: Option<ApplyFilter>,
+    pending: Option<bool>,
+    origin: Option<bool>,
+    default: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum SourceFilter {
+    BuiltInDefault,
+    PresetDefault,
+    File,
+    PresetOverride,
+    EnvironmentOverride,
+    ExtensionOverride,
+    TemporaryOverlay,
+    SessionOverride,
+    AgentOverride,
+}
+
+#[derive(Clone, Copy)]
+enum ApplyFilter {
+    Immediate,
+    NextUse,
+    NextTurn,
+    NewSession,
+    Restart,
+    OwnerDefined,
+}
+
+impl SourceFilter {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "built-in-default" => Self::BuiltInDefault,
+            "preset-default" => Self::PresetDefault,
+            "file" => Self::File,
+            "preset-override" => Self::PresetOverride,
+            "environment-override" => Self::EnvironmentOverride,
+            "extension-override" => Self::ExtensionOverride,
+            "temporary-overlay" => Self::TemporaryOverlay,
+            "session-override" => Self::SessionOverride,
+            "agent-override" => Self::AgentOverride,
+            _ => return None,
+        })
+    }
+
+    fn matches(self, flags: SourceFlags) -> bool {
+        match self {
+            Self::BuiltInDefault => flags.built_in_default,
+            Self::PresetDefault => flags.preset_default,
+            Self::File => flags.file,
+            Self::PresetOverride => flags.preset_override,
+            Self::EnvironmentOverride => flags.environment_override,
+            Self::ExtensionOverride => flags.extension_override,
+            Self::TemporaryOverlay => flags.temporary_overlay,
+            Self::SessionOverride => flags.session_override,
+            Self::AgentOverride => flags.agent_override,
+        }
+    }
+}
+
+impl ApplyFilter {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "immediate" => Self::Immediate,
+            "next-use" => Self::NextUse,
+            "next-turn" => Self::NextTurn,
+            "new-session" => Self::NewSession,
+            "restart" => Self::Restart,
+            "owner-defined" => Self::OwnerDefined,
+            _ => return None,
+        })
+    }
+
+    fn matches(self, apply: rcode_config_contract::ApplyTiming) -> bool {
+        use rcode_config_contract::ApplyTiming;
+        match (self, apply) {
+            (Self::Immediate, ApplyTiming::Immediate)
+            | (Self::NextUse, ApplyTiming::NextUse)
+            | (Self::NextTurn, ApplyTiming::NextTurn)
+            | (Self::NewSession, ApplyTiming::NewSession)
+            | (Self::Restart, ApplyTiming::Restart)
+            | (Self::OwnerDefined, ApplyTiming::OwnerDefined(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl ShowFilters {
+    /// Projects only supplied option occurrences from a strictly parsed show invocation (`CCM-API-02`).
+    pub(super) fn from_invocation(invocation: &CommandInvocation) -> Option<Self> {
+        let mut filters = Self::default();
+        for option in &invocation.options {
+            let value = option.value.as_deref()?;
+            match option.name.as_str() {
+                "source" => filters.source = Some(SourceFilter::parse(value)?),
+                "apply" => filters.apply = Some(ApplyFilter::parse(value)?),
+                "pending" => filters.pending = Some(parse_presence(value)?),
+                "origin" => filters.origin = Some(parse_presence(value)?),
+                "default" => filters.default = Some(parse_presence(value)?),
+                _ => return None,
+            }
+        }
+        Some(filters)
+    }
+
+    fn is_filtered(self) -> bool {
+        self.source.is_some()
+            || self.apply.is_some()
+            || self.pending.is_some()
+            || self.origin.is_some()
+            || self.default.is_some()
+    }
+
+    fn matches(self, row: &PresentationRow) -> bool {
+        let source = match (self.source, &row.source) {
+            (None, _) => true,
+            (Some(filter), Disclosure::Known(flags)) => filter.matches(*flags),
+            (Some(_), Disclosure::Withheld) => false,
+        };
+        let apply = match (self.apply, &row.apply) {
+            (None, _) => true,
+            (Some(filter), Disclosure::Known(apply)) => filter.matches(*apply),
+            (Some(_), Disclosure::Withheld) => false,
+        };
+        source
+            && apply
+            && presence_matches(self.pending, &row.pending)
+            && presence_matches(self.origin, &row.origin)
+            && presence_matches(self.default, &row.default)
+    }
+}
+
+fn parse_presence(value: &str) -> Option<bool> {
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn presence_matches(
+    expected: Option<bool>,
+    field: &Disclosure<Option<SafeDisplayValue>>,
+) -> bool {
+    match expected {
+        None => true,
+        Some(true) => matches!(field, Disclosure::Known(Some(_))),
+        Some(false) => matches!(field, Disclosure::Known(None)),
     }
 }
 
@@ -284,16 +439,16 @@ fn suggested_action(error: &EditorError, action: EditorAction) -> &'static str {
     }
 }
 
-pub(super) async fn show(scope: &Scope, path: Option<&str>) -> Rendered {
+pub(super) async fn show(scope: &Scope, path: Option<&str>, filters: ShowFilters) -> Rendered {
     let path_supplied = path.is_some();
     let field = path.and_then(canonical_show_field);
     if let Some(editor) = scope.service::<dyn ConfigEditor>() {
         return match editor.inspect(path.map(str::to_owned)).await {
-            Ok(inspection) => render_inspection(&inspection, path_supplied, field.as_deref()),
+            Ok(inspection) => render_inspection(&inspection, path_supplied, field.as_deref(), filters),
             Err(error) => editor_error(&error, EditorAction::Show, field.as_deref()),
         };
     }
-    show_owner_defaults(scope, path).await
+    show_owner_defaults(scope, path, filters).await
 }
 
 pub(super) async fn status(scope: &Scope) -> Rendered {
@@ -352,8 +507,12 @@ fn render_inspection(
     inspection: &Inspection,
     path_supplied: bool,
     field: Option<&str>,
+    filters: ShowFilters,
 ) -> Rendered {
     if let Some(nested) = &inspection.nested {
+        if filters.is_filtered() {
+            return no_filter_match_output();
+        }
         return render_nested_member(nested);
     }
     if inspection.rows.is_empty() && inspection.protected.is_empty() {
@@ -362,6 +521,17 @@ fn render_inspection(
             Some(InspectionUnavailable::Withheld) => withheld_output(path_supplied, field),
             None => unavailable_inspection_output(path_supplied, field),
         };
+    }
+    if filters.is_filtered() {
+        let rows: Vec<&PresentationRow> = inspection
+            .rows
+            .iter()
+            .filter(|row| filters.matches(row))
+            .collect();
+        if rows.is_empty() {
+            return no_filter_match_output();
+        }
+        return render_show_rows(rows, &[], true, path_supplied);
     }
     let mut rendered = render_show(&inspection.rows, &inspection.protected, true, path_supplied);
     if matches!(inspection.unavailable, Some(InspectionUnavailable::Withheld)) {
@@ -412,6 +582,16 @@ fn render_show(
     include_effective: bool,
     path_supplied: bool,
 ) -> Rendered {
+    render_show_rows(rows.iter(), protected, include_effective, path_supplied)
+}
+
+fn render_show_rows<'a>(
+    rows: impl IntoIterator<Item = &'a PresentationRow>,
+    protected: &[ProtectedEntry],
+    include_effective: bool,
+    path_supplied: bool,
+) -> Rendered {
+    let rows: Vec<&PresentationRow> = rows.into_iter().collect();
     if rows.is_empty() && protected.is_empty() {
         return no_safe_output(path_supplied);
     }
@@ -424,7 +604,7 @@ fn render_show(
             Role::Heading,
         );
         push_static(&mut rendered.presentation, "\n\n");
-        render_row_groups(&mut rendered.presentation, rows, include_effective);
+        render_row_groups(&mut rendered.presentation, &rows, include_effective);
     }
     if !protected.is_empty() {
         if !rows.is_empty() {
@@ -443,11 +623,11 @@ fn render_show(
 
 fn render_row_groups(
     presentation: &mut Presentation,
-    rows: &[PresentationRow],
+    rows: &[&PresentationRow],
     include_effective: bool,
 ) {
     let mut groups: BTreeMap<&'static [&'static str], Vec<&PresentationRow>> = BTreeMap::new();
-    for row in rows {
+    for &row in rows {
         let segments: &'static [&'static str] = row.key.path().segments();
         let Some((_, parent)) = segments.split_last() else {
             continue;
@@ -929,6 +1109,10 @@ fn no_safe_output(path_supplied: bool) -> Rendered {
     }
 }
 
+fn no_filter_match_output() -> Rendered {
+    Rendered::message(NO_FILTER_MATCH, Role::Notice, false)
+}
+
 fn unavailable_inspection_output(path_supplied: bool, field: Option<&str>) -> Rendered {
     let text = if path_supplied {
         "No safely presentable setting is available."
@@ -1014,7 +1198,7 @@ pub(super) fn canonical_editor_field(raw: &str) -> Option<String> {
         .map(|path| canonical_field_path(&path))
 }
 
-async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> Rendered {
+async fn show_owner_defaults(scope: &Scope, path: Option<&str>, filters: ShowFilters) -> Rendered {
     let path_supplied = path.is_some();
     let parsed = match path {
         Some(raw) => match parse_editor_show_path(raw) {
@@ -1069,6 +1253,16 @@ async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> Rendered {
     };
     if rows.is_empty() && protected.is_empty() {
         return withheld_output(path_supplied, field);
+    }
+    if filters.is_filtered() {
+        let rows: Vec<&PresentationRow> = rows
+            .iter()
+            .filter(|row| filters.matches(row))
+            .collect();
+        if rows.is_empty() {
+            return no_filter_match_output();
+        }
+        return render_show_rows(rows, &[], false, path_supplied);
     }
     render_show(&rows, &protected, false, path_supplied)
 }
@@ -1487,6 +1681,7 @@ extra = <hidden>
             },
             true,
             Some(&canonical),
+            ShowFilters::default(),
         );
         let withheld = render_inspection(
             &Inspection {
@@ -1497,6 +1692,7 @@ extra = <hidden>
             },
             true,
             Some(&canonical),
+            ShowFilters::default(),
         );
         let unregistered_text = unregistered.presentation.plain_text();
         let withheld_text = withheld.presentation.plain_text();
@@ -1515,6 +1711,7 @@ extra = <hidden>
             },
             true,
             None,
+            ShowFilters::default(),
         );
         assert!(!missing_field.presentation.plain_text().contains("Field:"));
     }
@@ -1534,7 +1731,7 @@ extra = <hidden>
                 ]),
             }),
         };
-        let result = render_inspection(&inspection, true, None);
+        let result = render_inspection(&inspection, true, None, ShowFilters::default());
         let text = result.presentation.plain_text();
         assert!(result.presentation.quote_blocks);
         assert!(text.contains("[providers.\"é.key\"]"));
@@ -1566,7 +1763,7 @@ extra = <hidden>
                 ]),
             }),
         };
-        let rendered = render_inspection(&inspection, true, None);
+        let rendered = render_inspection(&inspection, true, None, ShowFilters::default());
         let text = rendered.presentation.plain_text();
         assert!(text.contains("servers = <array of tables>"));
         assert_eq!(text.matches("[[section.servers]] (effective)").count(), 2);
@@ -2092,5 +2289,136 @@ root = <table> (default: none; apply: immediate; source: file)
             "> > [frontend.\"theme.{red}\".\"line\\n\\u001B[2J\"] (effective:"
         ));
         assert!(rendered.presentation.template.contains("{{bold}}"));
+    }
+
+    #[test]
+    fn filtered_show_matches_sources_apply_variants_and_presence_tri_state() {
+        let mut multi = row("multi");
+        multi.key = PresentationKey::new("multi", FieldPath::new(&["test", "multi"]));
+        multi.source = Disclosure::Known(SourceFlags {
+            built_in_default: true,
+            file: true,
+            ..SourceFlags::default()
+        });
+        multi.pending = Disclosure::Known(Some(SafeDisplayValue::boolean(false)));
+        multi.origin = Disclosure::Known(None);
+        multi.default = Disclosure::Known(Some(SafeDisplayValue::boolean(false)));
+
+        let mut overlay = row("overlay");
+        overlay.key = PresentationKey::new("overlay", FieldPath::new(&["test", "overlay"]));
+        overlay.source = Disclosure::Known(SourceFlags {
+            temporary_overlay: true,
+            ..SourceFlags::default()
+        });
+        overlay.pending_source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        overlay.origin_source = Disclosure::Known(SourceFlags {
+            built_in_default: true,
+            ..SourceFlags::default()
+        });
+        overlay.apply = Disclosure::Known(ApplyTiming::OwnerDefined("alpha"));
+        overlay.pending = Disclosure::Known(None);
+        overlay.origin = Disclosure::Known(Some(SafeDisplayValue::string("prior")));
+        overlay.default = Disclosure::Known(None);
+
+        let mut withheld = row("withheld");
+        withheld.key = PresentationKey::new("withheld", FieldPath::new(&["test", "withheld"]));
+        withheld.source = Disclosure::Known(SourceFlags {
+            environment_override: true,
+            ..SourceFlags::default()
+        });
+        withheld.apply = Disclosure::Known(ApplyTiming::OwnerDefined("beta"));
+        withheld.pending = Disclosure::Withheld;
+        withheld.origin = Disclosure::Withheld;
+        withheld.default = Disclosure::Withheld;
+
+        let mut next_turn = row("next_turn");
+        next_turn.key = PresentationKey::new("next_turn", FieldPath::new(&["test", "next_turn"]));
+        next_turn.source = Disclosure::Known(SourceFlags {
+            agent_override: true,
+            ..SourceFlags::default()
+        });
+        next_turn.apply = Disclosure::Known(ApplyTiming::NextTurn);
+        next_turn.pending = Disclosure::Known(Some(SafeDisplayValue::string("pending")));
+        next_turn.origin = Disclosure::Known(None);
+        next_turn.default = Disclosure::Known(Some(SafeDisplayValue::string("default")));
+
+        let rows = [multi, overlay, withheld, next_turn];
+        let keys_for = |filters: ShowFilters| -> Vec<&'static str> {
+            rows.iter()
+                .filter(|row| filters.matches(row))
+                .map(|row| row.key.name())
+                .collect()
+        };
+        let source = |value| ShowFilters {
+            source: Some(SourceFilter::parse(value).expect("source choice")),
+            ..ShowFilters::default()
+        };
+        let apply = |value| ShowFilters {
+            apply: Some(ApplyFilter::parse(value).expect("apply choice")),
+            ..ShowFilters::default()
+        };
+
+        assert_eq!(keys_for(ShowFilters::default()), vec!["multi", "overlay", "withheld", "next_turn"]);
+        assert_eq!(keys_for(source("file")), vec!["multi"]);
+        assert_eq!(keys_for(source("built-in-default")), vec!["multi"]);
+        assert_eq!(keys_for(source("temporary-overlay")), vec!["overlay"]);
+        assert_eq!(keys_for(source("environment-override")), vec!["withheld"]);
+        assert_eq!(keys_for(source("agent-override")), vec!["next_turn"]);
+        assert!(keys_for(source("session-override")).is_empty());
+        assert_eq!(keys_for(apply("immediate")), vec!["multi"]);
+        assert_eq!(keys_for(apply("owner-defined")), vec!["overlay", "withheld"]);
+        assert_eq!(keys_for(apply("next-turn")), vec!["next_turn"]);
+        assert!(keys_for(apply("restart")).is_empty());
+        assert_eq!(
+            keys_for(ShowFilters { pending: Some(true), ..ShowFilters::default() }),
+            vec!["multi", "next_turn"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters { pending: Some(false), ..ShowFilters::default() }),
+            vec!["overlay"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters { origin: Some(true), ..ShowFilters::default() }),
+            vec!["overlay"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters { origin: Some(false), ..ShowFilters::default() }),
+            vec!["multi", "next_turn"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters { default: Some(true), ..ShowFilters::default() }),
+            vec!["multi", "next_turn"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters { default: Some(false), ..ShowFilters::default() }),
+            vec!["overlay"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters {
+                source: Some(SourceFilter::File),
+                pending: Some(true),
+                ..ShowFilters::default()
+            }),
+            vec!["multi"]
+        );
+        assert_eq!(
+            keys_for(ShowFilters {
+                apply: Some(ApplyFilter::OwnerDefined),
+                default: Some(false),
+                ..ShowFilters::default()
+            }),
+            vec!["overlay"]
+        );
+        assert!(keys_for(ShowFilters {
+            apply: Some(ApplyFilter::OwnerDefined),
+            default: Some(true),
+            ..ShowFilters::default()
+        })
+        .is_empty());
+        assert!(!ShowFilters::default().is_filtered());
+        assert!(source("file").is_filtered());
     }
 }

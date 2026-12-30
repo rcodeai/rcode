@@ -470,7 +470,7 @@ See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completi
 
 Without Loader, `/config reload` returns fixed unavailable feedback. Status is value-free, and `/config show` is not a raw configuration dump.
 
-`/config show [path]` selects verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only.
+`/config show [path] [options]` selects verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only. Optional `--source`, `--apply`, `--pending`, `--origin`, and `--default` filters combine with the path and each other using AND; see [configuration loader filtering](/configuration/config-loader#filtering-config-show) for accepted values, boolean presence semantics, and pending versus restart.
 
 Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive.
 

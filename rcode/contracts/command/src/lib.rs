@@ -495,6 +495,7 @@ pub fn config_command_spec() -> CommandSpec {
     for index in [0, 1, 2, 4, 5, 6] {
         spec.grammar.alternatives[index].input_policy = Some(persistent_policy);
     }
+    spec.grammar.alternatives[1].options = config_show_options();
     spec
 }
 
@@ -698,6 +699,81 @@ fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
     }
 }
 
+fn config_show_options() -> Vec<CommandOptionSpec> {
+    vec![
+        choice_option(
+            "source",
+            "Filter settings by their effective source",
+            &[
+                ("built-in-default", "Value from the owner's built-in default"),
+                ("preset-default", "Value from a preset default"),
+                ("file", "Value from the active configuration file"),
+                ("preset-override", "Value from a preset override"),
+                ("environment-override", "Value from an environment override"),
+                ("extension-override", "Value from an extension override"),
+                ("temporary-overlay", "Value from a temporary overlay"),
+                ("session-override", "Value from a session override"),
+                ("agent-override", "Value from an agent override"),
+            ],
+        ),
+        choice_option(
+            "apply",
+            "Filter settings by their apply timing",
+            &[
+                ("immediate", "Applies immediately"),
+                ("next-use", "Applies on next use"),
+                ("next-turn", "Applies on the next turn"),
+                ("new-session", "Applies to new sessions"),
+                ("restart", "Applies after restart"),
+                ("owner-defined", "Applies at an owner-defined time"),
+            ],
+        ),
+        config_show_boolean_option(
+            "pending",
+            "Filter settings by pending field presence",
+        ),
+        config_show_boolean_option("origin", "Filter settings by origin field presence"),
+        config_show_boolean_option("default", "Filter settings by default field presence"),
+    ]
+}
+
+fn choice_option(
+    name: &str,
+    description: &str,
+    choices: &[(&str, &str)],
+) -> CommandOptionSpec {
+    CommandOptionSpec {
+        name: name.to_string(),
+        long: name.to_string(),
+        short: None,
+        description: description.to_string(),
+        arity: CommandOptionArity::Value {
+            kind: CommandArgKind::Choice {
+                values: choices
+                    .iter()
+                    .map(|(value, description)| CommandChoice {
+                        value: (*value).to_string(),
+                        description: (*description).to_string(),
+                    })
+                    .collect(),
+            },
+            candidate_source: None,
+        },
+        repeatable: false,
+    }
+}
+
+fn config_show_boolean_option(name: &str, description: &str) -> CommandOptionSpec {
+    choice_option(
+        name,
+        description,
+        &[
+            ("true", "Match when the field is present"),
+            ("false", "Match when the field is known absent"),
+        ],
+    )
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -827,6 +903,48 @@ mod tests {
     ) -> CommandArgSpec {
         argument.syntax_label = Some(label.to_string());
         argument
+    }
+
+    fn argument_pairs(invocation: &CommandInvocation) -> Vec<(&str, &str)> {
+        invocation
+            .arguments
+            .iter()
+            .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+            .collect()
+    }
+
+    fn option_pairs(invocation: &CommandInvocation) -> Vec<(&str, Option<&str>)> {
+        invocation
+            .options
+            .iter()
+            .map(|option| (option.name.as_str(), option.value.as_deref()))
+            .collect()
+    }
+
+    fn expected_choice_option(
+        name: &str,
+        description: &str,
+        choices: &[(&str, &str)],
+    ) -> CommandOptionSpec {
+        CommandOptionSpec {
+            name: name.to_string(),
+            long: name.to_string(),
+            short: None,
+            description: description.to_string(),
+            arity: CommandOptionArity::Value {
+                kind: CommandArgKind::Choice {
+                    values: choices
+                        .iter()
+                        .map(|(value, description)| CommandChoice {
+                            value: (*value).to_string(),
+                            description: (*description).to_string(),
+                        })
+                        .collect(),
+                },
+                candidate_source: None,
+            },
+            repeatable: false,
+        }
     }
 
     fn expected_spec(
@@ -1533,6 +1651,62 @@ mod tests {
         for index in [0, 1, 2, 4, 5, 6] {
             expected.grammar.alternatives[index].input_policy = Some(persistent_policy);
         }
+        expected.grammar.alternatives[1].options = vec![
+            expected_choice_option(
+                "source",
+                "Filter settings by their effective source",
+                &[
+                    ("built-in-default", "Value from the owner's built-in default"),
+                    ("preset-default", "Value from a preset default"),
+                    ("file", "Value from the active configuration file"),
+                    ("preset-override", "Value from a preset override"),
+                    (
+                        "environment-override",
+                        "Value from an environment override",
+                    ),
+                    ("extension-override", "Value from an extension override"),
+                    ("temporary-overlay", "Value from a temporary overlay"),
+                    ("session-override", "Value from a session override"),
+                    ("agent-override", "Value from an agent override"),
+                ],
+            ),
+            expected_choice_option(
+                "apply",
+                "Filter settings by their apply timing",
+                &[
+                    ("immediate", "Applies immediately"),
+                    ("next-use", "Applies on next use"),
+                    ("next-turn", "Applies on the next turn"),
+                    ("new-session", "Applies to new sessions"),
+                    ("restart", "Applies after restart"),
+                    ("owner-defined", "Applies at an owner-defined time"),
+                ],
+            ),
+            expected_choice_option(
+                "pending",
+                "Filter settings by pending field presence",
+                &[
+                    ("true", "Match when the field is present"),
+                    ("false", "Match when the field is known absent"),
+                ],
+            ),
+            expected_choice_option(
+                "origin",
+                "Filter settings by origin field presence",
+                &[
+                    ("true", "Match when the field is present"),
+                    ("false", "Match when the field is known absent"),
+                ],
+            ),
+            expected_choice_option(
+                "default",
+                "Filter settings by default field presence",
+                &[
+                    ("true", "Match when the field is present"),
+                    ("false", "Match when the field is known absent"),
+                ],
+            ),
+        ];
         let config = config_command_spec();
         assert_eq!(config, expected);
 
@@ -1936,6 +2110,274 @@ mod tests {
                 && candidate.label == "root execution target"
                 && candidate.description == "live root execution in the focused session"
         }));
+    }
+
+    #[test]
+    fn config_show_options_parse_in_any_order_with_and_without_path() {
+        let spec = config_command_spec();
+        let parse = |input: &str| {
+            parse_command(input, std::slice::from_ref(&spec))
+                .unwrap_or_else(|_| panic!("expected parse: {input}"))
+        };
+        let invocation = parse("/config show --source file");
+        assert_eq!(argument_pairs(&invocation), [("action", "show")]);
+        assert_eq!(option_pairs(&invocation), [("source", Some("file"))]);
+
+        for input in [
+            "/config show ui.title --source file",
+            "/config show --source file ui.title",
+        ] {
+            let invocation = parse(input);
+            assert_eq!(
+                argument_pairs(&invocation),
+                [("action", "show"), ("path", "ui.title")]
+            );
+            assert_eq!(option_pairs(&invocation), [("source", Some("file"))]);
+        }
+
+        for source in [
+            "built-in-default",
+            "preset-default",
+            "file",
+            "preset-override",
+            "environment-override",
+            "extension-override",
+            "temporary-overlay",
+            "session-override",
+            "agent-override",
+        ] {
+            let input = format!("/config show ui.title --source {source}");
+            let invocation = parse(&input);
+            assert_eq!(argument_pairs(&invocation), [("action", "show"), ("path", "ui.title")]);
+            assert_eq!(option_pairs(&invocation), [("source", Some(source))]);
+        }
+
+        for apply in [
+            "immediate",
+            "next-use",
+            "next-turn",
+            "new-session",
+            "restart",
+            "owner-defined",
+        ] {
+            let input = format!("/config show --apply {apply}");
+            let invocation = parse(&input);
+            assert_eq!(argument_pairs(&invocation), [("action", "show")]);
+            assert_eq!(option_pairs(&invocation), [("apply", Some(apply))]);
+        }
+
+        for option in ["pending", "origin", "default"] {
+            for value in ["true", "false"] {
+                let input = format!("/config show --{option} {value}");
+                let invocation = parse(&input);
+                assert_eq!(argument_pairs(&invocation), [("action", "show")]);
+                assert_eq!(option_pairs(&invocation), [(option, Some(value))]);
+            }
+        }
+
+        let invocation = parse("/config show --source file ui.title --apply immediate");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [("action", "show"), ("path", "ui.title")]
+        );
+        assert_eq!(
+            option_pairs(&invocation),
+            [("source", Some("file")), ("apply", Some("immediate"))]
+        );
+
+        let invocation = parse(
+            "/config show ui.title --source agent-override --apply owner-defined --pending true --origin false --default true",
+        );
+        assert_eq!(
+            argument_pairs(&invocation),
+            [("action", "show"), ("path", "ui.title")]
+        );
+        assert_eq!(
+            option_pairs(&invocation),
+            [
+                ("source", Some("agent-override")),
+                ("apply", Some("owner-defined")),
+                ("pending", Some("true")),
+                ("origin", Some("false")),
+                ("default", Some("true")),
+            ]
+        );
+
+        let invocation = parse("/config show -- --source");
+        assert_eq!(
+            argument_pairs(&invocation),
+            [("action", "show"), ("path", "--source")]
+        );
+        assert!(invocation.options.is_empty());
+
+        for input in [
+            "/config show --source",
+            "/config show --source unknown",
+            "/config show --apply",
+            "/config show --apply next",
+            "/config show --pending",
+            "/config show --pending maybe",
+            "/config show --origin TRUE",
+            "/config show --default 1",
+            "/config show --source file --source file",
+            "/config show --pending true --pending false",
+            "/config show --source --apply immediate",
+            "/config show --unknown value",
+            "/config show ui.title extra",
+            "/config show --source file ui.title extra",
+            "/config status --source file",
+            "/config unset ui.title --source file",
+            "/config save --pending true",
+            "/config reload --source file",
+            "/config --source file",
+        ] {
+            assert_rejected(&spec, input);
+        }
+
+        let persistent_policy = CommandInputPolicy {
+            history: CommandHistory::Persistent,
+            echo: false,
+        };
+        for input in [
+            "/config show --source file",
+            "/config show ui.title --source file --apply owner-defined --pending true --origin false --default true",
+        ] {
+            assert_eq!(
+                rcode_protocol::command_input_policy(input, std::slice::from_ref(&spec)),
+                persistent_policy,
+                "{input}"
+            );
+        }
+        for input in [
+            "/config show --source",
+            "/config show --source unknown",
+            "/config show --pending true --pending false",
+        ] {
+            assert_eq!(
+                rcode_protocol::command_input_policy(input, std::slice::from_ref(&spec)),
+                spec.input_policy,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_show_completion_offers_options_values_and_paths_in_any_order() {
+        let commands = [config_command_spec()];
+        let context = CommandCompletionContext {
+            contextual_candidates: BTreeMap::from([(
+                "config_paths".to_string(),
+                vec![CommandCandidateValue {
+                    value: "ui.title".to_string(),
+                    label: "ui.title".to_string(),
+                    description: "Window title".to_string(),
+                }],
+            )]),
+            ..CommandCompletionContext::default()
+        };
+        let completion = |input: &str| {
+            rcode_protocol::complete_input(input, input.len(), &commands, &context)
+                .unwrap_or_else(|| panic!("missing completions for {input:?}"))
+        };
+        let has = |input: &str, insert_text: &str| {
+            let result = completion(input);
+            result
+                .candidates
+                .iter()
+                .any(|candidate| candidate.insert_text == insert_text)
+        };
+        let description = |input: &str, insert_text: &str| {
+            let result = completion(input);
+            result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.insert_text == insert_text)
+                .unwrap_or_else(|| panic!("missing {insert_text:?} for {input:?}"))
+                .description
+                .clone()
+        };
+
+        for (option, text) in [
+            ("--source", "Filter settings by their effective source"),
+            ("--apply", "Filter settings by their apply timing"),
+            ("--pending", "Filter settings by pending field presence"),
+            ("--origin", "Filter settings by origin field presence"),
+            ("--default", "Filter settings by default field presence"),
+        ] {
+            assert_eq!(description("/config show ", option), text);
+            assert_eq!(description("/config show --", option), text);
+        }
+        assert!(has("/config show ", "ui.title"));
+        assert!(!has("/config show --", "ui.title"));
+
+        for (value, text) in [
+            (
+                "built-in-default",
+                "Value from the owner's built-in default",
+            ),
+            ("preset-default", "Value from a preset default"),
+            ("file", "Value from the active configuration file"),
+            ("preset-override", "Value from a preset override"),
+            (
+                "environment-override",
+                "Value from an environment override",
+            ),
+            ("extension-override", "Value from an extension override"),
+            ("temporary-overlay", "Value from a temporary overlay"),
+            ("session-override", "Value from a session override"),
+            ("agent-override", "Value from an agent override"),
+        ] {
+            assert_eq!(description("/config show --source ", value), text);
+        }
+        assert!(has("/config show --source f", "file"));
+        assert!(!has("/config show --source f", "built-in-default"));
+        assert!(has("/config show ui.title --source env", "environment-override"));
+        assert!(!has("/config show --source ", "--apply"));
+        assert!(!has("/config show --source ", "ui.title"));
+
+        for (value, text) in [
+            ("immediate", "Applies immediately"),
+            ("next-use", "Applies on next use"),
+            ("next-turn", "Applies on the next turn"),
+            ("new-session", "Applies to new sessions"),
+            ("restart", "Applies after restart"),
+            ("owner-defined", "Applies at an owner-defined time"),
+        ] {
+            assert_eq!(description("/config show --apply ", value), text);
+        }
+        assert!(has("/config show --apply own", "owner-defined"));
+        assert!(has("/config show ui.title --apply ow", "owner-defined"));
+
+        for option in ["pending", "origin", "default"] {
+            let input = format!("/config show --{option} ");
+            assert_eq!(
+                description(&input, "true"),
+                "Match when the field is present"
+            );
+            assert_eq!(
+                description(&input, "false"),
+                "Match when the field is known absent"
+            );
+        }
+        assert!(has("/config show --origin t", "true"));
+        assert!(!has("/config show --origin t", "false"));
+        assert!(has("/config show --default f", "false"));
+        assert!(!has("/config show --default f", "true"));
+
+        assert!(has("/config show --source file ", "ui.title"));
+        assert!(has("/config show --source file ", "--apply"));
+        assert!(!has("/config show --source file ", "--source"));
+        assert!(has("/config show ui.title --source file --", "--pending"));
+        assert!(!has("/config show ui.title --source file --", "--source"));
+        assert!(!has("/config show ui.title --source file --", "ui.title"));
+        assert!(has(
+            "/config show ui.title --default true --",
+            "--origin"
+        ));
+        assert!(!has(
+            "/config show ui.title --default true --",
+            "--default"
+        ));
     }
 
 }

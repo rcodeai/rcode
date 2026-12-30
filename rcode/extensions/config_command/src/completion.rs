@@ -177,11 +177,51 @@ fn spelling_boundaries(path: &str) -> Vec<SegmentBoundary> {
     boundaries
 }
 
+const SHOW_LONG_OPTIONS: [&str; 5] = ["--source", "--apply", "--pending", "--origin", "--default"];
+
+// Mirrors option scanning for completion context: show options may appear anywhere alongside the
+// optional path, and only positional words select the path slot.
+fn positional_preceding(context: &CommandInputContext) -> (Vec<&str>, bool) {
+    let words: Vec<&str> = context.preceding.iter().map(String::as_str).collect();
+    let mut positional = Vec::new();
+    let mut options = true;
+    let mut pending_value = false;
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        if options && word == "--" {
+            options = false;
+            pending_value = false;
+            index += 1;
+            continue;
+        }
+        if options && SHOW_LONG_OPTIONS.contains(&word) {
+            if index + 1 < words.len() {
+                index += 2;
+            } else {
+                pending_value = true;
+                index += 1;
+            }
+            continue;
+        }
+        positional.push(word);
+        index += 1;
+    }
+    if positional.first().copied() == Some("show") {
+        return (positional, pending_value);
+    }
+    (words, false)
+}
+
 fn path_position(context: &CommandInputContext) -> Option<(String, Vec<String>)> {
-    if !matches!(context.preceding.first().map(String::as_str), Some("show" | "set" | "unset")) {
+    let (positional, pending_value) = positional_preceding(context);
+    if pending_value {
         return None;
     }
-    if context.preceding.len() != 1 { return None; }
+    if !matches!(positional.first().copied(), Some("show" | "set" | "unset")) {
+        return None;
+    }
+    if positional.len() != 1 { return None; }
     let active = context.active.as_deref().unwrap_or("");
     let Some(separator) = last_separator(active) else { return Some((String::new(), Vec::new())) };
     let prefix = &active[..separator];

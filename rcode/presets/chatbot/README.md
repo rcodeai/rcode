@@ -115,7 +115,7 @@ The chatbot's interactive CLI accepts these commands in both Plain and optional 
 
 ```text
 /config
-/config show [path]
+/config show [path] [options]
 /config status
 /config set <path> <raw TOML>
 /config unset <path>
@@ -142,7 +142,7 @@ Each path is one shell-like argument. The loader parses it as one complete TOML 
 
 That path has two segments, `providers` and `a.b`.
 
-`/config show [path]` filters verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only.
+`/config show [path] [options]` filters verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only. Optional `--source`, `--apply`, `--pending`, `--origin`, and `--default` filters combine with the path and each other using AND; see [configuration loader filtering](../../../docs/configuration/config-loader.md#filtering-config-show) for accepted values, boolean presence semantics, and pending versus restart.
 
 `/config show agent_runtime.` therefore selects the same prefix as `/config show agent_runtime`, while `set` and `unset` never expand prefixes.
 

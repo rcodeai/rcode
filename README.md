@@ -85,11 +85,25 @@ Chatbot and daemon include `/provider` for independently registered account hand
 
 The `rcode-config-command` extension registers the shared caller-bound `/config` command. In `rcode-chatbot` it is available in Plain and optional TUI mode; daemon clients use `command.list`, `command.complete`, and `command.execute` rather than a separate editor RPC.
 
-`/config` is shorthand for `/config show`; the command also supports `/config show [path]`, `/config status`, `/config set <path> <raw TOML>`, `/config unset <path>`, `/config save [confirm]`, and `/config reload`.
+`/config` is shorthand for `/config show`; the command also supports `/config show [path] [options]`, `/config status`, `/config set <path> <raw TOML>`, `/config unset <path>`, `/config save [confirm]`, and `/config reload`.
 
 `/config reload` is the shared reload action (the daemon's direct `config.reload` JSON-RPC method is unchanged); `/reload` is not an alias or registered command.
 
-`/config show` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator.
+`/config show` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator. Its options are `--source <value>`, `--apply <value>`, `--pending <true|false>`, `--origin <true|false>`, and `--default <true|false>`.
+
+Each option is optional, non-repeatable, and takes one separate single-token value in any order alongside the optional path. Missing option values, unknown options, duplicate options, and invalid option values are rejected. The path and every specified option combine with AND over one authorized presentation batch before grouping.
+
+`--source` accepts `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay`, `session-override`, or `agent-override`. `--apply` accepts `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, or `owner-defined`; `owner-defined` matches every owner-defined timing.
+
+`--source` matches membership in effective source flags, never auxiliary provenance shown only on pending or origin annotations; a multi-source row matches any flag it carries. `--apply restart` filters restart timing; `--pending true` filters a disclosed pending restart value. `pending` is the accepted desired value for an admitted restart difference, not the timing policy.
+
+Boolean filters require `true` or `false`: `true` matches known presence, including a displayed false value, and `false` matches known absence. A withheld or otherwise unknown classification matches neither. For example, `--default true` matches `default: false`, while `--default false` matches `default: none`.
+
+```text
+/config show agent_runtime --source file --apply new-session --pending false
+/config show --source environment-override --origin true --default true agent_runtime
+/config show frontend.daemon --apply restart --pending true
+```
 
 It displays only owner-approved safe values in sectioned TOML style with `default`/`apply`/`source` annotations plus `pending` and `origin` when applicable, and masks protected rows using fixed `<hidden>` markers.
 
@@ -99,7 +113,9 @@ For `/config set`, completion offers only static owner syntax hints (booleans, q
 
 `/config show` visibility is owner-decided: approved typed dynamic collections appear only at their static key, excluded members never hide public values, and selected inputs derived from `!command` or otherwise unproven remain withheld.
 
-With the command extension but no configuration loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. If a custom composition omits the command extension, no `/config` command is registered.
+Filtered show matches only released presentation rows and never inspects raw values, displayed text, or ancestors: protected entries and unclassified nested-member results are excluded, empty sections are omitted, and no match returns one value-free message without hidden counts or reasons. Unfiltered output keeps `<hidden>` and `<withheld>` markers; malformed, unknown, or unsafe paths return fixed value-free feedback.
+
+With the command extension but no configuration loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. Filtering applies to those defaults under the same rules. If a custom composition omits the command extension, no `/config` command is registered.
 
 See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuration) for show examples, path quoting, temporary edits, save confirmation, and privacy limits.
 

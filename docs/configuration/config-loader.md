@@ -95,7 +95,7 @@ Each reload reads the selected file and current environment overrides again. If 
 
 A valid change to `path` is restart-pending: it does not switch the file being read or watched until the process restarts.
 
-For `/config show [path]`, the optional selector filters verified registered keys by complete decoded path-segment prefix, includes the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only.
+For `/config show [path] [options]`, the optional path selector filters verified registered keys by complete decoded path-segment prefix, includes the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only.
 
 Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive.
 
@@ -119,11 +119,37 @@ Declared hidden names and unrecognized paths are grouped under `Protected settin
 
 `/config status` is value-free: it lists only authorized public names and their visible counts for pending restart-required paths, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names.
 
-Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, or value; there is no hint when no override applies or provenance is unknown.
+Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, or value. Unknown provenance is reported as `unknown`, not `none`.
 
 For `/config set`, completion offers only owner-approved static syntax hints—booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets with element suggestions—placing the cursor inside empty pairs; it never returns actual configured values or invokes callbacks.
 
 See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) and [daemon guide](/presets/daemon) for details.
+
+### Filtering `/config show`
+
+`/config show` accepts five independent, non-repeatable options with single-token values, in any order alongside the optional path: `--source <value>`, `--apply <value>`, `--pending <value>`, `--origin <value>`, and `--default <value>`. Missing option values, unknown options, duplicate options, and invalid option values are rejected.
+
+| Option | Accepted values |
+| --- | --- |
+| `--source` | `built-in-default`, `preset-default`, `file`, `preset-override`, `environment-override`, `extension-override`, `temporary-overlay`, `session-override`, `agent-override` |
+| `--apply` | `immediate`, `next-use`, `next-turn`, `new-session`, `restart`, `owner-defined` |
+| `--pending`, `--origin`, `--default` | `true`, `false` |
+
+The optional path keeps its usual complete segment-prefix selection. The path and every specified option combine with AND over one authorized presentation batch before grouping. `--source` matches membership in effective source flags, never an auxiliary source flag such as one shown only on a pending or origin annotation; a multi-source row matches any flag it carries. `--apply` matches the timing variant; `owner-defined` matches every owner-defined timing.
+
+For `--pending`, `--origin`, and `--default`, `true` matches known disclosed presence, including a displayed `false` value; `false` matches known absence (no `pending:` or `origin:` annotation, or `default: none`). A withheld or otherwise unknown classification matches neither `true` nor `false`. For example, `--default true` matches `default: false`, while `--default false` matches `default: none`. Apply the same rules to authorized default-only results without Loader.
+
+`--apply restart` filters the restart timing policy; `--pending true` filters only rows with an admitted, disclosed pending restart value. A restart-timed field with no pending difference matches `--apply restart` and `--pending false`, not `--pending true`. `pending` is an accepted desired value for a restart difference, not the timing itself.
+
+Only released presentation rows are matched; filters never inspect raw values, displayed text, or ancestors. Filtered output excludes protected entries and unclassified nested-member results, omits empty sections, and returns one value-free no-match message without hidden counts or reasons. Unfiltered output keeps its `<hidden>` and `<withheld>` markers; malformed, unknown, or unsafe paths still return fixed value-free feedback.
+
+Examples of combined filters:
+
+```text
+/config show llm_providers.providers --source file --apply next-use
+/config show --source environment-override --origin true --default true agent_runtime
+/config show frontend.daemon --apply restart --pending true
+```
 
 ## NewSession capture
 

@@ -1,11 +1,13 @@
 use super::*;
 use rcode_config_contract::{
     BindingRegistry, Candidate, ConfigEditor, ConfigPresentationPayload, DeclaredInputs,
-    DisclosurePolicy, EditorError, EditorFuture, EditorMutationFuture, EditorReply, FactDeclaration,
-    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
-    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
-    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SafePathCandidate,
-    SaveConfirmationKey, SaveWarning, SectionAbsent, SectionNull, UnknownFields, ApplyTiming,
+    Disclosure, DisclosurePolicy, EditorError, EditorFuture, EditorMutationFuture, EditorReply,
+    FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
+    InputSyntax, Inspection, InspectionUnavailable, NestedMemberInspection, OwnerDeclaration,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey, PresentationRow, ProtectedEntry,
+    ProtectedPathSegment, SafeDisplayValue, SafePathCandidate, SaveConfirmationKey, SaveWarning,
+    SectionAbsent, SectionNull, SourceFlags, UnknownFields, ApplyTiming,
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
@@ -449,7 +451,11 @@ fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
 
     let actions = complete_config_paths("/config s", &sources).unwrap();
     assert_eq!(
-        completion_candidate(&actions, "show [<path>]").description,
+        completion_candidate(
+            &actions,
+            "show [--source {built-in-default|preset-default|file|preset-override|environment-override|extension-override|temporary-overlay|session-override|agent-override}] [--apply {immediate|next-use|next-turn|new-session|restart|owner-defined}] [--pending {true|false}] [--origin {true|false}] [--default {true|false}] [<path>]"
+        )
+        .description,
         "show safe configuration settings"
     );
     assert_eq!(
@@ -836,7 +842,7 @@ fn malformed_private_inputs_use_fixed_diagnostics_without_echoing_fields_or_valu
     let raw_path = r#"bad = "draft-value""#;
 
     let cold = rcode_core::Scope::new_root(ConfigDocument::new());
-    let cold_show = block_on(presentation::show(&cold, Some(raw_path)));
+    let cold_show = block_on(presentation::show(&cold, Some(raw_path), presentation::ShowFilters::default()));
     assert!(cold_show.is_error);
     let cold_text = cold_show.presentation.plain_text();
     assert!(cold_text.contains("Configuration field path is invalid."));
@@ -844,7 +850,11 @@ fn malformed_private_inputs_use_fixed_diagnostics_without_echoing_fields_or_valu
     assert!(!cold_text.contains("Field:"));
 
     let registry_scope = default_only_scope();
-    let registry_show = block_on(presentation::show(&registry_scope, Some(raw_path)));
+    let registry_show = block_on(presentation::show(
+        &registry_scope,
+        Some(raw_path),
+        presentation::ShowFilters::default(),
+    ));
     assert!(registry_show.is_error);
     let registry_text = registry_show.presentation.plain_text();
     assert!(registry_text.contains("Configuration field path is invalid."));
@@ -947,7 +957,7 @@ fn absent_editor_only_shows_attested_defaults_and_other_operations_are_fixed() {
     assert!(block_on(ConfigCommand::new().input_sources(&scope)).is_empty());
     assert!(block_on(ConfigCommand::new().raw_syntax_sources(&scope)).is_empty());
 
-    let result = block_on(presentation::show(&scope, None));
+    let result = block_on(presentation::show(&scope, None, presentation::ShowFilters::default()));
     assert_eq!(
         result.presentation.plain_text(),
         "Configuration loader is unavailable; only owner-attested defaults can be shown."
@@ -986,7 +996,7 @@ fn show_without_loader_selects_prefix_defaults_and_protected_rows() {
         .collect();
     assert_eq!(raw_keys, vec!["demo.greeting"]);
 
-    let all = block_on(presentation::show(&scope, None));
+    let all = block_on(presentation::show(&scope, None, presentation::ShowFilters::default()));
     assert!(all.presentation.quote_blocks);
     let text = all.presentation.plain_text();
     assert!(text.starts_with("Safe configuration settings:\n\n[demo]\n"));
@@ -999,25 +1009,33 @@ fn show_without_loader_selects_prefix_defaults_and_protected_rows() {
     assert_eq!(text.matches("Safe configuration settings:").count(), 1);
     assert_eq!(text.matches("Protected settings:").count(), 1);
 
-    let prefix = block_on(presentation::show(&scope, Some("demo.")));
+    let prefix = block_on(presentation::show(&scope, Some("demo."), presentation::ShowFilters::default()));
     let text = prefix.presentation.plain_text();
     assert!(text.contains("greeting = <withheld>"));
     assert!(text.contains("token = <hidden>"));
     assert!(!text.contains("[providers]"));
 
-    let leaf = block_on(presentation::show(&scope, Some("demo.greeting")));
+    let leaf = block_on(presentation::show(
+        &scope,
+        Some("demo.greeting"),
+        presentation::ShowFilters::default(),
+    ));
     let text = leaf.presentation.plain_text();
     assert!(text.contains("greeting = <withheld>"));
     assert!(!text.contains("Protected settings:"));
     assert!(!text.contains("token"));
 
-    let subtree = block_on(presentation::show(&scope, Some("providers")));
+    let subtree = block_on(presentation::show(&scope, Some("providers"), presentation::ShowFilters::default()));
     assert_eq!(
         subtree.presentation.plain_text(),
         "Protected settings:\n\n[providers]\n<hidden>"
     );
 
-    let below_subtree = block_on(presentation::show(&scope, Some("providers.openai")));
+    let below_subtree = block_on(presentation::show(
+        &scope,
+        Some("providers.openai"),
+        presentation::ShowFilters::default(),
+    ));
     assert!(below_subtree.is_error);
     let below_text = below_subtree.presentation.plain_text();
     assert!(below_text.starts_with(
@@ -1025,12 +1043,701 @@ fn show_without_loader_selects_prefix_defaults_and_protected_rows() {
     ));
     assert!(below_text.contains("Field: providers.openai"));
 
-    let invalid = block_on(presentation::show(&scope, Some("demo..greeting")));
+    let invalid = block_on(presentation::show(
+        &scope,
+        Some("demo..greeting"),
+        presentation::ShowFilters::default(),
+    ));
     assert!(invalid.is_error);
     assert!(invalid
         .presentation
         .plain_text()
         .contains("Configuration field path is invalid."));
+}
+
+const FILTER_ALPHA_PATH: FieldPath = FieldPath::new(&["demo", "alpha"]);
+const FILTER_BETA_PATH: FieldPath = FieldPath::new(&["demo", "beta"]);
+const FILTER_GAMMA_PATH: FieldPath = FieldPath::new(&["demo", "gamma"]);
+const FILTER_DELTA_PATH: FieldPath = FieldPath::new(&["demo", "delta"]);
+const NO_FILTER_MATCH: &str = "No safely presentable settings match the requested filters.";
+
+fn filter_row(
+    name: &'static str,
+    path: FieldPath,
+    source: Disclosure<SourceFlags>,
+    apply: Disclosure<ApplyTiming>,
+    pending: Disclosure<Option<SafeDisplayValue>>,
+    origin: Disclosure<Option<SafeDisplayValue>>,
+    default: Disclosure<Option<SafeDisplayValue>>,
+) -> PresentationRow {
+    PresentationRow {
+        key: PresentationKey::new(name, path),
+        default,
+        effective: Disclosure::Known(SafeDisplayValue::string("value")),
+        apply,
+        pending,
+        pending_source: Disclosure::Withheld,
+        origin,
+        origin_source: Disclosure::Withheld,
+        source,
+    }
+}
+
+fn filter_rows() -> Vec<PresentationRow> {
+    let mut overlay = filter_row(
+        "demo.beta",
+        FILTER_BETA_PATH,
+        Disclosure::Known(SourceFlags {
+            temporary_overlay: true,
+            ..SourceFlags::default()
+        }),
+        Disclosure::Known(ApplyTiming::OwnerDefined("alpha")),
+        Disclosure::Known(None),
+        Disclosure::Known(Some(SafeDisplayValue::string("prior"))),
+        Disclosure::Known(None),
+    );
+    // Auxiliary provenance never satisfies effective-source filtering.
+    overlay.pending_source = Disclosure::Known(SourceFlags {
+        file: true,
+        ..SourceFlags::default()
+    });
+    overlay.origin_source = Disclosure::Known(SourceFlags {
+        built_in_default: true,
+        ..SourceFlags::default()
+    });
+    vec![
+        filter_row(
+            "demo.alpha",
+            FILTER_ALPHA_PATH,
+            Disclosure::Known(SourceFlags {
+                built_in_default: true,
+                file: true,
+                ..SourceFlags::default()
+            }),
+            Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(Some(SafeDisplayValue::boolean(false))),
+            Disclosure::Known(None),
+            Disclosure::Known(Some(SafeDisplayValue::boolean(false))),
+        ),
+        overlay,
+        filter_row(
+            "demo.gamma",
+            FILTER_GAMMA_PATH,
+            Disclosure::Known(SourceFlags {
+                environment_override: true,
+                ..SourceFlags::default()
+            }),
+            Disclosure::Known(ApplyTiming::OwnerDefined("beta")),
+            Disclosure::Withheld,
+            Disclosure::Withheld,
+            Disclosure::Withheld,
+        ),
+        filter_row(
+            "demo.delta",
+            FILTER_DELTA_PATH,
+            Disclosure::Known(SourceFlags {
+                agent_override: true,
+                ..SourceFlags::default()
+            }),
+            Disclosure::Known(ApplyTiming::NextTurn),
+            Disclosure::Known(Some(SafeDisplayValue::string("pending"))),
+            Disclosure::Known(None),
+            Disclosure::Known(Some(SafeDisplayValue::string("default"))),
+        ),
+    ]
+}
+
+fn rendered_filter_keys(output: &str) -> Vec<&'static str> {
+    ["alpha", "beta", "gamma", "delta"]
+        .into_iter()
+        .filter(|key| output.contains(&format!("{key} = \"value\"")))
+        .collect()
+}
+
+struct FilterEditor {
+    rows: Vec<PresentationRow>,
+    protected: Vec<ProtectedEntry>,
+    nested: Option<(ConfigPath, PresentationKey, SafeDisplayValue)>,
+    unavailable: Option<InspectionUnavailable>,
+    inspected: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl FilterEditor {
+    fn new(rows: Vec<PresentationRow>) -> Self {
+        Self {
+            rows,
+            protected: Vec::new(),
+            nested: None,
+            unavailable: None,
+            inspected: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    fn with_protected(mut self, protected: Vec<ProtectedEntry>) -> Self {
+        self.protected = protected;
+        self
+    }
+
+    fn with_nested(
+        mut self,
+        path: ConfigPath,
+        ancestor: PresentationKey,
+        value: SafeDisplayValue,
+    ) -> Self {
+        self.nested = Some((path, ancestor, value));
+        self
+    }
+
+    fn with_unavailable(mut self, unavailable: InspectionUnavailable) -> Self {
+        self.unavailable = Some(unavailable);
+        self
+    }
+
+    fn inspected(&self) -> Arc<Mutex<Vec<Option<String>>>> {
+        Arc::clone(&self.inspected)
+    }
+}
+
+impl ConfigEditor for FilterEditor {
+    fn inspect<'a>(
+        &'a self,
+        path: Option<String>,
+    ) -> EditorFuture<'a, Inspection> {
+        self.inspected.lock().unwrap().push(path.clone());
+        let selector = match path.as_deref() {
+            Some(raw) => match rcode_config_contract::parse_editor_show_path(raw) {
+                Ok(selected) => Some(selected),
+                Err(error) => return Box::pin(async move { Err(error) }),
+            },
+            None => None,
+        };
+        let prefix: Option<Vec<&str>> = selector
+            .as_ref()
+            .map(|selected| selected.segments().iter().map(String::as_str).collect());
+        let rows = self
+            .rows
+            .iter()
+            .filter(|row| {
+                prefix.as_ref().map_or(true, |prefix| {
+                    row.key.path().segments().starts_with(prefix)
+                })
+            })
+            .cloned()
+            .collect();
+        let protected = self
+            .protected
+            .iter()
+            .filter(|entry| {
+                prefix.as_ref().map_or(true, |prefix| {
+                    let keys: Vec<&str> = entry
+                        .path
+                        .segments()
+                        .iter()
+                        .filter_map(|segment| match segment {
+                            ProtectedPathSegment::Key(key) => Some(key.as_str()),
+                            ProtectedPathSegment::Array => None,
+                        })
+                        .collect();
+                    keys.starts_with(prefix)
+                })
+            })
+            .cloned()
+            .collect();
+        let nested = self
+            .nested
+            .as_ref()
+            .map(|(path, ancestor, value)| NestedMemberInspection {
+                path: path.clone(),
+                ancestor: *ancestor,
+                value: value.clone(),
+            });
+        let inspection = Inspection {
+            rows,
+            protected,
+            unavailable: self.unavailable,
+            nested,
+        };
+        Box::pin(async move { Ok(inspection) })
+    }
+
+    fn status<'a>(&'a self) -> EditorFuture<'a, rcode_config_contract::EditorStatus> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn complete_path<'a>(
+        &'a self,
+        _prefix: &'a [String],
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn unset<'a>(
+        &'a self,
+        _path: String,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        _confirmation: Option<rcode_config_contract::SaveConfirmation>,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::SaveOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+}
+
+#[test]
+fn show_filters_intersect_option_and_path_predicates_over_released_rows() {
+    let editor = FilterEditor::new(filter_rows());
+    let inspected = editor.inspected();
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let registry = config_command_registry();
+    let mut caller = CommandCaller::default();
+
+    let cases: &[(&str, &[&str])] = &[
+        ("/config show", &["alpha", "beta", "gamma", "delta"]),
+        ("/config show --source file", &["alpha"]),
+        ("/config show --source built-in-default", &["alpha"]),
+        ("/config show --source temporary-overlay", &["beta"]),
+        ("/config show --source environment-override", &["gamma"]),
+        ("/config show --source agent-override", &["delta"]),
+        ("/config show --source session-override", &[]),
+        ("/config show --apply immediate", &["alpha"]),
+        ("/config show --apply owner-defined", &["beta", "gamma"]),
+        ("/config show --apply next-turn", &["delta"]),
+        ("/config show --apply next-use", &[]),
+        ("/config show --apply restart", &[]),
+        ("/config show --pending true", &["alpha", "delta"]),
+        ("/config show --pending false", &["beta"]),
+        ("/config show --origin true", &["beta"]),
+        ("/config show --origin false", &["alpha", "delta"]),
+        ("/config show --default true", &["alpha", "delta"]),
+        ("/config show --default false", &["beta"]),
+        ("/config show --source file --pending true", &["alpha"]),
+        ("/config show --source temporary-overlay --pending false", &["beta"]),
+        ("/config show --source temporary-overlay --pending true", &[]),
+        ("/config show --source environment-override --pending true", &[]),
+        ("/config show --source environment-override --default false", &[]),
+        ("/config show --apply owner-defined --default false", &["beta"]),
+        ("/config show --apply owner-defined --default true", &[]),
+        (
+            "/config show --source file --apply immediate --pending true --origin false --default true",
+            &["alpha"],
+        ),
+        (
+            "/config show demo.alpha --source file --pending true",
+            &["alpha"],
+        ),
+        (
+            "/config show --pending true demo.alpha --source file",
+            &["alpha"],
+        ),
+        ("/config show demo.beta --source file", &[]),
+    ];
+
+    for &(input, expected) in cases {
+        let result = execute_line(&registry, &scope, &mut caller, input);
+        assert_eq!(result.operation_id, None, "{input}");
+        if expected.is_empty() {
+            assert_eq!(result.output.content, NO_FILTER_MATCH, "{input}");
+            assert!(!result.output.is_error, "{input}");
+            assert_eq!(
+                result.output.presentation.as_ref().unwrap().target,
+                PresentationTarget::Message,
+                "{input}"
+            );
+        } else {
+            assert!(!result.output.is_error, "{input}");
+            let presentation = result.output.presentation.as_ref().unwrap();
+            assert_eq!(presentation.target, PresentationTarget::Popup, "{input}");
+            assert_eq!(presentation.plain_text(), result.output.content, "{input}");
+            assert_eq!(
+                rendered_filter_keys(&result.output.content),
+                expected.to_vec(),
+                "{input}"
+            );
+        }
+    }
+    let mut expected_inspections = vec![None; cases.len()];
+    let last = expected_inspections.len();
+    expected_inspections[last - 3] = Some("demo.alpha".to_string());
+    expected_inspections[last - 2] = Some("demo.alpha".to_string());
+    expected_inspections[last - 1] = Some("demo.beta".to_string());
+    assert_eq!(*inspected.lock().unwrap(), expected_inspections);
+}
+
+#[test]
+fn filtered_show_without_loader_uses_default_only_rows_and_preserves_errors() {
+    let scope = default_only_scope();
+    let registry = config_command_registry();
+    let mut caller = CommandCaller::default();
+
+    let matched = execute_line(&registry, &scope, &mut caller, "/config show --default true");
+    assert!(!matched.output.is_error);
+    let presentation = matched.output.presentation.as_ref().unwrap();
+    assert_eq!(presentation.target, PresentationTarget::Popup);
+    let text = presentation.plain_text();
+    assert!(text.contains(
+        "greeting = <withheld> (default: \"hello\"; apply: <withheld>; source: <withheld>)"
+    ));
+    assert!(!text.contains("Protected settings:"));
+    assert!(!text.contains("token"));
+    assert!(!text.contains("[providers]"));
+
+    for input in [
+        "/config show --default false",
+        "/config show --source built-in-default",
+        "/config show --apply immediate",
+        "/config show --pending false",
+        "/config show --origin true",
+        "/config show demo.greeting --default false",
+        "/config show demo.greeting --pending true",
+        "/config show providers --default true",
+    ] {
+        let result = execute_line(&registry, &scope, &mut caller, input);
+        assert_eq!(result.output.content, NO_FILTER_MATCH, "{input}");
+        assert!(!result.output.is_error, "{input}");
+    }
+
+    let leaf = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config show demo.greeting --default true",
+    );
+    assert!(!leaf.output.is_error);
+    let prefix = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config show demo --default true",
+    );
+    for result in [leaf, prefix] {
+        let text = result.output.content;
+        assert!(text.contains("greeting = <withheld>"));
+        assert!(!text.contains("Protected settings:"));
+        assert!(!text.contains("token"));
+    }
+
+    let unregistered = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config show providers.openai --default true",
+    );
+    assert!(unregistered.output.is_error);
+    assert!(unregistered
+        .output
+        .content
+        .starts_with("No safe setting is registered for that path."));
+
+    let invalid = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config show 'bad = \"draft-value\"' --default true",
+    );
+    assert!(invalid.output.is_error);
+    assert!(invalid
+        .output
+        .content
+        .contains("Configuration field path is invalid."));
+    assert!(!invalid.output.content.contains("draft-value"));
+
+    let unfiltered = execute_line(&registry, &scope, &mut caller, "/config show");
+    assert!(unfiltered.output.content.contains("Protected settings:"));
+    assert!(unfiltered.output.content.contains("[providers]"));
+}
+
+#[test]
+fn filtered_show_excludes_unclassified_nested_and_protected_results() {
+    let protected = vec![
+        ProtectedEntry::new(
+            [
+                ProtectedPathSegment::Key("demo".to_string()),
+                ProtectedPathSegment::Key("hidden_token".to_string()),
+            ],
+            false,
+        ),
+        ProtectedEntry::new(
+            [ProtectedPathSegment::Key("opaque_section".to_string())],
+            true,
+        ),
+    ];
+    let editor = FilterEditor::new(filter_rows()).with_protected(protected);
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let registry = config_command_registry();
+    let mut caller = CommandCaller::default();
+
+    let unfiltered = execute_line(&registry, &scope, &mut caller, "/config show");
+    let text = unfiltered.output.content;
+    assert!(text.contains("Protected settings:"));
+    assert!(text.contains("hidden_token = <hidden>"));
+    assert!(text.contains("[opaque_section]"));
+
+    let filtered = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config show --source file",
+    );
+    assert!(!filtered.output.is_error);
+    let text = filtered.output.content;
+    assert_eq!(rendered_filter_keys(&text), vec!["alpha"]);
+    assert!(!text.contains("Protected settings:"));
+    assert!(!text.contains("hidden_token"));
+    assert!(!text.contains("[opaque_section]"));
+
+    let protected_only = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config show opaque_section --source file",
+    );
+    assert_eq!(protected_only.output.content, NO_FILTER_MATCH);
+    assert!(!protected_only.output.is_error);
+
+    let nested_scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    let nested_editor = FilterEditor::empty().with_nested(
+        ConfigPath::new(["providers", "é.key", "nested_leaf"]).unwrap(),
+        PresentationKey::new("provider", FieldPath::new(&["providers"])),
+        SafeDisplayValue::inline_table(vec![(
+            "safe".to_string(),
+            SafeDisplayValue::string("value"),
+        )]),
+    );
+    nested_scope
+        .register_service::<dyn ConfigEditor>(Arc::new(nested_editor))
+        .unwrap();
+    let nested_registry = config_command_registry();
+    let mut nested_caller = CommandCaller::default();
+    let selector = r#"/config show 'providers."é.key".nested_leaf'"#;
+    let unfiltered = execute_line(&nested_registry, &nested_scope, &mut nested_caller, selector);
+    assert!(!unfiltered.output.is_error);
+    assert!(unfiltered
+        .output
+        .content
+        .contains("[providers.\"é.key\"]"));
+    assert!(unfiltered.output.content.contains("nested_leaf = <table>"));
+    let filtered = execute_line(
+        &nested_registry,
+        &nested_scope,
+        &mut nested_caller,
+        &format!("{selector} --default true"),
+    );
+    assert_eq!(filtered.output.content, NO_FILTER_MATCH);
+    assert!(!filtered.output.is_error);
+    assert!(!filtered.output.content.contains("nested_leaf"));
+    assert!(!filtered.output.content.contains("default:"));
+
+    let withheld_scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    withheld_scope
+        .register_service::<dyn ConfigEditor>(Arc::new(
+            FilterEditor::empty().with_unavailable(InspectionUnavailable::Withheld),
+        ))
+        .unwrap();
+    let withheld = execute_line(
+        &nested_registry,
+        &withheld_scope,
+        &mut nested_caller,
+        "/config show --default true",
+    );
+    assert!(withheld.output.is_error);
+    assert!(withheld
+        .output
+        .content
+        .contains("Registered settings are withheld"));
+}
+
+#[test]
+fn show_option_invocations_parse_and_reject_invalid_forms() {
+    let spec = config_command_spec();
+    let specs = [spec];
+
+    let parsed = invocation("/config show demo.alpha --source file --pending true");
+    assert_eq!(
+        parsed.arguments.iter().find(|arg| arg.name == "path").map(|arg| arg.value.as_str()),
+        Some("demo.alpha")
+    );
+    assert_eq!(
+        parsed
+            .options
+            .iter()
+            .map(|option| (option.name.as_str(), option.value.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("source", Some("file")), ("pending", Some("true"))]
+    );
+
+    let reordered = invocation("/config show --apply owner-defined --default false demo.beta");
+    assert_eq!(
+        reordered.arguments.iter().find(|arg| arg.name == "path").map(|arg| arg.value.as_str()),
+        Some("demo.beta")
+    );
+    assert_eq!(
+        reordered
+            .options
+            .iter()
+            .map(|option| (option.name.as_str(), option.value.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("apply", Some("owner-defined")), ("default", Some("false"))]
+    );
+
+    let before_action = invocation("/config --source file show demo.gamma");
+    assert_eq!(
+        before_action.arguments.iter().find(|arg| arg.name == "action").map(|arg| arg.value.as_str()),
+        Some("show")
+    );
+    assert_eq!(
+        before_action.arguments.iter().find(|arg| arg.name == "path").map(|arg| arg.value.as_str()),
+        Some("demo.gamma")
+    );
+    assert_eq!(before_action.options[0].name, "source");
+
+    let terminated = invocation("/config show -- --source");
+    assert_eq!(
+        terminated.arguments.iter().find(|arg| arg.name == "path").map(|arg| arg.value.as_str()),
+        Some("--source")
+    );
+    assert!(terminated.options.is_empty());
+
+    for input in [
+        "/config show --source",
+        "/config show --source file --source file",
+        "/config show --source database",
+        "/config show --apply sometimes",
+        "/config show --pending",
+        "/config show --pending maybe",
+        "/config show --origin true --origin false",
+        "/config show --default 1",
+        "/config show --unknown",
+        "/config show --unknown value",
+        "/config --source file",
+        "/config status --source file",
+        "/config unset demo.alpha --source file",
+        "/config reload --default true",
+        "/config save --source file",
+    ] {
+        assert!(
+            parse_command(input, std::slice::from_ref(&specs[0])).is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn show_option_invocations_keep_history_and_path_completion_compatible() {
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope.register_service(Arc::new(metadata_registry())).unwrap();
+    let command = ConfigCommand::new();
+    let sources = command.checkpoint_sources(&scope);
+    let persistent = CommandHistory::Persistent;
+    let process = CommandHistory::Process;
+
+    for input in [
+        r#"/config show --source file "completion.\"quoted.key\"""#,
+        r#"/config show "completion.\"quoted.key\"" --source file"#,
+        "/config show --source file",
+        "/config show --pending true",
+        "/config show --apply immediate --origin false --default true",
+    ] {
+        assert_eq!(
+            command.refine_history(input, &sources, persistent),
+            persistent,
+            "{input}"
+        );
+    }
+    for input in [
+        "/config show --source file completion.quoted.key",
+        "/config show --source file completion",
+        "/config show --source file completion.",
+        "/config show --source database",
+    ] {
+        assert_eq!(
+            command.refine_history(input, &sources, persistent),
+            process,
+            "{input}"
+        );
+    }
+
+    let extension = create_extension().unwrap();
+    block_on(extension.init(&scope)).unwrap();
+    let registry = scope.service::<CommandRegistry>().unwrap();
+
+    let path_input = r#"/config show --source file "completion.\"quo"#;
+    let inputs = block_on(registry.command_inputs(&scope, path_input));
+    let path_sources: Vec<_> = inputs.sources().cloned().collect();
+    let completion = complete_config_paths(path_input, &path_sources).unwrap();
+    assert_eq!(
+        completion_candidate(&completion, "completion.\"quoted.key\"").description,
+        "show the quoted setting"
+    );
+
+    let leading_input = r#"/config --source file show "completion.\"quo"#;
+    let inputs = block_on(registry.command_inputs(&scope, leading_input));
+    let leading_sources: Vec<_> = inputs.sources().cloned().collect();
+    let completion = complete_config_paths(leading_input, &leading_sources).unwrap();
+    assert_eq!(
+        completion_candidate(&completion, "completion.\"quoted.key\"").description,
+        "show the quoted setting"
+    );
+
+    let option_input = "/config show --s";
+    let inputs = block_on(registry.command_inputs(&scope, option_input));
+    let option_sources: Vec<_> = inputs.sources().cloned().collect();
+    let completion = complete_config_paths(option_input, &option_sources).unwrap();
+    let option = completion
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "--source")
+        .expect("--source option completion");
+    assert!(!option.description.trim().is_empty());
+
+    let value_input = "/config show --source bu";
+    let inputs = block_on(registry.command_inputs(&scope, value_input));
+    let value_sources: Vec<_> = inputs.sources().cloned().collect();
+    let completion = complete_config_paths(value_input, &value_sources).unwrap();
+    let value = completion
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "built-in-default")
+        .expect("source value completion");
+    assert!(!value.description.trim().is_empty());
 }
 
 fn complete_config_paths(

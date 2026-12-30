@@ -152,13 +152,25 @@ impl CallerCommand for ConfigCommand {
             presentation::usage(&self.spec).with_operation_id(None)
         } else {
             match action {
-                None => presentation::show(scope, None).await.with_operation_id(None),
-                Some("show") => presentation::show(
-                    scope,
-                    argument(invocation, "path").map(|argument| argument.value.as_str()),
-                )
-                .await
-                .with_operation_id(None),
+                None => presentation::show(scope, None, presentation::ShowFilters::default())
+                    .await
+                    .with_operation_id(None),
+                Some("show") => {
+                    let Some(filters) =
+                        presentation::ShowFilters::from_invocation(invocation)
+                    else {
+                        return Ok(caller_result(
+                            presentation::usage(&self.spec).with_operation_id(None),
+                        ));
+                    };
+                    presentation::show(
+                        scope,
+                        argument(invocation, "path").map(|argument| argument.value.as_str()),
+                        filters,
+                    )
+                    .await
+                    .with_operation_id(None)
+                }
                 Some("status") => presentation::status(scope).await.with_operation_id(None),
                 Some("set") => {
                     let (Some(path), Some(value)) = (
