@@ -8,23 +8,32 @@
 - [Shared Configuration Contract (`rcode-config-contract`)](contracts/config/tasks.md)
 - [Shared Command Contract (`rcode-command-contract`)](contracts/command/tasks.md)
 - [Vault Contract (`rcode-vault-contract`)](contracts/vault/tasks.md)
+- [Provider Auth Contract (`rcode-provider-auth-contract`)](contracts/provider_auth/tasks.md)
+- [Skills Contract (`rcode-skills-contract`)](contracts/skills/tasks.md)
+- [System Prompt Contract (`rcode-system-prompt-contract`)](contracts/system_prompt/tasks.md)
 - [Configuration Command (`rcode-config-command`)](extensions/config_command/tasks.md)
 - [Agent Runtime (`rcode-agent-runtime`)](extensions/agent_runtime/tasks.md)
 - [Session Store (`rcode-session-store`)](extensions/session_store/tasks.md)
 - [LLM Providers (`rcode-llm-providers`)](extensions/llm_providers/tasks.md)
+- [LLM Balancer (`rcode-llm-balancer`)](extensions/llm_balancer/tasks.md)
+- [Provider Command (`rcode-provider-command`)](extensions/provider_command/tasks.md)
 - [Tool Runtime (`rcode-tool-runtime`)](extensions/tool_runtime/tasks.md)
 - [Config Loader (`rcode-config-loader`)](extensions/config_loader/tasks.md)
+- [Context Management (`rcode-context-management`)](extensions/context_management/tasks.md)
+- [Skills (`rcode-skills`)](extensions/skills/tasks.md)
+- [Data Store (`rcode-data-store`)](extensions/data_store/tasks.md)
 - [CLI / TUI Frontend (`rcode-frontend-cli`)](extensions/frontend_cli/tasks.md)
 - [Daemon Frontend (`rcode-frontend-daemon`)](extensions/frontend_daemon/tasks.md)
 - [Observability (`rcode-observability`)](extensions/observability/tasks.md)
 - [Local Vault (`rcode-vault`)](extensions/vault/tasks.md)
+- User extension trackers: [Starter Template](user_extensions/starter-template/tasks.md), [Kimi](user_extensions/rcode-kimi/tasks.md), [OpenAI Codex](user_extensions/rcode-openai-codex/tasks.md)
 
 ## Workspace & Architecture
 
-- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `build_support`, `extensions/*`; `exclude = ["presets", "user_extensions", "vendor"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
+- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `build_support`, `docs_support`, `extensions/*`; `exclude = ["presets", "user_extensions", "vendor"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
 - [x] `rcode/rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets and user extensions declare their own `rust-version`)
-- [x] Workspace dependency audit (`cargo tree`, run from `rcode/`, confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
-- [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace`, run from `rcode/`, passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
+- [x] Workspace dependency audit (historical evidence from an earlier workspace state, not a current-build result: `cargo tree`, run from `rcode/`, confirmed pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`; rerun for current source)
+- [x] Workspace test hygiene verified against `CTR-INV-07` (historical evidence from an earlier workspace state, not current-build verification: `cargo test --workspace`, run from `rcode/`, passed in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
 - [x] Global checkpoint removed from core, extensions, workspace manifests, and standard preset compositions; local user extensions and generated compositions use ordinary graceful drain
 
 ## Presets (`presets/spec.md`)
@@ -32,17 +41,33 @@
 - [x] Chatbot preset scaffolding (`presets/chatbot/`, `presets/chatbot/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring, `tui` feature option, and explicit `rcode-data-store` composition)
 - [x] Daemon preset scaffolding (`presets/daemon/`, `presets/daemon/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring, and explicit `rcode-data-store` composition)
 - [x] Minimal template scaffolding (`presets/minimal/`, `presets/minimal/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, core-only direct composition, and no global checkpoint state)
-- [x] Single-binary static release verification for current source (`cargo build --release` and `cargo rcode-preset build` passed for chatbot default/TUI, daemon and minimal; all six release binaries exist and link no external OpenSSL)
+- [x] Single-binary static release verification (historical evidence from an earlier workspace state, not a current-build result: `cargo build --release` and `cargo rcode-preset build` passed for chatbot default/TUI, daemon and minimal; all six release binaries existed and linked no external OpenSSL)
 
 ## User Extensions (`user_extensions/spec.md`)
 
-- [x] `user_extensions/` directory structure & zero-modification onboarding verified
+- [x] `user_extensions/` directory structure & zero-modification onboarding verified (historical check from an earlier workspace state; not re-run for the current tree)
 - [x] Reference starter template for a custom user extension (with `[package.metadata.rcode]`, custom tool/hook, optional `*-contract` crate example, and hot-reloadable config namespace)
 - [x] User authoring guide referencing `core.spec.md` (`DIR-INV-04`), `contracts.spec.md` (`CTR-API-04`), and `user_extensions/spec.md`
+
+## Verified Session Milestones
+
+> Verified in this conversation with targeted tests and library builds; not a full workspace test run, release build, or audit.
+
+- [x] Branch-specific `/config show` completion: show options and syntax appear only after the `show` selector is matched, sharing path/option completion (`CMD-API-01`, `PROTO-API-08`, `CCM-API-04`; `contracts/command/src/lib.rs`, `extensions/config_command/src/completion.rs`).
+- [x] `config://batch` atomic registered-field overlay and the built-in configuration skill (`CFG-API-11`, `CFG-API-12`, `CFG-ACC-38`, `CFG-ACC-42`; `extensions/config_loader/src/virtual_files.rs`, `extensions/config_loader/src/config_skill.rs`, `extensions/config_loader/src/config_skill.md`).
+- [x] Multi-field TUI prompt configuration: seven independently declared `[frontend.cli.tui_prompt]` leaves with layout, validation, and hot reload (`CLI-API-02`, `CLI-API-07`, `CLI-ACC-03`; `extensions/frontend_cli/src/config.rs`, `extensions/frontend_cli/src/tui.rs`, `extensions/frontend_cli/src/tui/prompt_tests.rs`).
+- [x] Proposed file approval previews and daemon paging: display-only `FileApprovalPreview` on requests, CLI approval display/details, and daemon `approval.list` inline previews with `preview_paged` plus bounded `approval.preview.read` pages (`PROTO-API-04`, `TOOL-API-04`, `CLI-API-03`, `DMN-API-03`; `contracts/protocol/src/approval.rs`, `extensions/frontend_cli/src/tui/approval_panel.rs`, `extensions/frontend_daemon/src/rpc.rs`).
+- [x] Typed extension status registry and providers: registered declarations/demand (`PROTO-API-09`, `PROTO-API-11`), runtime session/dir and summary keys (`AGT-API-10`), config version (`CFG-API-08`), context token/window keys (`CTX-API-02`), workspace dir keys (`TOOL-API-07`), and daemon `status.get` removal (`DMN-ACC-15`; `contracts/protocol/src/status.rs`, `extensions/agent_runtime/src/status.rs`, `extensions/context_management/src/status.rs`, `extensions/frontend_daemon/src/status_api.rs`).
+- [x] Guides from public declarations and docs introspection: `config://guides` appendices from closed `GuideSource` public metadata (`CFG-API-11`, `CFG-ACC-43`, `CQC-ACC-20`) and `docs_support` reference generation introspecting registered status/guide declarations (`DOC-API-01`, `DOC-ACC-01`; `extensions/config_loader/src/virtual_files.rs`, `docs_support/src/runtime.rs`).
 
 ## Proposed Roadmap
 
 > Proposal only; unchecked items are not authorized, approved, or committed. Existing `[x]` items above describe implemented capabilities; the unchecked items below describe proposed additions and do not alter current contracts or scope.
+>
+> **Progress sync (evidence, not closure):** No C/S/M checkbox meets ALL recorded dependencies and done criteria per investigation; every roadmap checkbox remains unchecked and confers no implementation authorization. Shipped work overlaps proposals as follows, but closes none:
+> - **Context management:** `CTX-API-02..05` ships measured provider-reported context/status keys, post-hook per-physical-attempt reversible projection (`CTX-API-03`, `CTX-ACC-03`), persisted prune/restore, automatic strategies, and manual operations with verified bounded overflow (`CTX-API-04..05`, `CTX-ACC-04`); C70 still depends on unmet C69. C08–C11 local estimates, C24 pre-hook placement, manual-only C30/C40, and image compaction differ from or are superseded by the approved design (`CTX-DEC-02`, `CTX-DEC-04`, `CTX-EXC-03`). C47–C52 and C68–C104 are partial, not blanket closure.
+> - **Skills:** `SKC`/`SKL` are Approved; shared catalog, built-in config skill (`CFG-API-12`), scoped `skill://` VFS forwarding and activation exist with chatbot/daemon registration, but full C53–C55 trust prerequisites, C06, S07, and tracker acceptance remain missing.
+> - **MCP:** still proposal only; no approval or implementation exists for M01–M08.
 
 ### P0
 
@@ -77,6 +102,8 @@
 ## Context Management Roadmap (Incremental Proposal)
 
 > Proposal only: every item is unchecked, not authorized, approved, or committed. `Cxx` labels are local to this checklist and commit to no component, package, or API names. Each task is a small independently landable increment with a concrete done signal; missing owner approval and infrastructure are separate tasks. Simple manual wins do not wait on optional memory, indexing, semantic retrieval, or advanced strategies. All work preserves `AGT-API-04`, `AGT-API-07`, `STR-API-01`, `PROTO-API-05`, and `PROTO-API-06`; canonical stored messages are never rewritten by compaction.
+>
+> **Progress note:** The approved `context_management` extension ships overlap described in the progress sync above (`CTX-API-02..05`), but no C item below meets all dependencies and done criteria; C47–C52 and C68–C104 are partial, and C70 still depends on unmet C69.
 
 ### Foundation and Accounting
 
@@ -249,6 +276,8 @@ Reference: [pinned upstream commit 33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a](htt
 
 Upstream scans multiple providers and package skills, deduplicates real paths and identical content, namespaces differing same-name skills, and filters visibility; its full descriptions consume prompt space while bodies load lazily or via explicit command. Child autoload can expose a hidden skill outside its displayed allowlist. Adapt the shared catalog and lazy reads, but reject implicit privilege elevation and unbounded metadata. [Resolution](https://github.com/can1357/oh-my-pi/blob/33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a/packages/coding-agent/src/extensibility/skills.ts#L448-L692), [description cost](https://github.com/can1357/oh-my-pi/blob/33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a/packages/coding-agent/src/extensibility/skill-descriptions.ts#L554-L561), [child behavior](https://github.com/can1357/oh-my-pi/blob/33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a/packages/coding-agent/src/task/executor.ts#L5521-L5557).
 
+> **Progress note:** `SKC`/`SKL` are Approved and the shared catalog, built-in config skill, scoped VFS forwarding, activation, and chatbot/daemon registration exist (progress sync above), but full C53–C55 trust prerequisites, C06, S07, and tracker acceptance remain missing. S01–S07 stay unchecked.
+
 - [ ] S01 (after: C53) Obtain owner approval for skill catalog, extension declarations, config-defined declarations and VFS integration; done: boundary and scope recorded, otherwise all dependent integration remains blocked.
 - [ ] S02 (after: S01) Feed extension and validated owner-config declarations into one scoped catalog with stable source identity and version; done: same identity/version deduplicates, changed version invalidates, and ambiguous names produce deterministic qualified identities or explicit rejection.
 - [ ] S03 (after: S02, C54–C55) Enforce source trust, grant/revoke and scope before discovery or activation; done: untrusted, revoked or cross-scope entries expose no content and cannot override trusted identities.
@@ -260,6 +289,8 @@ Upstream scans multiple providers and package skills, deduplicates real paths an
 ### Optional MCP Extension and Deferred Schemas
 
 Upstream separates session configuration/tool views from a host owning connections, leases and catalog cache: known catalogs can appear stale before revalidation, unknown servers require a probe; large servers use namespaces and schemas/instructions still cost context. Adapt scoped lazy discovery, not unrestricted namespace dispatch or copied thresholds. [Host lifecycle](https://github.com/can1357/oh-my-pi/blob/33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a/docs/mcp-runtime-lifecycle.md#host-side), [catalog and startup](https://github.com/can1357/oh-my-pi/blob/33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a/docs/mcp-runtime-lifecycle.md#session-side), [namespace behavior](https://github.com/can1357/oh-my-pi/blob/33ee0cb3c94fe5e0ed623d199b7e2e6ec551b90a/packages/coding-agent/src/mcp/namespaces.ts#L14-L151).
+
+> **Progress note:** MCP remains proposal only; approval gates and implementation are unmet for M01–M08, which stay unchecked.
 
 - [ ] M01 (after: none) Obtain explicit owner approval for optional MCP extension, config ownership, protocol/registry changes and transport/auth boundaries; done: approved scope recorded or dependent work remains blocked.
 - [ ] M02 (after: M01) Define validated owner configuration, stable server identities, secret handling and scoped capability grants; done: duplicate or invalid identities fail atomically, secrets are not displayed, and disabled servers do not connect.
