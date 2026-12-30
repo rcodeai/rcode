@@ -289,6 +289,10 @@ fn should_trigger(
     let Some(used) = input.checked_add(output) else {
         return false;
     };
+    // Spec: CTX-API-04
+    if let Some(threshold_tokens) = config.threshold_tokens {
+        return threshold_tokens > 0 && used >= threshold_tokens;
+    }
     let Some(window) = effective_window
         .or(observation.context_window)
         .filter(|window| *window > 0)
@@ -1549,6 +1553,34 @@ mod tests {
     }
 
     #[test]
+    fn threshold_tokens_takes_precedence_over_ratio_and_works_without_window() {
+        let mut earlier = config();
+        earlier.threshold_tokens = Some(500);
+        // Unknown window still triggers from fixed token count.
+        assert!(!should_trigger(&Some(observation(Some(499), Some(0), None)), &target(), None, &earlier));
+        assert!(should_trigger(&Some(observation(Some(400), Some(100), None)), &target(), None, &earlier));
+        // Known window 1000 has ratio trigger 765; threshold_tokens 500 triggers earlier.
+        assert!(!should_trigger(&Some(observation(Some(499), Some(0), Some(1000))), &target(), Some(1000), &earlier));
+        assert!(should_trigger(&Some(observation(Some(500), Some(0), Some(1000))), &target(), Some(1000), &earlier));
+        // Known window 1000 has ratio trigger 765; threshold_tokens 900 takes precedence (not OR).
+        let mut later = config();
+        later.threshold_tokens = Some(900);
+        assert!(!should_trigger(&Some(observation(Some(800), Some(0), Some(1000))), &target(), Some(1000), &later));
+        assert!(should_trigger(&Some(observation(Some(900), Some(0), Some(1000))), &target(), Some(1000), &later));
+        // Still requires measured usage, non-overflowing sum, and matching target model.
+        assert!(!should_trigger(&None, &target(), None, &earlier));
+        assert!(!should_trigger(&Some(observation(Some(600), None, None)), &target(), None, &earlier));
+        assert!(!should_trigger(&Some(observation(None, Some(600), None)), &target(), None, &earlier));
+        assert!(!should_trigger(&Some(observation(Some(u64::MAX), Some(1), None)), &target(), None, &earlier));
+        let other = ModelSpec::parse("provider/other:default").unwrap();
+        assert!(!should_trigger(&Some(observation(Some(600), Some(0), None)), &other, None, &earlier));
+        // Omitting threshold_tokens falls back to ratio calculation.
+        let ratio_only = config();
+        assert!(!should_trigger(&Some(observation(Some(764), Some(0), Some(1000))), &target(), Some(1000), &ratio_only));
+        assert!(should_trigger(&Some(observation(Some(765), Some(0), Some(1000))), &target(), Some(1000), &ratio_only));
+    }
+
+    #[test]
     fn cancelled_before_dispatch_publishes_nothing() {
         block_on(async {
             let execution = execution(
@@ -1848,6 +1880,69 @@ mod tests {
                 .iter()
                 .any(|message| message.role == rcode_protocol::Role::System
                     && message.content == "overflow summary"));
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 1);
+
+            // threshold_tokens triggers without a known window when usage_threshold is enabled.
+            let unknown_window_state = StoredState {
+                revision: Some(1),
+                owner: None,
+                notes: crate::state::Notes::default(),
+                observation: Some(observation(Some(400), Some(100), None)),
+                projection: None,
+            };
+            let mut fixed_enabled = rcode_core::ConfigDocument::new();
+            fixed_enabled.insert(
+                "context_management".into(),
+                serde_json::json!({"threshold_tokens": 500}),
+            );
+            let mut exec = execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
+            exec.scope = Scope::new_root(fixed_enabled);
+            exec.summary = Some("fixed token summary".into());
+            let projection =
+                before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                    .await
+                    .unwrap();
+            assert!(projection
+                .messages
+                .iter()
+                .any(|message| message.role == rcode_protocol::Role::System
+                    && message.content == "fixed token summary"));
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 1);
+
+            // Disabling usage_threshold also gates threshold_tokens.
+            let mut fixed_disabled = rcode_core::ConfigDocument::new();
+            fixed_disabled.insert(
+                "context_management".into(),
+                serde_json::json!({"triggers": ["context_overflow"], "threshold_tokens": 500}),
+            );
+            let mut exec = execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
+            exec.scope = Scope::new_root(fixed_disabled);
+            exec.summary = Some("should not run".into());
+            let projection =
+                before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                    .await
+                    .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0);
+
+            // Base-1000 decimal count string ("0.5k" -> 500) triggers without a known window.
+            let mut fixed_string = rcode_core::ConfigDocument::new();
+            fixed_string.insert(
+                "context_management".into(),
+                serde_json::json!({"threshold_tokens": "0.5k"}),
+            );
+            let mut exec = execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
+            exec.scope = Scope::new_root(fixed_string);
+            exec.summary = Some("decimal count summary".into());
+            let projection =
+                before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                    .await
+                    .unwrap();
+            assert!(projection
+                .messages
+                .iter()
+                .any(|message| message.role == rcode_protocol::Role::System
+                    && message.content == "decimal count summary"));
             assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 1);
         });
     }

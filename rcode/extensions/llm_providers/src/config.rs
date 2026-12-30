@@ -4,7 +4,8 @@
 
 use crate::CONFIG_NAMESPACE;
 use rcode_core::{
-    ConfigDiagnostic, ConfigValueErrorKind, CoreError, CoreResult, DurationResolver, DurationUnit,
+    ConfigDiagnostic, ConfigValueErrorKind, CoreError, CoreResult, CountResolver, DurationResolver,
+    DurationUnit,
 };
 use secrecy::SecretString;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat", test))]
@@ -352,6 +353,24 @@ fn duration_guidance(kind: ConfigValueErrorKind) -> &'static str {
     }
 }
 
+fn count_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType => {
+            "use a positive integer or a count string with k, m, g, or t"
+        }
+        ConfigValueErrorKind::InvalidSyntax => {
+            "write counts as digits (optional decimal) followed by k, m, g, or t"
+        }
+        ConfigValueErrorKind::UnsupportedUnit => "use one of the count units k, m, g, or t",
+        ConfigValueErrorKind::InvalidValue => "use an integer greater than zero",
+        ConfigValueErrorKind::MissingHome => "use a token count without home expansion",
+        ConfigValueErrorKind::Overflow => "use a token count that fits in u64",
+        ConfigValueErrorKind::InexactConversion => {
+            "use a count exactly representable as integer tokens"
+        }
+    }
+}
+
 fn feature_guidance(feature: &'static str) -> &'static str {
     match feature {
         "openai" => "enable the \"openai\" Cargo feature or remove the provider",
@@ -590,19 +609,14 @@ fn diagnose_optional_u64(
     entry: &serde_json::Map<String, Value>,
     field: &'static str,
 ) -> Option<ConfigDiagnostic> {
-    match entry.get(field) {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(number)) if number.as_u64().is_some() => None,
-        Some(Value::Number(_)) => Some(diagnostic(
-            field,
-            "invalid_value",
-            "use an integer greater than zero",
-        )),
-        Some(_) => Some(diagnostic(
-            field,
-            "invalid_type",
-            "use an integer greater than zero",
-        )),
+    let Some(value) = entry.get(field) else { return None };
+    if value.is_null() {
+        return None;
+    }
+    match CountResolver::new().resolve(value, field) {
+        Ok(tokens) if tokens > 0 => None,
+        Ok(_) => Some(diagnostic(field, "invalid_value", "use an integer greater than zero")),
+        Err(error) => Some(diagnostic(field, error.kind().code(), count_guidance(error.kind()))),
     }
 }
 
@@ -981,6 +995,21 @@ pub(crate) fn resolve_section_value(section: Option<&Value>) -> CoreResult<LlmPr
                 .resolve(value, DEFAULT_TIMEOUT_FIELD)
                 .map_err(CoreError::from)?;
             entry.insert(DEFAULT_TIMEOUT_FIELD.to_string(), Value::from(milliseconds));
+        }
+        let count_resolver = CountResolver::new();
+        for entry in providers.values_mut() {
+            let Some(models) = entry.as_object_mut().and_then(|e| e.get_mut("models")).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for model in models {
+                let Some(model) = model.as_object_mut() else { continue };
+                for field in ["context_window", "max_output_tokens"] {
+                    let Some(value) = model.get(field).filter(|v| !v.is_null()) else { continue };
+                    // Spec: LLM-API-02, CTR-API-05
+                    let tokens = count_resolver.resolve(value, field).map_err(CoreError::from)?;
+                    model.insert(field.to_string(), Value::from(tokens));
+                }
+            }
         }
     }
     serde_json::from_value(resolved).map_err(|error| {
@@ -1378,6 +1407,44 @@ mod tests {
                 !diagnostic.to_string().contains(forbidden),
                 "diagnostic must not echo submitted values: {diagnostic}"
             );
+        }
+    }
+
+    // Spec: LLM-API-02, CTR-API-05
+    #[test]
+    fn manual_model_token_limits_accept_count_resolver_strings() {
+        let section = json!({
+            "providers": {
+                "custom": {
+                    "kind": "openai",
+                    "models": [{
+                        "id": "m1",
+                        "context_window": "128k",
+                        "max_output_tokens": "8.5k"
+                    }, {
+                        "id": "m2",
+                        "context_window": "1.5m"
+                    }]
+                }
+            }
+        });
+        let config = resolve_section_value(Some(&section)).expect("resolve model counts");
+        let models = &config.providers["custom"].models;
+        assert_eq!(models[0].context_window, Some(128_000));
+        assert_eq!(models[0].max_output_tokens, Some(8_500));
+        assert_eq!(models[1].context_window, Some(1_500_000));
+        assert_eq!(models[1].max_output_tokens, None);
+
+        for invalid in [json!("0k"), json!("1.2345k"), json!("128kb")] {
+            let bad = json!({
+                "providers": {
+                    "custom": {
+                        "kind": "openai",
+                        "models": [{ "id": "m1", "context_window": invalid }]
+                    }
+                }
+            });
+            assert!(diagnose_invalid_section(Some(&bad)).is_some(), "expected diagnostic for {invalid}");
         }
     }
 

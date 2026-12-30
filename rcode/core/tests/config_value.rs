@@ -3,7 +3,8 @@
 
 use rcode_core::{
     ByteSizeResolver, ConfigResolutionContext, ConfigResolver, ConfigResolverFn, ConfigValueError,
-    ConfigValueErrorKind, CoreError, DurationResolver, DurationUnit, PathExpansion, PathResolver,
+    ConfigValueErrorKind, CoreError, CountResolver, DurationResolver, DurationUnit, PathExpansion,
+    PathResolver,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -276,6 +277,99 @@ fn byte_size_resolver_rejects_invalid_types_syntax_units_and_overflow() {
             .kind(),
         ConfigValueErrorKind::Overflow
     );
+}
+
+#[test]
+fn count_resolver_handles_base_1000_decimal_units() {
+    let resolver = CountResolver::new();
+    assert_eq!(resolver.resolve(&json!(0), "tokens").unwrap(), 0);
+    assert_eq!(resolver.resolve(&json!(1024), "tokens").unwrap(), 1024);
+    assert_eq!(resolver.resolve(&json!(120_000), "tokens").unwrap(), 120_000);
+    assert_eq!(resolver.resolve(&json!("120k"), "tokens").unwrap(), 120_000);
+    assert_eq!(resolver.resolve(&json!("120K"), "tokens").unwrap(), 120_000);
+    assert_eq!(resolver.resolve(&json!("2m"), "tokens").unwrap(), 2_000_000);
+    assert_eq!(resolver.resolve(&json!("2M"), "tokens").unwrap(), 2_000_000);
+    assert_eq!(resolver.resolve(&json!("3g"), "tokens").unwrap(), 3_000_000_000);
+    assert_eq!(resolver.resolve(&json!("3G"), "tokens").unwrap(), 3_000_000_000);
+    assert_eq!(resolver.resolve(&json!("1t"), "tokens").unwrap(), 1_000_000_000_000);
+    assert_eq!(resolver.resolve(&json!("1T"), "tokens").unwrap(), 1_000_000_000_000);
+    assert_eq!(resolver.resolve(&json!("1.5k"), "tokens").unwrap(), 1_500);
+    assert_eq!(resolver.resolve(&json!("0.25k"), "tokens").unwrap(), 250);
+    assert_eq!(resolver.resolve(&json!("1.5000k"), "tokens").unwrap(), 1_500);
+    assert_eq!(resolver.resolve(&json!("0.001k"), "tokens").unwrap(), 1);
+    assert_eq!(resolver.resolve(&json!("1.25m"), "tokens").unwrap(), 1_250_000);
+    assert_eq!(resolver.resolve(&json!("1.5M"), "tokens").unwrap(), 1_500_000);
+    assert_eq!(resolver.resolve(&json!("0.5g"), "tokens").unwrap(), 500_000_000);
+    assert_eq!(resolver.resolve(&json!("0.0k"), "tokens").unwrap(), 0);
+    assert_eq!(resolver.resolve(&json!("0001.5k"), "tokens").unwrap(), 1_500);
+    assert_eq!(resolver.resolve(&json!("1.000000000001t"), "tokens").unwrap(), 1_000_000_000_001);
+    assert_eq!(resolver.resolve(&json!("18446744073709551.615k"), "tokens").unwrap(), u64::MAX);
+    assert_eq!(resolver.resolve_usize(&json!("1.5k"), "tokens").unwrap(), 1_500);
+}
+
+#[test]
+fn count_resolver_rejects_invalid_types_syntax_units_inexact_and_overflow() {
+    let resolver = CountResolver::new();
+    for invalid in [json!(1.5), json!(-1), json!(1e20)] {
+        assert_eq!(
+            resolver.resolve(&invalid, "tokens").unwrap_err().kind(),
+            ConfigValueErrorKind::InvalidValue
+        );
+    }
+    for invalid in [json!(true), json!(null), json!([]), json!({})] {
+        assert_eq!(
+            resolver.resolve(&invalid, "tokens").unwrap_err().kind(),
+            ConfigValueErrorKind::InvalidType
+        );
+    }
+    for invalid in [
+        json!(" 1k"),
+        json!("1k "),
+        json!("1 k"),
+        json!("+1k"),
+        json!("-1k"),
+        json!(".5k"),
+        json!("1.k"),
+        json!("1..5k"),
+        json!("1.2.3k"),
+        json!("1e3k"),
+        json!("1000"),
+        json!("1.5"),
+        json!(""),
+        json!("k"),
+        json!("1k2"),
+    ] {
+        assert_eq!(
+            resolver.resolve(&invalid, "tokens").unwrap_err().kind(),
+            ConfigValueErrorKind::InvalidSyntax,
+            "expected invalid syntax for {invalid}"
+        );
+    }
+    for invalid in [json!("1kb"), json!("1Ki"), json!("1ms"), json!("1b"), json!("1x")] {
+        assert_eq!(
+            resolver.resolve(&invalid, "tokens").unwrap_err().kind(),
+            ConfigValueErrorKind::UnsupportedUnit,
+            "expected unsupported unit for {invalid}"
+        );
+    }
+    for invalid in [json!("1.2345k"), json!("0.0001k"), json!("1.0000001m"), json!("0.0000000001g")] {
+        assert_eq!(
+            resolver.resolve(&invalid, "tokens").unwrap_err().kind(),
+            ConfigValueErrorKind::InexactConversion,
+            "expected inexact conversion for {invalid}"
+        );
+    }
+    for invalid in [
+        json!("18446744073709551615t"),
+        json!("18446744073709551616k"),
+        json!("18446744073709551.616k"),
+    ] {
+        assert_eq!(
+            resolver.resolve(&invalid, "tokens").unwrap_err().kind(),
+            ConfigValueErrorKind::Overflow,
+            "expected overflow for {invalid}"
+        );
+    }
 }
 
 #[test]

@@ -25,7 +25,7 @@ pub use config::{
 };
 pub use config_value::{
     ByteSizeResolver, ConfigResolutionContext, ConfigResolver, ConfigResolverFn, ConfigValueError,
-    ConfigValueErrorKind, DurationResolver, DurationUnit, PathExpansion, PathResolver,
+    ConfigValueErrorKind, CountResolver, DurationResolver, DurationUnit, PathExpansion, PathResolver,
 };
 pub use engine::{Engine, EngineBuilder, Extension, ExtensionRegistry, QuiescePhase};
 pub use error::{CoreError, CoreResult};

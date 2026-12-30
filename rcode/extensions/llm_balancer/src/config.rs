@@ -1,7 +1,7 @@
 //! Configuration and complete-graph validation for virtual providers (BAL-API-01..02).
 
 use std::collections::BTreeMap;
-use rcode_core::{ConfigSnapshot, CoreError, CoreResult};
+use rcode_core::{ConfigSnapshot, CoreError, CoreResult, CountResolver};
 use rcode_protocol::ProviderDeclarationGraph;
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +74,20 @@ pub(crate) fn parse(snapshot: &ConfigSnapshot) -> CoreResult<Config> {
 }
 pub(crate) fn parse_section(section: Option<&serde_json::Value>) -> CoreResult<Config> {
     let config: Config = match section {
-        Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
+        Some(value) => {
+            let mut resolved = value.clone();
+            if let Some(providers) = resolved.get_mut("providers").and_then(serde_json::Value::as_object_mut) {
+                let resolver = CountResolver::new();
+                for group in providers.values_mut() {
+                    let Some(group) = group.as_object_mut() else { continue };
+                    let Some(raw) = group.get("context_window").filter(|v| !v.is_null()) else { continue };
+                    // Spec: BAL-API-01, CTR-API-05
+                    let tokens = resolver.resolve(raw, "llm_balancer.context_window").map_err(|_| invalid())?;
+                    group.insert("context_window".into(), serde_json::Value::from(tokens));
+                }
+            }
+            serde_json::from_value(resolved).map_err(|_| invalid())?
+        }
         None => Config::default(),
     };
     for (id, group) in &config.providers {
@@ -166,10 +179,14 @@ mod tests {
     // Spec: BAL-API-01, BAL-ACC-06
     #[test]
     fn group_context_window_must_be_positive() {
-        for value in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("100")] {
+        for value in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("100"), serde_json::json!("0k"), serde_json::json!("1.2345k"), serde_json::json!("128kb")] {
             assert!(parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": value}}}))).is_err());
         }
         let parsed = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": 100}}}))).unwrap();
         assert_eq!(parsed.providers["g"].context_window, Some(100));
+        let parsed_k = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": "128k"}}}))).unwrap();
+        assert_eq!(parsed_k.providers["g"].context_window, Some(128_000));
+        let parsed_m = parse_section(Some(&serde_json::json!({"providers": {"g": {"members": ["a"], "context_window": "1.5M"}}}))).unwrap();
+        assert_eq!(parsed_m.providers["g"].context_window, Some(1_500_000));
     }
 }

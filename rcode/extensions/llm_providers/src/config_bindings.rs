@@ -11,8 +11,8 @@ use rcode_config_contract::{
 };
 use rcode_config_contract::{ArraySyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
 use rcode_core::{
-    ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, DurationResolver, DurationUnit,
-    HookOutcome, Scope,
+    ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, CountResolver,
+    DurationResolver, DurationUnit, HookOutcome, Scope,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -75,6 +75,13 @@ const PROVIDERS_SELECTION: MemberSelection = MemberSelection::Map(&MemberSelecti
 // Spec: LLM-API-02, CQC-API-02
 const NONNEGATIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax { min: Some(0), max: None, rule: None });
 const POSITIVE: InputSyntax = InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None });
+const POSITIVE_COUNT: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &[
+        POSITIVE,
+        InputSyntax::ConstrainedString("strict base-1000 count string in k, m, g or t (decimals allowed); converted count must be positive"),
+    ],
+    rule: None,
+});
 const PROVIDERS_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
     key: MapKeySyntax { non_empty: true, rule: Some("exact provider registration ID") },
     key_completion: MapKeyCompletion::ConfiguredIds, rule: None,
@@ -99,8 +106,8 @@ const PROVIDERS_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
                     fields: &[
                         ObjectFieldSyntax { name: "id", required: true, syntax: InputSyntax::ConstrainedString("nonempty model ID without control characters") },
                         ObjectFieldSyntax { name: "display_name", required: false, syntax: InputSyntax::ConstrainedString("display name without control characters") },
-                        ObjectFieldSyntax { name: "context_window", required: false, syntax: POSITIVE },
-                        ObjectFieldSyntax { name: "max_output_tokens", required: false, syntax: POSITIVE },
+                        ObjectFieldSyntax { name: "context_window", required: false, syntax: POSITIVE_COUNT },
+                        ObjectFieldSyntax { name: "max_output_tokens", required: false, syntax: POSITIVE_COUNT },
                         ObjectFieldSyntax { name: "thinking_levels", required: false, syntax: InputSyntax::Array(&ArraySyntax {
                             items: InputSyntax::ConstrainedString("thinking level: none, minimal, low, medium, high, xhigh, max, or a nonempty custom token without whitespace, controls, colon or comma; default and auto are reserved"), min_items: None, max_items: None, unique: false, rule: None,
                         }) },
@@ -567,11 +574,11 @@ fn project_model(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
         ),
         (
             "context_window".to_string(),
-            project_optional_positive_integer(selected_field(fields, "context_window")?)?,
+            project_optional_positive_count(selected_field(fields, "context_window")?, "context_window")?,
         ),
         (
             "max_output_tokens".to_string(),
-            project_optional_positive_integer(selected_field(fields, "max_output_tokens")?)?,
+            project_optional_positive_count(selected_field(fields, "max_output_tokens")?, "max_output_tokens")?,
         ),
         (
             "thinking_levels".to_string(),
@@ -600,7 +607,7 @@ fn project_model_display_name(value: &MemberValue<'_>) -> Option<SafeDisplayValu
     }
 }
 
-fn project_optional_positive_integer(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+fn project_optional_positive_count(value: &MemberValue<'_>, field: &'static str) -> Option<SafeDisplayValue> {
     match value {
         MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
         MemberValue::Scalar(MemberScalar::Unsigned(value)) if *value > 0 => {
@@ -608,6 +615,12 @@ fn project_optional_positive_integer(value: &MemberValue<'_>) -> Option<SafeDisp
         }
         MemberValue::Scalar(MemberScalar::Integer(value)) if *value > 0 => {
             Some(SafeDisplayValue::integer(*value as u64))
+        }
+        MemberValue::Scalar(MemberScalar::String(raw)) => {
+            let resolved = CountResolver::new()
+                .resolve(&Value::String((*raw).to_string()), field)
+                .ok()?;
+            (resolved > 0).then(|| SafeDisplayValue::integer(resolved))
         }
         _ => None,
     }

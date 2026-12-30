@@ -118,6 +118,7 @@ const BYTE_UNITS: &[(&str, u128)] = &[
     ("TB", 1_000_000_000_000), ("KiB", 1 << 10), ("MiB", 1 << 20), ("GiB", 1 << 30),
     ("TiB", 1 << 40),
 ];
+const COUNT_UNITS: &[(&str, u32)] = &[("k", 3), ("m", 6), ("g", 9), ("t", 12)];
 /// Pure byte-size resolver; integers are bytes and unit strings are exact powers of 1000/1024.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ByteSizeResolver;
@@ -137,6 +138,31 @@ impl ByteSizeResolver {
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| invalid(field, ConfigValueErrorKind::Overflow))?;
         Ok(bytes)
+    }
+    /// As `resolve`, with checked conversion to a platform-native `usize`.
+    pub fn resolve_usize(&self, raw: &Value, field: &'static str) -> Result<usize, ConfigValueError> {
+        usize::try_from(self.resolve(raw, field)?)
+            .map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))
+    }
+}
+/// Pure base-1000 decimal count resolver (`k|m|g|t`, ASCII case-insensitive).
+// Spec: CORE-API-11, CTR-API-05
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CountResolver;
+impl CountResolver {
+    pub const fn new() -> Self { Self }
+    /// Returns the resolved nonnegative count.
+    pub fn resolve(&self, raw: &Value, field: &'static str) -> Result<u64, ConfigValueError> {
+        let (int_part, frac_part, unit) = match raw {
+            Value::Number(number) => return unsigned(number.as_u64(), field),
+            Value::String(value) => split_decimal_quantity(value, field)?,
+            _ => return Err(invalid(field, ConfigValueErrorKind::InvalidType)),
+        };
+        let exp = COUNT_UNITS.iter()
+            .find(|entry| entry.0.eq_ignore_ascii_case(unit))
+            .map(|entry| entry.1)
+            .ok_or_else(|| invalid(field, ConfigValueErrorKind::UnsupportedUnit))?;
+        scale_decimal_exact(int_part, frac_part, exp, field)
     }
     /// As `resolve`, with checked conversion to a platform-native `usize`.
     pub fn resolve_usize(&self, raw: &Value, field: &'static str) -> Result<usize, ConfigValueError> {
@@ -166,6 +192,36 @@ fn split_quantity<'a>(value: &'a str, field: &'static str)
         return Err(invalid(field, ConfigValueErrorKind::InvalidSyntax));
     }
     Ok((digits, unit))
+}
+fn split_decimal_quantity<'a>(value: &'a str, field: &'static str)
+    -> Result<(&'a str, &'a str, &'a str), ConfigValueError> {
+    let unit_start = value.bytes().position(|b| !b.is_ascii_digit() && b != b'.').unwrap_or(value.len());
+    if unit_start == 0 || unit_start == value.len() {
+        return Err(invalid(field, ConfigValueErrorKind::InvalidSyntax));
+    }
+    let (number, unit) = value.split_at(unit_start);
+    if !unit.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(invalid(field, ConfigValueErrorKind::InvalidSyntax));
+    }
+    match number.split_once('.') {
+        None => Ok((number, "", unit)),
+        Some((int_part, frac_part)) if !int_part.is_empty() && !frac_part.is_empty() && frac_part.bytes().all(|b| b.is_ascii_digit()) => Ok((int_part, frac_part, unit)),
+        Some(_) => Err(invalid(field, ConfigValueErrorKind::InvalidSyntax)),
+    }
+}
+fn scale_decimal_exact(int_part: &str, frac_part: &str, exp: u32, field: &'static str) -> Result<u64, ConfigValueError> {
+    let sig_frac = frac_part.trim_end_matches('0');
+    if sig_frac.len() > exp as usize {
+        return Err(invalid(field, ConfigValueErrorKind::InexactConversion));
+    }
+    let whole: u128 = int_part.parse().map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))?;
+    let whole_scaled = whole.checked_mul(10u128.pow(exp)).ok_or_else(|| invalid(field, ConfigValueErrorKind::Overflow))?;
+    let frac_scaled = if sig_frac.is_empty() { 0 } else {
+        let frac: u128 = sig_frac.parse().map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))?;
+        frac.checked_mul(10u128.pow(exp - sig_frac.len() as u32)).ok_or_else(|| invalid(field, ConfigValueErrorKind::Overflow))?
+    };
+    let total = whole_scaled.checked_add(frac_scaled).ok_or_else(|| invalid(field, ConfigValueErrorKind::Overflow))?;
+    u64::try_from(total).map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))
 }
 fn parse_amount(digits: &str, field: &'static str) -> Result<u64, ConfigValueError> {
     digits.parse().map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))

@@ -1,8 +1,8 @@
 //! Owner-local configuration metadata and presentation (BAL-API-01).
 use std::sync::Arc;
 use rcode_config_contract::{ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, MemberScalar, MemberSelection, MemberValue, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
-use rcode_config_contract::{ArraySyntax, FloatSyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax};
-use rcode_core::{ConfigResolutionContext, CoreResult, HookOutcome, Scope};
+use rcode_config_contract::{ArraySyntax, FloatSyntax, InputSyntax, IntegerSyntax, MapKeyCompletion, MapKeySyntax, MapSyntax, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax};
+use rcode_core::{ConfigResolutionContext, CoreResult, CountResolver, HookOutcome, Scope};
 use crate::config::{self, Config};
 
 const SECTION: FieldKey = FieldKey::new("section");
@@ -52,7 +52,13 @@ const GROUP_SYNTAX: InputSyntax = InputSyntax::Map(&MapSyntax {
                 key: MapKeySyntax { non_empty: true, rule: Some("model alias without control characters") },
                 value: MAPPINGS, key_completion: MapKeyCompletion::None, rule: None,
             }) },
-            ObjectFieldSyntax { name: "context_window", required: false, syntax: InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None }) },
+            ObjectFieldSyntax { name: "context_window", required: false, syntax: InputSyntax::OneOf(&OneOfSyntax {
+                alternatives: &[
+                    InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None }),
+                    InputSyntax::ConstrainedString("strict base-1000 count string in k, m, g or t (decimals allowed); converted count must be positive"),
+                ],
+                rule: None,
+            }) },
             ObjectFieldSyntax { name: "failover", required: false, syntax: InputSyntax::Object(&ObjectSyntax {
                 unknown_fields: UnknownFields::Reject, rule: None,
                 fields: &[
@@ -141,7 +147,20 @@ fn project(value: MemberValue<'_>) -> Option<SafeDisplayValue> {
             Some(SafeDisplayValue::inline_table(entries))
         }
         MemberValue::Fields(fields) => {
-            let entries = fields.into_iter().filter(|(_, value)| !matches!(value, MemberValue::Absent)).map(|(key, value)| Some((key.to_owned(), project(value)?))).collect::<Option<_>>()?;
+            let entries = fields.into_iter().filter(|(_, value)| !matches!(value, MemberValue::Absent)).map(|(key, value)| {
+                let display = if key == "context_window" {
+                    match value {
+                        MemberValue::Scalar(MemberScalar::String(raw)) => {
+                            let tokens = CountResolver::new().resolve(&serde_json::Value::String(raw.to_owned()), "llm_balancer.context_window").ok()?;
+                            (tokens > 0).then(|| SafeDisplayValue::integer(tokens))?
+                        }
+                        other => project(other)?,
+                    }
+                } else {
+                    project(value)?
+                };
+                Some((key.to_owned(), display))
+            }).collect::<Option<_>>()?;
             Some(SafeDisplayValue::inline_table(entries))
         }
     }
@@ -163,8 +182,11 @@ mod syntax_tests {
         let InputSyntax::Map(root) = syntax else { panic!("expected map") };
         assert_eq!(root.key_completion, MapKeyCompletion::ConfiguredIds);
         let InputSyntax::Object(group) = root.value else { panic!("expected group") };
-        let InputSyntax::Integer(window) = group.fields.iter().find(|field| field.name == "context_window").unwrap().syntax else { panic!("expected context window") };
+        let InputSyntax::OneOf(window_one_of) = group.fields.iter().find(|field| field.name == "context_window").unwrap().syntax else { panic!("expected context window one_of") };
+        assert_eq!(window_one_of.alternatives.len(), 2);
+        let InputSyntax::Integer(window) = window_one_of.alternatives[0] else { panic!("expected integer alternative") };
         assert_eq!(window.min, Some(1));
+        assert!(matches!(window_one_of.alternatives[1], InputSyntax::ConstrainedString(_)));
         let InputSyntax::Map(aliases) = group.fields.iter().find(|field| field.name == "models").unwrap().syntax else { panic!("expected aliases") };
         assert_eq!(aliases.key_completion, MapKeyCompletion::None);
         let InputSyntax::Map(mappings) = aliases.value else { panic!("expected mappings") };

@@ -86,7 +86,7 @@ Provider and model IDs are shown only at the static key and are not dynamically 
 
 ## Model catalog and discovery
 
-Each provider can supply manual `models` metadata. The `id` is the exact provider model identifier, not a complete model target. Optional metadata is limited to plain inert `display_name`, positive `context_window` and `max_output_tokens`, valid built-in or custom `thinking_levels`, and the `vision` and `tool_calling` flags.
+Each provider can supply manual `models` metadata. The `id` is the exact provider model identifier, not a complete model target. Optional metadata covers plain inert `display_name`, positive `context_window` and `max_output_tokens` (integers or base-1000 decimal strings with `k`/`m`/`g`/`t`, e.g., `"128k"`, `"1.5m"`), valid built-in or custom `thinking_levels`, and `vision`/`tool_calling` flags.
 
 IDs must be nonempty, unique within that provider, and contain no control characters; `display_name` also rejects control characters, and unknown fields are rejected. For a matching ID, manual values take precedence over remote metadata, and successful discovery may fill only missing known fields.
 

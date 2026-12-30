@@ -1,7 +1,7 @@
 //! Owner-local configuration validation and presentation (CTX-API-04, CQC-API-02).
 use std::sync::Arc;
-use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax, InputDeclaration, InputSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax, ObjectSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
-use rcode_core::{ConfigResolutionContext, CoreError, CoreResult, HookOutcome, Scope, HOOK_CONFIG_VALIDATE};
+use rcode_config_contract::{ApplyTiming, ArraySyntax, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FloatSyntax, InputDeclaration, InputSyntax, IntegerSyntax, MemberScalar, MemberSelection, MemberValue, ObjectFieldSyntax, ObjectSyntax, OneOfSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION};
+use rcode_core::{ConfigResolutionContext, CoreError, CoreResult, CountResolver, HookOutcome, Scope, HOOK_CONFIG_VALIDATE};
 use crate::config::{self, ContextConfig};
 
 const SECTION: FieldKey = FieldKey::new("section");
@@ -13,6 +13,7 @@ const MEMBERS: MemberSelection = MemberSelection::Fields(&[
     ("triggers", MemberSelection::Array(&MemberSelection::Scalar)),
     ("strategy_order", MemberSelection::Array(&MemberSelection::Scalar)),
     ("threshold", MemberSelection::Scalar),
+    ("threshold_tokens", MemberSelection::Scalar),
     ("output_reserve_ratio", MemberSelection::Scalar),
     ("recovery_target_ratio", MemberSelection::Scalar),
     ("summary_target", MemberSelection::Scalar),
@@ -25,6 +26,17 @@ const SYNTAX: InputSyntax = InputSyntax::Object(&ObjectSyntax {
         ObjectFieldSyntax { name: "triggers", required: false, syntax: InputSyntax::Array(&ArraySyntax { items: InputSyntax::ConstrainedString("usage_threshold or context_overflow"), min_items: Some(1), max_items: None, unique: true, rule: None }) },
         ObjectFieldSyntax { name: "strategy_order", required: false, syntax: InputSyntax::Array(&ArraySyntax { items: InputSyntax::ConstrainedString("lowercase strategy name"), min_items: Some(1), max_items: None, unique: false, rule: None }) },
         ObjectFieldSyntax { name: "threshold", required: false, syntax: RATIO },
+        ObjectFieldSyntax {
+            name: "threshold_tokens",
+            required: false,
+            syntax: InputSyntax::OneOf(&OneOfSyntax {
+                alternatives: &[
+                    InputSyntax::Integer(&IntegerSyntax { min: Some(1), max: None, rule: None }),
+                    InputSyntax::ConstrainedString("strict base-1000 count string in k, m, g or t (decimals allowed); converted count must be positive"),
+                ],
+                rule: Some("takes precedence over threshold ratio when set"),
+            }),
+        },
         ObjectFieldSyntax { name: "output_reserve_ratio", required: false, syntax: RATIO },
         ObjectFieldSyntax { name: "recovery_target_ratio", required: false, syntax: RATIO },
         ObjectFieldSyntax { name: "summary_target", required: false, syntax: InputSyntax::ConstrainedString("complete physical model target or @preset") },
@@ -103,6 +115,63 @@ fn project(value: MemberValue<'_>) -> Option<SafeDisplayValue> {
         MemberValue::Scalar(MemberScalar::String(v)) => Some(SafeDisplayValue::string(v)),
         MemberValue::Array(items) => Some(SafeDisplayValue::array(items.into_iter().map(project).collect::<Option<_>>()?)),
         MemberValue::Map(items) => Some(SafeDisplayValue::inline_table(items.into_iter().map(|(key, value)| Some((key.to_owned(), project(value)?))).collect::<Option<_>>()?)),
-        MemberValue::Fields(fields) => Some(SafeDisplayValue::inline_table(fields.into_iter().filter(|(_, value)| !matches!(value, MemberValue::Absent | MemberValue::Null)).map(|(key, value)| Some((key.to_owned(), project(value)?))).collect::<Option<_>>()?)),
+        MemberValue::Fields(fields) => Some(SafeDisplayValue::inline_table(
+            fields
+                .into_iter()
+                .filter(|(_, value)| !matches!(value, MemberValue::Absent | MemberValue::Null))
+                .map(|(key, value)| {
+                    let display = if key == "threshold_tokens" {
+                        match value {
+                            MemberValue::Scalar(MemberScalar::String(raw)) => {
+                                let tokens = CountResolver::new()
+                                    .resolve(&serde_json::Value::String(raw.to_owned()), "context_management.threshold_tokens")
+                                    .ok()?;
+                                (tokens > 0).then(|| SafeDisplayValue::integer(tokens))?
+                            }
+                            other => project(other)?,
+                        }
+                    } else {
+                        project(value)?
+                    };
+                    Some((key.to_owned(), display))
+                })
+                .collect::<Option<_>>()?,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{project, MEMBERS, SYNTAX};
+    use rcode_config_contract::{InputSyntax, MemberScalar, MemberSelection, MemberValue};
+
+    #[test]
+    fn syntax_and_members_expose_positive_threshold_tokens() {
+        let InputSyntax::Object(object) = SYNTAX else { panic!("expected object syntax") };
+        let field = object
+            .fields
+            .iter()
+            .find(|field| field.name == "threshold_tokens")
+            .expect("threshold_tokens syntax field");
+        assert!(!field.required);
+        let InputSyntax::OneOf(one_of) = field.syntax else {
+            panic!("expected one_of syntax for threshold_tokens")
+        };
+        assert_eq!(one_of.alternatives.len(), 2);
+        let InputSyntax::Integer(integer) = one_of.alternatives[0] else {
+            panic!("expected integer alternative for threshold_tokens")
+        };
+        assert_eq!(integer.min, Some(1));
+        assert!(matches!(one_of.alternatives[1], InputSyntax::ConstrainedString(_)));
+
+        let MemberSelection::Fields(fields) = MEMBERS else { panic!("expected field selection") };
+        assert!(fields.iter().any(|(name, _)| *name == "threshold_tokens"));
+
+        let projected = project(MemberValue::Fields(vec![(
+            "threshold_tokens",
+            MemberValue::Scalar(MemberScalar::String("120k")),
+        )]))
+        .expect("project count string");
+        assert_eq!(projected.as_str(), "{ threshold_tokens = 120000 }");
     }
 }

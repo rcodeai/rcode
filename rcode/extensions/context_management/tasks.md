@@ -9,3 +9,4 @@
 - [x] Implement restore, prune, relevance, handoff and same-session rollover with atomic stale/cancellation handling (`CTX-API-05`, `CTX-ACC-04`).
 - [x] Implement and verify typed bounded overflow recovery before ordinary retry/failover without replaying side effects (`CTX-API-04`, `CTX-ACC-04`).
 - [ ] Verify focused composition, scope, fork, restart, frame-limit and failure cases (`CTX-ACC-01..05`, `PBOT-API-01`, `PDMN-API-01`).
+- [x] Support optional positive `[context_management].threshold_tokens` (including `CountResolver` base-1000 decimal strings) taking precedence over ratio threshold for `usage_threshold` (`CTX-API-04`, `CTX-ACC-02`, `CTR-API-05`).

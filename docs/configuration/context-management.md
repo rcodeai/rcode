@@ -18,6 +18,7 @@ The optional `context_management` section supports partial fields. Unknown keys,
 | `triggers` | `["usage_threshold", "context_overflow"]` | Ordered automatic compaction triggers. |
 | `strategy_order` | `["native", "incremental_summary"]` | Ordered compaction strategy names. |
 | `threshold` | `0.90` | Usage-threshold trigger as a fraction of input budget. |
+| `threshold_tokens` | omitted | Positive token count or base-1000 decimal string (`k`/`m`/`g`/`t`) for `usage_threshold`; overrides `threshold`. |
 | `output_reserve_ratio` | `0.15` | Fraction of the route window reserved for output. |
 | `recovery_target_ratio` | `0.65` | Target fraction of input budget after recovery. |
 | `summary_target` | omitted | Complete physical target or `@preset` for summary calls. |
@@ -38,9 +39,9 @@ Derived state uses stable IDs. Source references bind each message's stable iden
 
 Derived projections and notes persist in the session's opaque per-agent `context_management` blob. JSONL sessions reopen valid state after restart only when source message identities, scope, agent identity, and bindings match; stale or corrupt derived state is discarded or rejected without rewriting history, while valid notes stay independent. Memory-backed sessions lose derived state on process end and start clean.
 
-Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage or an unknown window disables this trigger, not manual operations or `context_overflow`.
+Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage disables this trigger, not manual operations or `context_overflow`.
 
-For `usage_threshold`, input budget is the effective total window minus the output reserve. At or above `threshold` of that budget, rcode compacts at a safe settled boundary using `strategy_order`.
+When `threshold_tokens` is set, `usage_threshold` triggers at or above that fixed token count, taking precedence over the ratio calculation even when the route window is unknown. It accepts a positive integer or a base-1000 decimal string using `k`, `m`, `g`, or `t` (case-insensitive, e.g., `"120k"`, `"1.5m"`). `/context` and `{context}` continue displaying the real route window. When omitted, triggering uses `threshold` of input budget; an unknown window then disables only this trigger.
 
 `context_overflow` is enabled by default alongside `usage_threshold`. It handles any provider-reported context-too-long response, including HTTP failures and structured mid-stream or progress errors, regardless of meter data, known window, or streaming progress. It runs before ordinary retry or failover and shares the at-most-one compaction and retry budget per logical request.
 
