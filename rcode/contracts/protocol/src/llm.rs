@@ -416,6 +416,14 @@ pub trait LlmProvider: Send + Sync {
             candidate: None,
         })
     }
+    /// Synchronous, object-safe model-discovery capability query (`PROTO-API-05`).
+    ///
+    /// Default keeps legacy providers opted out of automatic startup/periodic discovery while
+    /// explicit refresh may still probe `list_models`.
+    // Spec: PROTO-API-05
+    fn model_discovery(&self) -> crate::ModelDiscoveryCapability {
+        crate::ModelDiscoveryCapability::Unsupported
+    }
     /// Optional remote model discovery. `None` means unsupported; an empty vector is a successful empty result.
     async fn list_models(&self, _scope: &Scope) -> CoreResult<Option<Vec<crate::ProviderModelInfo>>> {
         Ok(None)

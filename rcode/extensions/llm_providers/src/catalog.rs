@@ -6,13 +6,15 @@ use crate::provider_kind_descriptor;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, LlmProvider, ModelCatalogProducer,
-    ModelCatalogSnapshot, ModelCatalogStatus, ModelCatalogUpdatedEvent, OperationMessage,
-    OperationSource, ProviderAdmission, ProviderModelCatalog, ProviderModelInfo, ProviderRegistry,
+    ModelCatalogSnapshot, ModelCatalogStatus, ModelCatalogUpdatedEvent, ModelDiscoveryCapability,
+    OperationMessage, OperationSource, ProviderAdmission, ProviderModelCatalog, ProviderModelInfo,
+    ProviderRegistry,
 };
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use secrecy::ExposeSecret;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,6 +32,39 @@ type DiscoveryCredential = crate::transport::DiscoveryCredential;
 #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
 type DiscoveryCredential = ();
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+thread_local! {
+    static NOTIFYING_CATALOG: Cell<usize> = const { Cell::new(0) };
+}
+
+struct SelfNotifyGuard;
+
+impl SelfNotifyGuard {
+    fn enter() -> Self {
+        NOTIFYING_CATALOG.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for SelfNotifyGuard {
+    fn drop(&mut self) {
+        NOTIFYING_CATALOG.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn is_self_notifying() -> bool {
+    NOTIFYING_CATALOG.with(|depth| depth.get() > 0)
+}
+
+fn notify_registry_catalog_changed(registry: &ProviderRegistry) {
+    let _guard = SelfNotifyGuard::enter();
+    registry.notify_model_catalog_changed();
+}
+
+/// Keeps the catalog producer's registry watcher subscribed until dropped.
+pub(crate) struct RegistryWatchGuard {
+    _wake: Arc<dyn Fn() + Send + Sync>,
+}
 
 
 pub(crate) struct CatalogProducer {
@@ -207,6 +242,83 @@ impl CatalogProducer {
     }
 
 
+    pub(crate) fn watch_registry(&self) -> RegistryWatchGuard {
+        let inner = Arc::clone(&self.inner);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !is_self_notifying() {
+                inner.schedule_changed.notify_one();
+            }
+        });
+        self.registry.watch_model_catalog(&wake);
+        RegistryWatchGuard { _wake: wake }
+    }
+
+    fn notify_catalog_changed(&self) {
+        notify_registry_catalog_changed(&self.registry);
+    }
+
+    fn sync_registry_providers(&self) -> bool {
+        let enabled = self.registry.enabled_providers();
+        let enabled_map: HashMap<&str, &Arc<dyn LlmProvider>> = enabled
+            .iter()
+            .map(|(id, provider)| (id.as_str(), provider))
+            .collect();
+        let mut changed = false;
+
+        for (provider_id, provider) in &enabled {
+            let inserted = self.registry.with_current_provider(provider_id, provider, || {
+                let mut state = Self::lock(&self.inner.state);
+                if state
+                    .providers
+                    .get(provider_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current.provider, provider))
+                {
+                    return false;
+                }
+                let identity_generation = Self::next_identity_generation(&mut state);
+                state.providers.insert(
+                    provider_id.clone(),
+                    external_provider_state(Arc::clone(provider), identity_generation),
+                );
+                true
+            });
+            changed |= inserted.unwrap_or(false);
+        }
+
+        let stale: Vec<(String, Arc<dyn LlmProvider>)> = {
+            let state = Self::lock(&self.inner.state);
+            state
+                .providers
+                .iter()
+                .filter(|(id, current)| {
+                    !enabled_map
+                        .get(id.as_str())
+                        .is_some_and(|active| Arc::ptr_eq(&current.provider, active))
+                })
+                .map(|(id, current)| (id.clone(), Arc::clone(&current.provider)))
+                .collect()
+        };
+        for (provider_id, provider) in stale {
+            if self
+                .registry
+                .with_current_provider(&provider_id, &provider, || ())
+                .is_some()
+            {
+                continue;
+            }
+            let mut state = Self::lock(&self.inner.state);
+            if state
+                .providers
+                .get(&provider_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.provider, &provider))
+            {
+                state.providers.remove(&provider_id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Binds policy and manual rows only to the exact instances installed in the registry.
     pub(crate) fn bind(&self, bindings: Vec<CatalogProviderBinding>) {
         let mut changed = false;
@@ -258,13 +370,19 @@ impl CatalogProducer {
             changed |= bound.unwrap_or(false);
         }
         if changed {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
         }
         self.inner.schedule_changed.notify_one();
     }
 
     /// Starts due automatic work without waiting for provider I/O.
     pub(crate) fn schedule_automatic(self: &Arc<Self>, root: &Scope) {
+        if !Self::lock(&self.inner.tracker).auto_open {
+            return;
+        }
+        if self.sync_registry_providers() {
+            self.notify_catalog_changed();
+        }
         let candidates = {
             let state = Self::lock(&self.inner.state);
             let now = Instant::now();
@@ -401,7 +519,7 @@ impl CatalogProducer {
                     let identity_generation = Self::next_identity_generation(&mut state);
                     state.providers.insert(
                         provider_id.to_string(),
-                        unsupported_state(Arc::clone(&provider), identity_generation),
+                        external_provider_state(Arc::clone(&provider), identity_generation),
                     );
                 }
             }
@@ -529,7 +647,7 @@ impl CatalogProducer {
             self.registry.with_current_provider(provider_id, &provider, action)
         };
         if visible_changed {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
         }
         started.unwrap_or(StartFlight::Superseded)
     }
@@ -738,7 +856,7 @@ impl CatalogProducer {
             .and_then(|result| result.as_ref().err())
             .is_some_and(|completion| completion.projection.is_some());
         if invalidated {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
         }
         result.unwrap_or_else(|| Err(FlightCompletion::new(RefreshOutcome::Superseded)))
     }
@@ -782,7 +900,7 @@ impl CatalogProducer {
             Err(completion) => completion,
         };
         if matches!(completion.outcome, RefreshOutcome::Updated { .. }) {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
         }
         completion
     }
@@ -805,7 +923,7 @@ impl CatalogProducer {
             })
         }) {
             Ok(Some(projection)) => {
-                self.registry.notify_model_catalog_changed();
+                self.notify_catalog_changed();
                 FlightCompletion {
                     outcome: RefreshOutcome::Unsupported,
                     projection: Some(projection),
@@ -835,7 +953,7 @@ impl CatalogProducer {
             })
         }) {
             Ok(Some(projection)) => {
-                self.registry.notify_model_catalog_changed();
+                self.notify_catalog_changed();
                 FlightCompletion {
                     outcome: RefreshOutcome::Failed,
                     projection: Some(projection),
@@ -872,7 +990,7 @@ impl CatalogProducer {
             }
         }
         if changed {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
             self.inner.schedule_changed.notify_one();
         }
         ModelCatalogSnapshot { providers }
@@ -898,7 +1016,7 @@ impl CatalogProducer {
                         let identity_generation = Self::next_identity_generation(&mut state);
                         state.providers.insert(
                             provider_id.to_string(),
-                            unsupported_state(Arc::clone(provider), identity_generation),
+                            external_provider_state(Arc::clone(provider), identity_generation),
                         );
                         true
                     }
@@ -1041,7 +1159,7 @@ impl ModelCatalogProducer for CatalogProducer {
             providers.push(catalog);
         }
         if catalog_changed {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
             self.inner.schedule_changed.notify_one();
         }
         providers.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
@@ -1073,7 +1191,7 @@ impl ModelCatalogProducer for CatalogProducer {
             self.snapshot_provider(provider_id, &provider, projection_generation)
         else { return Ok(ModelCatalogSnapshot::default()); };
         if changed {
-            self.registry.notify_model_catalog_changed();
+            self.notify_catalog_changed();
             self.inner.schedule_changed.notify_one();
         }
         let catalog = match completion.projection {
@@ -1150,7 +1268,7 @@ impl FlightGuard {
             })
             .unwrap_or((None, false));
         if changed {
-            self.registry.notify_model_catalog_changed();
+            notify_registry_catalog_changed(&self.registry);
         }
         self.finish(FlightCompletion {
             outcome: RefreshOutcome::Cancelled,
@@ -1239,10 +1357,16 @@ fn initial_status(
     }
 }
 
-fn unsupported_state(
+// Spec: LLM-API-05, PROTO-API-05
+fn external_provider_state(
     provider: Arc<dyn LlmProvider>,
     identity_generation: u128,
 ) -> ProviderState {
+    let auto_discover = matches!(
+        provider.model_discovery(),
+        ModelDiscoveryCapability::AutoDiscover
+    );
+    let status = initial_status(&[], auto_discover);
     ProviderState {
         provider,
         configured: false,
@@ -1251,8 +1375,8 @@ fn unsupported_state(
         credential_identity: None,
         manual_models: Vec::new(),
         remote_models: None,
-        auto_discover: false,
-        status: ModelCatalogStatus::Unsupported,
+        auto_discover,
+        status,
         generation: None,
         refreshed_at_ms: None,
         refreshed_at: None,
@@ -1351,6 +1475,7 @@ mod tests {
 
     struct FakeProvider {
         id: String,
+        discovery_capability: ModelDiscoveryCapability,
         replies: Mutex<VecDeque<FakeReply>>,
         calls: AtomicUsize,
         #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
@@ -1359,8 +1484,17 @@ mod tests {
 
     impl FakeProvider {
         fn new(id: &str, replies: impl IntoIterator<Item = FakeReply>) -> Arc<Self> {
+            Self::with_capability(id, ModelDiscoveryCapability::Unsupported, replies)
+        }
+
+        fn with_capability(
+            id: &str,
+            discovery_capability: ModelDiscoveryCapability,
+            replies: impl IntoIterator<Item = FakeReply>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 id: id.to_string(),
+                discovery_capability,
                 replies: Mutex::new(replies.into_iter().collect()),
                 calls: AtomicUsize::new(0),
                 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
@@ -1399,6 +1533,10 @@ mod tests {
     impl rcode_protocol::LlmProvider for FakeProvider {
         fn id(&self) -> &str {
             &self.id
+        }
+
+        fn model_discovery(&self) -> ModelDiscoveryCapability {
+            self.discovery_capability
         }
 
         async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
@@ -2054,5 +2192,188 @@ mod tests {
         assert_eq!(snapshot.providers[0].status, ModelCatalogStatus::ManualOnly);
         assert_eq!(snapshot.providers[0].models[0].id, "manual");
         assert_eq!(notifications.load(Ordering::SeqCst), before_bind + 1);
+    }
+
+    fn external_fixture(
+        ids: Vec<String>,
+    ) -> (
+        Scope,
+        Arc<ProviderRegistry>,
+        rcode_protocol::ProviderOwner,
+        Arc<CatalogProducer>,
+        RegistryWatchGuard,
+    ) {
+        let root = Scope::new_root(ConfigDocument::new());
+        let registry = Arc::new(ProviderRegistry::new(&root));
+        let configured_owner = registry
+            .claim_owner("configured", rcode_protocol::ProviderDeclaration::fixed(vec![]))
+            .expect("configured owner");
+        let external_owner = registry
+            .claim_owner("external", rcode_protocol::ProviderDeclaration::fixed(ids))
+            .expect("external owner");
+        registry.publish_initial().expect("declarations published");
+        let catalog = Arc::new(CatalogProducer::new(root.clone(), Arc::clone(&registry)));
+        let producer: Arc<dyn ModelCatalogProducer> = catalog.clone();
+        configured_owner
+            .install_catalog(Arc::downgrade(&producer))
+            .expect("catalog installed");
+        let guard = catalog.watch_registry();
+        (root, registry, external_owner, catalog, guard)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_auto_discover_provider_refreshes_on_startup_activation_replacement_and_prunes_on_removal() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["ext-auto".to_string()]);
+        assert!(catalog.next_automatic_deadline().is_none());
+
+        let first = FakeProvider::with_capability(
+            "ext-auto",
+            ModelDiscoveryCapability::AutoDiscover,
+            [
+                FakeReply::Models(vec![model("v1", Some("V1"), None)]),
+                FakeReply::Models(vec![model("v1-periodic", Some("V1P"), None)]),
+            ],
+        );
+        let first_dyn: Arc<dyn LlmProvider> = first.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![first_dyn])
+            .expect("activate external auto provider");
+        catalog.wait_schedule_changed().await;
+
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+        let snap = registry.model_catalog_snapshot();
+        assert_eq!(snap.providers.len(), 1);
+        assert_eq!(snap.providers[0].status, ModelCatalogStatus::Available);
+        assert_eq!(snap.providers[0].models[0].id, "v1");
+        assert!(catalog.next_automatic_deadline().is_some());
+
+        tokio::time::advance(CACHE_TTL).await;
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert_eq!(first.calls.load(Ordering::SeqCst), 2);
+        let snap = registry.model_catalog_snapshot();
+        assert_eq!(snap.providers[0].models[0].id, "v1-periodic");
+
+        let second = FakeProvider::with_capability(
+            "ext-auto",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Models(vec![model("v2", Some("V2"), None)])],
+        );
+        let second_dyn: Arc<dyn LlmProvider> = second.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![second_dyn])
+            .expect("replace external auto provider");
+        catalog.wait_schedule_changed().await;
+
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
+        let snap = registry.model_catalog_snapshot();
+        assert_eq!(snap.providers[0].status, ModelCatalogStatus::Available);
+        assert_eq!(snap.providers[0].models[0].id, "v2");
+
+        external_owner
+            .replace_all(registry.generation(), vec![])
+            .expect("remove external auto provider");
+        catalog.wait_schedule_changed().await;
+
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert!(registry.model_catalog_snapshot().providers.is_empty());
+        assert!(catalog.next_automatic_deadline().is_none());
+        assert!(CatalogProducer::lock(&catalog.inner.state).providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_explicit_only_and_unsupported_providers_skip_automatic_but_allow_explicit_refresh() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["ext-explicit".to_string(), "ext-legacy".to_string()]);
+        let explicit = FakeProvider::with_capability(
+            "ext-explicit",
+            ModelDiscoveryCapability::ExplicitOnly,
+            [FakeReply::Models(vec![model("m-explicit", None, None)])],
+        );
+        let legacy = FakeProvider::with_capability(
+            "ext-legacy",
+            ModelDiscoveryCapability::Unsupported,
+            [FakeReply::Models(vec![model("m-legacy", None, None)])],
+        );
+        let explicit_dyn: Arc<dyn LlmProvider> = explicit.clone();
+        let legacy_dyn: Arc<dyn LlmProvider> = legacy.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![explicit_dyn, legacy_dyn])
+            .expect("activate external providers");
+        catalog.wait_schedule_changed().await;
+
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert_eq!(explicit.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(legacy.calls.load(Ordering::SeqCst), 0);
+        assert!(catalog.next_automatic_deadline().is_none());
+
+        let refreshed = registry
+            .refresh_model_catalog(&root, None)
+            .await
+            .expect("explicit refresh");
+        assert_eq!(explicit.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshed.providers.len(), 2);
+        assert!(refreshed
+            .providers
+            .iter()
+            .all(|row| row.status == ModelCatalogStatus::Available));
+    }
+
+    #[tokio::test]
+    async fn external_auto_discover_returning_none_stops_retrying() {
+        let (root, registry, external_owner, catalog, _guard) =
+            external_fixture(vec!["ext-none".to_string()]);
+        let provider = FakeProvider::with_capability(
+            "ext-none",
+            ModelDiscoveryCapability::AutoDiscover,
+            [FakeReply::Unsupported],
+        );
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        external_owner
+            .replace_all(registry.generation(), vec![provider_dyn])
+            .expect("activate external provider");
+        catalog.wait_schedule_changed().await;
+
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registry.model_catalog_snapshot().providers[0].status,
+            ModelCatalogStatus::Unsupported
+        );
+        assert!(catalog.next_automatic_deadline().is_none());
+
+        catalog.schedule_automatic(&root);
+        catalog.wait_until_idle().await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn self_notification_does_not_retrigger_registry_watch_loop() {
+        let (_root, registry, _external_owner, catalog, _guard) =
+            external_fixture(vec![]);
+        let external_notifications = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&external_notifications);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        registry.watch_model_catalog(&wake);
+
+        catalog.notify_catalog_changed();
+        assert_eq!(external_notifications.load(Ordering::SeqCst), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), catalog.wait_schedule_changed())
+                .await
+                .is_err(),
+            "self-notification must not wake catalog schedule_changed"
+        );
     }
 }

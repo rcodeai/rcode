@@ -7,3 +7,4 @@
 - [x] Registration into root `ProviderRegistry` via `get_or_init_service` (`LLM-API-01`)
 - [x] Local `127.0.0.1:0` mock HTTP/SSE unit tests (injectable env lookup) and dependency tree audit covering `LLM-ACC-01..05` (`CTR-INV-07`)
 - [x] Stateless checkpoint participation, no-op `quiesce`, and isolated `Engine` restart/quiescence tests covering `LLM-ACC-06` (`LLM-API-04`)
+- [x] External provider discovery synchronization via `ProviderRegistry` watch (with self-notification guard), `ExplicitOnly` built-in declarations, and `ModelDiscoveryCapability::AutoDiscover` scheduling/pruning tests (`LLM-API-05`, `LLM-ACC-14`)

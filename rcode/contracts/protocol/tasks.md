@@ -13,3 +13,4 @@
 - [x] Provider reservation, owner-capability, freeze-cutoff, atomic batch, and native-continuation identity tests (`PROTO-ACC-04`, `PROTO-ACC-10`)
 - [x] Tolerant generic slash-command-name classification using the shared lexer, without registered or hardcoded business names (`PROTO-API-10`, `PROTO-ACC-19`)
 - [x] Uniform generic status variable declarations, typed projection, and demand, including `busy` and `live_session_count` (`PROTO-API-11`, `PROTO-ACC-20`)
+- [x] Three-state `ModelDiscoveryCapability` enum and `LlmProvider::model_discovery()` default `Unsupported` contract with round-trip and legacy default tests (`PROTO-API-05`, `PROTO-ACC-04`)

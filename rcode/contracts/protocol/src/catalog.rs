@@ -38,6 +38,20 @@ pub enum ModelCatalogStatus {
     ManualOnly,
 }
 
+/// Synchronous model-listing capability advertised by an `LlmProvider` (`PROTO-API-05`).
+// Spec: PROTO-API-05
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDiscoveryCapability {
+    /// No model listing declared (default for legacy providers).
+    #[default]
+    Unsupported,
+    /// Supports explicit `/model refresh` only; excluded from automatic startup/periodic discovery.
+    ExplicitOnly,
+    /// Supports explicit refresh and opts into automatic startup, activation, and periodic discovery.
+    AutoDiscover,
+}
+
 /// Catalog state for one exact configured provider instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

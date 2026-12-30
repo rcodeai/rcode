@@ -1060,6 +1060,7 @@ impl Extension for LlmProvidersExtension {
     async fn run(&self, scope: Scope) -> CoreResult<()> {
         let runtime = Self::runtime(&scope)?;
         let catalog = Self::catalog(&runtime)?;
+        let _registry_watch = catalog.watch_registry();
         let mut receiver = scope
             .event_bus()
             .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
@@ -1077,16 +1078,16 @@ impl Extension for LlmProvidersExtension {
             });
         let retry_pending = provider_config_changed
             && retry_pending_after_provider_change(&runtime, scope.config().version());
-        match self
+        if let Err(error) = self
             .refresh_with_retry(&scope, retry_pending, false)
             .await
         {
-            Ok(()) => catalog.schedule_automatic(&scope),
-            Err(error) => tracing::warn!(
+            tracing::warn!(
                 error = %error.diagnostic(),
                 "llm_providers: failed to reconcile providers after run started"
-            ),
+            );
         }
+        catalog.schedule_automatic(&scope);
         loop {
             let deadline = catalog.next_automatic_deadline();
             tokio::select! {
@@ -1116,13 +1117,13 @@ impl Extension for LlmProvidersExtension {
                                 &runtime,
                                 scope.config().version(),
                             );
-                        match self.refresh_with_retry(&scope, retry_pending, false).await {
-                            Ok(()) => catalog.schedule_automatic(&scope),
-                            Err(error) => tracing::warn!(
+                        if let Err(error) = self.refresh_with_retry(&scope, retry_pending, false).await {
+                            tracing::warn!(
                                 error = %error.diagnostic(),
                                 "llm_providers: failed to refresh providers after config reload"
-                            ),
+                            );
                         }
+                        catalog.schedule_automatic(&scope);
                     }
                 }
             }

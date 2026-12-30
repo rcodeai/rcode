@@ -452,3 +452,22 @@ fn targeted_group_refresh_does_not_refresh_replaced_later_member() {
     assert_eq!(*calls.lock().unwrap(), vec!["a"]);
     assert!(result.providers.is_empty());
 }
+
+#[test]
+fn model_discovery_capability_defaults_to_unsupported_and_round_trips() {
+    use rcode_protocol::ModelDiscoveryCapability;
+
+    assert_eq!(ModelDiscoveryCapability::default(), ModelDiscoveryCapability::Unsupported);
+    assert_eq!(provider("legacy").model_discovery(), ModelDiscoveryCapability::Unsupported);
+
+    for (capability, expected) in [
+        (ModelDiscoveryCapability::Unsupported, "\"unsupported\""),
+        (ModelDiscoveryCapability::ExplicitOnly, "\"explicit_only\""),
+        (ModelDiscoveryCapability::AutoDiscover, "\"auto_discover\""),
+    ] {
+        let encoded = serde_json::to_string(&capability).unwrap();
+        assert_eq!(encoded, expected);
+        let decoded: ModelDiscoveryCapability = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, capability);
+    }
+}
