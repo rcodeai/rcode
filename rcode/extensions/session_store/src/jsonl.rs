@@ -92,6 +92,8 @@ const LEASE_POLL_MAX: Duration = Duration::from_millis(25);
 
 const PROMPT_CACHE_FILE: &str = "prompt-cache.json";
 
+mod private_results;
+
 /// Durable JSONL `SessionStore` backend rooted at the layout resolved during `init`.
 pub(crate) struct JsonlSessionStore {
     runtime: Arc<StoreRuntime>,
@@ -1102,6 +1104,7 @@ pub(crate) struct JsonlSessionLease {
     cache_update_lock: Arc<tokio::sync::Mutex<()>>,
     route_metadata_lock: Arc<tokio::sync::Mutex<()>>,
     data_lock: Arc<tokio::sync::Mutex<Option<SessionDataIndex>>>,
+    private_results_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     cache_lock_waiting: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 
@@ -1127,6 +1130,7 @@ impl JsonlSessionLease {
             cache_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             route_metadata_lock: Arc::new(tokio::sync::Mutex::new(())),
             data_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            private_results_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             cache_lock_waiting: std::sync::Mutex::new(None),
         }
@@ -1596,6 +1600,47 @@ impl SessionLease for JsonlSessionLease {
         let owner = owner.clone();
         let namespace = namespace.clone();
         self.mutate_data(DataMutation::Clear { owner, namespace }).await
+    }
+
+    async fn put_private_result(
+        &self,
+        result: &rcode_protocol::PrivateToolResult,
+    ) -> CoreResult<bool> {
+        private_results::validate_put_result(result)?;
+        let operation = self.begin_operation().await?;
+        let private_lock = Arc::clone(&self.private_results_lock).lock_owned().await;
+        let session_root = self.store.layout.session_root(&self.session_id);
+        let session_dir = self.store.layout.session_dir(&self.session_id);
+        let result = result.clone();
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        run_cancellable_blocking(operation, move |state| {
+            let _private_lock = private_lock;
+            private_results::put_private_result_sync(
+                &session_root,
+                &session_dir,
+                &result,
+                fsync,
+                state,
+            )
+        })
+        .await
+    }
+
+    async fn get_private_result(
+        &self,
+        id: &str,
+    ) -> CoreResult<Option<rcode_protocol::PrivateToolResult>> {
+        private_results::validate_lookup_id(id)?;
+        let operation = self.begin_operation().await?;
+        let private_lock = Arc::clone(&self.private_results_lock).lock_owned().await;
+        let session_root = self.store.layout.session_root(&self.session_id);
+        let session_dir = self.store.layout.session_dir(&self.session_id);
+        let id = id.to_owned();
+        run_blocking(operation, move || {
+            let _private_lock = private_lock;
+            private_results::get_private_result_sync(&session_root, &session_dir, &id)
+        })
+        .await
     }
 
     async fn fork_messages(

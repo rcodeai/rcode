@@ -2,27 +2,23 @@
 mod provider_plugin;
 #[path = "common/context_wire.rs"]
 mod context_wire;
+#[path = "common/context_harness.rs"]
+mod context_harness;
 
-use provider_plugin::ProviderPlugin;
-use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_core::{
-    ConfigDocument, CoreError, CoreResult, Engine, EngineBuilder, EventReceiver, Scope, ScopeFilter,
-};
+use context_harness::*;
+use rcode_core::{CoreError, CoreResult, Scope, ScopeFilter};
 use rcode_protocol::{
     topics, AgentBlob, AgentId, ContextDecisionAction, ContextDecisionReason, ContextExecution,
     ContextManager, ContextProjection, ContextRequestCounts, ContextRuntime, DialogMessage,
-    ImageAttachment, ImageAttachments, ImageInput, LlmProvider, LlmRequest, LlmResponse,
-    ModelSpec, NativeCompaction, OperationContext, OperationIdIssuer, OperationSource, Role,
-    SessionController, SessionId, SessionLease, SessionStore, TokenMeasurements, ToolRegistry,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent, IMAGE_ATTACHMENTS_KEY,
+    ImageAttachment, ImageAttachments, ImageInput, LlmRequest, LlmResponse, ModelSpec,
+    NativeCompaction, OperationContext, OperationIdIssuer, Role, SessionController, SessionId,
+    SessionLease, SessionStore, TokenMeasurements, ToolRegistry, TurnCompletionStatus,
+    IMAGE_ATTACHMENTS_KEY,
 };
 use std::future::Future;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(10);
 const CONTEXT_NAMESPACE: &str = "context_management";
 const OLD_INPUT: &str = "context-wire-old-user";
 const IMAGE_INPUT: &str = "context-wire-new-image-user";
@@ -34,104 +30,6 @@ const TINY_PNG_BYTES: &[u8] = &[
     0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1,
     39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
-
-async fn bounded<T>(label: &str, future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(WAIT, future)
-        .await
-        .unwrap_or_else(|_| panic!("{label} exceeded the bounded wait"))
-}
-
-fn config(data_dir: &Path) -> ConfigDocument {
-    let agent_runtime = AgentRuntimeConfig {
-        default_provider: context_wire::PROVIDER_ID.to_string(),
-        default_model: context_wire::MODEL.to_string(),
-        auto_create_session: true,
-        stream_responses: true,
-        max_retries: 0,
-        ..AgentRuntimeConfig::default()
-    };
-    let mut config = ConfigDocument::new();
-    config.insert(
-        "agent_runtime".to_string(),
-        serde_json::to_value(agent_runtime).expect("serialize context wire agent_runtime config"),
-    );
-    config.insert(
-        "session_store".to_string(),
-        serde_json::json!({
-            "backend": "jsonl",
-            "fsync_on_append": true,
-            "data_dir": data_dir.to_string_lossy()
-        }),
-    );
-    config.insert(
-        "context_management".to_string(),
-        serde_json::json!({
-            "triggers": ["context_overflow"],
-            "strategy_order": ["incremental_summary"]
-        }),
-    );
-    config.insert(
-        "tool_runtime".to_string(),
-        serde_json::json!({
-            "workspace_root": data_dir.to_string_lossy().to_string(),
-            "default_timeout_ms": 5_000,
-            "max_output_bytes": 1_024,
-            "max_parallel_calls": 1,
-            "enable_builtin_fs": true,
-            "enable_builtin_subagent_tool": false,
-            "enable_custom_subagent": false
-        }),
-    );
-    config.insert(
-        "shell".to_string(),
-        serde_json::json!({ "enabled": false }),
-    );
-    config
-}
-
-async fn start_engine(
-    data_dir: &Path,
-    provider: Arc<dyn LlmProvider>,
-) -> (Arc<Engine>, tokio::task::JoinHandle<CoreResult<()>>) {
-    let engine = EngineBuilder::new()
-        .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
-        .expect("register agent_runtime")
-        .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
-        .expect("register session_store")
-        .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
-        .expect("register tool_runtime")
-        .register_arc(
-            rcode_context_management::create_extension().expect("context_management factory"),
-        )
-        .expect("register context_management")
-        .register(ProviderPlugin::new(provider))
-        .expect("register context wire provider plugin")
-        .with_initial_config(config(data_dir))
-        .with_drain_timeout(Duration::from_secs(30))
-        .with_shutdown_timeout(Duration::from_secs(5))
-        .build()
-        .expect("build context wire integration engine");
-    let engine = Arc::new(engine);
-    engine
-        .init()
-        .await
-        .expect("initialize context wire integration engine");
-    let run_engine = Arc::clone(&engine);
-    let task = tokio::spawn(async move {
-        let run_result = run_engine.run().await;
-        let shutdown_result = run_engine.shutdown().await;
-        run_result.and(shutdown_result)
-    });
-    (engine, task)
-}
-
-async fn stop_engine(root: &Scope, task: tokio::task::JoinHandle<CoreResult<()>>) {
-    root.request_shutdown();
-    bounded("engine shutdown", task)
-        .await
-        .expect("engine task joins")
-        .expect("engine lifecycle succeeds");
-}
 
 async fn open_authorized_trace(
     root: &Scope,
@@ -148,47 +46,6 @@ async fn open_authorized_trace(
     let trace = execution.dispatch_trace();
     execution.close().await.expect("close context execution");
     trace
-}
-
-async fn submit_turn(
-    root: &Scope,
-    completed: &mut EventReceiver<TurnCompletedEvent>,
-    session_id: &SessionId,
-    turn_id: &str,
-    input: &str,
-    images: Vec<ImageInput>,
-) -> TurnCompletedEvent {
-    let turn_id = TurnId::new(turn_id);
-    root.event_bus()
-        .publish(
-            &topics::SESSION_TURN_SUBMITTED,
-            root,
-            "chatbot-context-wire-test",
-            None,
-            TurnSubmittedEvent {
-                session_id: session_id.clone(),
-                turn_id: turn_id.clone(),
-                input: input.to_string(),
-                images,
-                source_frontend: "chatbot-context-wire-test".to_string(),
-                source: OperationSource::Internal,
-                operation_id: None,
-            },
-        )
-        .await
-        .expect("publish context wire turn");
-    bounded("context wire turn completion", async {
-        loop {
-            let event = completed
-                .recv()
-                .await
-                .expect("turn completion channel remains open");
-            if event.payload.turn_id == turn_id {
-                break event.payload.as_ref().clone();
-            }
-        }
-    })
-    .await
 }
 
 fn model_target() -> ModelSpec {
@@ -286,24 +143,6 @@ impl ContextExecution for SavedContextExecution {
         Self: 'async_trait,
     {
         Box::pin(async { Ok(()) })
-    }
-}
-
-fn wire_messages(body: &serde_json::Value) -> &Vec<serde_json::Value> {
-    body["messages"]
-        .as_array()
-        .expect("wire request carries a messages array")
-}
-
-fn wire_text(message: &serde_json::Value) -> String {
-    match &message["content"] {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => panic!("unexpected wire message content: {other}"),
     }
 }
 
@@ -1056,3 +895,4 @@ async fn read_tool_local_png_normalizes_once_to_canonical_tool_result_and_image_
     );
     drop(wire);
 }
+

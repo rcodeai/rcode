@@ -244,6 +244,54 @@ fn serialized_len(value: &Envelope) -> usize {
     counter.0
 }
 
+#[derive(Serialize)]
+struct EnvelopeRef<'a> {
+    status: &'a str,
+    results: Vec<TargetResultRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct TargetResultRef<'a> {
+    path: &'a str,
+    status: &'a str,
+    output: Option<&'a str>,
+    error: Option<&'a str>,
+    truncated: bool,
+    #[serde(skip_serializing_if = "feedback_ref_absent")]
+    feedback: Option<&'a VirtualFileFeedback>,
+}
+
+fn feedback_ref_absent(feedback: &Option<&VirtualFileFeedback>) -> bool {
+    feedback.is_none_or(|value| value.is_empty())
+}
+
+/// Whether one successful per-target envelope with optional trusted feedback serializes within
+/// `max_bytes` without clipping output or dropping feedback.
+///
+/// Spec: PROTO-API-04, TOOL-API-06, PROTO-API-16
+pub(crate) fn success_with_feedback_fits(
+    path: &str,
+    output: &str,
+    feedback: Option<&VirtualFileFeedback>,
+    max_bytes: usize,
+) -> bool {
+    let feedback = feedback.filter(|value| !value.is_empty());
+    let value = EnvelopeRef {
+        status: "success",
+        results: vec![TargetResultRef {
+            path,
+            status: "success",
+            output: Some(output),
+            error: None,
+            truncated: false,
+            feedback,
+        }],
+    };
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &value).expect("virtual result serialization");
+    counter.0 <= max_bytes
+}
+
 fn bounded(mut value: Envelope, max_bytes: usize) -> String {
     normalize_feedback_in(&mut value.results);
     if serialized_len(&value) <= max_bytes { return serialize(&value); }

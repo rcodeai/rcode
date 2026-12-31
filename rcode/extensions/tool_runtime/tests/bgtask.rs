@@ -318,16 +318,18 @@ impl BgTaskOwner for MockOwner {
             .lock()
             .unwrap()
             .insert(origin.execution_id.clone(), ack.clone());
-        let future = match work {
-            BgTaskWork::Future(future) => future,
-            BgTaskWork::Factory(factory) => factory(admission.scope.clone()),
-        };
+        let delivery_scope = admission.scope.clone();
+        let (future, delivery) = work.into_parts(delivery_scope.clone());
         let poll_gate = self.poll_gate.lock().unwrap().clone();
         let handle = tokio::spawn(async move {
             if let Some(gate) = poll_gate {
                 gate.notified().await;
             }
-            future.await
+            let result = future.await;
+            match delivery {
+                Some(delivery) => delivery(delivery_scope, result, None).await,
+                None => result,
+            }
         });
         self.jobs
             .lock()

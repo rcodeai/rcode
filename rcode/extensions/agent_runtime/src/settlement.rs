@@ -11,10 +11,10 @@ use crate::util::{lock_or_recover, now_ms};
 use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
-    keys, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, BgTaskAck, DialogMessage,
-    OperationMessage, Role, SessionLease, ToolCallRequest, ToolCallResult, ToolPresentation,
-    ToolPresentationOwner, ToolPresentationStatus, TurnCompletionStatus, TOOL_RESULT_IS_ERROR_KEY,
-    TOOL_RESULT_OUTCOME_KEY,
+    keys, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, BgTaskAck, BgTaskFuture,
+    DialogMessage, OperationMessage, Role, SessionLease, ToolCallRequest, ToolCallResult,
+    ToolPresentation, ToolPresentationOwner, ToolPresentationStatus, TurnCompletionStatus,
+    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -1178,6 +1178,19 @@ fn background_ack(entry: &ToolBatchEntry, owner: &ToolPresentationOwner) -> Opti
     background.ack(&owner.handle().snapshot().execution_id)
 }
 
+/// Discards one unaccepted inline delivery action without running it.
+fn discard_inline_delivery(owner: &ToolPresentationOwner) {
+    if owner.handle().is_enrolled() {
+        let _ = owner.take_delivery();
+    }
+}
+
+fn discard_batch_deliveries(entry: &ToolBatchEntry) {
+    for owner in &entry.presentations {
+        discard_inline_delivery(owner);
+    }
+}
+
 /// Seals one transferred invocation as its paired background acknowledgement row.
 ///
 /// The original row never carries final content, a provider callback frame, or provider extra;
@@ -1188,6 +1201,7 @@ fn settle_background_ack(
     ack: &BgTaskAck,
     timestamp_ms: u64,
 ) -> CoreResult<(DialogMessage, Option<ToolPresentation>)> {
+    discard_inline_delivery(owner);
     let result = ack.tool_result();
     let mut message = DialogMessage::tool_result(&result, timestamp_ms);
     ack.write_to_message(&mut message)?;
@@ -1266,6 +1280,9 @@ fn settle_wait_receipts(entry: &ToolBatchEntry, commit: bool) {
 
 impl Drop for ToolBatchEntry {
     fn drop(&mut self) {
+        for owner in &self.presentations {
+            discard_inline_delivery(owner);
+        }
         if !lock_or_recover(&self.state).wait_receipts_finalized {
             crate::background::release_wait_receipts(&self.scope, &self.presentations);
         }
@@ -1274,8 +1291,185 @@ impl Drop for ToolBatchEntry {
 
 fn abandon_entry(entry: &ToolBatchEntry) {
     abandon_pending_acks(entry);
+    let pending_writes: Vec<AppendFuture> = {
+        let mut state = lock_or_recover(&entry.state);
+        state.writes.drain(..).collect()
+    };
+    drop(pending_writes);
     release_history_guard(entry);
     settle_wait_receipts(entry, false);
+}
+
+enum ResultPlan {
+    Ack {
+        message: DialogMessage,
+        sealed: Option<ToolPresentation>,
+    },
+    Delivery {
+        index: usize,
+        fallback: ToolCallResult,
+        future: BgTaskFuture,
+    },
+    Plain {
+        index: usize,
+    },
+}
+
+struct PreparedResultRow {
+    message: DialogMessage,
+    sealed: Option<ToolPresentation>,
+    wait_commit: Option<(String, Vec<String>)>,
+}
+
+/// Seals one validated inline result and builds its paired history row and provisional wait links.
+fn build_result_row(
+    scope: &Scope,
+    owner: &ToolPresentationOwner,
+    result: &ToolCallResult,
+) -> PreparedResultRow {
+    let execution_id = owner.handle().snapshot().execution_id;
+    let accepted_report_execution_ids =
+        rcode_protocol::accepted_bgtask_wait_report_execution_ids(scope, &execution_id);
+    let sealed = crate::tool_presentation::seal_invocation(
+        owner,
+        crate::tool_presentation::status_for_result(result),
+        Some(result),
+    );
+    let mut message = DialogMessage::tool_result(result, now_ms());
+    // Links stay provisional in the queued metadata only; live handles and child
+    // capture remain link-free until this paired row append succeeds.
+    let wait_commit = match accepted_report_execution_ids {
+        Some(report_execution_ids) if !report_execution_ids.is_empty() => {
+            match owner.write_metadata_with_consumed_report_execution_ids(
+                &mut message,
+                &report_execution_ids,
+            ) {
+                Ok(()) => Some((execution_id, report_execution_ids)),
+                Err(error) => {
+                    rcode_protocol::release_bgtask_wait_receipt(scope, &execution_id);
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        error = %error.diagnostic(),
+                        "failed to link consumed background reports to wait result"
+                    );
+                    owner.write_metadata(&mut message);
+                    None
+                }
+            }
+        }
+        Some(report_execution_ids) => {
+            owner.write_metadata(&mut message);
+            Some((execution_id, report_execution_ids))
+        }
+        None => {
+            owner.write_metadata(&mut message);
+            None
+        }
+    };
+    PreparedResultRow {
+        message,
+        sealed,
+        wait_commit,
+    }
+}
+
+/// Defers terminal presentation insertion until its ordered row is polled in a staged batch.
+fn defer_snapshot_write(
+    entry: Weak<ToolBatchEntry>,
+    snapshot: Option<ToolPresentation>,
+    write: AppendFuture,
+) -> AppendFuture {
+    let Some(snapshot) = snapshot else {
+        return write;
+    };
+    Box::pin(async move {
+        if let Some(entry) = entry.upgrade() {
+            crate::child_display::apply_settled_presentation(&entry.scope, &snapshot);
+            lock_or_recover(&entry.state)
+                .pending_presentations
+                .push_back(snapshot);
+        }
+        write.await
+    })
+}
+
+/// Awaits one admitted inline delivery once, then seals and appends its delivered result.
+///
+/// The delivery future stays owned by the queued append future, so an interrupted settlement
+/// driver resumes the same action instead of running it again.
+#[allow(clippy::too_many_arguments)]
+fn inline_delivery_write(
+    entry: Weak<ToolBatchEntry>,
+    scope: Scope,
+    lease: Arc<dyn SessionLease>,
+    agent_id: AgentId,
+    owner: ToolPresentationOwner,
+    call_id: String,
+    call_name: String,
+    fallback: ToolCallResult,
+    delivery: BgTaskFuture,
+    record_metrics: bool,
+) -> AppendFuture {
+    Box::pin(async move {
+        let delivered = std::panic::AssertUnwindSafe(delivery)
+            .catch_unwind()
+            .await;
+        let result = match delivered {
+            Ok(delivered)
+                if delivered.call_id == call_id && delivered.name == call_name =>
+            {
+                delivered
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    call_id = %call_id,
+                    "inline result delivery returned a mismatched invocation identity"
+                );
+                fallback
+            }
+            Err(_) => {
+                tracing::error!(
+                    call_id = %call_id,
+                    "inline result delivery panicked"
+                );
+                fallback
+            }
+        };
+        if !record_metrics {
+            owner.handle().discard_extra();
+        }
+        let PreparedResultRow {
+            message,
+            sealed,
+            wait_commit,
+        } = build_result_row(&scope, &owner, &result);
+        if let Some(snapshot) = sealed {
+            crate::child_display::apply_settled_presentation(&scope, &snapshot);
+            if let Some(entry) = entry.upgrade() {
+                lock_or_recover(&entry.state)
+                    .pending_presentations
+                    .push_back(snapshot);
+            }
+        }
+        match wait_commit {
+            Some((execution_id, report_execution_ids)) => match entry.upgrade() {
+                Some(entry) => {
+                    append_wait_result(
+                        lease,
+                        agent_id,
+                        message,
+                        entry,
+                        owner,
+                        execution_id,
+                        report_execution_ids,
+                    )
+                    .await
+                }
+                None => append_owned(lease, agent_id, message).await,
+            },
+            None => append_owned(lease, agent_id, message).await,
+        }
+    })
 }
 
 impl ToolBatch {
@@ -1315,6 +1509,7 @@ impl ToolBatch {
         if results.len() != self.entry.calls.len()
             || results.len() != self.entry.presentations.len()
         {
+            discard_batch_deliveries(&self.entry);
             return Err(CoreError::Config(
                 "tool results are not aligned with the enrolled tool batch".to_string(),
             ));
@@ -1326,6 +1521,7 @@ impl ToolBatch {
             .zip(results)
             .any(|(call, result)| result.call_id != call.id || result.name != call.name)
         {
+            discard_batch_deliveries(&self.entry);
             return Err(CoreError::Config(
                 "tool results are not aligned with the enrolled tool batch".to_string(),
             ));
@@ -1338,111 +1534,171 @@ impl ToolBatch {
                     BatchOutcome::PreDispatch | BatchOutcome::Dispatched
                 )
             {
+                drop(state);
+                discard_batch_deliveries(&self.entry);
                 return Err(CoreError::Config(
                     "tool batch no longer accepts validated results".to_string(),
                 ));
             }
             state.outcome = BatchOutcome::Recording;
         }
+        let mut acks = Vec::new();
+        let mut ack_prepared: Vec<Option<(DialogMessage, Option<ToolPresentation>)>> =
+            (0..results.len()).map(|_| None).collect();
+        // Settle all transferred acknowledgements first so no inline action is admitted before
+        // every fallible acknowledgement path has succeeded.
+        for (index, owner) in self.entry.presentations.iter().enumerate() {
+            let Some(ack) = background_ack(&self.entry, owner) else {
+                continue;
+            };
+            match settle_background_ack(owner, &ack, now_ms()) {
+                Ok((message, sealed)) => {
+                    acks.push(ack);
+                    ack_prepared[index] = Some((message, sealed));
+                }
+                Err(error) => {
+                    acks.push(ack);
+                    abandon_acks(&self.entry, &acks);
+                    discard_batch_deliveries(&self.entry);
+                    let mut state = lock_or_recover(&self.entry.state);
+                    state.failure = Some(error.to_string());
+                    state.outcome = BatchOutcome::Invalid;
+                    return Err(error);
+                }
+            }
+        }
+        let mut plans = Vec::with_capacity(results.len());
+        for (index, (result, owner)) in results
+            .iter()
+            .zip(&self.entry.presentations)
+            .enumerate()
+        {
+            if let Some((message, sealed)) = ack_prepared[index].take() {
+                plans.push(ResultPlan::Ack { message, sealed });
+                continue;
+            }
+            let delivery = if record_metrics {
+                owner
+                    .handle()
+                    .is_enrolled()
+                    .then(|| owner.take_delivery())
+                    .flatten()
+            } else {
+                // Synthetic error rows are not the invocation's winning result; never run an
+                // inline capture action against them.
+                discard_inline_delivery(owner);
+                None
+            };
+            match delivery {
+                Some(action) => {
+                    let fallback = result.clone();
+                    let action_result = result.clone();
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        action(action_result)
+                    })) {
+                        Ok(future) => plans.push(ResultPlan::Delivery {
+                            index,
+                            fallback,
+                            future,
+                        }),
+                        Err(_) => {
+                            tracing::error!(
+                                call_id = %result.call_id,
+                                "inline result delivery action panicked during admission"
+                            );
+                            plans.push(ResultPlan::Plain { index });
+                        }
+                    }
+                }
+                None => plans.push(ResultPlan::Plain { index }),
+            }
+        }
+        let staged = plans
+            .iter()
+            .any(|plan| matches!(plan, ResultPlan::Delivery { .. }));
+        let weak_entry = Arc::downgrade(&self.entry);
         let mut pending = Vec::with_capacity(results.len());
         let mut writes = Vec::with_capacity(results.len());
-        let mut acks = Vec::new();
-        for (result, owner) in results.iter().zip(&self.entry.presentations) {
-            let (message, sealed, ack, wait_commit) = match background_ack(&self.entry, owner) {
-                Some(ack) => {
-                    let (message, sealed) = match settle_background_ack(owner, &ack, now_ms()) {
-                        Ok(built) => built,
-                        Err(error) => {
-                            acks.push(ack);
-                            abandon_acks(&self.entry, &acks);
-                            let mut state = lock_or_recover(&self.entry.state);
-                            state.failure = Some(error.to_string());
-                            state.outcome = BatchOutcome::Invalid;
-                            state.pending_presentations.extend(pending);
-                            return Err(error);
+        for plan in plans {
+            match plan {
+                ResultPlan::Ack { message, sealed } => {
+                    let write = append_owned(
+                        Arc::clone(lease),
+                        self.entry.identity.agent_id.clone(),
+                        message,
+                    );
+                    if staged {
+                        writes.push(defer_snapshot_write(weak_entry.clone(), sealed, write));
+                    } else {
+                        if let Some(snapshot) = sealed {
+                            crate::child_display::apply_settled_presentation(
+                                &self.entry.scope,
+                                &snapshot,
+                            );
+                            pending.push(snapshot);
                         }
-                    };
-                    (message, sealed, Some(ack), None)
+                        writes.push(write);
+                    }
                 }
-                None => {
+                ResultPlan::Delivery {
+                    index,
+                    fallback,
+                    future,
+                } => {
+                    let owner = self.entry.presentations[index].clone();
+                    writes.push(inline_delivery_write(
+                        weak_entry.clone(),
+                        self.entry.scope.clone(),
+                        Arc::clone(lease),
+                        self.entry.identity.agent_id.clone(),
+                        owner,
+                        self.entry.calls[index].id.clone(),
+                        self.entry.calls[index].name.clone(),
+                        fallback,
+                        future,
+                        record_metrics,
+                    ));
+                }
+                ResultPlan::Plain { index } => {
+                    let owner = &self.entry.presentations[index];
                     if !record_metrics {
                         owner.handle().discard_extra();
                     }
-                    let execution_id = owner.handle().snapshot().execution_id;
-                    let accepted_report_execution_ids =
-                        rcode_protocol::accepted_bgtask_wait_report_execution_ids(
-                            &self.entry.scope,
-                            &execution_id,
-                        );
-                    let sealed = crate::tool_presentation::seal_invocation(
-                        owner,
-                        crate::tool_presentation::status_for_result(result),
-                        Some(result),
-                    );
-                    let mut message = DialogMessage::tool_result(result, now_ms());
-                    // Links stay provisional in the queued metadata only; live handles and child
-                    // capture remain link-free until this paired row append succeeds.
-                    let wait_commit = match accepted_report_execution_ids {
-                        Some(report_execution_ids) if !report_execution_ids.is_empty() => {
-                            match owner.write_metadata_with_consumed_report_execution_ids(
-                                &mut message,
-                                &report_execution_ids,
-                            ) {
-                                Ok(()) => Some((execution_id, report_execution_ids)),
-                                Err(error) => {
-                                    rcode_protocol::release_bgtask_wait_receipt(
-                                        &self.entry.scope,
-                                        &execution_id,
-                                    );
-                                    tracing::warn!(
-                                        execution_id = %execution_id,
-                                        error = %error.diagnostic(),
-                                        "failed to link consumed background reports to wait result"
-                                    );
-                                    owner.write_metadata(&mut message);
-                                    None
-                                }
-                            }
-                        }
-                        Some(report_execution_ids) => {
-                            owner.write_metadata(&mut message);
-                            Some((execution_id, report_execution_ids))
-                        }
-                        None => {
-                            owner.write_metadata(&mut message);
-                            None
-                        }
+                    let PreparedResultRow {
+                        message,
+                        sealed,
+                        wait_commit,
+                    } = build_result_row(&self.entry.scope, owner, &results[index]);
+                    let write = match wait_commit {
+                        Some((execution_id, report_execution_ids)) => append_wait_result(
+                            Arc::clone(lease),
+                            self.entry.identity.agent_id.clone(),
+                            message,
+                            Arc::clone(&self.entry),
+                            owner.clone(),
+                            execution_id,
+                            report_execution_ids,
+                        ),
+                        None => append_owned(
+                            Arc::clone(lease),
+                            self.entry.identity.agent_id.clone(),
+                            message,
+                        ),
                     };
-                    (message, sealed, None, wait_commit)
+                    if staged {
+                        writes.push(defer_snapshot_write(weak_entry.clone(), sealed, write));
+                    } else {
+                        if let Some(snapshot) = sealed {
+                            crate::child_display::apply_settled_presentation(
+                                &self.entry.scope,
+                                &snapshot,
+                            );
+                            pending.push(snapshot);
+                        }
+                        writes.push(write);
+                    }
                 }
-            };
-            if let Some(ack) = ack {
-                acks.push(ack);
             }
-            if let Some(snapshot) = sealed {
-                crate::child_display::apply_settled_presentation(
-                    &self.entry.scope,
-                    &snapshot,
-                );
-                pending.push(snapshot);
-            }
-            let write = match wait_commit {
-                Some((execution_id, report_execution_ids)) => append_wait_result(
-                    Arc::clone(lease),
-                    self.entry.identity.agent_id.clone(),
-                    message,
-                    Arc::clone(&self.entry),
-                    owner.clone(),
-                    execution_id,
-                    report_execution_ids,
-                ),
-                None => append_owned(
-                    Arc::clone(lease),
-                    self.entry.identity.agent_id.clone(),
-                    message,
-                ),
-            };
-            writes.push(write);
         }
         let observe;
         {
@@ -1483,6 +1739,7 @@ impl ToolBatch {
                     abandoned.push(ack);
                 }
             }
+            discard_inline_delivery(owner);
             if let Some(snapshot) = crate::tool_presentation::seal_invocation(
                 owner,
                 ToolPresentationStatus::OutcomeUnknown,
@@ -1640,6 +1897,7 @@ async fn publish_interrupted_presentations(entry: &Arc<ToolBatchEntry>) {
         state.pending_presentations.drain(..).collect::<Vec<_>>()
     };
     for owner in &entry.presentations {
+        discard_inline_delivery(owner);
         if let Some(snapshot) = crate::tool_presentation::seal_invocation(
             owner,
             ToolPresentationStatus::OutcomeUnknown,
@@ -1720,6 +1978,7 @@ async fn drive_entry(
                                 ));
                                 continue;
                             }
+                            discard_inline_delivery(owner);
                             let sealed = crate::tool_presentation::seal_invocation(
                                 owner,
                                 ToolPresentationStatus::OutcomeUnknown,
@@ -1785,6 +2044,7 @@ async fn drive_entry(
                     name: call.name.clone(),
                     output: "tool call was not dispatched".to_string(),
                     is_error: true, truncated: false, images: Vec::new(),  };
+                    discard_inline_delivery(owner);
                     owner.handle().discard_extra();
                     let sealed = crate::tool_presentation::seal_invocation(
                         owner,
@@ -2277,6 +2537,25 @@ mod tests {
         sealed_results: bool,
         lease: Arc<dyn SessionLease>,
     ) -> (Arc<ToolBatchEntry>, ExecutionMetrics) {
+        batch_entry_with_enrollment(outcome, sealed_results, lease, false)
+    }
+
+    fn enrolled_batch_entry(
+        outcome: BatchOutcome,
+    ) -> (Arc<ToolBatchEntry>, ExecutionMetrics, Arc<TestLease>) {
+        let lease = Arc::new(TestLease::new(SessionId::new("settlement-session")));
+        let lease_handle: Arc<dyn SessionLease> = lease.clone();
+        let (entry, metrics) =
+            batch_entry_with_enrollment(outcome, false, lease_handle, true);
+        (entry, metrics, lease)
+    }
+
+    fn batch_entry_with_enrollment(
+        outcome: BatchOutcome,
+        sealed_results: bool,
+        lease: Arc<dyn SessionLease>,
+        enrolled: bool,
+    ) -> (Arc<ToolBatchEntry>, ExecutionMetrics) {
         let session_id = SessionId::new("settlement-session");
         let agent_id = AgentId::new("settlement-session.agent-0");
         let turn_id = TurnId::new("settlement-turn");
@@ -2297,17 +2576,31 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(position, call)| {
-                crate::tool_presentation::new_invocation_owner(
-                    metrics.execution_record_id(),
-                    0,
-                    position,
-                    &session_id,
-                    &agent_id,
-                    &turn_id,
-                    None,
-                    true,
-                    call,
-                )
+                if enrolled {
+                    crate::tool_presentation::new_invocation_owner(
+                        metrics.execution_record_id(),
+                        0,
+                        position,
+                        &session_id,
+                        &agent_id,
+                        &turn_id,
+                        None,
+                        true,
+                        call,
+                    )
+                } else {
+                    crate::tool_presentation::new_direct_invocation_owner(
+                        metrics.execution_record_id(),
+                        0,
+                        position,
+                        &session_id,
+                        &agent_id,
+                        &turn_id,
+                        None,
+                        true,
+                        call,
+                    )
+                }
             })
             .collect::<Vec<_>>();
         let mut pending = VecDeque::new();
@@ -3906,5 +4199,233 @@ mod tests {
             .find(|presentation| presentation.execution_id == first_execution)
             .expect("interrupted terminal presentation");
         assert!(interrupted.consumed_report_execution_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enrolled_inline_delivery_seals_and_records_delivered_result() {
+        let (entry, metrics, lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        assert!(entry.presentations[0].handle().is_enrolled());
+        let seen = Arc::new(StdMutex::new(None::<ToolCallResult>));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen_in = Arc::clone(&seen);
+        let runs_in = Arc::clone(&runs);
+        assert!(entry.presentations[0]
+            .handle()
+            .stage_delivery(Box::new(move |result: ToolCallResult| -> BgTaskFuture {
+                let seen = Arc::clone(&seen_in);
+                let runs = Arc::clone(&runs_in);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    *seen.lock().unwrap() = Some(result.clone());
+                    let mut delivered = result;
+                    delivered.output = format!(
+                        "artifact://private-1 (tool: tool; completeness: complete)\n{}",
+                        delivered.output
+                    );
+                    delivered.truncated = true;
+                    delivered
+                })
+            })));
+
+        let results = wait_results(&entry);
+        let first_execution = entry.presentations[0].handle().snapshot().execution_id;
+        let registry = SettlementRegistry::new(None);
+        let batch = ToolBatch {
+            registry,
+            entry: Arc::clone(&entry),
+        };
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe completions");
+        batch
+            .record_results(&results, &entry.lease, &metrics, true)
+            .expect("record results");
+
+        assert_eq!(
+            entry.presentations[0].handle().snapshot().status,
+            ToolPresentationStatus::Running,
+            "enrolled result must not seal before its delivery completes"
+        );
+        assert!(lease.messages().is_empty());
+
+        batch.flush_results().await.expect("flush delivered result");
+
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let raw_input = seen.lock().unwrap().clone().expect("delivery input");
+        assert_eq!(raw_input.output, results[0].output);
+        assert!(!raw_input.truncated);
+
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tool_call_id.as_deref(), Some("first-call"));
+        assert!(messages[0].content.starts_with("artifact://private-1 "));
+        assert!(messages[0].content.contains("output-first-call"));
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("second-call"));
+        assert_eq!(messages[1].content, "output-second-call");
+
+        let snapshot = entry.presentations[0].handle().snapshot();
+        assert_eq!(snapshot.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(snapshot.content.as_deref(), Some(messages[0].content.as_str()));
+        let published = drain_presentations(&mut receiver);
+        let terminal = published
+            .iter()
+            .find(|presentation| presentation.execution_id == first_execution)
+            .expect("terminal presentation");
+        assert_eq!(
+            terminal.content.as_deref(),
+            Some(messages[0].content.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn enrolled_inline_delivery_survives_driver_interruption_and_retains_writes() {
+        let (entry, metrics, lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_in = Arc::clone(&runs);
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(entry.presentations[0]
+            .handle()
+            .stage_delivery(Box::new(move |result: ToolCallResult| -> BgTaskFuture {
+                let runs = Arc::clone(&runs_in);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate_rx.await;
+                    let mut result = result;
+                    result.output = format!("artifact://late {}", result.output);
+                    result
+                })
+            })));
+
+        let results = wait_results(&entry);
+        let registry = SettlementRegistry::new(None);
+        let batch = ToolBatch {
+            registry,
+            entry: Arc::clone(&entry),
+        };
+        batch
+            .record_results(&results, &entry.lease, &metrics, true)
+            .expect("record results");
+
+        let mut drive = Box::pin(drive_entry(&entry, false, true));
+        assert!(drive.as_mut().now_or_never().is_none());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        drop(drive);
+
+        assert!(
+            lease.messages().is_empty(),
+            "no row may record before the retained delivery completes"
+        );
+        assert_eq!(
+            entry.presentations[0].handle().snapshot().status,
+            ToolPresentationStatus::Running
+        );
+
+        gate_tx.send(()).expect("release delivery");
+        batch.flush_results().await.expect("resume settlement");
+
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "retained delivery future must not execute twice"
+        );
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tool_call_id.as_deref(), Some("first-call"));
+        assert!(messages[0].content.starts_with("artifact://late "));
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("second-call"));
+        assert_eq!(messages[1].content, "output-second-call");
+        assert_eq!(
+            entry.presentations[0].handle().snapshot().status,
+            ToolPresentationStatus::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn enrolled_inline_delivery_never_runs_for_unknown_outcome_or_acknowledgement() {
+        let (entry, _metrics, lease) = enrolled_batch_entry(BatchOutcome::Dispatched);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_in = Arc::clone(&runs);
+        assert!(entry.presentations[0]
+            .handle()
+            .stage_delivery(Box::new(move |result: ToolCallResult| -> BgTaskFuture {
+                let runs = Arc::clone(&runs_in);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    result
+                })
+            })));
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe completions");
+
+        drive_entry(&entry, true, true).await.expect("settle unknown");
+
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let messages = lease.messages();
+        assert_eq!(messages.len(), 2);
+        for message in &messages {
+            assert_eq!(
+                message
+                    .extra
+                    .get(TOOL_RESULT_OUTCOME_KEY)
+                    .and_then(|value| value.as_str()),
+                Some(rcode_protocol::TOOL_RESULT_OUTCOME_UNKNOWN)
+            );
+        }
+        for owner in &entry.presentations {
+            assert_eq!(
+                owner.handle().snapshot().status,
+                ToolPresentationStatus::OutcomeUnknown
+            );
+        }
+        let published = drain_presentations(&mut receiver);
+        assert_eq!(published.len(), 2);
+        assert!(published
+            .iter()
+            .all(|presentation| presentation.status == ToolPresentationStatus::OutcomeUnknown));
+
+        let (ack_entry, _ack_metrics, _ack_lease) =
+            enrolled_batch_entry(BatchOutcome::Dispatched);
+        let ack_runs = Arc::new(AtomicUsize::new(0));
+        let ack_runs_in = Arc::clone(&ack_runs);
+        assert!(ack_entry.presentations[0]
+            .handle()
+            .stage_delivery(Box::new(move |result: ToolCallResult| -> BgTaskFuture {
+                let runs = Arc::clone(&ack_runs_in);
+                Box::pin(async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    result
+                })
+            })));
+        let ack = BgTaskAck {
+            version: rcode_protocol::BGTASK_RECORD_VERSION,
+            task_id: rcode_protocol::BgTaskId::new("job-1"),
+            description: "run lookup".to_string(),
+            policy: rcode_protocol::BgTaskPolicy::Always,
+            origin: rcode_protocol::BgTaskOrigin {
+                session_id: SessionId::new("settlement-session"),
+                agent_id: AgentId::new("settlement-session.agent-0"),
+                turn_id: TurnId::new("settlement-turn"),
+                execution_id: ack_entry.presentations[0]
+                    .handle()
+                    .snapshot()
+                    .execution_id,
+                call_id: "first-call".to_string(),
+                tool_name: "tool".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+        };
+        let (message, sealed) =
+            settle_background_ack(&ack_entry.presentations[0], &ack, now_ms())
+                .expect("settle acknowledgement");
+        assert_eq!(ack_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(sealed.expect("sealed ack").status, ToolPresentationStatus::Backgrounded);
+        assert_eq!(message.tool_call_id.as_deref(), Some("first-call"));
+        assert!(ack_entry.presentations[0].take_delivery().is_none());
     }
 }

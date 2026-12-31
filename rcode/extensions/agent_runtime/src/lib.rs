@@ -12,6 +12,7 @@ mod injection;
 mod injection_projection;
 mod injection_wake;
 mod memory;
+mod private_results;
 mod prompt;
 mod prompt_cache;
 mod recovery;

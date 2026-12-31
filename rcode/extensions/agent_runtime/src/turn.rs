@@ -1325,6 +1325,11 @@ impl RuntimeCore {
         let grant = crate::runtime_state::RuntimeSessionDataGrant::new(Arc::clone(&lease));
         turn_scope.set_local(&crate::runtime_state::RUNTIME_SESSION_LEASE, Arc::clone(&lease));
         turn_scope.set_local(&keys::SESSION_DATA, grant.capability());
+        let private_grant = crate::private_results::install_agent_grant(
+            &turn_scope,
+            Arc::clone(&lease),
+            &agent,
+        );
         let execution_metrics = ExecutionMetrics::root(
             agent.agent_id.clone(),
             job.turn_id.clone(),
@@ -1465,6 +1470,8 @@ impl RuntimeCore {
             event.clone(),
         )
         .await;
+        private_grant.revoke().await;
+        drop(private_grant);
         grant.revoke();
         self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
             .await;
@@ -1723,6 +1730,7 @@ impl RuntimeCore {
         // (`AGT-API-07`, `PROTO-INV-04`). Acquisition is cancellation-safe.
         let mut recovery_generation_guard = None;
         let mut session_data_grant = None;
+        let mut private_result_grant = None;
         let (outcome, lease, settlement, metrics_record) =
             match self
                 .acquire_turn_lease(&turn_scope, session, &job.turn_id)
@@ -1733,6 +1741,11 @@ impl RuntimeCore {
                     turn_scope.set_local(&crate::runtime_state::RUNTIME_SESSION_LEASE, Arc::clone(&lease));
                     turn_scope.set_local(&keys::SESSION_DATA, grant.capability());
                     session_data_grant = Some(grant);
+                    private_result_grant = Some(crate::private_results::install_agent_grant(
+                        &turn_scope,
+                        Arc::clone(&lease),
+                        &agent,
+                    ));
                     let execution_metrics = ExecutionMetrics::root(
                         agent.agent_id.clone(),
                         job.turn_id.clone(),
@@ -1896,6 +1909,10 @@ impl RuntimeCore {
         )
         .await;
 
+        if let Some(grant) = private_result_grant.take() {
+            grant.revoke().await;
+            drop(grant);
+        }
         if let Some(grant) = session_data_grant.as_ref() {
             grant.revoke();
         }

@@ -5,7 +5,8 @@
 use crate::{
     child_history_prefix, AgentId, AgentMailboxMessage, AgentRecovery, ContextMode, DataEntry,
     DataExpectation, DataMutationOutcome, DataNamespace, DialogMessage, MailboxPushOutcome,
-    ModelSpec, SessionDataOwner, SessionId, SessionMeta, SessionPromptCache, StatusPaths,
+    ModelSpec, PrivateToolResult, SessionDataOwner, SessionId, SessionMeta, SessionPromptCache,
+    StatusPaths,
     ThinkingLevel, TokenMeasurements, TokenUsage, ToolPresentationDetail, ToolPresentationPage,
     ToolResultDisplay, TurnCompletionStatus, TurnId, SubagentSummary, SubagentView,
     TurnDisplayAnchor, WorkspacePolicy,
@@ -874,6 +875,13 @@ fn session_namespace_data_unsupported() -> CoreError {
     }
 }
 
+fn session_private_results_unsupported() -> CoreError {
+    CoreError::External {
+        extension: "session_store".to_string(),
+        message: "private tool results are unsupported".to_string(),
+    }
+}
+
 /// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
 /// processes for a shared backend). All message access for the session happens through this
 /// handle; the lease is held for exactly one turn (or one standalone operation) and never across
@@ -1135,6 +1143,21 @@ pub trait SessionLease: Send + Sync {
         _recovery: &AgentRecovery,
     ) -> CoreResult<bool> {
         Ok(false)
+    }
+    /// Inserts one immutable private tool result under the bound session without overwriting an
+    /// existing ID. Returns `Ok(false)` only on an ID collision. The default reports unsupported
+    /// without mutation.
+    ///
+    /// Spec: PROTO-API-16
+    async fn put_private_result(&self, _result: &PrivateToolResult) -> CoreResult<bool> {
+        Err(session_private_results_unsupported())
+    }
+    /// Loads one private tool result by exact ID under the bound session; missing or evicted
+    /// returns `Ok(None)`. Corruption and I/O failures are errors. The default reports unsupported.
+    ///
+    /// Spec: PROTO-API-16
+    async fn get_private_result(&self, _id: &str) -> CoreResult<Option<PrivateToolResult>> {
+        Err(session_private_results_unsupported())
     }
     /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
     /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns

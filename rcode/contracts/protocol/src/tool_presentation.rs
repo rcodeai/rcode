@@ -4,8 +4,8 @@
 
 use crate::domain::root_agent_id;
 use crate::{
-    AgentEventOwner, AgentId, BgTaskReport, BgTaskStatus, DialogMessage, Role, SessionId, Tool,
-    ToolCallRequest, ToolCallResult, ToolRegistry, TurnId, TurnInterval,
+    AgentEventOwner, AgentId, BgTaskFuture, BgTaskReport, BgTaskStatus, DialogMessage, Role,
+    SessionId, Tool, ToolCallRequest, ToolCallResult, ToolRegistry, TurnId, TurnInterval,
     BACKGROUND_TASK_ARGUMENT, BGTASK_REPORT_EXECUTION_PREFIX, BGTASK_REPORT_KEY,
     TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
@@ -779,6 +779,50 @@ pub struct ToolPresentationHints {
     pub summary: Option<String>,
 }
 
+/// One process-local, single-use inline result delivery action.
+///
+/// The action is bound to exactly one invocation's stable execution identity (the Stable ID
+/// carried by `ToolPresentation.execution_id` and produced by
+/// [`tool_invocation_execution_id`]). It is accepted through
+/// [`ToolPresentationHandle::stage_delivery`] only while that enrolled invocation is open, and
+/// taken exclusively by the owner through [`ToolPresentationOwner::take_delivery`]. It is never
+/// serialized, never placed in wire DTOs or presentation metadata, and dropping it never invokes
+/// it. Rejected, unaccepted, cancelled, backgrounded or sealed invocations discard the action
+/// outside all locks so no captured scope is retained.
+///
+/// Spec: PROTO-API-04, PROTO-API-13
+pub type InlineResultDelivery =
+    Box<dyn FnOnce(ToolCallResult) -> BgTaskFuture + Send + 'static>;
+
+/// Process-local custody state for one invocation's inline result delivery action.
+///
+/// Custody is single-use: an action can be staged once and taken once. Transitions out of
+/// `Open` are terminal so a rejected, transferred, backgrounded, cancelled or sealed invocation
+/// can never be taken over by a later action.
+enum InlineDelivery {
+    Unenrolled,
+    Open,
+    Staged(InlineResultDelivery),
+    Taken,
+    Closed,
+}
+
+impl InlineDelivery {
+    /// Moves any retained action out of the slot and closes open custody so it can never be
+    /// taken later. The caller drops the returned action outside the handle lock.
+    fn close(&mut self) -> Option<InlineResultDelivery> {
+        let next = match self {
+            Self::Unenrolled => Self::Unenrolled,
+            Self::Taken => Self::Taken,
+            Self::Open | Self::Closed | Self::Staged(_) => Self::Closed,
+        };
+        match std::mem::replace(self, next) {
+            Self::Staged(action) => Some(action),
+            _ => None,
+        }
+    }
+}
+
 /// Cloneable per-invocation handle shared by a tool execution and its observer.
 ///
 /// Clones share one inner snapshot; the handle is concrete (no `dyn` indirection), and all
@@ -806,6 +850,7 @@ struct HandleInner {
     extra_closed: bool,
     render_revoked: bool,
     display_record: Option<SealedDisplayRecord>,
+    delivery: InlineDelivery,
 }
 
 #[derive(Clone)]
@@ -837,10 +882,15 @@ impl ToolPresentationHandle {
     /// Creates a non-sealable handle around an initial snapshot.
     ///
     /// Non-sealable handles support observation and live display hints; sealing is only
-    /// available through [`ToolPresentationOwner::finish`].
+    /// available through [`ToolPresentationOwner::finish`]. Directly created handles are
+    /// unenrolled and never accept inline result delivery actions.
     ///
     /// Spec: PROTO-API-13
-    pub fn new(mut initial: ToolPresentation) -> Self {
+    pub fn new(initial: ToolPresentation) -> Self {
+        Self::from_initial(initial, false)
+    }
+
+    fn from_initial(mut initial: ToolPresentation, enrolled: bool) -> Self {
         let target = initial
             .target
             .as_deref()
@@ -848,6 +898,13 @@ impl ToolPresentationHandle {
         initial.target = target;
         let sealed = initial.status.is_terminal();
         let hook_rewritten = initial.hook_rewritten;
+        let delivery = if !enrolled {
+            InlineDelivery::Unenrolled
+        } else if sealed {
+            InlineDelivery::Closed
+        } else {
+            InlineDelivery::Open
+        };
         Self {
             inner: Arc::new(Mutex::new(HandleInner {
                 presentation: initial,
@@ -865,6 +922,7 @@ impl ToolPresentationHandle {
                 extra_closed: false,
                 render_revoked: false,
                 display_record: None,
+                delivery,
             })),
         }
     }
@@ -878,6 +936,47 @@ impl ToolPresentationHandle {
     /// Spec: PROTO-API-13
     pub fn same_invocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Whether this invocation was created enrolled for inline batch settlement.
+    ///
+    /// Direct [`ToolPresentationOwner::new`] invocations are unenrolled and finalize inline.
+    /// Invocations from [`ToolPresentationOwner::new_enrolled`] stay enrolled for their whole
+    /// lifetime, including after their one delivery action is taken, rejected, cancelled or
+    /// sealed; enrollment itself is never serialized.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn is_enrolled(&self) -> bool {
+        !matches!(&self.lock().delivery, InlineDelivery::Unenrolled)
+    }
+
+    /// Stages this invocation's single inline result delivery action.
+    ///
+    /// Accepted at most once while an enrolled invocation is open: before transfer, background
+    /// handoff, cancellation, discard or sealing. The action is bound to this invocation's
+    /// Stable ID (`ToolPresentation.execution_id`), is never serialized, is not invoked here,
+    /// and retains no provisional IDs. Unenrolled invocations, late registration, replacement of
+    /// an already staged action, and background acknowledgement delivery return `false`. Every
+    /// rejected action is dropped outside the handle lock; rejection during an open state closes
+    /// custody so no later action can take over, and transfer, background handoff or sealing
+    /// likewise reject all further staging.
+    ///
+    /// Spec: PROTO-API-04, PROTO-API-13
+    pub fn stage_delivery(&self, action: InlineResultDelivery) -> bool {
+        let (accepted, rejected, staged_old) = {
+            let mut inner = self.lock();
+            if inner.sealed || inner.finishing || inner.backgrounded {
+                (false, Some(action), inner.delivery.close())
+            } else if matches!(&inner.delivery, InlineDelivery::Open) {
+                inner.delivery = InlineDelivery::Staged(action);
+                (true, None, None)
+            } else {
+                (false, Some(action), None)
+            }
+        };
+        drop(rejected);
+        drop(staged_old);
+        accepted
     }
 
     /// Returns the current replacement snapshot.
@@ -1014,17 +1113,24 @@ impl ToolPresentationHandle {
     ///
     /// Executors call this for unobserved, malformed, rejected, simulated, or unknown outcomes
     /// so no provider callback runs and no provider extra is persisted. A backgrounded
-    /// acknowledgement remains discardable until its real execution outcome settles.
+    /// acknowledgement remains discardable until its real execution outcome settles. Any staged
+    /// inline delivery action is discarded outside the lock and its custody closed so cancelled
+    /// or invalid invocations neither retain a captured scope nor allow a later action to take
+    /// over.
     ///
     /// Spec: PROTO-API-13
     pub fn discard_extra(&self) {
-        let mut inner = self.lock();
-        if inner.finishing || (inner.sealed && !inner.backgrounded) {
-            return;
-        }
-        inner.provider_extra = None;
-        inner.extra_closed = true;
-        inner.render_revoked = true;
+        let dropped = {
+            let mut inner = self.lock();
+            if inner.finishing || (inner.sealed && !inner.backgrounded) {
+                return;
+            }
+            inner.provider_extra = None;
+            inner.extra_closed = true;
+            inner.render_revoked = true;
+            inner.delivery.close()
+        };
+        drop(dropped);
     }
 
     /// Whether provider result rendering remains eligible after close/discard.
@@ -1221,10 +1327,29 @@ pub struct ToolPresentationOwner {
 impl ToolPresentationOwner {
     /// Creates an owner and its non-sealable tool-facing handle around an initial snapshot.
     ///
+    /// Directly created invocations are unenrolled and finalize inline; staging an inline
+    /// delivery action on their handle is rejected.
+    ///
     /// Spec: PROTO-API-13
     pub fn new(initial: ToolPresentation) -> Self {
         Self {
             handle: ToolPresentationHandle::new(initial),
+        }
+    }
+
+    /// Creates an enrolled owner and its non-sealable tool-facing handle around an initial
+    /// snapshot.
+    ///
+    /// Enrollment lets the executor stage exactly one process-local
+    /// [`InlineResultDelivery`] on this invocation's handle before the accepting batch takes it
+    /// exclusively with [`Self::take_delivery`]. Enrollment is bound to this invocation's Stable
+    /// ID (`ToolPresentation.execution_id`) and is never serialized. The owner still seals
+    /// normally with [`Self::finish`] once the delivered result arrives.
+    ///
+    /// Spec: PROTO-API-04, PROTO-API-13
+    pub fn new_enrolled(initial: ToolPresentation) -> Self {
+        Self {
+            handle: ToolPresentationHandle::from_initial(initial, true),
         }
     }
 
@@ -1233,6 +1358,40 @@ impl ToolPresentationOwner {
     /// Spec: PROTO-API-13
     pub fn handle(&self) -> ToolPresentationHandle {
         self.handle.clone()
+    }
+
+    /// Exclusively takes this invocation's staged inline result delivery action, if any.
+    ///
+    /// An open enrolled invocation yields its single staged action exactly once; a never staged,
+    /// already taken, rejected, backgrounded, cancelled or sealed invocation yields `None`.
+    /// Taking does not seal or otherwise finalize the presentation, and the action is moved out
+    /// without running under the handle lock. Dropping the action never invokes it; an untaken
+    /// action retained on cancellation, background handoff, discard or sealing is dropped
+    /// outside all locks so its captured scope cannot form a retention cycle. The invocation's
+    /// Stable ID (`ToolPresentation.execution_id`) is never serialized with the action.
+    ///
+    /// Spec: PROTO-API-04, PROTO-API-13
+    pub fn take_delivery(&self) -> Option<InlineResultDelivery> {
+        let (taken, dropped) = {
+            let mut inner = self.handle.lock();
+            if inner.sealed || inner.finishing || inner.backgrounded {
+                (None, inner.delivery.close())
+            } else if matches!(&inner.delivery, InlineDelivery::Staged(_)) {
+                match std::mem::replace(&mut inner.delivery, InlineDelivery::Taken) {
+                    InlineDelivery::Staged(action) => (Some(action), None),
+                    _ => (None, None),
+                }
+            } else {
+                if matches!(&inner.delivery, InlineDelivery::Open) {
+                    // An empty take rejects the open custody window so a later stage cannot
+                    // take over after this rejection.
+                    inner.delivery = InlineDelivery::Closed;
+                }
+                (None, None)
+            }
+        };
+        drop(dropped);
+        taken
     }
 
     /// Marks this invocation as handed off to background execution.
@@ -1245,15 +1404,20 @@ impl ToolPresentationOwner {
     /// submissions remain open until execution return closes or discards them.
     ///
     /// Marking is rejected without change once sealing has begun or completed, and is idempotent
-    /// while the invocation is open.
+    /// while the invocation is open. Any staged inline delivery action is dropped outside the
+    /// handle lock because transferred acknowledgements never run inline actions.
     ///
     /// Spec: PROTO-API-13
     pub fn mark_backgrounded(&self) -> bool {
-        let mut inner = self.handle.lock();
-        if inner.sealed || inner.finishing {
-            return false;
-        }
-        inner.backgrounded = true;
+        let dropped = {
+            let mut inner = self.handle.lock();
+            if inner.sealed || inner.finishing {
+                return false;
+            }
+            inner.backgrounded = true;
+            inner.delivery.close()
+        };
+        drop(dropped);
         true
     }
 
@@ -1436,6 +1600,7 @@ impl ToolPresentationOwner {
             had_preview,
             pre_render_eligible,
             confirmed_failure,
+            discarded_delivery,
         ) = {
             let mut inner = self.handle.lock();
             if inner.sealed || inner.finishing {
@@ -1449,6 +1614,7 @@ impl ToolPresentationOwner {
                 inner.extra_closed = true;
             }
             inner.preview_closed = true;
+            let discarded_delivery = inner.delivery.close();
             let mode = inner.presentation.mode;
             let matches_result = !backgrounded
                 && result.is_some_and(|result| {
@@ -1517,8 +1683,10 @@ impl ToolPresentationOwner {
                 had_preview,
                 pre_render_eligible,
                 confirmed_failure,
+                discarded_delivery,
             )
         };
+        drop(discarded_delivery);
         let hook_rewritten = staged.hook_rewritten;
         let (rendered, rendered_eligible, declared_display_id) = if pre_render_eligible {
             match (provider.as_ref(), result) {
@@ -6067,5 +6235,322 @@ mod tests {
             &report_message,
         );
         assert!(foreign_child.presentation.is_none());
+    }
+
+    struct DeliveryDropFlag {
+        dropped: Arc<AtomicBool>,
+        unlocked: Option<Arc<AtomicBool>>,
+        handle: Option<ToolPresentationHandle>,
+    }
+
+    impl Drop for DeliveryDropFlag {
+        fn drop(&mut self) {
+            if let (Some(unlocked), Some(handle)) = (&self.unlocked, &self.handle) {
+                if handle.inner.try_lock().is_ok() {
+                    unlocked.store(true, Ordering::SeqCst);
+                }
+            }
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn delivery_action(invoked: Arc<AtomicUsize>) -> InlineResultDelivery {
+        Box::new(move |result| {
+            invoked.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { result })
+        })
+    }
+
+    fn dropping_delivery_action(
+        invoked: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    ) -> InlineResultDelivery {
+        let flag = DeliveryDropFlag {
+            dropped,
+            unlocked: None,
+            handle: None,
+        };
+        Box::new(move |result| {
+            invoked.fetch_add(1, Ordering::SeqCst);
+            drop(flag);
+            Box::pin(async move { result })
+        })
+    }
+
+    fn lock_observing_delivery_action(
+        invoked: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        unlocked: Arc<AtomicBool>,
+        handle: ToolPresentationHandle,
+    ) -> InlineResultDelivery {
+        let flag = DeliveryDropFlag {
+            dropped,
+            unlocked: Some(unlocked),
+            handle: Some(handle),
+        };
+        Box::new(move |result| {
+            invoked.fetch_add(1, Ordering::SeqCst);
+            drop(flag);
+            Box::pin(async move { result })
+        })
+    }
+
+    #[test]
+    fn inline_delivery_is_single_use_enrolled_and_never_replaces_a_staged_action() {
+        let request = call("call-inline", "shell");
+        let canonical = result_for("call-inline", "shell", "done", false, false);
+        let invoked = Arc::new(AtomicUsize::new(0));
+
+        let direct = ToolPresentationOwner::new(running(&request, "exec-direct-inline"));
+        let direct_handle = direct.handle();
+        assert!(!direct_handle.is_enrolled());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!direct_handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&dropped),
+            Arc::clone(&unlocked),
+            direct_handle.clone(),
+        )));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(
+            unlocked.load(Ordering::SeqCst),
+            "rejected action is dropped outside the handle lock"
+        );
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+        assert!(direct.take_delivery().is_none());
+        assert!(
+            direct
+                .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+                .is_some()
+        );
+
+        let owner = ToolPresentationOwner::new_enrolled(running(&request, "exec-enrolled-inline"));
+        let handle = owner.handle();
+        assert!(handle.is_enrolled());
+        let first_invoked = Arc::new(AtomicUsize::new(0));
+        assert!(handle.stage_delivery(delivery_action(Arc::clone(&first_invoked))));
+        assert_eq!(
+            first_invoked.load(Ordering::SeqCst),
+            0,
+            "staging never invokes the action"
+        );
+
+        let replacement_invoked = Arc::new(AtomicUsize::new(0));
+        let replacement_dropped = Arc::new(AtomicBool::new(false));
+        let replacement_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&replacement_invoked),
+            Arc::clone(&replacement_dropped),
+            Arc::clone(&replacement_unlocked),
+            handle.clone(),
+        )));
+        assert!(replacement_dropped.load(Ordering::SeqCst));
+        assert!(replacement_unlocked.load(Ordering::SeqCst));
+        assert_eq!(replacement_invoked.load(Ordering::SeqCst), 0);
+
+        let action = owner
+            .take_delivery()
+            .expect("the original staged action transfers exclusively");
+        assert!(owner.take_delivery().is_none(), "transfer is single-use");
+        let late_invoked = Arc::new(AtomicUsize::new(0));
+        let late_dropped = Arc::new(AtomicBool::new(false));
+        let late_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&late_invoked),
+            Arc::clone(&late_dropped),
+            Arc::clone(&late_unlocked),
+            handle.clone(),
+        )));
+        assert!(late_dropped.load(Ordering::SeqCst));
+        assert!(late_unlocked.load(Ordering::SeqCst));
+        assert_eq!(late_invoked.load(Ordering::SeqCst), 0);
+
+        let future = action(canonical.clone());
+        drop(future);
+        assert_eq!(first_invoked.load(Ordering::SeqCst), 1);
+        assert!(
+            owner
+                .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+                .is_some(),
+            "taking does not seal; finish seals once the delivered result arrives"
+        );
+        assert!(handle.is_enrolled());
+        assert!(owner.take_delivery().is_none());
+    }
+
+    #[test]
+    fn inline_delivery_rejections_drop_outside_locks_and_prevent_takeover() {
+        let request = call("call-inline-reject", "shell");
+        let canonical = result_for("call-inline-reject", "shell", "done", false, false);
+        let invoked = Arc::new(AtomicUsize::new(0));
+
+        let owner = ToolPresentationOwner::new_enrolled(running(&request, "exec-inline-seal"));
+        let handle = owner.handle();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        assert!(handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&dropped),
+            Arc::clone(&unlocked),
+            handle.clone(),
+        )));
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(owner.finish(ToolPresentationStatus::Cancelled, None).is_some());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancellation discards the untaken action"
+        );
+        assert!(unlocked.load(Ordering::SeqCst));
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+        assert!(owner.take_delivery().is_none());
+        let post_seal_dropped = Arc::new(AtomicBool::new(false));
+        let post_seal_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&post_seal_dropped),
+            Arc::clone(&post_seal_unlocked),
+            handle.clone(),
+        )));
+        assert!(post_seal_dropped.load(Ordering::SeqCst));
+        assert!(post_seal_unlocked.load(Ordering::SeqCst));
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+
+        let owner = ToolPresentationOwner::new_enrolled(running(&request, "exec-inline-bg"));
+        let handle = owner.handle();
+        let bg_dropped = Arc::new(AtomicBool::new(false));
+        let bg_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&bg_dropped),
+            Arc::clone(&bg_unlocked),
+            handle.clone(),
+        )));
+        assert!(owner.mark_backgrounded());
+        assert!(bg_dropped.load(Ordering::SeqCst));
+        assert!(bg_unlocked.load(Ordering::SeqCst));
+        assert!(owner.take_delivery().is_none());
+        let bg_late_dropped = Arc::new(AtomicBool::new(false));
+        let bg_late_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&bg_late_dropped),
+            Arc::clone(&bg_late_unlocked),
+            handle.clone(),
+        )));
+        assert!(bg_late_dropped.load(Ordering::SeqCst));
+        assert!(bg_late_unlocked.load(Ordering::SeqCst));
+        let background_sealed = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("background handoff seals its acknowledgement row");
+        assert_eq!(background_sealed.status, ToolPresentationStatus::Backgrounded);
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+
+        let owner =
+            ToolPresentationOwner::new_enrolled(running(&request, "exec-inline-discard"));
+        let handle = owner.handle();
+        let discard_dropped = Arc::new(AtomicBool::new(false));
+        let discard_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&discard_dropped),
+            Arc::clone(&discard_unlocked),
+            handle.clone(),
+        )));
+        handle.discard_extra();
+        assert!(discard_dropped.load(Ordering::SeqCst));
+        assert!(discard_unlocked.load(Ordering::SeqCst));
+        assert!(owner.take_delivery().is_none());
+        let after_discard_dropped = Arc::new(AtomicBool::new(false));
+        let after_discard_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&after_discard_dropped),
+            Arc::clone(&after_discard_unlocked),
+            handle.clone(),
+        )));
+        assert!(after_discard_dropped.load(Ordering::SeqCst));
+        assert!(after_discard_unlocked.load(Ordering::SeqCst));
+
+        let owner =
+            ToolPresentationOwner::new_enrolled(running(&request, "exec-inline-empty-take"));
+        let handle = owner.handle();
+        assert!(owner.take_delivery().is_none());
+        let empty_take_dropped = Arc::new(AtomicBool::new(false));
+        let empty_take_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&empty_take_dropped),
+            Arc::clone(&empty_take_unlocked),
+            handle.clone(),
+        )));
+        assert!(empty_take_dropped.load(Ordering::SeqCst));
+        assert!(empty_take_unlocked.load(Ordering::SeqCst));
+        assert!(owner.take_delivery().is_none());
+
+        let mut terminal = running(&request, "exec-inline-terminal");
+        terminal.status = ToolPresentationStatus::Succeeded;
+        let owner = ToolPresentationOwner::new_enrolled(terminal);
+        let handle = owner.handle();
+        assert!(handle.is_enrolled());
+        let terminal_dropped = Arc::new(AtomicBool::new(false));
+        let terminal_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(!handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&invoked),
+            Arc::clone(&terminal_dropped),
+            Arc::clone(&terminal_unlocked),
+            handle.clone(),
+        )));
+        assert!(terminal_dropped.load(Ordering::SeqCst));
+        assert!(terminal_unlocked.load(Ordering::SeqCst));
+        assert!(owner.take_delivery().is_none());
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn inline_delivery_drops_retained_actions_on_unknown_and_owner_drop_without_invoking() {
+        let request = call("call-inline-release", "shell");
+
+        let owner = ToolPresentationOwner::new_enrolled(running(&request, "exec-inline-unknown"));
+        let handle = owner.handle();
+        let unknown_invoked = Arc::new(AtomicUsize::new(0));
+        let unknown_dropped = Arc::new(AtomicBool::new(false));
+        let unknown_unlocked = Arc::new(AtomicBool::new(false));
+        assert!(handle.stage_delivery(lock_observing_delivery_action(
+            Arc::clone(&unknown_invoked),
+            Arc::clone(&unknown_dropped),
+            Arc::clone(&unknown_unlocked),
+            handle.clone(),
+        )));
+        assert!(
+            owner
+                .finish(ToolPresentationStatus::OutcomeUnknown, None)
+                .is_some()
+        );
+        assert!(
+            unknown_dropped.load(Ordering::SeqCst),
+            "unknown outcomes release the retained action instead of retaining its scope"
+        );
+        assert!(unknown_unlocked.load(Ordering::SeqCst));
+        drop(owner);
+        drop(handle);
+        assert_eq!(unknown_invoked.load(Ordering::SeqCst), 0);
+
+        let owner = ToolPresentationOwner::new_enrolled(running(&request, "exec-inline-drop"));
+        let handle = owner.handle();
+        let drop_invoked = Arc::new(AtomicUsize::new(0));
+        let drop_flag = Arc::new(AtomicBool::new(false));
+        assert!(handle.stage_delivery(dropping_delivery_action(
+            Arc::clone(&drop_invoked),
+            Arc::clone(&drop_flag),
+        )));
+        assert!(!drop_flag.load(Ordering::SeqCst));
+        drop(owner);
+        drop(handle);
+        assert!(
+            drop_flag.load(Ordering::SeqCst),
+            "dropping the owner and handle drops the untaken action"
+        );
+        assert_eq!(drop_invoked.load(Ordering::SeqCst), 0);
     }
 }

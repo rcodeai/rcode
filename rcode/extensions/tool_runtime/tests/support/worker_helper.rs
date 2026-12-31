@@ -46,6 +46,39 @@ async fn fixture(workspace: &Path, action: &str, cap: usize) -> (Scope, std::syn
 
 const SHELL_DESCRIPTION: &str = "Run shell test";
 
+#[derive(Default)]
+struct RecordingPrivateResults {
+    captures: std::sync::Mutex<Vec<(String, String, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::PrivateResultAccess for RecordingPrivateResults {
+    async fn capture(
+        &self,
+        _scope: &Scope,
+        tool: &str,
+        text: String,
+        complete: bool,
+    ) -> rcode_core::CoreResult<String> {
+        self.captures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((tool.to_string(), text, complete));
+        Ok("recorded-private-result".to_string())
+    }
+
+    async fn recall(
+        &self,
+        _scope: &Scope,
+        _id: &str,
+    ) -> rcode_core::CoreResult<rcode_protocol::PrivateToolResult> {
+        Err(rcode_core::CoreError::External {
+            extension: "shell-private-capture-test".to_string(),
+            message: "recall unsupported".to_string(),
+        })
+    }
+}
+
 fn shell_parts(
     request: &ApprovalRequest,
 ) -> (ShellOperationKind, &str, &[String], &str, &str) {
@@ -1090,6 +1123,84 @@ async fn split_utf8() {
     assert_eq!(text, result.output);
 }
 
+async fn private_capture() {
+    let workspace = Workspace::new();
+    let (root, _) = fixture(&workspace.0, "allow", 256).await;
+    let caller = common::caller(&root);
+    let recorder = std::sync::Arc::new(RecordingPrivateResults::default());
+    let grant: std::sync::Arc<dyn rcode_protocol::PrivateResultAccess> = recorder.clone();
+    caller.set_local(&keys::PRIVATE_RESULTS, grant);
+    let mut chunks = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)
+        .expect("chunks");
+    let result = run(&caller, helper_command("emit-utf8-large")).await;
+    assert!(!result.is_error && result.truncated, "{result:?}");
+    assert!(result.output.len() <= 256, "{result:?}");
+    assert!(
+        result.output.contains("artifact://recorded-private-result"),
+        "successful oversized output advertises the captured reference: {result:?}"
+    );
+    let captures = recorder
+        .captures
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_eq!(captures.len(), 1, "one capture for the oversized success");
+    assert_eq!(captures[0].0, "shell");
+    assert_eq!(captures[0].1, "\u{20AC}".repeat(120));
+    assert!(captures[0].2, "complete merged output was captured");
+    let events = chunks.drain_observer_snapshot().expect("chunk snapshot");
+    let streamed: String = events
+        .iter()
+        .filter(|event| event.payload.stream == "stdout")
+        .map(|event| event.payload.chunk.as_str())
+        .collect();
+    assert_eq!(
+        streamed,
+        "\u{20AC}".repeat(85),
+        "chunks stay within the original budget and reassemble split UTF-8"
+    );
+
+    recorder
+        .captures
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    let small = run(&caller, "printf tiny".to_string()).await;
+    assert!(!small.is_error && !small.truncated, "{small:?}");
+    assert_eq!(small.output, "tiny");
+    assert!(
+        !small.output.contains("artifact://"),
+        "under-budget output needs no reference: {small:?}"
+    );
+    assert!(
+        recorder
+            .captures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "under-budget output must not be staged"
+    );
+
+    let failed = run(&caller, helper_command("emit-utf8-large-nonzero")).await;
+    assert!(failed.is_error && failed.truncated, "{failed:?}");
+    assert!(failed.output.contains("exit status: 9"), "{failed:?}");
+    assert!(failed.output.len() <= 256, "{failed:?}");
+    assert!(
+        recorder
+            .captures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "nonzero exits must not capture or advertise a reference"
+    );
+    assert!(
+        !failed.output.contains("artifact://"),
+        "{failed:?}"
+    );
+}
+
 async fn description_validity() {
     let workspace = Workspace::new();
     let marker = workspace.0.join("description-effect");
@@ -1306,6 +1417,21 @@ fn main() {
         "emit-nonzero" => { print!("stdout-payload"); eprint!("stderr-payload"); std::io::stdout().flush().unwrap(); std::io::stderr().flush().unwrap(); std::process::exit(7); }
         "emit-invalid" => { std::io::stdout().write_all(b"A\xffB").unwrap(); return; }
         "emit-large" => { print!("{}", "x".repeat(1000)); std::io::stdout().flush().unwrap(); std::process::exit(9); }
+        "emit-utf8-large" => {
+            let payload = "\u{20AC}".repeat(120);
+            let bytes = payload.as_bytes();
+            std::io::stdout().write_all(&bytes[..1]).unwrap();
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::io::stdout().write_all(&bytes[1..]).unwrap();
+            std::io::stdout().flush().unwrap();
+            return;
+        }
+        "emit-utf8-large-nonzero" => {
+            std::io::stdout().write_all("\u{20AC}".repeat(120).as_bytes()).unwrap();
+            std::io::stdout().flush().unwrap();
+            std::process::exit(9);
+        }
         #[cfg(unix)]
         "emit-job" => { println!("external-ok"); return; }
         #[cfg(unix)]
@@ -1432,6 +1558,7 @@ fn main() {
             "stream-cancel" => stream_cancel(false, false).await,
             #[cfg(unix)]
             "split-utf8" => split_utf8().await,
+            "private-capture" => private_capture().await,
             #[cfg(unix)]
             "timeout" => stream_cancel(false, true).await,
             #[cfg(unix)]

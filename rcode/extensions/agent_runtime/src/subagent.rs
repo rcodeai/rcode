@@ -297,6 +297,22 @@ impl SubagentSpawner for RuntimeServiceBinding {
     }
 }
 
+/// Drains retained child settlement before revoking the child's private result grant.
+///
+/// A paused retained inline-delivery future can hold the grant's read fence until settlement
+/// drives or drops it; revoking first would wait forever for that fence.
+async fn settle_child_scope_and_revoke_grant(
+    settlement: &SettlementRegistry,
+    turn_scope: &Scope,
+    root_scope: &Scope,
+    child_private_grant: crate::private_results::PrivateResultGrant,
+) -> CoreResult<()> {
+    let result = settlement.settle_scope_tree(turn_scope, root_scope).await;
+    child_private_grant.revoke().await;
+    drop(child_private_grant);
+    result
+}
+
 impl RuntimeCore {
     fn available_roles(&self) -> Vec<AgentRoleInfo> {
         if self.is_shutting_down() || !self.root.config_store().is_startup_frozen() {
@@ -1180,6 +1196,11 @@ impl RuntimeCore {
 
         let child_scope = parent_scope.fork();
         child_scope.set_local(&keys::AGENT_CONTEXT, child_context.clone());
+        let child_private_grant = crate::private_results::install_agent_grant(
+            &child_scope,
+            Arc::clone(lease),
+            &child_context,
+        );
         child_scope.register_service(Arc::new(crate::volatile::AgentPromptBindings::new()))?;
         // Never expose the parent's accepted tool epoch to a new child. This empty marker is
         // not an accepted binding; the child must accept its own candidate before a tool batch.
@@ -1439,7 +1460,14 @@ impl RuntimeCore {
         // settlement, cancellation and completion hooks.
         display_guard.retire_preview();
         let mut settlement_failed = false;
-        if let Err(error) = settlement.settle_scope_tree(&turn_scope, &self.root).await {
+        if let Err(error) = settle_child_scope_and_revoke_grant(
+            &settlement,
+            &turn_scope,
+            &self.root,
+            child_private_grant,
+        )
+        .await
+        {
             settlement_failed = true;
             apply_settlement_failure(
                 &mut outcome.status,
@@ -2256,12 +2284,20 @@ const CHILD_ID_WORDS: [&str; 256] = [
 
 const MAX_CHILD_ID_ATTEMPTS: usize = 64;
 
-fn random_child_agent_id() -> AgentId {
+/// Three random lowercase ASCII words separated by hyphens (`CTR-INV-12`).
+///
+/// Shared by child agent IDs (which prefix `agent-`) and private tool result IDs, which use the
+/// bare three-word token.
+pub(crate) fn random_word_handle() -> String {
     let bytes = *Uuid::new_v4().as_bytes();
     let first = CHILD_ID_WORDS[bytes[0] as usize];
     let second = CHILD_ID_WORDS[bytes[1] as usize];
     let third = CHILD_ID_WORDS[bytes[2] as usize];
-    AgentId::new(format!("agent-{first}-{second}-{third}"))
+    format!("{first}-{second}-{third}")
+}
+
+fn random_child_agent_id() -> AgentId {
+    AgentId::new(format!("agent-{}", random_word_handle()))
 }
 
 fn child_id_exhaustion_error() -> CoreError {
@@ -3695,5 +3731,212 @@ mod report_continuation_quota_tests {
             _ => panic!("released quota permit must be reservable"),
         }
         handle.scope.cancel();
+    }
+}
+
+#[cfg(test)]
+mod child_private_grant_settlement_tests {
+    use super::*;
+    use crate::execution_metrics::{ActiveTurnIntervals, ExecutionMetrics};
+    use crate::private_results::install_agent_grant;
+    use crate::tool_presentation::new_invocation_owner;
+    use futures_util::FutureExt;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{
+        keys, AgentContextState, BgTaskFuture, ContextMode, DialogMessage, PrivateToolResult,
+        SessionId, SessionLease, SessionMeta, TokenMeasurements, ToolCallRequest, ToolCallResult,
+        TurnId,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    struct BlockingPrivateLease {
+        session_id: SessionId,
+        results: Mutex<Vec<PrivateToolResult>>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for BlockingPrivateLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            _message: DialogMessage,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn fork_messages(&self, _source: &AgentId, _target: &AgentId) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn put_private_result(&self, result: &PrivateToolResult) -> CoreResult<bool> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            let mut results = self.results.lock().unwrap();
+            if results.iter().any(|existing| existing.id == result.id) {
+                Ok(false)
+            } else {
+                results.push(result.clone());
+                Ok(true)
+            }
+        }
+
+        async fn get_private_result(&self, id: &str) -> CoreResult<Option<PrivateToolResult>> {
+            Ok(self
+                .results
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|stored| stored.id == id)
+                .cloned())
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn child_settlement_drains_paused_private_capture_before_grant_revoke() {
+        let session_id = SessionId::new("child-timeout-retained");
+        let agent_id = AgentId::new("child-timeout-retained.agent-1");
+        let turn_id = TurnId::new("child-timeout-retained-turn");
+        let scope = Scope::new_root(ConfigDocument::new());
+        scope.set_local(
+            &keys::SESSION_META,
+            SessionMeta {
+                session_id: session_id.clone(),
+                directory: None,
+                title: None,
+                created_at_ms: 0,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            },
+        );
+        let context = AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            parent_agent_id: None,
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            role: None,
+            allowed_tools: None,
+        };
+        scope.set_local(&keys::AGENT_CONTEXT, context.clone());
+        let metrics = ExecutionMetrics::root(
+            agent_id.clone(),
+            turn_id.clone(),
+            session_id.clone(),
+            Arc::new(ActiveTurnIntervals::default()),
+        );
+        metrics.observe_provider_with_request_output(TokenMeasurements::default(), None);
+        scope.set_local(&EXECUTION_METRICS, metrics.clone());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let lease: Arc<dyn SessionLease> = Arc::new(BlockingPrivateLease {
+            session_id: session_id.clone(),
+            results: Mutex::new(Vec::new()),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let grant = install_agent_grant(&scope, Arc::clone(&lease), &context);
+        let grant_access = grant.access();
+        let action_grant = Arc::clone(&grant_access);
+
+        let call = ToolCallRequest {
+            id: "call-1".to_string(),
+            name: "shell".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let owner = new_invocation_owner(
+            metrics.execution_record_id(),
+            0,
+            0,
+            &session_id,
+            &agent_id,
+            &turn_id,
+            None,
+            true,
+            &call,
+        );
+        let action_scope = scope.clone();
+        assert!(owner
+            .handle()
+            .stage_delivery(Box::new(move |result: ToolCallResult| -> BgTaskFuture {
+                let grant = Arc::clone(&action_grant);
+                let scope = action_scope.clone();
+                Box::pin(async move {
+                    let mut result = result;
+                    let id = grant
+                        .capture(&scope, "shell", "payload".to_string(), true)
+                        .await
+                        .expect("capture paused in settlement");
+                    result.output = format!(
+                        "artifact://{id} (tool: shell; completeness: complete)\n{}",
+                        result.output
+                    );
+                    result
+                })
+            })));
+        let registry = SettlementRegistry::new(None);
+        let batch = registry
+            .enroll(
+                &scope,
+                &agent_id,
+                "batch-1".to_string(),
+                vec![call.clone()],
+                vec![owner],
+                Arc::clone(&lease),
+                DialogMessage::assistant("working", Vec::new(), 0),
+                None,
+            )
+            .expect("enroll batch");
+        batch.mark_dispatched().expect("mark dispatched");
+        let results = vec![ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "output".to_string(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        }];
+        batch
+            .record_results(&results, &lease, &metrics, true)
+            .expect("record results");
+
+        let mut drive = Box::pin(batch.flush_results());
+        assert!(
+            drive.as_mut().now_or_never().is_none(),
+            "inline capture must pause at the blocked private store"
+        );
+        drop(drive);
+        tokio::time::timeout(Duration::from_millis(200), entered.notified())
+            .await
+            .expect("paused capture must hold the grant read fence before settlement");
+        release.notify_one();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            settle_child_scope_and_revoke_grant(&registry, &scope, &scope, grant),
+        )
+        .await
+        .expect("child settlement must drain paused capture before grant revocation")
+        .expect("settlement and revocation succeed");
+        assert!(matches!(
+            grant_access.recall(&scope, "amber-fox-glow").await,
+            Err(CoreError::Cancelled)
+        ));
     }
 }

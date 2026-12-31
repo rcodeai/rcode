@@ -123,12 +123,70 @@ impl ReadSelection {
         scanner.finish_text()
     }
 
+    /// Applies this selection to in-memory source text, rejecting explicit bounds outside the
+    /// available line or character range instead of clamping or returning an empty slice.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-16
+    pub(crate) fn select_exact(&self, text: &str) -> CoreResult<SelectedText> {
+        if !self.is_explicit() {
+            return Ok(self.select(text));
+        }
+        let line_selection = Self {
+            start_line: self.start_line,
+            end_line: self.end_line,
+            start_char: None,
+            end_char: None,
+        };
+        let mut scanner = SelectionScanner::new(line_selection, Some(0));
+        scanner.push_str(text);
+        let _ = scanner.finish_inner()?;
+        let total_lines = scanner.total_lines;
+        let selected_chars = scanner.active_chars_seen;
+        if let Some(start) = self.start_line {
+            if start > total_lines {
+                return Err(out_of_range_error("start_line", start, total_lines, "lines"));
+            }
+        }
+        if let Some(end) = self.end_line {
+            if end > total_lines {
+                return Err(out_of_range_error("end_line", end, total_lines, "lines"));
+            }
+        }
+        if let Some(start) = self.start_char {
+            if start > selected_chars {
+                return Err(out_of_range_error(
+                    "start_char",
+                    start,
+                    selected_chars,
+                    "characters in the selected lines",
+                ));
+            }
+        }
+        if let Some(end) = self.end_char {
+            if end > selected_chars {
+                return Err(out_of_range_error(
+                    "end_char",
+                    end,
+                    selected_chars,
+                    "characters in the selected lines",
+                ));
+            }
+        }
+        Ok(self.select(text))
+    }
+
     /// Creates a streaming scanner that retains at most `capture_bytes` of selected text.
     ///
     /// Spec: TOOL-API-04
     pub(crate) fn scanner(&self, capture_bytes: Option<usize>) -> SelectionScanner {
         SelectionScanner::new(*self, capture_bytes)
     }
+}
+
+fn out_of_range_error(name: &str, value: u64, limit: u64, unit: &str) -> CoreError {
+    policy::tool_error(format!(
+        "read range is out of bounds: {name} {value} exceeds the available {limit} {unit}"
+    ))
 }
 
 fn positive_bound(object: &Map<String, Value>, name: &str) -> CoreResult<Option<u64>> {

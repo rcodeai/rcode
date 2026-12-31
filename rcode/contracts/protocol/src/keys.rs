@@ -4,7 +4,8 @@
 
 use crate::{
     AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, ModelSpec,
-    SessionDataCapability, SessionMeta, ToolCacheEpoch, ToolOverlay, TurnState, WorkspacePolicy,
+    PrivateResultAccess, SessionDataCapability, SessionMeta, ToolCacheEpoch, ToolOverlay, TurnState,
+    WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -58,3 +59,8 @@ pub const AGENT_MAILBOX: StateKey<Arc<AgentMailbox>> = StateKey::new("agent.mail
 /// Current background task control identity bound into a supervised invocation scope so
 /// management tools can reject self-waits and snapshot callers' other tasks (`PROTO-API-06`).
 pub const BGTASK_CURRENT_TASK: StateKey<BgTaskId> = StateKey::new("bgtask.current_task");
+
+/// Scoped private tool result capture/recall capability issued by agent runtime on a bound agent
+/// or supervised execution (`PROTO-API-16`); never exposes a session lease.
+pub const PRIVATE_RESULTS: StateKey<Arc<dyn PrivateResultAccess>> =
+    StateKey::new("tool.private_results");

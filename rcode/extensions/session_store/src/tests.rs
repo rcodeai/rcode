@@ -38,7 +38,7 @@ use rcode_protocol::{
     AgentRecoverySettings, AgentRetryBlockReason, AgentRetryState, ArtifactEntry,
     ChildConversation, ContextMode, DataRoot, DialogMessage, FiniteTemperature, ModelFieldPatch,
     ModelSpec,
-    NativeContinuationDialect, ProviderContinuation, Role,
+    NativeContinuationDialect, PrivateToolResult, ProviderContinuation, Role,
     SessionId, SessionMeta, SessionModelConfig, SessionModelPatch, SessionSettingsInitializer,
     SessionStore, StoreDeleteOutcome, ThinkingDisplay, TokenMeasurements, ToolCallRequest,
     ToolCallResult, TurnCompletionStatus,
@@ -3322,6 +3322,71 @@ async fn str_acc_session_data_isolated_conditional_and_deleted() {
     let lease = store.existing_lease(&session).await.unwrap();
     assert!(lease.data_keys(&owner, &namespace).await.unwrap().is_empty());
     lease.release().await.unwrap();
+}
+
+fn private_tool_result(id: &str, agent: &str, text: &str, complete: bool) -> PrivateToolResult {
+    PrivateToolResult {
+        id: id.to_string(),
+        agent_id: AgentId::new(agent),
+        execution_id: None,
+        tool: "shell".to_string(),
+        text: text.to_string(),
+        complete,
+    }
+}
+
+#[tokio::test]
+async fn memory_private_results_are_session_local_collision_safe_and_release_fenced() {
+    let store = Arc::new(MemorySessionStore::new());
+    let session = SessionId::new("private-results");
+    let other_session = SessionId::new("private-results-other");
+    store.create_session(rich_meta(&session, 1)).await.unwrap();
+    store.create_session(rich_meta(&other_session, 1)).await.unwrap();
+
+    let lease = store.existing_lease(&session).await.unwrap();
+    let first = private_tool_result("amber-fox-glow", "root", "retained payload", true);
+    assert_eq!(lease.get_private_result("amber-fox-glow").await.unwrap(), None);
+    assert!(lease.put_private_result(&first).await.unwrap());
+    assert_eq!(
+        lease.get_private_result("amber-fox-glow").await.unwrap(),
+        Some(first.clone())
+    );
+    let mut collision = first.clone();
+    collision.text = "replacement payload".to_string();
+    assert!(!lease.put_private_result(&collision).await.unwrap());
+    assert_eq!(
+        lease.get_private_result("amber-fox-glow").await.unwrap(),
+        Some(first.clone())
+    );
+    let invalid = private_tool_result("Invalid ID", "root", "invalid payload", true);
+    assert!(lease.put_private_result(&invalid).await.is_err());
+
+    lease
+        .append_message(&AgentId::new("root"), DialogMessage::user("history", 1))
+        .await
+        .unwrap();
+    lease
+        .fork_messages(&AgentId::new("root"), &AgentId::new("child"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lease.get_private_result("amber-fox-glow").await.unwrap(),
+        Some(first.clone())
+    );
+
+    let other = store.existing_lease(&other_session).await.unwrap();
+    assert_eq!(other.get_private_result("amber-fox-glow").await.unwrap(), None);
+    other.release().await.unwrap();
+
+    lease.release().await.unwrap();
+    assert!(lease.get_private_result("amber-fox-glow").await.is_err());
+    assert!(lease.put_private_result(&first).await.is_err());
+
+    store.delete_session(&session).await.unwrap();
+    store.create_session(rich_meta(&session, 2)).await.unwrap();
+    let recreated = store.existing_lease(&session).await.unwrap();
+    assert_eq!(recreated.get_private_result("amber-fox-glow").await.unwrap(), None);
+    recreated.release().await.unwrap();
 }
 
 #[test]

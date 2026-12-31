@@ -7,14 +7,15 @@
 //!
 //! Spec: PROTO-API-04, PROTO-API-06, AGT-API-04, TOOL-API-04, CTR-API-02
 
-use crate::background_store::ReportStore;
+use crate::background_store::{report_body_budget, ReportStore};
 use crate::runtime::{RuntimeCore, SessionHandle, SessionLeaseParticipant};
 use crate::settlement::{PendingAdmissionSettlement, SettlementRegistry};
 use crate::util::{lock_or_recover, now_ms};
 use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
-    capture_bgtask_display_id, keys, AgentId, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId,
+    capture_bgtask_display_id, keys, AgentContextState, AgentId, BgTaskAck, BgTaskAdmission,
+    BgTaskDelay, BgTaskDelivery, BgTaskId,
     BgTaskInvocation, BgTaskOrigin, BgTaskOwner, BgTaskPolicy, BgTaskReport, BgTaskSnapshot,
     BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome,
     BgTaskWaitReceipt, BgTaskWaitRequest, BgTaskWork, DialogMessage, Tool, ToolCallRequest,
@@ -43,6 +44,7 @@ struct PendingEntry {
     policy: BgTaskPolicy,
     scope_id: ScopeId,
     caller_scope: Scope,
+    private_grant: crate::private_results::PrivateResultGrant,
     participant: SessionLeaseParticipant,
     registry: Arc<SettlementRegistry>,
     settlement: Option<PendingAdmissionSettlement>,
@@ -567,6 +569,7 @@ struct BackgroundRun {
     provider: Arc<dyn Tool>,
     scope: Scope,
     registry: Arc<SettlementRegistry>,
+    private_grant: crate::private_results::PrivateResultGrant,
     participant: SessionLeaseParticipant,
     started: Instant,
     wake_delay_ms: u64,
@@ -574,16 +577,9 @@ struct BackgroundRun {
 }
 
 enum WorkEnd {
-    Result(ToolCallResult),
+    Result(ToolCallResult, Option<BgTaskDelivery>),
     Cancelled,
     Panicked,
-}
-
-fn instantiate_work(work: BgTaskWork, scope: Scope) -> rcode_protocol::BgTaskFuture {
-    match work {
-        BgTaskWork::Future(future) => future,
-        BgTaskWork::Factory(factory) => factory(scope),
-    }
 }
 
 async fn execute_transferred(run: BackgroundRun) {
@@ -601,53 +597,56 @@ async fn execute_transferred(run: BackgroundRun) {
         provider,
         scope,
         registry,
+        private_grant,
         participant,
         started,
         wake_delay_ms,
         work,
     } = run;
     let end = if scope.cancellation().is_cancelled() {
+        drop(work);
         WorkEnd::Cancelled
     } else {
         match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            instantiate_work(work, scope.clone())
+            work.into_parts(scope.clone())
         })) {
             Err(_) => WorkEnd::Panicked,
-            Ok(future) => {
+            Ok((future, delivery)) => {
                 let work_future = AssertUnwindSafe(future).catch_unwind();
                 tokio::pin!(work_future);
+                let mut delivery = delivery;
                 tokio::select! {
                     biased;
                     _ = scope.cancellation().cancelled() => WorkEnd::Cancelled,
                     result = work_future.as_mut() => match result {
-                        Ok(result) => WorkEnd::Result(result),
+                        Ok(result) => WorkEnd::Result(result, delivery.take()),
                         Err(_) => WorkEnd::Panicked,
                     },
                 }
             }
         }
     };
-    let (status, result) = match end {
-        WorkEnd::Result(result) => {
+    let (mut status, mut result, delivery) = match end {
+        WorkEnd::Result(result, delivery) => {
             if result.call_id == origin.call_id && result.name == origin.tool_name {
                 let status = if result.is_error {
                     BgTaskStatus::Failed
                 } else {
                     BgTaskStatus::Succeeded
                 };
-                (status, Some(result))
+                (status, Some(result), delivery)
             } else {
                 tracing::warn!(
                     task = %task_id,
                     "background tool returned a result that does not match its invocation identity"
                 );
-                (BgTaskStatus::Failed, None)
+                (BgTaskStatus::Failed, None, None)
             }
         }
-        WorkEnd::Cancelled => (BgTaskStatus::Cancelled, None),
+        WorkEnd::Cancelled => (BgTaskStatus::Cancelled, None, None),
         WorkEnd::Panicked => {
             tracing::error!(task = %task_id, "background tool execution panicked");
-            (BgTaskStatus::OutcomeUnknown, None)
+            (BgTaskStatus::OutcomeUnknown, None, None)
         }
     };
     if status == BgTaskStatus::Succeeded || status == BgTaskStatus::Failed {
@@ -656,6 +655,45 @@ async fn execute_transferred(run: BackgroundRun) {
         presentation.close_extra();
     } else {
         presentation.discard_extra();
+    }
+    if let Some(delivery) = delivery {
+        if let Some(validated) = result.take() {
+            // Delivery runs once for the winning, identity-validated transferred result, before
+            // task completion or report publication. Later cancellation cannot replace the
+            // delivered result.
+            let budget = report_body_budget(&task_id, status, &description);
+            match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                delivery(scope.clone(), validated, Some(budget))
+            })) {
+                Ok(delivery_future) => {
+                    result = match AssertUnwindSafe(delivery_future).catch_unwind().await {
+                        Ok(delivered)
+                            if delivered.call_id == origin.call_id
+                                && delivered.name == origin.tool_name =>
+                        {
+                            Some(delivered)
+                        }
+                        Ok(_) => {
+                            tracing::warn!(
+                                task = %task_id,
+                                "background delivery returned a result that does not match its invocation identity"
+                            );
+                            status = BgTaskStatus::Failed;
+                            None
+                        }
+                        Err(_) => {
+                            tracing::error!(task = %task_id, "background result delivery panicked");
+                            status = BgTaskStatus::OutcomeUnknown;
+                            None
+                        }
+                    };
+                }
+                Err(_) => {
+                    tracing::error!(task = %task_id, "background result delivery panicked");
+                    status = BgTaskStatus::OutcomeUnknown;
+                }
+            }
+        }
     }
     let finished_at_ms = now_ms();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -715,6 +753,7 @@ async fn execute_transferred(run: BackgroundRun) {
         consumed_report_execution_ids,
         wait_receipt_execution_id,
         participant,
+        Some(private_grant),
         wake_delay_ms,
     ))
     .catch_unwind()
@@ -783,7 +822,7 @@ pub(crate) fn release_wait_receipts(scope: &Scope, owners: &[ToolPresentationOwn
 }
 
 impl BgSupervisor {
-    fn authorize_caller(&self, caller_scope: &Scope) -> CoreResult<()> {
+    fn authorize_caller(&self, caller_scope: &Scope) -> CoreResult<AgentContextState> {
         let context = caller_scope
             .get_inherited(&keys::AGENT_CONTEXT)?
             .ok_or_else(|| {
@@ -806,7 +845,7 @@ impl BgSupervisor {
                 "background task owner requires a scope within the owning session",
             ));
         }
-        Ok(())
+        Ok(context)
     }
 
     fn exact_presentation(
@@ -924,7 +963,7 @@ impl BgTaskOwner for BgSupervisor {
         invocation: &BgTaskInvocation,
     ) -> CoreResult<BgTaskAdmission> {
         invocation.validate()?;
-        self.authorize_caller(caller_scope)?;
+        let caller_context = self.authorize_caller(caller_scope)?;
         let origin = invocation.origin()?;
         self.exact_presentation(&origin, &invocation.presentation)?;
         if caller_scope.cancellation().is_cancelled() {
@@ -955,6 +994,18 @@ impl BgTaskOwner for BgSupervisor {
             drop(participant);
             return Err(CoreError::Cancelled);
         }
+        let private_grant = match crate::private_results::install_supervised_grant(
+            &scope,
+            Arc::clone(participant.lease()),
+            &caller_context,
+            &origin.execution_id,
+        ) {
+            Ok(grant) => grant,
+            Err(error) => {
+                drop(participant);
+                return Err(error);
+            }
+        };
         let settlement = crate::settlement::enroll_pending_admission_for_scope(
             caller_scope,
             &scope,
@@ -1003,6 +1054,7 @@ impl BgTaskOwner for BgSupervisor {
                     policy: invocation.options.policy,
                     scope_id: scope.id(),
                     caller_scope: caller_scope.clone(),
+                    private_grant,
                     participant,
                     registry,
                     settlement,
@@ -1165,6 +1217,7 @@ impl BgTaskOwner for BgSupervisor {
         self.book.notify_changed();
         let PendingEntry {
             participant,
+            private_grant,
             started,
             ..
         } = pending;
@@ -1182,6 +1235,7 @@ impl BgTaskOwner for BgSupervisor {
             provider: invocation.provider,
             scope: admission.scope,
             registry,
+            private_grant,
             participant,
             started,
             wake_delay_ms: invocation.delays.wake_delay_ms,
@@ -1552,6 +1606,7 @@ mod tests {
             .await
             .expect("create test session");
         let scope = runtime.root.fork();
+        scope.set_local(&keys::SESSION_META, meta.clone());
         let agent_scope = scope.fork();
         let agent_id = root_agent_id(&session_id);
         let mailbox = Arc::new(AgentMailbox::new(8));
@@ -3247,5 +3302,716 @@ mod tests {
             .expect("owned task");
         assert!(!second.cancellation_requested);
         assert_eq!(second.snapshot.status, BgTaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn supervised_private_result_grant_lives_with_participant_and_revokes_on_completion() {
+        let env = test_env("background-private-grant").await;
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-private", "call-private", Some("job-private"));
+        let (sibling_invocation, sibling_presentation) =
+            make_invocation(&env, "exec-sibling", "call-sibling", Some("job-sibling"));
+        let origin = invocation.origin().expect("origin");
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner, sibling_presentation],
+        );
+        let caller_scope = query_scope(&env);
+        let caller_context = caller_scope
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .expect("agent context")
+            .expect("present agent context");
+        let ordinary_grant = crate::private_results::install_agent_grant(
+            &caller_scope,
+            Arc::clone(&env.lease),
+            &caller_context,
+        );
+        let ordinary_access = ordinary_grant.access();
+        let effective_caller: Arc<dyn rcode_protocol::PrivateResultAccess> = caller_scope
+            .get_inherited(&keys::PRIVATE_RESULTS)
+            .expect("private result key")
+            .expect("ordinary grant installed on caller scope");
+        assert!(Arc::ptr_eq(&effective_caller, &ordinary_access));
+
+        let admission = owner
+            .admit(&caller_scope, &invocation)
+            .expect("admit background task");
+        let work_scope = admission.scope.clone();
+        let supervised_access: Arc<dyn rcode_protocol::PrivateResultAccess> = work_scope
+            .get_inherited(&keys::PRIVATE_RESULTS)
+            .expect("private result key")
+            .expect("supervised grant installed");
+        assert!(!Arc::ptr_eq(&supervised_access, &ordinary_access));
+        assert_eq!(
+            lock_or_recover(&env.handle.activity).lease_participants,
+            2,
+            "pending admission retains its participant"
+        );
+
+        let sibling_admission = owner
+            .admit(&caller_scope, &sibling_invocation)
+            .expect("admit sibling");
+        let sibling_scope = sibling_admission.scope.clone();
+        let sibling_access: Arc<dyn rcode_protocol::PrivateResultAccess> = sibling_scope
+            .get_inherited(&keys::PRIVATE_RESULTS)
+            .expect("private result key")
+            .expect("sibling grant installed");
+        assert!(!Arc::ptr_eq(&sibling_access, &supervised_access));
+        assert!(!Arc::ptr_eq(&sibling_access, &ordinary_access));
+
+        let (release_tx, release_rx) = oneshot::channel();
+        let (captured_tx, captured_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let work_access = supervised_access.clone();
+        let work_capture_scope = work_scope.clone();
+        let call_id = origin.call_id.clone();
+        let tool_name = origin.tool_name.clone();
+        let expected_agent_id = env.agent_id.clone();
+        let work = BgTaskWork::Future(Box::pin(async move {
+            let _ = release_rx.await;
+            let id = work_access
+                .capture(
+                    &work_capture_scope,
+                    "shell",
+                    "background output".to_string(),
+                    true,
+                )
+                .await
+                .expect("supervised capture");
+            let recalled = work_access
+                .recall(&work_capture_scope, &id)
+                .await
+                .expect("supervised recall");
+            assert_eq!(recalled.agent_id, expected_agent_id);
+            assert_eq!(recalled.execution_id.as_deref(), Some("exec-private"));
+            assert_eq!(recalled.tool, "shell");
+            assert_eq!(recalled.text, "background output");
+            assert!(recalled.complete);
+            let _ = captured_tx.send(id);
+            let _ = finish_rx.await;
+            result_for(&call_id, &tool_name, "background done")
+        }));
+        let ack = owner
+            .transfer(admission, invocation, work)
+            .expect("transfer background work");
+        assert_eq!(
+            lock_or_recover(&env.handle.activity).lease_participants,
+            3,
+            "transfer keeps both admitted participants"
+        );
+        env.handle.background.persistence.settled(&ack);
+        let _ = release_tx.send(());
+        let id = tokio::time::timeout(Duration::from_secs(2), captured_rx)
+            .await
+            .expect("capture signal")
+            .expect("captured id");
+        assert!(id.split('-').count() == 3);
+
+        let sibling_recalled = sibling_access
+            .recall(&sibling_scope, &id)
+            .await
+            .expect("a same-session sibling supervised grant recalls this result");
+        assert_eq!(sibling_recalled.agent_id, env.agent_id);
+        assert_eq!(sibling_recalled.execution_id.as_deref(), Some("exec-private"));
+        assert_eq!(sibling_recalled.tool, "shell");
+        assert_eq!(sibling_recalled.text, "background output");
+        assert!(sibling_recalled.complete);
+        owner.abandon_pending(&sibling_admission);
+        assert_eq!(
+            lock_or_recover(&env.handle.activity).lease_participants,
+            2,
+            "abandoning the sibling releases only its participant"
+        );
+        assert!(matches!(
+            sibling_access.recall(&sibling_scope, &id).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            sibling_access
+                .capture(&sibling_scope, "shell", "after abandon".to_string(), true)
+                .await,
+            Err(CoreError::Cancelled)
+        ));
+
+        let recalled = ordinary_access
+            .recall(&caller_scope, &id)
+            .await
+            .expect("same-session ordinary grant reads its supervised result");
+        assert_eq!(recalled.agent_id, env.agent_id);
+        assert_eq!(recalled.execution_id.as_deref(), Some("exec-private"));
+        assert_eq!(recalled.tool, "shell");
+        assert_eq!(recalled.text, "background output");
+        assert!(recalled.complete);
+
+        ordinary_grant.revoke().await;
+        drop(ordinary_grant);
+        env.runtime
+            .release_worker_turn_lease(&env.handle, &env.turn_id, Some(env.lease.clone()))
+            .await;
+        assert_eq!(
+            lock_or_recover(&env.handle.activity).lease_participants,
+            1,
+            "the transferred task keeps the shared lease after the original turn ends"
+        );
+        assert_eq!(
+            supervised_access
+                .recall(&work_scope, &id)
+                .await
+                .expect("grant remains valid through transferred completion")
+                .execution_id
+                .as_deref(),
+            Some("exec-private")
+        );
+
+        let _ = finish_tx.send(());
+        let mut released = false;
+        for _ in 0..2_000 {
+            if lock_or_recover(&env.handle.activity).lease_participants == 0 {
+                released = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(released, "background participant releases after report settlement");
+        assert!(matches!(
+            supervised_access.recall(&work_scope, &id).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            supervised_access
+                .capture(&work_scope, "shell", "after".to_string(), true)
+                .await,
+            Err(CoreError::Cancelled)
+        ));
+    }
+
+    struct DeliveryDropGuard {
+        dropped: Arc<AtomicBool>,
+        armed: bool,
+    }
+
+    impl DeliveryDropGuard {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for DeliveryDropGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transferred_delivery_runs_once_with_exact_header_budget_for_tool_cap_output() {
+        let env = test_env("background-delivery-budget").await;
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-budget", "call-budget", Some("job-budget"));
+        let origin = invocation.origin().expect("origin");
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let caller_scope = query_scope(&env);
+        let admission = owner.admit(&caller_scope, &invocation).expect("admit");
+        let work_scope = admission.scope.clone();
+        let access: Arc<dyn rcode_protocol::PrivateResultAccess> = work_scope
+            .get_inherited(&keys::PRIVATE_RESULTS)
+            .expect("private result key")
+            .expect("supervised grant");
+        let output = "x".repeat(16_380);
+        let call_id = origin.call_id.clone();
+        let tool_name = origin.tool_name.clone();
+        let budgets = Arc::new(Mutex::new(Vec::new()));
+        let budgets_in = Arc::clone(&budgets);
+        let delivery_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivery_count_in = Arc::clone(&delivery_count);
+        let captured = Arc::new(Mutex::new(None::<String>));
+        let captured_in = Arc::clone(&captured);
+        let expected_grant = Arc::clone(&access);
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(async move { result_for(&call_id, &tool_name, &output) }),
+            Box::new(move |delivery_scope, result, budget| {
+                delivery_count_in.fetch_add(1, Ordering::SeqCst);
+                budgets_in.lock().expect("budgets").push(budget);
+                Box::pin(async move {
+                    let mut result = result;
+                    let budget = budget.expect("transferred delivery budget");
+                    let grant = delivery_scope
+                        .get_inherited(&keys::PRIVATE_RESULTS)
+                        .expect("private result key")
+                        .expect("grant alive through delivery");
+                    assert!(Arc::ptr_eq(&grant, &expected_grant));
+                    let id = grant
+                        .capture(&delivery_scope, "mock", result.output.clone(), true)
+                        .await
+                        .expect("capture during delivery");
+                    *captured_in.lock().expect("captured id") = Some(id.clone());
+                    let prefix = format!("artifact://{id} (tool: mock; completeness: complete)\n");
+                    let mut delivered = prefix;
+                    let remaining = budget.saturating_sub(delivered.len());
+                    delivered.push_str(&result.output[..remaining.min(result.output.len())]);
+                    result.output = delivered;
+                    result.truncated = true;
+                    result
+                })
+            }),
+        );
+        let ack = owner
+            .transfer(admission, invocation, work)
+            .expect("transfer background work");
+        env.handle.background.persistence.settled(&ack);
+        let outcome = owner
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait for delivered result");
+        assert_eq!(outcome.tasks.len(), 1);
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::Succeeded);
+        let receipt = take_bgtask_wait_receipt(&caller_scope).expect("wait receipt");
+        receipt.accept();
+        receipt.commit();
+        let expected_header = crate::background_store::report_header(
+            &ack.task_id,
+            BgTaskStatus::Succeeded,
+            "task call-budget",
+        );
+        let expected_budget =
+            crate::background_store::BGTASK_REPORT_CONTENT_MAX_BYTES - expected_header.len();
+        assert!(
+            16_380 > expected_budget,
+            "tool-cap output must exceed the header-aware report body budget"
+        );
+        assert_eq!(*budgets.lock().expect("budgets"), vec![Some(expected_budget)]);
+        assert_eq!(delivery_count.load(Ordering::SeqCst), 1);
+        let delivered = outcome.tasks[0]
+            .result
+            .as_ref()
+            .expect("delivered result");
+        assert_eq!(delivered.output.len(), expected_budget);
+        assert!(delivered.output.starts_with("artifact://"));
+        assert!(delivered.truncated);
+        let id = captured
+            .lock()
+            .expect("captured id")
+            .clone()
+            .expect("captured during delivery");
+        let report = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let history = env
+                    .lease
+                    .load_messages(&env.agent_id)
+                    .await
+                    .expect("history");
+                if let Some(report) = stored_reports(&history).into_iter().next() {
+                    break report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("report appended");
+        let content = crate::background_store::report_content(&report);
+        assert_eq!(
+            content.len(),
+            crate::background_store::BGTASK_REPORT_CONTENT_MAX_BYTES
+        );
+        assert!(content.starts_with(&expected_header));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if lock_or_recover(&env.handle.activity).lease_participants == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background participant releases");
+        assert!(
+            matches!(
+                access.recall(&work_scope, &id).await,
+                Err(CoreError::Cancelled)
+            ),
+            "private grant revokes after delivery and completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn transferred_delivery_drops_uninvoked_on_cancel_and_identity_mismatch() {
+        let env = test_env("background-delivery-drop").await;
+        let caller_scope = query_scope(&env);
+
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-drop", "call-drop", Some("job-drop"));
+        let owner_cancel = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let admission = owner_cancel
+            .admit(&caller_scope, &invocation)
+            .expect("admit");
+        let cancelled_scope = admission.scope.clone();
+        let invoked = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let invoked_in = Arc::clone(&invoked);
+        let dropped_in = Arc::clone(&dropped);
+        let mut guard = DeliveryDropGuard {
+            dropped: dropped_in,
+            armed: true,
+        };
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(std::future::pending::<ToolCallResult>()),
+            Box::new(move |_scope, _result, _budget| {
+                invoked_in.store(true, Ordering::SeqCst);
+                guard.disarm();
+                Box::pin(async { result_for("never", "never", "never") })
+            }),
+        );
+        let ack = owner_cancel
+            .transfer(admission, invocation, work)
+            .expect("transfer cancelled-work fixture");
+        env.handle.background.persistence.settled(&ack);
+        cancelled_scope.cancel();
+        let outcome = owner_cancel
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait cancelled task");
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::Cancelled);
+        assert!(!invoked.load(Ordering::SeqCst));
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let (invocation, presentation_owner) = make_invocation(
+            &env,
+            "exec-mismatch",
+            "call-mismatch",
+            Some("job-mismatch"),
+        );
+        let owner_mismatch = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let admission = owner_mismatch
+            .admit(&caller_scope, &invocation)
+            .expect("admit");
+        let invoked = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let invoked_in = Arc::clone(&invoked);
+        let dropped_in = Arc::clone(&dropped);
+        let mut guard = DeliveryDropGuard {
+            dropped: dropped_in,
+            armed: true,
+        };
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(async { result_for("wrong-call", "mock", "mismatched") }),
+            Box::new(move |_scope, _result, _budget| {
+                invoked_in.store(true, Ordering::SeqCst);
+                guard.disarm();
+                Box::pin(async { result_for("never", "never", "never") })
+            }),
+        );
+        let ack = owner_mismatch
+            .transfer(admission, invocation, work)
+            .expect("transfer mismatched-work fixture");
+        env.handle.background.persistence.settled(&ack);
+        let outcome = owner_mismatch
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait mismatched task");
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::Failed);
+        assert_eq!(outcome.tasks[0].result, None);
+        assert!(!invoked.load(Ordering::SeqCst));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn transferred_delivery_winner_survives_later_cancellation() {
+        let env = test_env("background-delivery-wins").await;
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-wins", "call-wins", Some("job-wins"));
+        let origin = invocation.origin().expect("origin");
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let caller_scope = query_scope(&env);
+        let admission = owner.admit(&caller_scope, &invocation).expect("admit");
+        let work_scope = admission.scope.clone();
+        let call_id = origin.call_id.clone();
+        let tool_name = origin.tool_name.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(async move { result_for(&call_id, &tool_name, "raw") }),
+            Box::new(move |_scope, mut result, budget| {
+                let _ = started_tx.send(budget);
+                result.output = "delivered".to_string();
+                Box::pin(async move {
+                    let _ = release_rx.await;
+                    result
+                })
+            }),
+        );
+        let ack = owner
+            .transfer(admission, invocation, work)
+            .expect("transfer background work");
+        env.handle.background.persistence.settled(&ack);
+        let budget = tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("delivery started")
+            .expect("started signal");
+        assert_eq!(
+            budget,
+            Some(crate::background_store::report_body_budget(
+                &BgTaskId::new("job-wins"),
+                BgTaskStatus::Succeeded,
+                "task call-wins",
+            ))
+        );
+        work_scope.cancel();
+        let _ = release_tx.send(());
+        let outcome = owner
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait delivered task");
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::Succeeded);
+        assert_eq!(
+            outcome.tasks[0]
+                .result
+                .as_ref()
+                .map(|result| result.output.as_str()),
+            Some("delivered")
+        );
+        let receipt = take_bgtask_wait_receipt(&caller_scope).expect("wait receipt");
+        receipt.accept();
+        receipt.commit();
+    }
+
+    #[tokio::test]
+    async fn non_delivery_factory_preserves_transferred_result() {
+        let env = test_env("background-factory-result").await;
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-factory", "call-factory", Some("job-factory"));
+        let owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let caller_scope = query_scope(&env);
+        let admission = owner.admit(&caller_scope, &invocation).expect("admit");
+        let call_id = "call-factory".to_string();
+        let work = BgTaskWork::Factory(Box::new(move |_scope| {
+            Box::pin(async move { result_for(&call_id, "mock", "factory result") })
+        }));
+        let ack = owner
+            .transfer(admission, invocation, work)
+            .expect("transfer factory work");
+        env.handle.background.persistence.settled(&ack);
+        let outcome = owner
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait factory task");
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::Succeeded);
+        assert_eq!(
+            outcome.tasks[0]
+                .result
+                .as_ref()
+                .map(|result| result.output.as_str()),
+            Some("factory result")
+        );
+        let receipt = take_bgtask_wait_receipt(&caller_scope).expect("wait receipt");
+        receipt.accept();
+        receipt.commit();
+        let report = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let history = env
+                    .lease
+                    .load_messages(&env.agent_id)
+                    .await
+                    .expect("history");
+                if let Some(report) = stored_reports(&history).into_iter().next() {
+                    break report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("factory report appended");
+        assert_eq!(
+            report
+                .result
+                .as_ref()
+                .map(|result| result.output.as_str()),
+            Some("factory result")
+        );
+    }
+
+    #[tokio::test]
+    async fn transferred_delivery_panics_still_settle_task() {
+        let env = test_env("background-delivery-panic").await;
+        let caller_scope = query_scope(&env);
+
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-sync-panic", "call-sync-panic", Some("job-sync-panic"));
+        let owner_sync = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let admission = owner_sync
+            .admit(&caller_scope, &invocation)
+            .expect("admit sync panic task");
+        let call_id = "call-sync-panic".to_string();
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(async move { result_for(&call_id, "mock", "raw") }),
+            Box::new(move |_scope, _result, _budget| -> rcode_protocol::BgTaskFuture {
+                panic!("synchronous delivery panic")
+            }),
+        );
+        let ack = owner_sync
+            .transfer(admission, invocation, work)
+            .expect("transfer sync panic task");
+        env.handle.background.persistence.settled(&ack);
+        let outcome = owner_sync
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait sync panic task");
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::OutcomeUnknown);
+        assert_eq!(outcome.tasks[0].result, None);
+        let report = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let history = env
+                    .lease
+                    .load_messages(&env.agent_id)
+                    .await
+                    .expect("history");
+                if let Some(report) = stored_reports(&history).into_iter().next() {
+                    break report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("sync panic report appended");
+        assert_eq!(report.status, BgTaskStatus::OutcomeUnknown);
+        assert_eq!(report.result, None);
+
+        let (invocation, presentation_owner) =
+            make_invocation(&env, "exec-async-panic", "call-async-panic", Some("job-async-panic"));
+        let owner_async = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![presentation_owner],
+        );
+        let admission = owner_async
+            .admit(&caller_scope, &invocation)
+            .expect("admit async panic task");
+        let call_id = "call-async-panic".to_string();
+        async fn panicked_result() -> ToolCallResult {
+            panic!("asynchronous delivery panic")
+        }
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(async move { result_for(&call_id, "mock", "raw") }),
+            Box::new(move |_scope, _result, _budget| Box::pin(panicked_result())),
+        );
+        let ack = owner_async
+            .transfer(admission, invocation, work)
+            .expect("transfer async panic task");
+        env.handle.background.persistence.settled(&ack);
+        let outcome = owner_async
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![ack.task_id.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+            )
+            .await
+            .expect("wait async panic task");
+        assert_eq!(outcome.tasks[0].status, BgTaskStatus::OutcomeUnknown);
+        assert_eq!(outcome.tasks[0].result, None);
+        let report = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let history = env
+                    .lease
+                    .load_messages(&env.agent_id)
+                    .await
+                    .expect("history");
+                if let Some(report) = stored_reports(&history)
+                    .into_iter()
+                    .find(|report| report.task_id == BgTaskId::new("job-async-panic"))
+                {
+                    break report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("async panic report appended");
+        assert_eq!(report.status, BgTaskStatus::OutcomeUnknown);
+        assert_eq!(report.result, None);
     }
 }

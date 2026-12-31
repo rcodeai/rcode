@@ -15,7 +15,7 @@ In those presets, a partial `[session_store]` table can set only the optional `d
 
 <ConfigSectionTable section="session_store" />
 
-For JSONL, the default session directory is `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root `~/.rcode`), with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, and an `agents/` directory with one history file per agent. The lease lock lives at `<DataRoot>/local/sessions/<id>.lock` by default.
+For JSONL, the default session directory is `<DataRoot>/local/sessions/<id>/data/` (`~/.rcode/local/sessions/<id>/data/` under the default data root `~/.rcode`), with `meta.json`, `turns.jsonl`, `children.jsonl`, `prompt-cache.json`, `session_data.jsonl`, a private-results collection, and an `agents/` directory with one history file per agent. The lease lock lives at `<DataRoot>/local/sessions/<id>.lock` by default.
 
 Bootstrap resolves the root before configuration sources; omitted `data_dir` follows that immutable root. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/` without the extra `data/` directory, and the lease lock lives at `<data_dir>/sessions/<id>.lock`.
 
@@ -44,6 +44,14 @@ Each record is applied in order under the session lease, with the completed newl
 The journal survives restart independently of `fsync_on_append`, is never copied by history forks, and is deleted with its session. There is no legacy `session_data.json` lookup, fallback, or migration, and no global capture of session data.
 
 Opaque per-agent blobs store owner-defined state such as context projections and notes under the session lease, using revision-checked conditional saves. JSONL persists blobs; memory-backed sessions lose them on process restart. Child history forks copy source blobs atomically with retained history, while generic session namespace data is never copied by forks.
+
+## Private tool results
+
+Private tool results (`PROTO-API-16`) use a dedicated immutable per-session collection, separate from `session_data.jsonl` namespace data and the shared collaborative artifact store. Each object stores a model-copyable random-word ID, owning agent, optional trusted supervised execution, canonical source tool, retained UTF-8 text, and completeness. No tool arguments or authorization credentials are persisted.
+
+Insertion never overwrites an existing ID and returns `false` only on an ID collision; a missing or evicted ID returns none, and corruption or I/O failures are errors. Retained UTF-8 text is limited to 8 MiB per nonempty item and 64 MiB per session, with oldest entries evicted first on insertion. Operations require the existing bound session lease and never implicitly create a session; unsupported default lease methods return explicit errors without mutation.
+
+With JSONL, private payloads are immutable files plus an atomic insertion-order manifest under the session root, with integrity validation and orphan cleanup under the same lease. Readers see only committed entries; corrupt objects and invalid paths are rejected. `Memory` and the runtime fallback are ephemeral, while JSONL reopen retains committed entries. Session deletion removes the collection, history forks never copy it, and it has no replay or recovery authority and no global registry. The store owns persistence only; Agent Runtime and Tool Runtime enforce live-session recall authority and current VFS policy, and an artifact ID is a locator, not a permission.
 
 ## Execution journal
 

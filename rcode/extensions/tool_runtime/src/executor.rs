@@ -9,6 +9,7 @@ use crate::events::{self, Identity};
 use crate::executor_bgtask;
 use crate::output;
 use crate::policy;
+use crate::private_capture::{self, CaptureGuard};
 use crate::virtual_output;
 use crate::tools::{
     read_extra_clipped, EditState, EditTool, ReadFileTool, ResumeSubagentTool,
@@ -20,8 +21,9 @@ use futures_util::pin_mut;
 use futures_util::stream::{self, StreamExt};
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
 use rcode_protocol::{
-    hooks, keys, run_bgtask_factory, topics, accept_bgtask_wait_receipt, install_bgtask_wait_receipts,
-    release_bgtask_wait_receipt, AgentId, BgTaskDelays, BgTaskInvocation, ChildDisplayEvent,
+    hooks, keys, run_bgtask_factory_with_delivery, topics, accept_bgtask_wait_receipt,
+    install_bgtask_wait_receipts, release_bgtask_wait_receipt, AgentId, BgTaskDelays,
+    BgTaskFuture, BgTaskInvocation, ChildDisplayEvent, InlineResultDelivery, PrivateResultAccess,
     SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent, ToolCallCompletedEvent,
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolDefinition, ToolErrorHookPayload,
     ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
@@ -48,6 +50,44 @@ pub(crate) const DESCRIPTION_ARGUMENT: &str = "__rcode_description";
 fn next_standalone_execution_id() -> String {
     let sequence = NEXT_STANDALONE_EXECUTION_ID.fetch_add(1, Ordering::Relaxed);
     format!("standalone-tool-{sequence}")
+}
+
+/// Registers a one-shot capture publication with an enrolled inline presentation handle.
+///
+/// The action retains the original caller scope and its effective grant, never the handle or
+/// the handle's scope. If enrollment rejects registration, the staged preimage is discarded and
+/// no locator is published.
+fn stage_inline_capture(
+    presentation: &ToolPresentationHandle,
+    capture: &CaptureGuard,
+    inline_scope: &Scope,
+    max_output_bytes: usize,
+) {
+    if !presentation.is_enrolled() || !capture.has_pending_capture() {
+        return;
+    }
+    let action_capture = capture.clone();
+    let action_scope = inline_scope.clone();
+    let action_grant: Option<Arc<dyn PrivateResultAccess>> = inline_scope
+        .get_inherited(&keys::PRIVATE_RESULTS)
+        .ok()
+        .flatten();
+    let action: InlineResultDelivery = Box::new(move |mut result: ToolCallResult| -> BgTaskFuture {
+        Box::pin(async move {
+            action_capture
+                .finalize_result_with_grant(
+                    &action_scope,
+                    action_grant,
+                    &mut result,
+                    max_output_bytes,
+                )
+                .await;
+            result
+        })
+    });
+    if !presentation.stage_delivery(action) {
+        capture.discard();
+    }
 }
 
 async fn publish_presentation_start(scope: &Scope, presentation: &ToolPresentationHandle) {
@@ -1073,6 +1113,7 @@ impl ToolRuntimeExecutor {
             wake_delay_ms: timing.wake_delay_ms,
         };
         let mut extra = ExtraWindow::new(&presentation);
+        let inline_enrolled = presentation.is_enrolled();
 
         let registry = scope
             .service::<ToolRegistry>()
@@ -1428,6 +1469,7 @@ impl ToolRuntimeExecutor {
             };
             if canonical { (fs, read, edit) } else { (false, false, false) }
         };
+        let capture_eligible = private_capture::tool_eligible(&resolved_tool_name, is_bound_fs);
         let bound_read_tool = if is_bound_read_file {
             self.bound_read_tool(&tool)
         } else {
@@ -2022,6 +2064,11 @@ impl ToolRuntimeExecutor {
             let work_read_credit_state = read_credit_state.clone();
             let work_read_credit_mode = read_credit_mode;
             let max_output_bytes = workspace_policy.max_output_bytes;
+            let inline_scope = scope.clone();
+            let capture = CaptureGuard::new(scope, &resolved_tool_name, capture_eligible);
+            let work_capture = capture.clone();
+            let delivery_capture = capture.clone();
+            let delivery_inline_scope = inline_scope.clone();
             let factory = move |work_scope: Scope| async move {
                 ToolRuntimeExecutor::run_managed_work(
                     work_scope,
@@ -2043,10 +2090,51 @@ impl ToolRuntimeExecutor {
                     work_read_credit_mode,
                     is_bound_read_file,
                     is_bound_edit,
+                    work_capture,
                 )
                 .await
             };
-            return match run_bgtask_factory(&tracker, scope, invocation, factory).await {
+            let delivery =
+                move |delivery_scope: Scope,
+                      mut result: ToolCallResult,
+                      report_budget: Option<usize>|
+                      -> BgTaskFuture {
+                    Box::pin(async move {
+                        match report_budget {
+                            Some(budget) => {
+                                delivery_capture
+                                    .finalize_managed(
+                                        &delivery_scope,
+                                        &mut result,
+                                        max_output_bytes,
+                                        Some(budget),
+                                    )
+                                    .await;
+                            }
+                            None if inline_enrolled => {}
+                            None => {
+                                delivery_capture
+                                    .finalize_managed(
+                                        &delivery_inline_scope,
+                                        &mut result,
+                                        max_output_bytes,
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        }
+                        result
+                    })
+                };
+            return match run_bgtask_factory_with_delivery(
+                &tracker,
+                scope,
+                invocation,
+                factory,
+                delivery,
+            )
+            .await
+            {
                 Ok(mut result) => {
                     if bridge_target_name.is_some() {
                         result.call_id = settlement_call_id.clone();
@@ -2065,6 +2153,14 @@ impl ToolRuntimeExecutor {
                         .await;
                         (result, ToolPresentationStatus::Backgrounded)
                     } else {
+                        if inline_enrolled {
+                            stage_inline_capture(
+                                &presentation,
+                                &capture,
+                                &inline_scope,
+                                max_output_bytes,
+                            );
+                        }
                         let meta = work_meta
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -2147,6 +2243,7 @@ impl ToolRuntimeExecutor {
             }
         }
         let policy = &workspace_policy;
+        let capture = CaptureGuard::new(scope, &resolved_tool_name, capture_eligible);
         let mut read_credit = ReadCreditGuard::new(
             read_credit_state,
             read_credit_mode,
@@ -2199,7 +2296,11 @@ impl ToolRuntimeExecutor {
             };
             let timed = tokio::time::timeout(
                 Duration::from_millis(workspace_policy.default_timeout_ms),
-                virtual_output::track(Arc::clone(&virtual_dispatch), Arc::clone(&image_output), invocation),
+                virtual_output::track(
+                    Arc::clone(&virtual_dispatch),
+                    Arc::clone(&image_output),
+                    capture.track(invocation),
+                ),
             );
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
@@ -2260,7 +2361,7 @@ impl ToolRuntimeExecutor {
         preview.publish_if_changed(scope).await;
         preview.finish();
 
-        let output = match executed {
+        let mut output = match executed {
             Ok(ExecutionOutcome::Output(output))
             | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => output,
             Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::ChildFailure {
@@ -2269,6 +2370,7 @@ impl ToolRuntimeExecutor {
                 ..
             })) => {
                 read_credit.discard();
+                capture.discard();
                 extra.discard();
                 return self
                     .reject_post_capture_with_feedback(
@@ -2287,6 +2389,7 @@ impl ToolRuntimeExecutor {
             }
             Err(error) => {
                 read_credit.discard();
+                capture.discard();
                 if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
                     extra.discard();
                 }
@@ -2316,6 +2419,17 @@ impl ToolRuntimeExecutor {
         let read_clipped = is_bound_read_file
             && !virtual_result
             && read_extra_clipped(presentation.accepted_extra().as_ref());
+        let mut staged_truncated = false;
+        if capture.enabled()
+            && !virtual_result
+            && !output.is_empty()
+            && output.len() > workspace_policy.max_output_bytes
+        {
+            let (bounded, truncated) =
+                capture.stage_and_bound(output, workspace_policy.max_output_bytes);
+            output = bounded;
+            staged_truncated = truncated;
+        }
         let mut result = ToolCallResult {
             call_id: call.id,
             name: call.name,
@@ -2329,7 +2443,7 @@ impl ToolRuntimeExecutor {
             result.truncated = tool.output_truncated(&result.output);
         } else {
             result = output::cap_result(result, workspace_policy.max_output_bytes);
-            result.truncated |= read_clipped;
+            result.truncated |= read_clipped | staged_truncated;
         }
         let authoritative_result = result.clone();
 
@@ -2356,6 +2470,7 @@ impl ToolRuntimeExecutor {
         }
         if let Err(error) = after_outcome {
             read_credit.discard();
+            capture.discard();
             extra.discard();
             return self
                 .reject_post_capture(
@@ -2406,6 +2521,20 @@ impl ToolRuntimeExecutor {
         } else {
             read_credit.discard();
         }
+        if before_hook_rewrote || after_rewritten || result.is_error || virtual_result {
+            capture.discard();
+        } else if inline_enrolled {
+            stage_inline_capture(
+                &presentation,
+                &capture,
+                scope,
+                workspace_policy.max_output_bytes,
+            );
+        } else {
+            capture
+                .finalize_result(scope, &mut result, workspace_policy.max_output_bytes)
+                .await;
+        }
         self.publish_completed(
             scope,
             caller,
@@ -2447,7 +2576,9 @@ impl ToolRuntimeExecutor {
         read_credit_mode: Option<ConfigEditMode>,
         is_bound_read_file: bool,
         is_bound_edit: bool,
+        capture: CaptureGuard,
     ) -> ToolCallResult {
+        capture.observe_scope(&scope);
         let max_output_bytes = policy.max_output_bytes;
         let default_timeout_ms = policy.default_timeout_ms;
         let wait_execution_id = presentation.snapshot().execution_id;
@@ -2509,8 +2640,14 @@ impl ToolRuntimeExecutor {
                         .map(ExecutionOutcome::Output),
                 }
             };
-            let timed =
-                tokio::time::timeout(Duration::from_millis(default_timeout_ms), virtual_output::track(Arc::clone(&virtual_dispatch), Arc::clone(&image_output), invocation));
+            let timed = tokio::time::timeout(
+                Duration::from_millis(default_timeout_ms),
+                virtual_output::track(
+                    Arc::clone(&virtual_dispatch),
+                    Arc::clone(&image_output),
+                    capture.track(invocation),
+                ),
+            );
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
             pin_mut!(cancelled);
@@ -2578,6 +2715,17 @@ impl ToolRuntimeExecutor {
                 let read_clipped = is_bound_read_file
                     && !virtual_result
                     && read_extra_clipped(presentation.accepted_extra().as_ref());
+                let mut output = output;
+                let mut staged_truncated = false;
+                if capture.enabled()
+                    && !virtual_result
+                    && !output.is_empty()
+                    && output.len() > max_output_bytes
+                {
+                    let (bounded, truncated) = capture.stage_and_bound(output, max_output_bytes);
+                    output = bounded;
+                    staged_truncated = truncated;
+                }
                 let mut result = ToolCallResult {
                     call_id: call_id.clone(),
                     name: tool_name.clone(),
@@ -2591,7 +2739,7 @@ impl ToolRuntimeExecutor {
                     result.truncated = tool.output_truncated(&result.output);
                 } else {
                     result = output::cap_result(result, max_output_bytes);
-                    result.truncated |= read_clipped;
+                    result.truncated |= read_clipped | staged_truncated;
                 }
                 let authoritative_result = result.clone();
                 let mut after = ToolResultHookPayload {
@@ -2618,6 +2766,7 @@ impl ToolRuntimeExecutor {
                 if let Err(error) = after_outcome {
                     release_bgtask_wait_receipt(&scope, &wait_execution_id);
                     read_credit.discard();
+                    capture.discard();
                     extra.discard();
                     let message = format!("tool.after_execute hook failed: {error}");
                     let (message, truncated) = output::truncate(message, max_output_bytes);
@@ -2668,6 +2817,9 @@ impl ToolRuntimeExecutor {
                     } else {
                         read_credit.discard();
                     }
+                    if before_hook_rewrote || after_rewritten || result.is_error || virtual_result {
+                        capture.discard();
+                    }
                     extra.finalize();
                     (result, status, ToolFeedback::Standard)
                 }
@@ -2679,6 +2831,7 @@ impl ToolRuntimeExecutor {
             })) => {
                 release_bgtask_wait_receipt(&scope, &wait_execution_id);
                 read_credit.discard();
+                capture.discard();
                 extra.discard();
                 let (message, truncated) = output::truncate(body, max_output_bytes);
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
@@ -2695,6 +2848,7 @@ impl ToolRuntimeExecutor {
             Err(error) => {
                 release_bgtask_wait_receipt(&scope, &wait_execution_id);
                 read_credit.discard();
+                capture.discard();
                 if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
                     extra.discard();
                 }

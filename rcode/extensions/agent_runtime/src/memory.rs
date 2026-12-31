@@ -11,9 +11,9 @@ use rcode_protocol::child_history_prefix;
 use rcode_protocol::prompt_cache::SessionPromptCacheState;
 use rcode_protocol::{
     session_metadata_keys, AgentId, AgentRecovery, ChildConversation, DialogMessage,
-    ModelFieldPatch, ModelSpec, SessionId, SessionLease, SessionMeta, SessionModelConfig,
-    SessionModelPatch, SessionPromptCache, SessionSettingsInitializer, SessionStore,
-    StoreDeleteOutcome, StoreModelPatchOutcome,
+    ModelFieldPatch, ModelSpec, PrivateResultBuffer, PrivateToolResult, SessionId, SessionLease,
+    SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache,
+    SessionSettingsInitializer, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
     TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
@@ -295,6 +295,7 @@ struct SessionSlot {
     recoveries: Mutex<HashMap<AgentId, AgentRecovery>>,
     blobs: Mutex<HashMap<AgentId, HashMap<String, rcode_protocol::AgentBlob>>>,
     data: Mutex<FallbackData>,
+    private_results: Mutex<PrivateResultBuffer>,
     prompt_cache: Mutex<SessionPromptCacheState>,
 }
 
@@ -378,6 +379,7 @@ impl SessionStore for InMemorySessionStore {
                 recoveries: Mutex::new(HashMap::new()),
                 blobs: Mutex::new(HashMap::new()),
                 data: Mutex::new(HashMap::new()),
+                private_results: Mutex::new(PrivateResultBuffer::default()),
                 prompt_cache: Mutex::new(SessionPromptCacheState::default()),
             }),
         );
@@ -501,6 +503,7 @@ impl SessionStore for InMemorySessionStore {
         lock_or_recover(&slot.recoveries).clear();
         lock_or_recover(&slot.blobs).clear();
         lock_or_recover(&slot.data).clear();
+        *lock_or_recover(&slot.private_results) = PrivateResultBuffer::default();
         *lock_or_recover(&slot.prompt_cache) = SessionPromptCacheState::default();
         Ok(StoreDeleteOutcome::Deleted)
     }
@@ -673,6 +676,16 @@ impl SessionLease for InMemorySessionLease {
             let Some(entries) = lock_or_recover(&self.slot.data).remove(&(owner.clone(), namespace.clone())) else { return Ok(rcode_protocol::DataMutationOutcome::Unchanged); };
             Ok(rcode_protocol::DataMutationOutcome::Applied(rcode_protocol::DataCommit { applied: rcode_protocol::DataApplied::Cleared { removed: entries.len() } }))
         })
+    }
+
+    // Spec: PROTO-API-16
+    async fn put_private_result(&self, result: &PrivateToolResult) -> CoreResult<bool> {
+        self.with_active(|| lock_or_recover(&self.slot.private_results).put(result))
+    }
+
+    // Spec: PROTO-API-16
+    async fn get_private_result(&self, id: &str) -> CoreResult<Option<PrivateToolResult>> {
+        self.with_active(|| lock_or_recover(&self.slot.private_results).get(id))
     }
 
     async fn load_agent_blob(&self, agent_id: &AgentId, namespace: &str) -> CoreResult<Option<rcode_protocol::AgentBlob>> {
@@ -1824,6 +1837,117 @@ mod tests {
         lease.release().await.expect("release lease");
     }
 
+    fn private_tool_result(id: &str, agent: &str, text: &str, complete: bool) -> PrivateToolResult {
+        PrivateToolResult {
+            id: id.to_string(),
+            agent_id: AgentId::new(agent),
+            execution_id: None,
+            tool: "shell".to_string(),
+            text: text.to_string(),
+            complete,
+        }
+    }
+
+    /// `PROTO-API-16`: fallback private results are session-local, collision-safe, deleted with
+    /// the session, and rejected through a released lease.
+    #[tokio::test]
+    async fn private_results_are_session_local_collision_safe_and_release_fenced() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.expect("create session");
+        store
+            .create_session(session_meta("s2"))
+            .await
+            .expect("create other session");
+
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        let first = private_tool_result("amber-fox-glow", "agent-a", "retained payload", true);
+        assert_eq!(
+            lease
+                .get_private_result("amber-fox-glow")
+                .await
+                .expect("missing result"),
+            None
+        );
+        assert!(lease.put_private_result(&first).await.expect("store result"));
+        assert_eq!(
+            lease
+                .get_private_result("amber-fox-glow")
+                .await
+                .expect("load result"),
+            Some(first.clone())
+        );
+        let mut collision = first.clone();
+        collision.text = "replacement payload".to_string();
+        assert!(!lease
+            .put_private_result(&collision)
+            .await
+            .expect("collision reported"));
+        assert_eq!(
+            lease
+                .get_private_result("amber-fox-glow")
+                .await
+                .expect("collision preserved"),
+            Some(first.clone())
+        );
+        let invalid = private_tool_result("Invalid ID", "agent-a", "invalid payload", true);
+        assert!(lease.put_private_result(&invalid).await.is_err());
+
+        lease
+            .fork_messages(&AgentId::new("agent-a"), &AgentId::new("child-a"))
+            .await
+            .expect("fork history");
+        assert_eq!(
+            lease
+                .get_private_result("amber-fox-glow")
+                .await
+                .expect("fork keeps session result"),
+            Some(first.clone())
+        );
+
+        let other = store
+            .lease_session(&SessionId::new("s2"))
+            .await
+            .expect("lease other session");
+        assert_eq!(
+            other
+                .get_private_result("amber-fox-glow")
+                .await
+                .expect("other session miss"),
+            None
+        );
+        other.release().await.expect("release other lease");
+
+        lease.release().await.expect("release lease");
+        assert!(lease.get_private_result("amber-fox-glow").await.is_err());
+        assert!(lease.put_private_result(&first).await.is_err());
+
+        store
+            .delete_session(&session_id)
+            .await
+            .expect("delete session");
+        store
+            .create_session(session_meta("s1"))
+            .await
+            .expect("recreate session");
+        let recreated = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease recreated session");
+        assert_eq!(
+            recreated
+                .get_private_result("amber-fox-glow")
+                .await
+                .expect("deleted result is not restored"),
+            None
+        );
+        recreated.release().await.expect("release recreated lease");
+    }
+
     #[tokio::test]
     async fn released_lease_rejects_turn_metrics_operations() {
         let store = InMemorySessionStore::new();
@@ -1987,6 +2111,7 @@ mod tests {
             recoveries: Mutex::new(HashMap::new()),
             blobs: Mutex::new(HashMap::new()),
             data: Mutex::new(HashMap::new()),
+            private_results: Mutex::new(PrivateResultBuffer::default()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         });
         let lease = Arc::new(InMemorySessionLease {

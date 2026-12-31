@@ -405,6 +405,7 @@ impl ReportStore {
         consumed_report_execution_ids: Vec<String>,
         wait_receipt_execution_id: Option<String>,
         participant: SessionLeaseParticipant,
+        private_grant: Option<crate::private_results::PrivateResultGrant>,
         wake_delay_ms: u64,
     ) -> CoreResult<()> {
         let key = ReportKey::from_report(&report);
@@ -449,6 +450,10 @@ impl ReportStore {
                 .await
         }
         .await;
+        if let Some(grant) = private_grant {
+            grant.revoke().await;
+            drop(grant);
+        }
         let release = participant.release().await;
         match (outcome, release) {
             (Ok(()), Ok(())) => Ok(()),
@@ -670,25 +675,47 @@ fn report_message_with_links(
     Ok(message)
 }
 
-/// Builds the bounded, safe model-visible body for one terminal report.
-pub(crate) fn report_content(report: &BgTaskReport) -> String {
+/// Builds the exact formatted header prefix of a model-visible terminal report.
+///
+/// Shared by report rendering and transferred delivery budget calculation so the available
+/// output bytes always match the actual persisted header.
+pub(crate) fn report_header(
+    task_id: &BgTaskId,
+    status: BgTaskStatus,
+    description: &str,
+) -> String {
     let mut content = String::new();
     content.push_str("Background task report\n");
     content.push_str("task: ");
     content.push_str(truncate_utf8_bytes(
-        report.task_id.as_str(),
+        task_id.as_str(),
         BGTASK_REPORT_FIELD_MAX_BYTES,
     ));
     content.push('\n');
     content.push_str("status: ");
-    content.push_str(status_label(report.status));
+    content.push_str(status_label(status));
     content.push('\n');
     content.push_str("description: ");
     content.push_str(truncate_utf8_bytes(
-        report.description.trim(),
+        description.trim(),
         BGTASK_REPORT_FIELD_MAX_BYTES,
     ));
     content.push_str("\noutput:\n");
+    content
+}
+
+/// Exact UTF-8 bytes available for report output after its formatted header.
+pub(crate) fn report_body_budget(
+    task_id: &BgTaskId,
+    status: BgTaskStatus,
+    description: &str,
+) -> usize {
+    BGTASK_REPORT_CONTENT_MAX_BYTES.saturating_sub(report_header(task_id, status, description).len())
+}
+
+/// Builds the bounded, safe model-visible body for one terminal report.
+pub(crate) fn report_content(report: &BgTaskReport) -> String {
+    let mut content = report_header(&report.task_id, report.status, &report.description);
     let output: String = match (report.status, report.result.as_ref()) {
         (BgTaskStatus::OutcomeUnknown, _) => {
             "Outcome unknown. No confirmed result was observed; the task was not replayed."
@@ -703,10 +730,33 @@ pub(crate) fn report_content(report: &BgTaskReport) -> String {
         return content;
     }
     let marker_len = REPORT_TRUNCATION_MARKER.len();
-    let bounded = remaining.saturating_sub(marker_len);
+    if remaining <= marker_len {
+        content.push_str(truncate_utf8_bytes(&output, remaining));
+        return content;
+    }
+    let bounded = remaining - marker_len;
+    if let Some(locator_end) = leading_locator_end(&output) {
+        if locator_end > bounded && locator_end <= remaining {
+            content.push_str(truncate_utf8_bytes(&output, locator_end));
+            return content;
+        }
+    }
     content.push_str(truncate_utf8_bytes(&output, bounded));
     content.push_str(REPORT_TRUNCATION_MARKER);
     content
+}
+
+/// End byte of a leading `artifact://ID` locator line when present.
+fn leading_locator_end(output: &str) -> Option<usize> {
+    if !output.starts_with("artifact://") {
+        return None;
+    }
+    Some(
+        output
+            .find('\n')
+            .map(|index| index + 1)
+            .unwrap_or(output.len()),
+    )
 }
 
 fn status_label(status: BgTaskStatus) -> &'static str {
@@ -942,6 +992,7 @@ mod tests {
                     Vec::new(),
                     None,
                     participant,
+                    None,
                     wake_delay_ms,
                 )
                 .await
@@ -1086,6 +1137,7 @@ mod tests {
                         Vec::new(),
                         None,
                         participant,
+                        None,
                         BGTASK_WAKE_DELAY_MS_DEFAULT,
                     )
                     .await
@@ -1181,6 +1233,7 @@ mod tests {
                         Vec::new(),
                         None,
                         participant,
+                        None,
                         BGTASK_WAKE_DELAY_MS_DEFAULT,
                     )
                     .await
@@ -1227,6 +1280,7 @@ mod tests {
                         Vec::new(),
                         None,
                         participant,
+                        None,
                         BGTASK_WAKE_DELAY_MS_DEFAULT,
                     )
                     .await
@@ -1382,6 +1436,18 @@ mod tests {
         assert!(content.contains("outcome_unknown"));
         assert!(content.len() <= BGTASK_REPORT_CONTENT_MAX_BYTES);
 
+        let locator =
+            "artifact://amber-fox-glow (tool: shell; completeness: complete)\n";
+        report
+            .result
+            .as_mut()
+            .expect("result")
+            .output = format!("{locator}{}", "x".repeat(40_000));
+        let content = report_content(&report);
+        assert!(content.len() <= BGTASK_REPORT_CONTENT_MAX_BYTES);
+        assert!(content.contains(locator));
+        assert!(content.ends_with(REPORT_TRUNCATION_MARKER));
+
         let message = report_message(&report).expect("report message");
         assert_eq!(message.bg_task_report(), Some(report.clone()));
         assert_eq!(message.role, rcode_protocol::Role::System);
@@ -1389,6 +1455,28 @@ mod tests {
             message.extra.get(crate::injection_projection::TURN_INJECTION_KEY),
             Some(&serde_json::json!({"id": "job-big", "source_id": "background_task"}))
         );
+    }
+
+    #[test]
+    fn report_body_budget_matches_shared_header_after_field_truncation() {
+        let ack = make_ack("job-budget");
+        let long_description = "d".repeat(BGTASK_REPORT_FIELD_MAX_BYTES * 2);
+        let header = report_header(&ack.task_id, BgTaskStatus::Succeeded, &long_description);
+        assert_eq!(
+            report_body_budget(&ack.task_id, BgTaskStatus::Succeeded, &long_description),
+            BGTASK_REPORT_CONTENT_MAX_BYTES - header.len()
+        );
+        let mut report = report_from_ack(&ack, BgTaskStatus::Succeeded, "");
+        report.description = long_description;
+        report.result.as_mut().expect("result").output =
+            "x".repeat(report_body_budget(
+                &report.task_id,
+                report.status,
+                &report.description,
+            ));
+        let content = report_content(&report);
+        assert!(content.starts_with(&header));
+        assert_eq!(content.len(), BGTASK_REPORT_CONTENT_MAX_BYTES);
     }
 
     #[test]
@@ -1458,6 +1546,7 @@ mod tests {
                 links.clone(),
                 Some("wait-exec-1".to_string()),
                 participant,
+                None,
                 BGTASK_WAKE_DELAY_MS_DEFAULT,
             )
             .await

@@ -26,6 +26,12 @@ fn split_utf8_is_reassembled_across_real_stream_reads() {
     common::run_shell_scenario("split-utf8");
 }
 
+#[cfg(unix)]
+#[test]
+fn oversized_private_capture_keeps_full_utf8_and_skips_nonzero_exit() {
+    common::run_shell_scenario("private-capture");
+}
+
 #[test]
 fn shell_description_is_required_bounded_and_reaches_approvals() {
     common::run_shell_scenario("description");

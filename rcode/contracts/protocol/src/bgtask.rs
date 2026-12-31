@@ -492,6 +492,16 @@ pub type BgTaskFuture = Pin<Box<dyn Future<Output = ToolCallResult> + Send + 'st
 /// Factory that receives the admitted supervised scope and builds the invocation future.
 pub type BgTaskFactory = Box<dyn FnOnce(Scope) -> BgTaskFuture + Send + 'static>;
 
+/// One-shot settlement callback carried alongside work.
+///
+/// It receives the execution scope, the winning [`ToolCallResult`], and the actual available
+/// report-body budget for transferred delivery (`Some`), otherwise `None`. It returns the final
+/// future; after delivery wins, later cancellation cannot retroactively replace the result.
+///
+/// Spec: PROTO-API-04
+pub type BgTaskDelivery =
+    Box<dyn FnOnce(Scope, ToolCallResult, Option<usize>) -> BgTaskFuture + Send + 'static>;
+
 /// Host-runtime timer future used by Auto transfer without coupling Protocol to a runtime.
 pub type BgTaskDelay = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -504,6 +514,29 @@ pub enum BgTaskWork {
     Future(BgTaskFuture),
     /// A factory invoked with the admitted supervised invocation scope.
     Factory(BgTaskFactory),
+    /// A factory plus one-shot settlement callback to invoke only for the winning result.
+    SettlingFactory(BgTaskFactory, BgTaskDelivery),
+    /// An already-running future plus one-shot settlement callback to invoke only for the
+    /// winning result.
+    SettlingFuture(BgTaskFuture, BgTaskDelivery),
+}
+
+impl BgTaskWork {
+    /// Instantiates the work under `scope` and returns its future and optional settlement callback.
+    ///
+    /// Downstream owners invoke the callback only for the winning, identity-validated result,
+    /// with the actual report-body budget for transferred delivery. Drop it uninvolved on
+    /// cancellation, admission or transfer failure, panic, or identity mismatch.
+    ///
+    /// Spec: PROTO-API-04
+    pub fn into_parts(self, scope: Scope) -> (BgTaskFuture, Option<BgTaskDelivery>) {
+        match self {
+            BgTaskWork::Future(future) => (future, None),
+            BgTaskWork::Factory(factory) => (factory(scope), None),
+            BgTaskWork::SettlingFactory(factory, delivery) => (factory(scope), Some(delivery)),
+            BgTaskWork::SettlingFuture(future, delivery) => (future, Some(delivery)),
+        }
+    }
 }
 
 /// Durable acknowledgement record stored at `DialogMessage.extra[BGTASK_KEY]`.
@@ -1388,10 +1421,21 @@ fn bind_admission_scope(admission: &BgTaskAdmission) {
         .set_local(&keys::BGTASK_CURRENT_TASK, admission.task_id.clone());
 }
 
-fn instantiate_work(work: BgTaskWork, scope: Scope) -> BgTaskFuture {
-    match work {
-        BgTaskWork::Future(future) => future,
-        BgTaskWork::Factory(factory) => factory(scope),
+fn settled_work(future: BgTaskFuture, delivery: Option<BgTaskDelivery>) -> BgTaskWork {
+    match delivery {
+        Some(delivery) => BgTaskWork::SettlingFuture(future, delivery),
+        None => BgTaskWork::Future(future),
+    }
+}
+
+async fn settle_inline_delivery(
+    delivery: Option<BgTaskDelivery>,
+    scope: Scope,
+    result: ToolCallResult,
+) -> ToolCallResult {
+    match delivery {
+        Some(delivery) => delivery(scope, result, None).await,
+        None => result,
     }
 }
 
@@ -1405,6 +1449,10 @@ async fn race_cancellation_or_work(
             return Poll::Ready(None);
         }
         if let Poll::Ready(result) = future.as_mut().poll(cx) {
+            // Cancellation observed during the same poll wins before completion/delivery.
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
             return Poll::Ready(Some(result));
         }
         Poll::Pending
@@ -1446,8 +1494,9 @@ pub async fn run_bgtask(
                 Arc::clone(&invocation.provider),
                 invocation.request.clone(),
             );
-            let mut future = instantiate_work(work, caller_scope.clone());
-            race_cancellation_or_work(caller_scope, &mut future).await
+            let (mut future, delivery) = work.into_parts(caller_scope.clone());
+            let result = race_cancellation_or_work(caller_scope, &mut future).await?;
+            Ok(settle_inline_delivery(delivery, caller_scope.clone(), result).await)
         }
         BgTaskMode::Background => {
             let admission = owner.admit(caller_scope, &invocation)?;
@@ -1462,8 +1511,16 @@ pub async fn run_bgtask(
                 Arc::clone(&invocation.provider),
                 invocation.request.clone(),
             );
-            let future = instantiate_work(work, admission.scope.clone());
-            let ack = owner.transfer(admission, invocation, BgTaskWork::Future(future))?;
+            let (future, delivery) = work.into_parts(admission.scope.clone());
+            if caller_scope.cancellation().is_cancelled() {
+                drop(future);
+                drop(delivery);
+                owner.abandon_pending(&admission);
+                guard.disarm();
+                return Err(CoreError::Cancelled);
+            }
+            let work = settled_work(future, delivery);
+            let ack = owner.transfer(admission, invocation, work)?;
             guard.disarm();
             Ok(ack.tool_result())
         }
@@ -1482,12 +1539,20 @@ pub async fn run_bgtask(
             );
             let auto_after_ms = invocation.delays.auto_after_ms;
             if auto_after_ms == 0 {
-                let future = instantiate_work(work, admission.scope.clone());
-                let ack = owner.transfer(admission, invocation, BgTaskWork::Future(future))?;
+                let (future, delivery) = work.into_parts(admission.scope.clone());
+                if caller_scope.cancellation().is_cancelled() {
+                    drop(future);
+                    drop(delivery);
+                    owner.abandon_pending(&admission);
+                    guard.disarm();
+                    return Err(CoreError::Cancelled);
+                }
+                let work = settled_work(future, delivery);
+                let ack = owner.transfer(admission, invocation, work)?;
                 guard.disarm();
                 return Ok(ack.tool_result());
             }
-            let mut future = instantiate_work(work, admission.scope.clone());
+            let (mut future, delivery) = work.into_parts(admission.scope.clone());
             enum AutoRace {
                 Completed(ToolCallResult),
                 Transfer,
@@ -1519,18 +1584,21 @@ pub async fn run_bgtask(
             .await;
             match race {
                 AutoRace::Completed(result) => {
+                    let result =
+                        settle_inline_delivery(delivery, admission.scope.clone(), result).await;
                     owner.abandon_pending(&admission);
                     guard.disarm();
                     Ok(result)
                 }
                 AutoRace::Transfer => {
-                    let ack =
-                        owner.transfer(admission, invocation, BgTaskWork::Future(future))?;
+                    let work = settled_work(future, delivery);
+                    let ack = owner.transfer(admission, invocation, work)?;
                     guard.disarm();
                     Ok(ack.tool_result())
                 }
                 AutoRace::Cancelled => {
                     drop(future);
+                    drop(delivery);
                     owner.abandon_pending(&admission);
                     guard.disarm();
                     Err(CoreError::Cancelled)
@@ -1557,6 +1625,33 @@ where
     let work: BgTaskWork = BgTaskWork::Factory(Box::new(move |scope| -> BgTaskFuture {
         Box::pin(factory(scope))
     }));
+    run_bgtask(owner, caller_scope, invocation, work).await
+}
+
+/// Factory convenience wrapper around [`run_bgtask`] carrying one-shot settlement delivery.
+///
+/// The delivery callback receives the execution scope, the winning result and `None` budget for
+/// inline completion, or `Some` report-body budget when the transferred owner settles it. The
+/// callback is invoked once only on the winning result and its returned future is awaited before
+/// return or report publication.
+///
+/// Spec: PROTO-API-04
+pub async fn run_bgtask_factory_with_delivery<F, Fut, D>(
+    owner: &Arc<dyn BgTaskOwner>,
+    caller_scope: &Scope,
+    invocation: BgTaskInvocation,
+    factory: F,
+    delivery: D,
+) -> CoreResult<ToolCallResult>
+where
+    F: FnOnce(Scope) -> Fut + Send + 'static,
+    Fut: Future<Output = ToolCallResult> + Send + 'static,
+    D: FnOnce(Scope, ToolCallResult, Option<usize>) -> BgTaskFuture + Send + 'static,
+{
+    let work = BgTaskWork::SettlingFactory(
+        Box::new(move |scope| -> BgTaskFuture { Box::pin(factory(scope)) }),
+        Box::new(delivery),
+    );
     run_bgtask(owner, caller_scope, invocation, work).await
 }
 
@@ -1692,6 +1787,7 @@ mod tests {
 
     struct MockOwner {
         delay_ready: bool,
+        fail_transfer: bool,
         state: Arc<Mutex<MockState>>,
     }
 
@@ -1699,6 +1795,7 @@ mod tests {
         fn new(delay_ready: bool) -> Self {
             Self {
                 delay_ready,
+                fail_transfer: false,
                 state: Arc::new(Mutex::new(MockState::default())),
             }
         }
@@ -1753,6 +1850,9 @@ mod tests {
             invocation: BgTaskInvocation,
             work: BgTaskWork,
         ) -> CoreResult<BgTaskAck> {
+            if self.fail_transfer {
+                return Err(bgtask_error("transfer failed"));
+            }
             let mut state = self.state.lock().unwrap();
             state.transferred.push(admission.task_id.clone());
             state.retained_work = Some(work);
@@ -2231,6 +2331,363 @@ mod tests {
         let state = state.lock().unwrap();
         assert!(state.admitted.is_empty());
         assert!(state.transferred.is_empty());
+    }
+
+    #[test]
+    fn bgtask_work_into_parts_instantiates_and_preserves_delivery() {
+        let scope = scope();
+        let expected_scope = scope.id();
+        let (future, delivery) =
+            BgTaskWork::Future(Box::pin(async { result("future") })).into_parts(scope.clone());
+        assert!(delivery.is_none());
+        assert_eq!(block_on(future).output, "future");
+
+        let (future, delivery) = BgTaskWork::Factory(Box::new(
+            move |instantiated| -> BgTaskFuture {
+                assert_eq!(instantiated.id(), expected_scope);
+                Box::pin(async { result("factory") })
+            },
+        ))
+        .into_parts(scope.clone());
+        assert!(delivery.is_none());
+        assert_eq!(block_on(future).output, "factory");
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_in = Arc::clone(&calls);
+        let delivery: BgTaskDelivery = Box::new(move |_scope, result, budget| {
+            calls_in.lock().unwrap().push(budget);
+            Box::pin(async move {
+                let mut result = result;
+                result.output = format!("settled:{}", result.output);
+                result
+            })
+        });
+        let (future, delivery) =
+            BgTaskWork::SettlingFuture(Box::pin(async { result("won") }), delivery)
+                .into_parts(scope.clone());
+        let delivery = delivery.expect("settling future keeps delivery");
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(block_on(future).output, "won");
+        let settled = block_on(delivery(scope.clone(), result("winner"), Some(128)));
+        assert_eq!(settled.output, "settled:winner");
+        assert_eq!(*calls.lock().unwrap(), vec![Some(128)]);
+
+        let calls_factory = Arc::new(Mutex::new(Vec::new()));
+        let calls_factory_in = Arc::clone(&calls_factory);
+        let delivery: BgTaskDelivery = Box::new(move |_scope, result, budget| {
+            calls_factory_in.lock().unwrap().push(budget);
+            Box::pin(async move { result })
+        });
+        let (future, delivery) = BgTaskWork::SettlingFactory(
+            Box::new(|_scope| -> BgTaskFuture { Box::pin(async { result("factory-settled") }) }),
+            delivery,
+        )
+        .into_parts(scope.clone());
+        let delivery = delivery.expect("settling factory keeps delivery");
+        assert_eq!(block_on(future).output, "factory-settled");
+        let settled = block_on(delivery(scope, result("winning"), None));
+        assert_eq!(settled.output, "winning");
+        assert_eq!(*calls_factory.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn bgtask_settling_inline_delivery_runs_once_after_winner_without_budget() {
+        let scope = scope();
+        let (owner, state) = mock_owner(true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_in = Arc::clone(&calls);
+        let state_for_delivery = Arc::clone(&state);
+        let work_done = Arc::new(AtomicBool::new(false));
+        let work_done_in = Arc::clone(&work_done);
+        let outcome = block_on(run_bgtask_factory_with_delivery(
+            &owner,
+            &scope,
+            invocation(options(BgTaskMode::Auto, Some("inline")), BgTaskDelays::default()),
+            move |_scope| {
+                let work_done = Arc::clone(&work_done_in);
+                async move {
+                    work_done.store(true, Ordering::SeqCst);
+                    result("real")
+                }
+            },
+            move |scope, result, budget| {
+                assert!(!scope.cancellation().is_cancelled());
+                assert!(
+                    state_for_delivery.lock().unwrap().abandoned.is_empty(),
+                    "inline delivery must run before pending admission release"
+                );
+                assert!(work_done.load(Ordering::SeqCst));
+                let mut result = Some(result);
+                let mut polls = 0u8;
+                Box::pin(poll_fn(move |cx| -> Poll<ToolCallResult> {
+                    if polls == 0 {
+                        polls += 1;
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    let mut result = result.take().expect("delivery polled once after completion");
+                    calls_in.lock().unwrap().push((result.output.clone(), budget));
+                    result.output = "delivered".to_string();
+                    Poll::Ready(result)
+                }))
+            },
+        ))
+        .unwrap();
+        assert_eq!(outcome.output, "delivered");
+        assert_eq!(*calls.lock().unwrap(), vec![("real".to_string(), None)]);
+        let state = state.lock().unwrap();
+        assert_eq!(state.admitted.len(), 1);
+        assert!(state.abandoned.contains(&state.admitted[0]));
+        assert!(state.transferred.is_empty());
+
+        let (owner, foreground_state) = mock_owner(true);
+        let foreground_calls = Arc::new(Mutex::new(Vec::new()));
+        let foreground_calls_in = Arc::clone(&foreground_calls);
+        let outcome = block_on(run_bgtask_factory_with_delivery(
+            &owner,
+            &scope,
+            invocation(options(BgTaskMode::Foreground, None), BgTaskDelays::default()),
+            |_scope| async { result("foreground") },
+            move |_scope, result, budget| {
+                foreground_calls_in
+                    .lock()
+                    .unwrap()
+                    .push((result.output.clone(), budget));
+                Box::pin(async move {
+                    let mut result = result;
+                    result.output = "foreground-settled".to_string();
+                    result
+                })
+            },
+        ))
+        .unwrap();
+        assert_eq!(outcome.output, "foreground-settled");
+        assert_eq!(
+            *foreground_calls.lock().unwrap(),
+            vec![("foreground".to_string(), None)]
+        );
+        assert!(foreground_state.lock().unwrap().admitted.is_empty());
+    }
+
+    #[test]
+    fn bgtask_settling_same_poll_cancellation_drops_delivery_inline_and_transfer() {
+        let foreground_scope = scope();
+        let (owner, _state) = mock_owner(true);
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_in = Arc::clone(&calls);
+        let cancel_scope = foreground_scope.clone();
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(poll_fn(move |_cx| -> Poll<ToolCallResult> {
+                cancel_scope.cancel();
+                Poll::Ready(result("same-poll winner"))
+            })),
+            Box::new(move |_scope, _result, _budget| {
+                *calls_in.lock().unwrap() += 1;
+                Box::pin(async { result("unreachable") })
+            }),
+        );
+        let outcome = block_on(run_bgtask(
+            &owner,
+            &foreground_scope,
+            invocation(options(BgTaskMode::Foreground, None), BgTaskDelays::default()),
+            work,
+        ));
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert_eq!(*calls.lock().unwrap(), 0);
+
+        let inline_scope = scope();
+        let (owner, state) = mock_owner(true);
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_in = Arc::clone(&calls);
+        let cancel_scope = inline_scope.clone();
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(poll_fn(move |_cx| -> Poll<ToolCallResult> {
+                cancel_scope.cancel();
+                Poll::Ready(result("same-poll inline winner"))
+            })),
+            Box::new(move |_scope, _result, _budget| {
+                *calls_in.lock().unwrap() += 1;
+                Box::pin(async { result("unreachable") })
+            }),
+        );
+        let outcome = block_on(run_bgtask(
+            &owner,
+            &inline_scope,
+            invocation(options(BgTaskMode::Auto, Some("inline")), BgTaskDelays::default()),
+            work,
+        ));
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert_eq!(*calls.lock().unwrap(), 0);
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.admitted.len(), 1);
+            assert!(state.abandoned.contains(&state.admitted[0]));
+            assert!(state.transferred.is_empty());
+            assert!(state.retained_work.is_none());
+        }
+
+        let transfer_scope = scope();
+        let (owner, state) = mock_owner(true);
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_in = Arc::clone(&calls);
+        let cancel_scope = transfer_scope.clone();
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(poll_fn(move |_cx| -> Poll<ToolCallResult> {
+                cancel_scope.cancel();
+                Poll::Pending
+            })),
+            Box::new(move |_scope, _result, _budget| {
+                *calls_in.lock().unwrap() += 1;
+                Box::pin(async { result("unreachable") })
+            }),
+        );
+        let outcome = block_on(run_bgtask(
+            &owner,
+            &transfer_scope,
+            invocation(options(BgTaskMode::Auto, Some("job")), BgTaskDelays::default()),
+            work,
+        ));
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert_eq!(*calls.lock().unwrap(), 0);
+        let state = state.lock().unwrap();
+        assert_eq!(state.admitted.len(), 1);
+        assert!(state.abandoned.contains(&state.admitted[0]));
+        assert!(state.transferred.is_empty());
+        assert!(state.retained_work.is_none());
+    }
+
+    #[test]
+    fn bgtask_settling_transfer_preserves_delivery_and_drops_on_failure() {
+        let transfer_scope = scope();
+        let (owner, state) = mock_owner(true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_in = Arc::clone(&calls);
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(std::future::pending::<ToolCallResult>()),
+            Box::new(move |_scope, result, budget| {
+                calls_in
+                    .lock()
+                    .unwrap()
+                    .push((result.output.clone(), budget));
+                Box::pin(async move {
+                    let mut result = result;
+                    result.output = format!("delivered:{}", result.output);
+                    result
+                })
+            }),
+        );
+        let ack = block_on(run_bgtask(
+            &owner,
+            &transfer_scope,
+            invocation(options(BgTaskMode::Auto, Some("slow")), BgTaskDelays::default()),
+            work,
+        ))
+        .unwrap();
+        assert!(!ack.is_error);
+        assert!(calls.lock().unwrap().is_empty());
+        let work = state
+            .lock()
+            .unwrap()
+            .retained_work
+            .take()
+            .expect("transferred work");
+        let (future, delivery) = work.into_parts(transfer_scope.clone());
+        assert!(calls.lock().unwrap().is_empty());
+        let delivery = delivery.expect("transferred delivery preserved");
+        let settled = block_on(delivery(transfer_scope.clone(), result("winning"), Some(64)));
+        assert_eq!(settled.output, "delivered:winning");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("winning".to_string(), Some(64))]
+        );
+        drop(future);
+
+        let zero_scope = scope();
+        let (owner, zero_state) = mock_owner(true);
+        let zero_calls = Arc::new(Mutex::new(0usize));
+        let zero_calls_in = Arc::clone(&zero_calls);
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(std::future::pending::<ToolCallResult>()),
+            Box::new(move |_scope, _result, _budget| {
+                *zero_calls_in.lock().unwrap() += 1;
+                Box::pin(async { result("unreachable") })
+            }),
+        );
+        let ack = block_on(run_bgtask(
+            &owner,
+            &zero_scope,
+            invocation(
+                options(BgTaskMode::Auto, Some("zero")),
+                BgTaskDelays {
+                    auto_after_ms: 0,
+                    wake_delay_ms: 5,
+                },
+            ),
+            work,
+        ))
+        .unwrap();
+        assert!(!ack.is_error);
+        assert_eq!(*zero_calls.lock().unwrap(), 0);
+        let work = zero_state
+            .lock()
+            .unwrap()
+            .retained_work
+            .take()
+            .expect("zero-threshold transfer");
+        let (_future, delivery) = work.into_parts(zero_scope);
+        assert!(delivery.is_some());
+
+        let background_scope = scope();
+        let (owner, background_state) = mock_owner(true);
+        let background_calls = Arc::new(Mutex::new(0usize));
+        let background_calls_in = Arc::clone(&background_calls);
+        let ack = block_on(run_bgtask_factory_with_delivery(
+            &owner,
+            &background_scope,
+            invocation(options(BgTaskMode::Background, Some("bg")), BgTaskDelays::default()),
+            |_scope| async { result("background") },
+            move |_scope, result, _budget| {
+                *background_calls_in.lock().unwrap() += 1;
+                Box::pin(async move { result })
+            },
+        ))
+        .unwrap();
+        assert!(!ack.is_error);
+        assert_eq!(*background_calls.lock().unwrap(), 0);
+        let work = background_state
+            .lock()
+            .unwrap()
+            .retained_work
+            .take()
+            .expect("background transfer");
+        let (_future, delivery) = work.into_parts(background_scope);
+        assert!(delivery.is_some());
+
+        let fail_scope = scope();
+        let fail_state = Arc::new(Mutex::new(MockState::default()));
+        let owner: Arc<dyn BgTaskOwner> = Arc::new(MockOwner {
+            delay_ready: true,
+            fail_transfer: true,
+            state: Arc::clone(&fail_state),
+        });
+        let fail_calls = Arc::new(Mutex::new(0usize));
+        let fail_calls_in = Arc::clone(&fail_calls);
+        let work = BgTaskWork::SettlingFuture(
+            Box::pin(std::future::pending::<ToolCallResult>()),
+            Box::new(move |_scope, _result, _budget| {
+                *fail_calls_in.lock().unwrap() += 1;
+                Box::pin(async { result("unreachable") })
+            }),
+        );
+        let outcome = block_on(run_bgtask(
+            &owner,
+            &fail_scope,
+            invocation(options(BgTaskMode::Background, Some("fail")), BgTaskDelays::default()),
+            work,
+        ));
+        assert!(outcome.is_err());
+        assert_eq!(*fail_calls.lock().unwrap(), 0);
+        assert!(fail_state.lock().unwrap().retained_work.is_none());
     }
 
     #[test]

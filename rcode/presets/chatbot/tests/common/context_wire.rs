@@ -3,9 +3,12 @@
 //! The default scripted wire serves one pre-overflow root stream, exactly one structured
 //! `context_length_exceeded` root failure, one non-streaming summary completion, and one recovered
 //! root stream. The independent mode serves one root stream issuing a real `read` tool call
-//! for [`TOOL_READ_PATH`] followed by one root stream carrying the final response. Requests
-//! beyond the scripted sequence receive HTTP 500 without extension, and the server task stops
-//! cleanly when the returned [`Wire`] is dropped.
+//! for [`TOOL_READ_PATH`] followed by one root stream carrying the final response. The artifact
+//! mode serves a real `shell` call producing deterministic oversized output, a final response
+//! after the bounded artifact hint, then on the reopened session extracts the `artifact://` ID
+//! from the incoming tool result and issues a real `read` call with line bounds before the final
+//! response. Requests beyond the scripted sequence receive HTTP 500 without extension, and the
+//! server task stops cleanly when the returned [`Wire`] is dropped.
 
 #![allow(dead_code)]
 
@@ -37,6 +40,99 @@ pub const TOOL_READ_PATH: &str = "context-wire-read.png";
 pub const TOOL_READ_CALL_ID: &str = "context-wire-read-call";
 /// Assistant content returned after the independent mode's real `read` tool result.
 pub const TOOL_READ_FINAL_RESPONSE: &str = "context-wire-read-final";
+/// Tool-call id issued by the artifact shell mode's oversized shell call.
+pub const ARTIFACT_SHELL_CALL_ID: &str = "context-wire-shell-call";
+/// Tool-call id issued by the artifact shell mode's post-reopen read call.
+pub const ARTIFACT_READ_CALL_ID: &str = "context-wire-artifact-read-call";
+/// Assistant content returned after the oversized shell tool result.
+pub const ARTIFACT_FIRST_FINAL_RESPONSE: &str = "context-wire-shell-final";
+/// Assistant content returned after the artifact `read` tool result.
+pub const ARTIFACT_FINAL_RESPONSE: &str = "context-wire-artifact-final";
+/// Number of deterministic lines emitted by the oversized shell command.
+pub const ARTIFACT_SHELL_LINE_COUNT: usize = 40;
+/// Unique final line that must be absent from the bounded shell result and exact in recall.
+pub const ARTIFACT_TAIL_LINE: &str = "context-wire-artifact-unique-tail-9f3a";
+/// First one-based line selected by the artifact `read` call.
+pub const ARTIFACT_READ_START_LINE: u64 = 39;
+/// Last one-based line selected by the artifact `read` call.
+pub const ARTIFACT_READ_END_LINE: u64 = 40;
+
+/// Deterministic oversized shell output lines ending in [`ARTIFACT_TAIL_LINE`].
+pub fn artifact_shell_lines() -> Vec<String> {
+    let mut lines = (1..ARTIFACT_SHELL_LINE_COUNT)
+        .map(|index| {
+            format!(
+                "context-wire-artifact-line-{index:02}-0123456789abcdefghijklmnopqrstuvwxyz"
+            )
+        })
+        .collect::<Vec<_>>();
+    lines.push(ARTIFACT_TAIL_LINE.to_string());
+    lines
+}
+
+/// Full output of the safe built-in `printf` command before tool output bounding.
+pub fn artifact_shell_output() -> String {
+    let mut output = String::new();
+    for line in artifact_shell_lines() {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    output
+}
+
+/// Safe local shell command that only invokes the `printf` builtin with fixed quoted lines.
+pub fn artifact_shell_command() -> String {
+    let arguments = artifact_shell_lines()
+        .into_iter()
+        .map(|line| format!("'{line}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("printf '%s\\n' {arguments}")
+}
+
+/// Exact selected tail returned by `read` with the artifact line bounds.
+pub fn artifact_selected_tail() -> String {
+    let lines = artifact_shell_lines();
+    format!(
+        "{}\n{}\n",
+        lines[lines.len() - 2],
+        lines[lines.len() - 1]
+    )
+}
+
+/// Extracts only the `artifact://<word-id>` token from tool result text, ignoring surrounding
+/// metadata and proxy wording.
+pub fn artifact_id_from_text(text: &str) -> Option<String> {
+    let prefix = "artifact://";
+    let start = text.find(prefix)? + prefix.len();
+    let token = text[start..]
+        .split(|character: char| !(character.is_ascii_lowercase() || character == '-'))
+        .next()?;
+    let token = token.trim_end_matches('-');
+    let words = token.split('-').collect::<Vec<_>>();
+    (words.len() == 3 && words.iter().all(|word| !word.is_empty())).then(|| token.to_string())
+}
+
+fn artifact_id_from_request(request: &Value) -> Option<String> {
+    for message in request["messages"].as_array()?.iter().rev() {
+        if message["role"].as_str() != Some("tool") {
+            continue;
+        }
+        let content = match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        if let Some(id) = artifact_id_from_text(&content) {
+            return Some(id);
+        }
+    }
+    None
+}
 
 const API_KEY_ENV: &str = "CONTEXT_WIRE_KEY";
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -75,6 +171,7 @@ impl Drop for Wire {
 enum Mode {
     Overflow,
     Independent,
+    Artifact,
 }
 
 /// Spawns the deterministic loopback wire and returns its concrete provider.
@@ -85,6 +182,11 @@ pub fn spawn() -> (Arc<dyn LlmProvider>, Wire) {
 /// Spawns an independent deterministic wire for the read-tool image scenario.
 pub fn spawn_independent() -> (Arc<dyn LlmProvider>, Wire) {
     spawn_with_mode(Mode::Independent)
+}
+
+/// Spawns the deterministic wire for the oversized-shell artifact recall scenario.
+pub fn spawn_artifact() -> (Arc<dyn LlmProvider>, Wire) {
+    spawn_with_mode(Mode::Artifact)
 }
 
 fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
@@ -158,7 +260,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
                         id: "chatcmpl-context-wire-tool-call",
                         call_id: TOOL_READ_CALL_ID,
                         tool_name: "read",
-                        path: TOOL_READ_PATH,
+                        arguments: json!({"path": TOOL_READ_PATH}).to_string(),
                         prompt_tokens: 11,
                         completion_tokens: 4,
                         total_tokens: 15,
@@ -169,6 +271,50 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
                         prompt_tokens: 17,
                         completion_tokens: 4,
                         total_tokens: 21,
+                    },
+                    (Mode::Artifact, 0) => Reply::ToolCallSse {
+                        id: "chatcmpl-context-wire-shell-call",
+                        call_id: ARTIFACT_SHELL_CALL_ID,
+                        tool_name: "shell",
+                        arguments: json!({
+                            "command": artifact_shell_command(),
+                            "description": "Emit deterministic test output",
+                        })
+                        .to_string(),
+                        prompt_tokens: 11,
+                        completion_tokens: 5,
+                        total_tokens: 16,
+                    },
+                    (Mode::Artifact, 1) => Reply::RootSse {
+                        id: "chatcmpl-context-wire-shell-final",
+                        content: ARTIFACT_FIRST_FINAL_RESPONSE,
+                        prompt_tokens: 19,
+                        completion_tokens: 4,
+                        total_tokens: 23,
+                    },
+                    (Mode::Artifact, 2) => match artifact_id_from_request(&request) {
+                        Some(id) => Reply::ToolCallSse {
+                            id: "chatcmpl-context-wire-artifact-read-call",
+                            call_id: ARTIFACT_READ_CALL_ID,
+                            tool_name: "read",
+                            arguments: json!({
+                                "path": format!("artifact://{id}"),
+                                "start_line": ARTIFACT_READ_START_LINE,
+                                "end_line": ARTIFACT_READ_END_LINE,
+                            })
+                            .to_string(),
+                            prompt_tokens: 29,
+                            completion_tokens: 5,
+                            total_tokens: 34,
+                        },
+                        None => Reply::Status(500),
+                    },
+                    (Mode::Artifact, 3) => Reply::RootSse {
+                        id: "chatcmpl-context-wire-artifact-final",
+                        content: ARTIFACT_FINAL_RESPONSE,
+                        prompt_tokens: 41,
+                        completion_tokens: 4,
+                        total_tokens: 45,
                     },
                     _ => Reply::Status(500),
                 };
@@ -209,7 +355,7 @@ enum Reply {
         id: &'static str,
         call_id: &'static str,
         tool_name: &'static str,
-        path: &'static str,
+        arguments: String,
         prompt_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
@@ -266,12 +412,11 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
             id,
             call_id,
             tool_name,
-            path,
+            arguments,
             prompt_tokens,
             completion_tokens,
             total_tokens,
         } => {
-            let arguments = json!({"path": path}).to_string();
             let frames = [
                 format!(
                     "data: {}\n\n",

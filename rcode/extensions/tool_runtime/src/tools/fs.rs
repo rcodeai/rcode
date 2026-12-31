@@ -3,6 +3,7 @@
 //!
 //! Spec: TOOL-API-02, TOOL-API-04, TOOL-ACC-03
 
+pub(crate) mod artifact;
 pub(crate) mod selection;
 
 use self::selection::{ReadSelection, SelectedText};
@@ -2165,8 +2166,31 @@ async fn read_virtual_route(
             return Err(policy::tool_error(message));
         };
         let cap = workspace_policy.max_output_bytes;
+        let artifact_provenance = if artifact::is_trusted_route(scope, &chain) {
+            let final_id = chain
+                .virtual_target()
+                .map(|access| access.request.path.as_str())
+                .unwrap_or("");
+            Some(artifact::requested_provenance(
+                chain.display_path(),
+                snapshot.feedback.as_ref(),
+                final_id,
+            )?)
+        } else {
+            None
+        };
+        let feedback = match &artifact_provenance {
+            Some(provenance) => Some(provenance.feedback()),
+            None => snapshot.feedback,
+        };
         if matches!(mode, ConfigEditMode::Hashline) {
-            let selected = hashline_selected(selection, &snapshot.text);
+            let selected = match &artifact_provenance {
+                Some(_) => {
+                    let (_, body) = omp_edit::text::strip_bom(&snapshot.text);
+                    selection.select_exact(body)?
+                }
+                None => hashline_selected(selection, &snapshot.text),
+            };
             let stats = hashline_stats(selection, &selected);
             let truncated = selected.default_clipped;
             let rendered = state.render_routed_virtual_read(
@@ -2178,20 +2202,85 @@ async fn read_virtual_route(
                 mode,
                 selection,
             );
+            let rendered = match &artifact_provenance {
+                Some(provenance) => {
+                    let candidate = format!("{}{}", provenance.prefix_line(), rendered);
+                    if selection.is_explicit()
+                        && !virtual_output::success_with_feedback_fits(
+                            chain.display_path(),
+                            &candidate,
+                            feedback.as_ref(),
+                            cap,
+                        )
+                    {
+                        return Err(artifact::range_too_large_error());
+                    }
+                    candidate
+                }
+                None => rendered,
+            };
             return Ok(RouteReadSuccess {
                 output: Some(rendered),
-                feedback: snapshot.feedback,
+                feedback,
                 truncated,
                 stats: Some(stats),
                 file_len: None,
             });
         }
-        let selected = scan_text_bounded(selection, &snapshot.text, cap)?;
+        if let Some(provenance) = &artifact_provenance {
+            if selection.is_explicit() {
+                let selected = selection.select_exact(&snapshot.text)?;
+                let returned_lines = if selection.has_line_bounds() {
+                    selected.line_range_count
+                } else {
+                    count_source_lines(&selected.text)
+                };
+                let stats = ReadStats {
+                    total_lines: selected.total_lines,
+                    total_chars: selected.total_chars,
+                    returned_lines,
+                    selected: true,
+                };
+                let rendered = format!("{}{}", provenance.prefix_line(), selected.text);
+                if !virtual_output::success_with_feedback_fits(
+                    chain.display_path(),
+                    &rendered,
+                    feedback.as_ref(),
+                    cap,
+                ) {
+                    return Err(artifact::range_too_large_error());
+                }
+                return Ok(RouteReadSuccess {
+                    output: Some(rendered),
+                    feedback,
+                    truncated: false,
+                    stats: Some(stats),
+                    file_len: None,
+                });
+            }
+        }
+        let prefix = artifact_provenance
+            .as_ref()
+            .map(artifact::ArtifactProvenance::prefix_line);
+        let body_cap = match &prefix {
+            Some(prefix) => cap.saturating_sub(prefix.len()),
+            None => cap,
+        };
+        let selected = scan_text_bounded(selection, &snapshot.text, body_cap)?;
         let PlainRead {
             output,
             stats,
             clipped,
-        } = finish_plain_read(selection, selected, cap);
+        } = finish_plain_read(selection, selected, body_cap);
+        let output = match prefix {
+            Some(prefix) => {
+                let mut combined = String::with_capacity(prefix.len() + output.len());
+                combined.push_str(&prefix);
+                combined.push_str(&output);
+                combined
+            }
+            None => output,
+        };
         let rendered = state.render_routed_virtual_read(
             scope,
             &chain,
@@ -2203,7 +2292,7 @@ async fn read_virtual_route(
         );
         return Ok(RouteReadSuccess {
             output: Some(rendered),
-            feedback: snapshot.feedback,
+            feedback,
             truncated: clipped,
             stats: Some(stats),
             file_len: None,

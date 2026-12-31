@@ -16,8 +16,8 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     validate_tool_description, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPreview,
-    ToolPreviewKind, ToolResultDisplay, WorkspacePolicy, TOOL_DESCRIPTION_ARGUMENT,
-    TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+    ToolPreviewKind, ToolResultDisplay, WorkspacePolicy, PRIVATE_RESULT_MAX_BYTES,
+    TOOL_DESCRIPTION_ARGUMENT, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -237,7 +237,20 @@ async fn capture_output<'a>(
         std::io::Error::new(ErrorKind::Other, "shell stderr pipe is unavailable")
     })?;
 
-    let mut collected = Vec::with_capacity(cap.saturating_add(1));
+    // Private result capture retains the full visible text before the output budget cut loses
+    // bytes; otherwise capture keeps the historical budget plus one truncation-detection byte.
+    let private_capture = crate::private_capture::enabled();
+    let retain_limit = if private_capture {
+        PRIVATE_RESULT_MAX_BYTES.max(cap.saturating_add(1))
+    } else {
+        cap.saturating_add(1)
+    };
+    let visible_limit = cap.saturating_add(1);
+    let mut captured = CaptureBuffer::new(
+        retain_limit,
+        visible_limit,
+        cap.saturating_add(1),
+    );
     let mut stdout_buffer = [0_u8; 8192];
     let mut stderr_buffer = [0_u8; 8192];
     let mut stdout_open = true;
@@ -257,8 +270,9 @@ async fn capture_output<'a>(
     let mut status = None;
     let mut drain_deadline = tokio::time::Instant::now();
     loop {
-        if status.is_some() && (!stdout_open && !stderr_open
-            || collected.len() >= cap.saturating_add(1))
+        let capped = captured.collected.len() >= cap.saturating_add(1);
+        if status.is_some()
+            && ((!stdout_open && !stderr_open) || (!private_capture && capped))
         {
             break;
         }
@@ -268,40 +282,125 @@ async fn capture_output<'a>(
                 // The worker supervisor has already terminated its process tree. A process
                 // outside that tree may still hold a pipe, so post-exit draining is bounded.
                 if child.denial().is_some() {
-                    return Ok((decode_output(collected), status.expect("status recorded")));
+                    let text = if private_capture {
+                        let bounded = captured.collected.len().min(cap.saturating_add(1));
+                        decode_output(captured.collected[..bounded].to_vec())
+                    } else {
+                        decode_output(captured.collected)
+                    };
+                    return Ok((text, status.expect("status recorded")));
                 }
                 drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
             }
             read = stdout.read(&mut stdout_buffer), if stdout_open => {
                 stdout_open = absorb(
-                    read, &stdout_buffer, &mut collected, cap, &mut emitter, Stream::Stdout,
+                    read, &stdout_buffer, &mut captured, &mut emitter, Stream::Stdout,
                 ).await?;
             }
             read = stderr.read(&mut stderr_buffer), if stderr_open => {
                 stderr_open = absorb(
-                    read, &stderr_buffer, &mut collected, cap, &mut emitter, Stream::Stderr,
+                    read, &stderr_buffer, &mut captured, &mut emitter, Stream::Stderr,
                 ).await?;
             }
             _ = tokio::time::sleep_until(drain_deadline), if status.is_some() => break,
         }
     }
 
+    let drained = !stdout_open && !stderr_open;
     if let Some(emitter) = emitter.as_mut() {
         emitter
-            .finish(stdout_open || stderr_open || collected.len() >= cap.saturating_add(1))
+            .finish(
+                stdout_open
+                    || stderr_open
+                    || captured.collected.len() >= cap.saturating_add(1),
+            )
             .await;
     }
 
-    Ok((decode_output(collected), status.expect("worker wait completed")))
+    let status = status.expect("worker wait completed");
+    if !private_capture {
+        return Ok((decode_output(captured.collected), status));
+    }
+
+    if !status.success() {
+        let bounded = captured.collected.len().min(cap.saturating_add(1));
+        return Ok((
+            decode_output(captured.collected[..bounded].to_vec()),
+            status,
+        ));
+    }
+    let raw_over_budget = captured.collected.len() > cap;
+    let bounded = raw_over_budget.then(|| {
+        decode_output(captured.collected[..cap.saturating_add(1)].to_vec())
+    });
+    let complete = !captured.overflowed && drained;
+    let full = decode_output(captured.collected);
+    let over_budget = full.len() > cap;
+    let text = if over_budget {
+        let returned = match bounded {
+            Some(text) => text,
+            None => full.clone(),
+        };
+        crate::private_capture::stage_shell(full, complete);
+        returned
+    } else {
+        full
+    };
+    Ok((text, status))
 }
 
-/// Appends up to the capture budget while still draining the pipe, feeding newly captured bytes
+/// Bounded byte accumulator for one shell call's merged stdout/stderr stream.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-04, PROTO-API-16
+struct CaptureBuffer {
+    collected: Vec<u8>,
+    retain_limit: usize,
+    visible_limit: usize,
+    overflowed: bool,
+}
+
+impl CaptureBuffer {
+    fn new(retain_limit: usize, visible_limit: usize, initial_capacity: usize) -> Self {
+        Self {
+            collected: Vec::with_capacity(initial_capacity),
+            retain_limit,
+            visible_limit,
+            overflowed: false,
+        }
+    }
+
+    /// Retains bytes within the capture limit, marks any lost bytes, and feeds only the visible
+    /// prefix to the chunk emitter. Later bytes are drained without being stored.
+    async fn push<'a>(
+        &mut self,
+        bytes: &[u8],
+        emitter: &mut Option<ChunkEmitter<'a>>,
+        stream: Stream,
+    ) {
+        let room = self.retain_limit.saturating_sub(self.collected.len());
+        let taken = bytes.len().min(room);
+        if taken < bytes.len() {
+            self.overflowed = true;
+        }
+        let visible_before = self.collected.len().min(self.visible_limit);
+        self.collected.extend_from_slice(&bytes[..taken]);
+        let visible_after = self.collected.len().min(self.visible_limit);
+        if visible_after > visible_before {
+            if let Some(emitter) = emitter.as_mut() {
+                emitter
+                    .push(stream, &self.collected[visible_before..visible_after])
+                    .await;
+            }
+        }
+    }
+}
+
+/// Appends up to the capture limit while still draining the pipe, feeding newly captured bytes
 /// to the chunk emitter; returns whether the stream is still open.
 async fn absorb<'a>(
     read: std::io::Result<usize>,
     buffer: &[u8],
-    collected: &mut Vec<u8>,
-    cap: usize,
+    captured: &mut CaptureBuffer,
     emitter: &mut Option<ChunkEmitter<'a>>,
     stream: Stream,
 ) -> std::io::Result<bool> {
@@ -309,12 +408,7 @@ async fn absorb<'a>(
     if read == 0 {
         return Ok(false);
     }
-    let room = cap.saturating_add(1).saturating_sub(collected.len());
-    let taken = read.min(room);
-    collected.extend_from_slice(&buffer[..taken]);
-    if let Some(emitter) = emitter.as_mut() {
-        emitter.push(stream, &buffer[..taken]).await;
-    }
+    captured.push(&buffer[..read], emitter, stream).await;
     Ok(true)
 }
 
@@ -622,6 +716,19 @@ mod tests {
         assert_eq!(stream.push(&[0x82]), "");
         assert_eq!(stream.push(&[0xAC]), "\u{20AC}");
         assert_eq!(stream.finish(), None);
+    }
+
+    #[tokio::test]
+    async fn capture_buffer_bounds_retention_and_marks_overflow() {
+        use super::{CaptureBuffer, Stream};
+        let mut buffer = CaptureBuffer::new(4, 2, 2);
+        let mut emitter = None;
+        buffer.push(b"abc", &mut emitter, Stream::Stdout).await;
+        assert_eq!(buffer.collected, b"abc");
+        assert!(!buffer.overflowed);
+        buffer.push(b"def", &mut emitter, Stream::Stdout).await;
+        assert_eq!(buffer.collected, b"abcd");
+        assert!(buffer.overflowed);
     }
 
     #[test]

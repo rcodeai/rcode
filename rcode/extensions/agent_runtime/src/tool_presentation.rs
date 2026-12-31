@@ -79,9 +79,35 @@ pub(crate) fn install_parent_tool_execution_id(scope: &Scope, parent_execution_i
     scope.set_local(&TOOL_PARENT_EXECUTION_ID, parent_execution_id);
 }
 
-/// Creates one initial running invocation owner for an ordered call position.
+/// Creates one initial running enrolled invocation owner for an ordered managed call position.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_invocation_owner(
+    execution_record_id: &str,
+    iteration: u32,
+    position: usize,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    turn_id: &TurnId,
+    parent_execution_id: Option<String>,
+    is_root: bool,
+    call: &ToolCallRequest,
+) -> ToolPresentationOwner {
+    let execution_id = tool_invocation_execution_id(execution_record_id, iteration, position);
+    ToolPresentationOwner::new_enrolled(ToolPresentation::running(
+        session_id.clone(),
+        agent_id.clone(),
+        turn_id.clone(),
+        execution_id,
+        parent_execution_id,
+        is_root,
+        call,
+    ))
+}
+
+/// Creates one initial running unenrolled invocation owner for direct execution tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_direct_invocation_owner(
     execution_record_id: &str,
     iteration: u32,
     position: usize,

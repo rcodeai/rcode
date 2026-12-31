@@ -82,11 +82,15 @@ impl BgTaskOwner for BackgroundOwner {
             origin: invocation.origin()?,
         };
         ack.validate()?;
-        let future = match work {
-            BgTaskWork::Future(future) => future,
-            BgTaskWork::Factory(factory) => factory(admission.scope.clone()),
-        };
-        *self.job.lock().unwrap() = Some(tokio::spawn(future));
+        let delivery_scope = admission.scope.clone();
+        let (future, delivery) = work.into_parts(delivery_scope.clone());
+        *self.job.lock().unwrap() = Some(tokio::spawn(async move {
+            let result = future.await;
+            match delivery {
+                Some(delivery) => delivery(delivery_scope, result, None).await,
+                None => result,
+            }
+        }));
         Ok(ack)
     }
 

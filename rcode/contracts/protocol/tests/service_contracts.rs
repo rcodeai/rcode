@@ -2941,3 +2941,111 @@ fn llm_provider_positional_system_injection_capability_defaults_false() {
     let positional: Arc<dyn LlmProvider> = Arc::new(PositionalSystemProvider);
     assert!(positional.positional_system_injection());
 }
+
+fn private_result(id: &str, text: &str) -> PrivateToolResult {
+    PrivateToolResult {
+        id: id.to_string(),
+        agent_id: AgentId::new("session-private.agent-0"),
+        execution_id: Some("exec-1".to_string()),
+        tool: "shell".to_string(),
+        text: text.to_string(),
+        complete: true,
+    }
+}
+
+#[test]
+fn private_tool_result_contract_validates_limits_and_round_trips() {
+    assert_eq!(PRIVATE_RESULT_MAX_BYTES, 8 * 1024 * 1024);
+    assert_eq!(PRIVATE_RESULTS_MAX_BYTES, 64 * 1024 * 1024);
+
+    let valid = private_result("amber-coral-finch", "output");
+    valid.validate().expect("valid private tool result");
+    let encoded = serde_json::to_value(&valid).expect("serialize private result");
+    let decoded: PrivateToolResult =
+        serde_json::from_value(encoded).expect("deserialize private result");
+    assert_eq!(decoded, valid);
+
+    for id in [
+        "",
+        "amber-coral",
+        "amber-coral-finch-extra",
+        "Amber-Coral-Finch",
+        "amber_coral_finch",
+        "amber-coral-",
+        "-amber-coral",
+        "amber--coral",
+        "amber-coral-finch/x",
+        "amber-coral-finch ",
+    ] {
+        let mut result = valid.clone();
+        result.id = id.to_string();
+        assert!(result.validate().is_err(), "id {id:?} must be rejected");
+    }
+
+    let mut empty_agent = valid.clone();
+    empty_agent.agent_id = AgentId::new("");
+    assert!(empty_agent.validate().is_err());
+
+    let mut empty_tool = valid.clone();
+    empty_tool.tool.clear();
+    assert!(empty_tool.validate().is_err());
+
+    let mut empty_execution = valid.clone();
+    empty_execution.execution_id = Some(String::new());
+    assert!(empty_execution.validate().is_err());
+
+    let mut empty_text = valid.clone();
+    empty_text.text.clear();
+    assert!(empty_text.validate().is_err());
+}
+
+struct ProtocolPrivateResultAccess;
+
+#[async_trait]
+impl PrivateResultAccess for ProtocolPrivateResultAccess {
+    async fn capture(
+        &self,
+        _scope: &Scope,
+        _tool: &str,
+        _text: String,
+        _complete: bool,
+    ) -> CoreResult<String> {
+        Ok("amber-coral-finch".to_string())
+    }
+
+    async fn recall(&self, _scope: &Scope, id: &str) -> CoreResult<PrivateToolResult> {
+        Ok(private_result(id, "output"))
+    }
+}
+
+#[test]
+fn private_result_access_is_dyn_compatible_and_session_lease_defaults_are_unsupported() {
+    let access: Arc<dyn PrivateResultAccess> = Arc::new(ProtocolPrivateResultAccess);
+    let scope = new_scope();
+    let id = poll_ready(access.capture(&scope, "shell", "output".to_string(), true))
+        .expect("capture through trait object");
+    assert_eq!(
+        poll_ready(access.recall(&scope, &id))
+            .expect("recall through trait object")
+            .id,
+        "amber-coral-finch"
+    );
+
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
+    let session_id = SessionId::new("session-private-results");
+    poll_ready(store.create_session(meta(&session_id))).expect("create session");
+    let lease = poll_ready(store.lease_session(&session_id)).expect("lease session");
+    let result = private_result("amber-coral-finch", "output");
+    let put_error = poll_ready(lease.put_private_result(&result))
+        .expect_err("unsupported private result put");
+    assert!(matches!(
+        put_error,
+        CoreError::External { extension, .. } if extension == "session_store"
+    ));
+    let get_error = poll_ready(lease.get_private_result("amber-coral-finch"))
+        .expect_err("unsupported private result get");
+    assert!(matches!(
+        get_error,
+        CoreError::External { extension, .. } if extension == "session_store"
+    ));
+}

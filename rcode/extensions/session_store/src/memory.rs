@@ -20,10 +20,10 @@ use crate::locks::KeyedLocks;
 use rcode_core::CoreResult;
 use rcode_protocol::{
     child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage,
-    MessageAppendReceipt, SessionId, SessionLease, SessionMeta, SessionModelPatch,
-    SessionSettingsInitializer, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
-    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
-    TURN_METRICS_PAGE_MAX_LIMIT,
+    MessageAppendReceipt, PrivateResultBuffer, PrivateToolResult, SessionId, SessionLease,
+    SessionMeta, SessionModelPatch, SessionSettingsInitializer, StoreDeleteOutcome,
+    StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState,
@@ -48,6 +48,7 @@ struct MemorySession {
     prompt_cache: Mutex<SessionPromptCacheState>,
     blobs: Mutex<HashMap<AgentId, BTreeMap<String, rcode_protocol::AgentBlob>>>,
     data: Mutex<crate::common::SessionDataFileV1>,
+    private_results: Mutex<PrivateResultBuffer>,
 }
 
 impl MemorySession {
@@ -60,6 +61,7 @@ impl MemorySession {
             recovery: Mutex::new(HashMap::new()),
             blobs: Mutex::new(HashMap::new()),
             data: Mutex::new(crate::common::SessionDataFileV1::default()),
+            private_results: Mutex::new(PrivateResultBuffer::default()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         }
     }
@@ -366,6 +368,22 @@ impl MemorySessionLease {
 impl SessionLease for MemorySessionLease {
     fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    // Spec: PROTO-API-16
+    async fn put_private_result(&self, result: &PrivateToolResult) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let mut results = crate::locks::lock_or_recover(&session.private_results);
+        results.put(result)
+    }
+
+    // Spec: PROTO-API-16
+    async fn get_private_result(&self, id: &str) -> CoreResult<Option<PrivateToolResult>> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let results = crate::locks::lock_or_recover(&session.private_results);
+        results.get(id)
     }
 
     async fn data_get(&self, owner: &rcode_protocol::SessionDataOwner, namespace: &rcode_protocol::DataNamespace, key: &str) -> CoreResult<Option<rcode_protocol::DataEntry>> {

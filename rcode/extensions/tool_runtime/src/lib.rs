@@ -15,6 +15,7 @@ mod executor;
 mod executor_bgtask;
 mod output;
 mod policy;
+mod private_capture;
 mod prompt;
 mod shell_bindings;
 mod shell_config;
@@ -307,6 +308,7 @@ impl Extension for ToolRuntimeExtension {
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
         let virtual_registry = scope.get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
+        tools::fs::artifact::register(scope, &virtual_registry)?;
         scope.register_service::<virtual_access::CanonicalRegistry>(Arc::new(virtual_access::CanonicalRegistry(virtual_registry)))?;
         scope.register_service::<ApprovalBroker>(Arc::new(ApprovalBroker::default()))?;
         let prompt_registry = scope.get_or_init_service::<rcode_system_prompt_contract::SystemPromptRegistry, _>(

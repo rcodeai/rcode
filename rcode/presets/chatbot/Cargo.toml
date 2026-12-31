@@ -36,4 +36,9 @@ rcode-protocol = { path = "../../contracts/protocol" }
 rcode-vault-contract = { path = "../../contracts/vault" }
 tempfile = "3"
 
+[[test]]
+name = "context_wire_shell"
+path = "tests/context_wire_shell.rs"
+harness = false
+
 [workspace]
