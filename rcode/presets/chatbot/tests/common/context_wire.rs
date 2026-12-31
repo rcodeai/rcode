@@ -1,0 +1,346 @@
+//! Shared loopback HTTP/SSE fixture backed by the concrete OpenAI-compatible provider.
+//!
+//! The scripted wire serves one pre-overflow root stream, exactly one structured
+//! `context_length_exceeded` root failure, one non-streaming summary completion, and one recovered
+//! root stream. Requests beyond the scripted sequence receive HTTP 500 without extension, and the
+//! server task stops cleanly when the returned [`Wire`] is dropped.
+
+#![allow(dead_code)]
+
+use rcode_llm_providers::{
+    ApiKeySource, EnvSource, OpenAiCompatProvider, ProviderSettings,
+};
+use rcode_protocol::LlmProvider;
+use serde_json::{json, Value};
+use std::io;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+/// Registered provider id and `LlmRequest::provider` value.
+pub const PROVIDER_ID: &str = "context-wire";
+/// Configured model id and `LlmRequest::model` value.
+pub const MODEL: &str = "context-wire-model";
+/// Assistant content returned by the first streaming root request.
+pub const ROOT_FIRST_RESPONSE: &str = "context-wire-root-1";
+/// Assistant content returned by the non-streaming summary request.
+pub const SUMMARY_RESPONSE: &str = "context-wire-summary";
+/// Assistant content returned by the recovered streaming root request.
+pub const ROOT_RECOVERED_RESPONSE: &str = "context-wire-recovered";
+
+const API_KEY_ENV: &str = "CONTEXT_WIRE_KEY";
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUESTS: usize = 8;
+
+struct FixtureEnv;
+
+impl EnvSource for FixtureEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        (name == API_KEY_ENV).then(|| "sk-loopback".to_string())
+    }
+}
+
+/// Captured wire activity and ownership of the loopback server task.
+pub struct Wire {
+    requests: Arc<Mutex<Vec<Value>>>,
+    task: JoinHandle<()>,
+}
+
+impl Wire {
+    pub fn requests(&self) -> Vec<Value> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Spawns the deterministic loopback wire and returns its concrete provider.
+pub fn spawn() -> (Arc<dyn LlmProvider>, Wire) {
+    let std_listener =
+        StdTcpListener::bind("127.0.0.1:0").expect("bind loopback context wire server");
+    let addr = std_listener
+        .local_addr()
+        .expect("read context wire server address");
+    std_listener
+        .set_nonblocking(true)
+        .expect("set context wire listener nonblocking");
+    let listener =
+        TcpListener::from_std(std_listener).expect("register context wire loopback listener");
+
+    let provider = OpenAiCompatProvider::new(PROVIDER_ID, settings(addr), Arc::new(FixtureEnv))
+        .expect("build context wire provider");
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        let mut root_calls = 0usize;
+        let mut summary_calls = 0usize;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(body) = read_body(&mut socket).await else {
+                let _ = write_error(&mut socket, 400, "Bad Request", "invalid_request").await;
+                continue;
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                let _ = write_error(&mut socket, 400, "Bad Request", "invalid_request").await;
+                continue;
+            };
+            let accepted = {
+                let mut recorded = captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if recorded.len() >= MAX_REQUESTS {
+                    false
+                } else {
+                    recorded.push(request.clone());
+                    true
+                }
+            };
+            if !accepted {
+                let _ = write_error(&mut socket, 500, "Internal Server Error", "request_limit")
+                    .await;
+                continue;
+            }
+
+            let streaming = request.get("stream").and_then(Value::as_bool) == Some(true);
+            if streaming {
+                let reply = match root_calls {
+                    0 => Reply::RootSse {
+                        id: "chatcmpl-context-wire-root-1",
+                        content: ROOT_FIRST_RESPONSE,
+                        prompt_tokens: 13,
+                        completion_tokens: 5,
+                        total_tokens: 18,
+                    },
+                    1 => Reply::Overflow,
+                    2 => Reply::RootSse {
+                        id: "chatcmpl-context-wire-recovered",
+                        content: ROOT_RECOVERED_RESPONSE,
+                        prompt_tokens: 23,
+                        completion_tokens: 7,
+                        total_tokens: 30,
+                    },
+                    _ => Reply::Status(500),
+                };
+                root_calls += 1;
+                let _ = write_reply(&mut socket, reply).await;
+            } else {
+                let reply = if summary_calls == 0 {
+                    Reply::SummaryJson
+                } else {
+                    Reply::Status(500)
+                };
+                summary_calls += 1;
+                let _ = write_reply(&mut socket, reply).await;
+            }
+        }
+    });
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+    (provider, Wire { requests, task })
+}
+
+fn settings(addr: SocketAddr) -> ProviderSettings {
+    ProviderSettings {
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some(ApiKeySource::Env(API_KEY_ENV.to_string())),
+        ..ProviderSettings::default()
+    }
+}
+
+enum Reply {
+    RootSse {
+        id: &'static str,
+        content: &'static str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    },
+    SummaryJson,
+    Overflow,
+    Status(u16),
+}
+
+async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
+    match reply {
+        Reply::RootSse {
+            id,
+            content,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        } => {
+            let frames = [
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": id,
+                        "model": MODEL,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": content},
+                            "finish_reason": null,
+                        }],
+                    })
+                ),
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": id,
+                        "model": MODEL,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop",
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": total_tokens,
+                        },
+                    })
+                ),
+                "data: [DONE]\n\n".to_string(),
+            ];
+            let body = frames.concat();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await?;
+            socket.write_all(body.as_bytes()).await?;
+            socket.shutdown().await
+        }
+        Reply::SummaryJson => {
+            let body = json!({
+                "id": "chatcmpl-context-wire-summary",
+                "model": MODEL,
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": SUMMARY_RESPONSE,
+                        "tool_calls": [],
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+            })
+            .to_string();
+            write_regular(socket, 200, "OK", "application/json", &body).await
+        }
+        Reply::Overflow => {
+            let body = json!({"error": {"code": "context_length_exceeded"}}).to_string();
+            write_regular(socket, 400, "Bad Request", "application/json", &body).await
+        }
+        Reply::Status(status) => {
+            let body = json!({"error": {"code": "unexpected_request"}}).to_string();
+            let reason = if status == 500 {
+                "Internal Server Error"
+            } else {
+                "Mock Status"
+            };
+            write_regular(socket, status, reason, "application/json", &body).await
+        }
+    }
+}
+
+async fn write_error(
+    socket: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    code: &str,
+) -> io::Result<()> {
+    let body = json!({"error": {"code": code}}).to_string();
+    write_regular(socket, status, reason, "application/json", &body).await
+}
+
+async fn write_regular(
+    socket: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body.as_bytes()).await?;
+    socket.shutdown().await
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+}
+
+async fn read_body(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = find_header_end(&buffer) {
+            break position;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "context wire request headers too large",
+            ));
+        }
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before request headers",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+
+    let headers_text = String::from_utf8_lossy(&buffer[..header_end]);
+    let mut content_length = 0usize;
+    for line in headers_text.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_length > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "context wire request body too large",
+        ));
+    }
+
+    let mut body = buffer[(header_end + 4)..].to_vec();
+    while body.len() < content_length {
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "context wire request body too large",
+            ));
+        }
+    }
+    body.truncate(content_length);
+    Ok(body)
+}
