@@ -1873,6 +1873,52 @@ mod tests {
     }
 
     #[test]
+    fn handoff_rejects_stale_source_generation_and_preserves_appended_history() {
+        let canonical = history();
+        let target = model();
+        let config = json!({"threshold": 0.9});
+        let binding = BindingParams {
+            session_id: "session-1",
+            agent_id: "agent-1",
+            target: &target,
+            config: &config,
+        };
+        let handoff = replacement(
+            &canonical,
+            0,
+            4,
+            vec![DialogMessage::system("handoff snapshot", 9)],
+            &binding,
+            "handoff",
+        );
+        let state = ProjectionState {
+            logical_start: 0,
+            replacements: vec![handoff],
+            native: None,
+        };
+        assert!(validate_candidate(&state, &canonical, &canonical, &binding).is_ok());
+
+        let mut appended = canonical.clone();
+        appended.push(identified(DialogMessage::user("later", 10), "later-source"));
+        assert!(validate_candidate(&state, &appended, &appended, &binding).is_ok());
+        let output = apply(&state, &appended, &binding).unwrap();
+        assert_eq!(&output[1..], &appended[4..]);
+
+        let mut changed = canonical.clone();
+        changed[1].content.push_str(" changed");
+        assert!(validate_candidate(&state, &changed, &changed, &binding).is_err());
+        let mut reloaded = state.clone();
+        let report = validate_state(&mut reloaded, &changed, &changed, &binding).unwrap();
+        assert!(report.changed());
+        assert!(reloaded.replacements.is_empty());
+        assert_eq!(apply(&reloaded, &changed, &binding).unwrap(), changed);
+
+        let mut forged_generation = state;
+        forged_generation.replacements[0].source_generation = source_generation(&[]).unwrap();
+        assert!(validate_candidate(&forged_generation, &canonical, &canonical, &binding).is_err());
+    }
+
+    #[test]
     fn ctx_acc_03_settled_boundary_and_units_keep_active_turn_and_whole_groups() {
         let canonical = history();
         assert_eq!(

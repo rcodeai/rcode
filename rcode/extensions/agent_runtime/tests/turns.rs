@@ -8370,6 +8370,51 @@ async fn context_overflow_ok_none_does_not_consume_recovery_budget() {
 }
 
 #[tokio::test]
+async fn context_overflow_recovery_budget_survives_prior_retry_without_tool_replay() {
+    within(async {
+        let script: Arc<dyn Fn(usize) -> OverflowProviderCall + Send + Sync> =
+            Arc::new(|index| match index {
+                0 => OverflowProviderCall::Respond(common::tool_response(
+                    "checking before overflow",
+                    vec![common::tool_call("overflow-tool-call", "lookup", &[])],
+                )),
+                _ => OverflowProviderCall::Overflow(OverflowProgress::PartialToolFragment),
+            });
+        let fixture =
+            overflow_fixture_with_script(OverflowProjectionBehavior::UnavailableOnce, script);
+        let harness = start_overflow_recovery_harness_with(&fixture, 1, true).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-retry-budget"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert_eq!(fixture.provider.call_count(), 4);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(&*fixture.manager.overflow_history_lens.lock().unwrap(), &[3]);
+        assert_eq!(
+            fixture.executor.batches()[0].calls,
+            vec![common::tool_call("overflow-tool-call", "lookup", &[])]
+        );
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn context_overflow_manager_error_is_terminal() {
     within(async {
         let fixture = overflow_fixture(

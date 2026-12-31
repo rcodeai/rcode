@@ -1047,6 +1047,8 @@ mod tests {
             .open(&request_scope, &fixture.session_id, &fixture.agent)
             .await
             .unwrap();
+        let canonical = vec![rcode_protocol::DialogMessage::user("preserved history", 1)];
+        execution.lease().append_message(&fixture.agent, canonical[0].clone()).await.unwrap();
         let target = ModelSpec::parse("p/m:default").unwrap();
         let task = tokio::spawn(async move {
             let request = summary_request(&target);
@@ -1061,6 +1063,36 @@ mod tests {
             .expect("cancellation must win before the 2s request timeout")
             .unwrap();
         assert!(matches!(result, Err(CoreError::Cancelled)));
+        let lease = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture.runtime.resolve_store().lease_session(&fixture.session_id),
+        )
+        .await
+        .expect("closing standalone execution must release its lease")
+        .unwrap();
+        assert_eq!(lease.load_messages(&fixture.agent).await.unwrap(), canonical);
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_execution_rejects_save_after_lease_loss() {
+        let fixture = context_fixture(2_000).await;
+        let execution = fixture.bridge.open(&fixture.root, &fixture.session_id, &fixture.agent).await.unwrap();
+        let canonical = vec![rcode_protocol::DialogMessage::user("preserved history", 1)];
+        execution.lease().append_message(&fixture.agent, canonical[0].clone()).await.unwrap();
+        execution.lease().release().await.unwrap();
+        assert!(execution.save_agent_blob("context_management", None, save_blob(1)).await.is_err());
+        assert!(execution.close().await.is_err());
+        let lease = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture.runtime.resolve_store().lease_session(&fixture.session_id),
+        )
+        .await
+        .expect("lost standalone lease must not block reacquisition")
+        .unwrap();
+        assert_eq!(lease.load_messages(&fixture.agent).await.unwrap(), canonical);
+        assert!(lease.load_agent_blob(&fixture.agent, "context_management").await.unwrap().is_none());
+        lease.release().await.unwrap();
     }
 
     #[tokio::test]
@@ -1153,6 +1185,19 @@ mod tests {
             lease.load_messages(&fixture.agent).await.is_ok(),
             "closing a borrowed execution must not release the turn lease"
         );
+        let execution = fixture.bridge.open(&turn_scope, &fixture.session_id, &fixture.agent).await.unwrap();
+        lease.release().await.unwrap();
+        assert!(execution.save_agent_blob("context_management", None, save_blob(1)).await.is_err());
+        assert!(execution.close().await.is_err());
+        let replacement = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture.runtime.resolve_store().lease_session(&fixture.session_id),
+        )
+        .await
+        .expect("lost borrowed lease must not block reacquisition")
+        .unwrap();
+        assert!(replacement.load_agent_blob(&fixture.agent, "context_management").await.unwrap().is_none());
+        replacement.release().await.unwrap();
         queue.close();
         drop(guard);
         fixture.runtime.set_worker_turn_lease(&handle, &turn_id, None);

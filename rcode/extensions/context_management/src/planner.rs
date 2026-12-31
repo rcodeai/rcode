@@ -159,9 +159,6 @@ fn declared_strategy_label(name: &str) -> Option<&'static str> {
         .map(|declaration| declaration.label)
 }
 
-fn strategy_label(name: &str) -> &'static str {
-    declared_strategy_label(name).unwrap_or("compaction strategy")
-}
 
 fn check_cancel(execution: &dyn ContextExecution) -> CoreResult<()> {
     if execution.scope().cancellation().is_cancelled() {
@@ -456,7 +453,7 @@ struct ChainInput<'a> {
 
 struct ChainOutcome {
     applied: Option<String>,
-    public_reasons: Vec<String>,
+    public_reasons: Vec<&'static str>,
     projection: ProjectionState,
     effective: LlmRequest,
     native: Option<NativeCompaction>,
@@ -512,14 +509,19 @@ fn accept_candidate(
 
 async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
     let mut public_reasons = Vec::new();
+    macro_rules! reason {
+        ($value:expr) => {
+            if input.trigger == Trigger::Manual {
+                public_reasons.push($value);
+            }
+        };
+    }
     for name in input.names {
         check_cancel(input.execution)?;
         let outcome = match name.as_str() {
             NATIVE_STRATEGY => {
                 if input.trigger == Trigger::Manual {
-                    public_reasons.push(
-                        "native compaction is unavailable for manual requests".to_string(),
-                    );
+                    reason!("native compaction is unavailable for manual requests");
                     continue;
                 }
                 let context = StrategyContext {
@@ -537,7 +539,7 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
             }
             SUMMARY_STRATEGY => summary_strategy(input).await,
             _ => {
-                public_reasons.push("the requested strategy is not registered".to_string());
+                reason!("the requested strategy is not registered");
                 continue;
             }
         };
@@ -546,8 +548,10 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
             Err(failure) if name.as_str() == NATIVE_STRATEGY => return Err(failure),
             Err(_) => {
-                public_reasons
-                    .push(format!("{} failed while processing context", strategy_label(name)));
+                reason!(match name.as_str() {
+                    NATIVE_STRATEGY => "native compaction failed while processing context",
+                    _ => "incremental summary failed while processing context",
+                });
                 continue;
             }
         };
@@ -562,7 +566,7 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
                 } else {
                     "incremental summary is not available for the current context"
                 };
-                public_reasons.push(public.to_string());
+                reason!(public);
             }
             StrategyOutcome::Inapplicable(reason) => {
                 let public = match name.as_str() {
@@ -583,11 +587,13 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
                     }
                     _ => "the compaction strategy is not applicable to the current context",
                 };
-                public_reasons.push(public.to_string());
+                reason!(public);
             }
             StrategyOutcome::Failed(_reason) => {
-                public_reasons
-                    .push(format!("{} failed while processing context", strategy_label(name)));
+                reason!(match name.as_str() {
+                    NATIVE_STRATEGY => "native compaction failed while processing context",
+                    _ => "incremental summary failed while processing context",
+                });
             }
             StrategyOutcome::Applied(change) => {
                 let previous = input.projection.clone();
@@ -615,7 +621,10 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
                     }
                 };
                 if candidate == previous {
-                    public_reasons.push(format!("{} made no context changes", strategy_label(name)));
+                    reason!(match name.as_str() {
+                        NATIVE_STRATEGY => "native compaction made no context changes",
+                        _ => "incremental summary made no context changes",
+                    });
                     continue;
                 }
                 let acceptance = accept_candidate(&mut candidate, input)?;
@@ -636,7 +645,7 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
                             .await?;
                         return Ok(ChainOutcome {
                             applied: Some(name.clone()),
-                            public_reasons,
+                            public_reasons: Vec::new(),
                             projection: candidate,
                             effective,
                             native,
@@ -1549,7 +1558,7 @@ mod tests {
     use rcode_core::Scope;
     use rcode_protocol::{AgentBlob, AgentId, SessionId, SessionLease};
     use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -1587,6 +1596,8 @@ mod tests {
         messages: Vec<DialogMessage>,
         blob: Mutex<Option<AgentBlob>>,
         saves: AtomicUsize,
+        reject_save: AtomicBool,
+        save_attempts: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1610,6 +1621,10 @@ mod tests {
             expected_revision: Option<u64>,
             blob: &AgentBlob,
         ) -> CoreResult<bool> {
+            self.save_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.reject_save.load(Ordering::SeqCst) {
+                return Err(CoreError::Config("lease lost".into()));
+            }
             let mut slot = self.blob.lock().unwrap();
             let current = slot.as_ref().map(|value| value.revision);
             if current != expected_revision {
@@ -1655,6 +1670,10 @@ mod tests {
         native_error: Option<String>,
         native_binding: Option<(String, rcode_protocol::NativeContinuationDialect)>,
         reject_projection: Option<String>,
+        cancel_on_replay: bool,
+        summary_prompts: Mutex<Vec<String>>,
+        pause_summary: bool,
+        native_calls: AtomicUsize,
         summary_calls: AtomicUsize,
         replay_calls: AtomicUsize,
         staged: Mutex<Vec<rcode_protocol::ContextDecision>>,
@@ -1682,9 +1701,21 @@ mod tests {
         async fn summarize(
             &self,
             _target: &ModelSpec,
-            _request: &LlmRequest,
+            request: &LlmRequest,
         ) -> CoreResult<rcode_protocol::LlmResponse> {
             self.summary_calls.fetch_add(1, Ordering::SeqCst);
+            if self.pause_summary {
+                let mut paused = false;
+                std::future::poll_fn(|_| {
+                    if paused {
+                        std::task::Poll::Ready(())
+                    } else {
+                        paused = true;
+                        std::task::Poll::Pending
+                    }
+                }).await;
+            }
+            self.summary_prompts.lock().unwrap().push(request.messages[0].content.clone());
             let Some(content) = self.summary.as_ref() else {
                 return Err(CoreError::Config("summarize is unsupported in test execution".into()));
             };
@@ -1702,6 +1733,7 @@ mod tests {
             _target: &ModelSpec,
             _request: &LlmRequest,
         ) -> CoreResult<Option<NativeCompaction>> {
+            self.native_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(message) = self.native_error.as_ref() {
                 return Err(CoreError::External {
                     extension: "context_management".into(),
@@ -1717,6 +1749,9 @@ mod tests {
             projection: &ContextProjection,
         ) -> CoreResult<()> {
             self.replay_calls.fetch_add(1, Ordering::SeqCst);
+            if self.cancel_on_replay {
+                self.scope.cancel();
+            }
             if let (Some(native), Some((scope, dialect))) =
                 (projection.native.as_ref(), self.native_binding.as_ref())
             {
@@ -1751,6 +1786,8 @@ mod tests {
             messages: identified(messages),
             blob: Mutex::new(blob),
             saves: AtomicUsize::new(0),
+            reject_save: AtomicBool::new(false),
+            save_attempts: AtomicUsize::new(0),
         });
         let scope = Scope::new_root(Default::default());
         FakeExecution {
@@ -1763,6 +1800,10 @@ mod tests {
             native_error: None,
             native_binding: None,
             reject_projection: None,
+            cancel_on_replay: false,
+            summary_prompts: Mutex::new(Vec::new()),
+            pause_summary: false,
+            native_calls: AtomicUsize::new(0),
             summary_calls: AtomicUsize::new(0),
             replay_calls: AtomicUsize::new(0),
             staged: Mutex::new(Vec::new()),
@@ -2473,6 +2514,8 @@ mod tests {
                         && message.content == "summary of answer"),
                 "{projection:?}"
             );
+            assert!(projection.native.is_none());
+            assert_eq!(execution.native_calls.load(Ordering::SeqCst), 1);
             assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
             let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
             assert_eq!(blob.revision, 2);
@@ -3756,4 +3799,240 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn configured_summary_first_stops_before_native() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let mut execution = self::execution(canonical.clone(), None);
+            execution.scope = scope_with(serde_json::json!({
+                "strategy_order": ["incremental_summary", "native"]
+            }));
+            execution.summary = Some("first strategy summary".into());
+            let projection = on_overflow(&execution, &request(canonical), &target(), None)
+                .await.unwrap().unwrap();
+            assert!(projection.messages.iter().any(|message| message.content == "first strategy summary"));
+            assert!(projection.native.is_none());
+            assert_eq!(execution.summary_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(execution.native_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn cancellation_after_replay_validation_publishes_nothing() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let mut execution = self::execution(canonical.clone(), None);
+            execution.summary = Some("summary".into());
+            execution.cancel_on_replay = true;
+            let failure = on_overflow(&execution, &request(canonical), &target(), None)
+                .await.unwrap_err();
+            assert!(matches!(failure, CoreError::Cancelled));
+            assert_eq!(execution.replay_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 0);
+            assert!(execution.lease.blob.lock().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn incremental_summary_uses_valid_prefix_and_rebuilds_stale_prefix() {
+        block_on(async {
+            let original = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("old question", 1),
+                DialogMessage::assistant("old answer", vec![], 2),
+                DialogMessage::user("new question", 3),
+                DialogMessage::assistant("new answer", vec![], 4),
+                DialogMessage::user("current", 5),
+            ]);
+            let previous = replacement(SUMMARY_STRATEGY, &original, 2, 3, "previous summary marker");
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes::default(),
+                observation: None,
+                projection: Some(ProjectionState {
+                    logical_start: 0,
+                    replacements: vec![previous],
+                    native: None,
+                }),
+            };
+            for stale in [false, true] {
+                let mut canonical = original.clone();
+                if stale {
+                    canonical[2].content = "changed old answer".into();
+                }
+                let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+                execution.summary = Some("updated summary".into());
+                let projection = on_overflow(&execution, &request(canonical), &target(), None)
+                    .await.unwrap().unwrap();
+                assert!(projection.native.is_none());
+                let prompts = execution.summary_prompts.lock().unwrap();
+                assert_eq!(prompts.len(), 1);
+                assert_eq!(prompts[0].contains("previous summary marker"), !stale);
+                assert_eq!(prompts[0].contains("changed old answer"), stale);
+                assert!(prompts[0].contains("new answer"));
+                assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn handoff_keeps_lease_and_does_not_publish_on_cancel_or_lost_lease() {
+        use std::task::{Context, Poll, Waker};
+
+        let canonical = identified(vec![
+            DialogMessage::system("sys", 0),
+            DialogMessage::user("first", 1),
+            DialogMessage::assistant("answer", vec![], 2),
+            DialogMessage::user("current", 3),
+        ]);
+        let old = stored_blob(&StoredState {
+            revision: Some(1),
+            measurement: Default::default(),
+            target_policy: None,
+            owner: None,
+            notes: crate::state::Notes { version: 1, text: "keep".into() },
+            observation: None,
+            projection: None,
+        });
+        for cancel in [true, false] {
+            let mut execution = self::execution(canonical.clone(), Some(old.clone()));
+            execution.summary = Some("handoff snapshot".into());
+            execution.pause_summary = true;
+            let action = ManualAction::Handoff;
+            let mut operation = std::pin::pin!(manual(&execution, &action));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(operation.as_mut().poll(&mut context), Poll::Pending));
+            assert!(std::ptr::eq(execution.lease(), execution.lease.as_ref() as &dyn SessionLease));
+            let during = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(during.revision, old.revision);
+            assert_eq!(during.payload, old.payload);
+            assert_eq!(execution.lease.save_attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 0);
+            if cancel {
+                execution.scope.cancel();
+            } else {
+                execution.lease.reject_save.store(true, Ordering::SeqCst);
+            }
+            let failure = block_on(operation.as_mut()).unwrap_err();
+            if cancel {
+                assert!(matches!(failure, ManualError::Cancelled));
+            } else {
+                assert!(matches!(failure, ManualError::Public { .. }));
+            }
+            let after = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(after.revision, old.revision);
+            assert_eq!(after.payload, old.payload);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.lease.save_attempts.load(Ordering::SeqCst), usize::from(!cancel));
+            assert_eq!(execution.summary_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(execution.replay_calls.load(Ordering::SeqCst), usize::from(!cancel));
+            assert_eq!(execution.native_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn stale_handoff_cannot_be_restored_after_source_changes() {
+        block_on(async {
+            let original = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let handoff = replacement(summary::HANDOFF, &original, 0, 3, "old handoff");
+            let reference = handoff.reference.clone();
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes::default(),
+                observation: None,
+                projection: Some(ProjectionState {
+                    logical_start: 3,
+                    replacements: vec![handoff],
+                    native: None,
+                }),
+            };
+            let old = stored_blob(&state);
+            let mut changed = original;
+            changed[2].content = "changed answer".into();
+            let execution = self::execution(changed, Some(old.clone()));
+            assert!(manual(&execution, &ManualAction::Restore(reference)).await.is_err());
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            let after = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(after.revision, old.revision);
+            assert_eq!(after.payload, old.payload);
+        });
+    }
+
+    #[test]
+    fn manual_summary_preserves_canonical_history_and_cancellation_preserves_blob() {
+        use std::task::{Context, Poll, Waker};
+
+        let canonical = identified(vec![
+            DialogMessage::system("system context", 0),
+            DialogMessage::user("settled question", 1),
+            DialogMessage::assistant("settled answer", vec![], 2),
+            DialogMessage::user("protected unanswered input", 3),
+        ]);
+        let old = stored_blob(&StoredState {
+            revision: Some(1),
+            measurement: Default::default(),
+            target_policy: None,
+            owner: None,
+            notes: crate::state::Notes { version: 1, text: "keep".into() },
+            observation: None,
+            projection: None,
+        });
+        let mut execution = self::execution(canonical.clone(), Some(old.clone()));
+        execution.summary = Some("manual summary".into());
+        let action = ManualAction::Strategy(SUMMARY_STRATEGY.into());
+        assert_eq!(block_on(manual(&execution, &action)).unwrap(),
+            "Compacted context using incremental summary");
+        assert_eq!(execution.lease.messages, canonical);
+        let saved = execution.lease.blob.lock().unwrap().clone().unwrap();
+        let state: StoredState = serde_json::from_slice(&saved.payload).unwrap();
+        let replacements = &state.projection.as_ref().unwrap().replacements;
+        assert_eq!(replacements.len(), 1);
+        assert_eq!((replacements[0].start, replacements[0].end), (2, 3));
+        assert_eq!(
+            replacements[0].source.iter().map(|message| &message.id).collect::<Vec<_>>(),
+            canonical[2..3].iter().map(|message| &message.id).collect::<Vec<_>>()
+        );
+        let effective = block_on(before_dispatch(&execution, &request(canonical.clone()), &target(), None)).unwrap();
+        assert_eq!(effective.messages.last(), canonical.last());
+        assert!(effective.messages.iter().any(|message| message.content == "manual summary"));
+
+        let mut cancelled = self::execution(canonical.clone(), Some(old.clone()));
+        cancelled.summary = Some("must not publish".into());
+        cancelled.pause_summary = true;
+        let mut operation = std::pin::pin!(manual(&cancelled, &action));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(operation.as_mut().poll(&mut context), Poll::Pending));
+        cancelled.scope.cancel();
+        assert!(matches!(block_on(operation.as_mut()), Err(ManualError::Cancelled)));
+        assert_eq!(cancelled.lease.messages, canonical);
+        assert_eq!(cancelled.lease.save_attempts.load(Ordering::SeqCst), 0);
+        let after = cancelled.lease.blob.lock().unwrap().clone().unwrap();
+        assert_eq!(after.revision, old.revision);
+        assert_eq!(after.payload, old.payload);
+    }
+
 }

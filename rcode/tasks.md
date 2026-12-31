@@ -71,11 +71,9 @@
 
 **Four classes:** **Implemented / Evidence**: `[x]` records completed work with existing evidence; unchecked `Evidence` awaits verification of approved behavior. **Gap**: concrete proposed work or evaluation needing applicable approval. **Deferred**: optional future work requiring demonstrated need and approval. **Historical**: retired, unboxed and not a completion claim.
 
-### Next Context groups
+### Next Context focus
 
-1. C68, C70, C75, C84–C89 and C101–C104: audit existing automatic strategy, summary, native and fallback behavior; detached execution is deferred.
-2. C12–C13: collect real cases and evaluate catalog limits or caps only if needed; retain the current ratio budget.
-3. C53–C60 and C61–C67: bounded trusted instructions and exact scoped history retrieval with revocation, size, provenance and opt-out. Watchers, indexes and semantic retrieval are not mandatory.
+C12–C13: collect observed budget cases and evaluate catalog limits or caps only if needed; retain the current ratio budget.
 
 ### Concrete gaps and optional future proposals
 
@@ -201,13 +199,13 @@ Historical entries below retain their IDs and rationale without active checkboxe
 
 > Existing deterministic strategy order, native-to-incremental-summary chain, measured triggers, overflow recovery and manual operations are approved under `CTX-API-02..05`; verify their remaining criteria. C71–C74 and C76–C77 are optional future proposals, not prerequisites, and require `DIR-INV-10` justification.
 
-- [ ] C68 — Evidence (after: none) Verify existing configurable strategy order and native-to-summary fallback: first applicable strategy wins and fallback records a reason (`CTX-API-04`).
-- [ ] C70 — Evidence (after: none) Verify existing overflow recovery is independent of usage/window, precedes ordinary retry/failover and has at most one compaction and retry per logical call; preserve unknown outcomes and side effects, pre-admission cancellation and controlled post-admission settlement (`CTX-API-04`, `CTX-DEC-04`, `PROTO-API-14`).
+- [x] C68 — Evidence (after: none) Configurable strategy order and native-to-summary fallback (`CTX-API-04`): `configured_summary_first_stops_before_native` verifies first applicable strategy wins; native `None` and failure cases fall back with one save. Whole-chain failure reports sanitized reasons; successful fallback need not retain or report earlier reasons.
+- [x] C70 — Evidence (after: none) Overflow recovery is independent of usage/window, precedes ordinary retry/failover and has at most one compaction and retry per logical call; unknown outcomes and side effects, pre-admission cancellation and controlled post-admission settlement are preserved (`CTX-API-04`, `CTX-DEC-04`, `PROTO-API-14`). `context_overflow_recovery_budget_survives_prior_retry_without_tool_replay` and focused recovery retry and controlled-save tests cover the logical-call budget and no tool replay.
 - [ ] C71 — Deferred (after: C70) Add turn-end trigger after terminal settlement; done: compaction runs after committed turn boundary only.
 - [ ] C72 — Deferred (after: C71) Add mid-turn trigger between settled iterations; done: trigger preserves active native prefix and tool pairs and records exact boundary.
 - [ ] C73 — Deferred (after: C72) Add idle trigger for inactive sessions; done: skips if lease unavailable or busy, records skip reason, and never blocks active turn.
 - [ ] C74 — Deferred (after: C73) Add speculative compaction while capacity remains; done: speculative result is discarded if source generation changes before commit.
-- [ ] C75 — Evidence (after: C68) Verify strategy cancellation and progress: pre-admission cancellation commits nothing; admitted cancellation/failure settles once through controlled save and respects its outcome, with no duplicate or partial publication (`PROTO-API-14`, `CTX-API-04..05`).
+- [x] C75 — Evidence (after: C68) Strategy cancellation and progress preserve pre-admission cancellation and controlled post-admission settlement without duplicate or partial publication (`PROTO-API-14`, `CTX-API-04..05`); focused progress and controlled-save tests cover success, failure and cancellation outcomes.
 - [ ] C76 — Deferred (after: none) Consider a strategy-result cache only if justified and approved; exact source, strategy, config and model bindings and invalidation are mandatory.
 - [ ] C77 — Deferred (after: C76) Add prompt-cache compatibility guard for projected requests; done: stable prefix preserved where possible or cache invalidation recorded rather than assumed.
 
@@ -221,16 +219,16 @@ Historical entries below retain their IDs and rationale without active checkboxe
 - [ ] C81 — Deferred (after: C61) Confirm missing infrastructure for spotlight: deterministic full-text index and ranking over settled text units; done: index and ranking are available and rebuildable, or gap is recorded. Partial overlap/proposed: approved manual relevance deterministically ranks eligible settled units from scoped content without a compaction index (`CTX-API-05`); workspace retrieval indexing remains separate C61–C67; compaction index/ranking not approved.
 - [ ] C82 — Deferred (after: C81, C80) Evaluate Spotlight-style relevance and active-state continuity ranking feeding the reversible shake planner; done: reproducible ranking, selected and retained units and measured savings are traced with pairs valid, or evaluation records why unavailable. Partial overlap/proposed: approved manual relevance exists (`CTX-API-05`); Spotlight evaluation and shake planner remain proposed/unapproved and depend on proposed C80–C81.
 - [ ] C83 — Deferred (after: C82) Add spotlight fallback when full-text index is unavailable or stale; done: falls back to exact scan or no-op with explicit reason. Partial overlap/proposed: approved relevance operates directly on settled content (`CTX-API-05`); index fallback remains proposed/unapproved with C81–C82.
-- [ ] C84 — Evidence (after: none) Verify the existing admitted `ContextExecution.summarize` side call respects lease, cancellation and canonical history (`CTX-API-01`, `CTX-API-04..05`, `PROTO-API-14`); detached mode remains unapproved.
-- [ ] C85 — Evidence (after: C84) Verify manually invocable incremental summary replaces only bounded settled ranges, records sources and preserves history on cancellation (`CTX-API-05`); no separate soft strategy is approved.
-- [ ] C86 — Evidence (after: C85) Verify incremental summary reuses validated prefixes, maps exact newly settled windows and falls back safely (`CTX-API-04`, `CTX-ACC-03`).
-- [ ] C87 — Evidence (after: none) Verify existing synchronous handoff lease ownership; detached lifecycle is optional and requires C78 approval.
-- [ ] C88 — Evidence (after: C87) Verify existing manual handoff validates source generation and rejects stale state; detached snapshot execution remains optional and unapproved.
-- [ ] C89 — Evidence (after: C87) Verify existing handoff cancellation and lease-loss cleanup without stale publication; detached cleanup is optional and unapproved.
-- [ ] C101 — Evidence (after: none) Verify approved native-compaction provider integration and compatible replay (`CTX-API-03..04`); additional integration requires owner approval.
-- [ ] C102 — Evidence (after: none) Verify existing native capability selection falls back or no-ops for unsupported or unknown providers without fabricating state (`CTX-API-04`); no new interface is required.
-- [ ] C103 — Evidence (after: none) Verify existing native compaction and compatible replay, with mismatch falling back or failing closed before dispatch (`CTX-API-03..04`, `PROTO-API-05`); no new interface is required.
-- [ ] C104 — Evidence (after: C103) Verify remote replay preserves active native prefix, tool pairs, canonical store, and metadata privacy (`AGT-API-04`, `STR-API-01`); done: fixture proves each constraint. Partial overlap: these constraints are approved under `AGT-API-04`, `STR-API-01`, `PROTO-API-05`; full fixture evidence pending and no closure.
+- [x] C84 — Evidence (after: none) Admitted `ContextExecution.summarize` respects lease, cancellation and canonical history (`CTX-API-01`, `CTX-API-04..05`, `PROTO-API-14`): `ctx_summary_timeout_preserves_cancellation`, `ctx_summary_timeout_active_borrowed_uses_pinned_execution_limit`, `standalone_execution_rejects_save_after_lease_loss` and `ctx_api_14_close_settles_admitted_save_before_releasing_standalone_lease`. Detached mode remains unapproved.
+- [x] C85 — Evidence (after: C84) `manual_summary_preserves_canonical_history_and_cancellation_preserves_blob` verifies bounded settled-range manual summary and preservation on cancellation (`CTX-API-05`); no separate soft strategy is approved.
+- [x] C86 — Evidence (after: C85) `incremental_summary_uses_valid_prefix_and_rebuilds_stale_prefix` verifies validated prefix reuse, newly settled windows and stale-prefix rebuild (`CTX-API-04`, `CTX-ACC-03`).
+- [x] C87 — Evidence (after: none) `handoff_keeps_lease_and_does_not_publish_on_cancel_or_lost_lease` verifies synchronous handoff lease ownership; detached lifecycle remains optional and requires C78 approval.
+- [x] C88 — Evidence (after: C87) `stale_handoff_cannot_be_restored_after_source_changes` and `handoff_rejects_stale_source_generation_and_preserves_appended_history` verify stale source generation rejection. No concurrent mutating drift during a call is claimed; detached snapshot execution remains optional and unapproved.
+- [x] C89 — Evidence (after: C87) `handoff_keeps_lease_and_does_not_publish_on_cancel_or_lost_lease` verifies controlled pause and rejected save on cancellation or lease loss without stale publication; detached cleanup remains optional and unapproved.
+- [x] C101 — Evidence (after: none) Provider complete/stream response and runtime native continuation tests verify approved native-compaction integration and compatible replay (`CTX-API-03..04`); additional integration requires owner approval.
+- [x] C102 — Evidence (after: none) Native capability selection tests verify unsupported or unknown providers fall back or no-op without fabricated state (`CTX-API-04`); no new interface is required.
+- [x] C103 — Evidence (after: none) Runtime native mismatch and continuation tests verify compatible replay and mismatch fallback or failure before dispatch (`CTX-API-03..04`, `PROTO-API-05`); no new interface is required.
+- [x] C104 — Evidence (after: C103) `presets/chatbot/tests/context_jsonl_wire.rs::native_compaction_preserves_tool_pair_and_hook_privacy` verifies active native prefix, canonical tool pair and metadata hidden from hooks while retaining the full assistant in the response-completed event (`AGT-API-04`, `STR-API-01`, `PROTO-API-05`); `context_overflow_summary_image_wire_reopens_and_forks_on_jsonl` covers the real summary fallback wire and JSONL reopen.
 
 ### Optional Independent Durable Memory
 

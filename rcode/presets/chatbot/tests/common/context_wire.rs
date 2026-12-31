@@ -13,7 +13,8 @@
 #![allow(dead_code)]
 
 use rcode_llm_providers::{
-    ApiKeySource, EnvSource, OpenAiCompatProvider, ProviderSettings,
+    ApiKeySource, EnvSource, OpenAiCompatProvider, ProviderSettings, ResponsesDialect,
+    ResponsesProvider,
 };
 use rcode_protocol::LlmProvider;
 use serde_json::{json, Value};
@@ -48,6 +49,9 @@ pub const ARTIFACT_READ_CALL_ID: &str = "context-wire-artifact-read-call";
 pub const ARTIFACT_FIRST_FINAL_RESPONSE: &str = "context-wire-shell-final";
 /// Assistant content returned after the artifact `read` tool result.
 pub const ARTIFACT_FINAL_RESPONSE: &str = "context-wire-artifact-final";
+pub const NATIVE_OPAQUE: &str = "native-wire-private-opaque";
+pub const NATIVE_REASONING_OPAQUE: &str = "native-wire-private-reasoning";
+pub const NATIVE_CALL_ID: &str = "native-wire-read-call";
 /// Number of deterministic lines emitted by the oversized shell command.
 pub const ARTIFACT_SHELL_LINE_COUNT: usize = 40;
 /// Unique final line that must be absent from the bounded shell result and exact in recall.
@@ -149,6 +153,7 @@ impl EnvSource for FixtureEnv {
 /// Captured wire activity and ownership of the loopback server task.
 pub struct Wire {
     requests: Arc<Mutex<Vec<Value>>>,
+    paths: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -158,6 +163,9 @@ impl Wire {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+    pub fn paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
     }
 }
 
@@ -172,6 +180,7 @@ enum Mode {
     Overflow,
     Independent,
     Artifact,
+    Native,
 }
 
 /// Spawns the deterministic loopback wire and returns its concrete provider.
@@ -188,6 +197,10 @@ pub fn spawn_independent() -> (Arc<dyn LlmProvider>, Wire) {
 pub fn spawn_artifact() -> (Arc<dyn LlmProvider>, Wire) {
     spawn_with_mode(Mode::Artifact)
 }
+pub fn spawn_native() -> (Arc<dyn LlmProvider>, Wire) {
+    spawn_with_mode(Mode::Native)
+}
+
 
 fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
     let std_listener =
@@ -201,10 +214,21 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
     let listener =
         TcpListener::from_std(std_listener).expect("register context wire loopback listener");
 
-    let provider = OpenAiCompatProvider::new(PROVIDER_ID, settings(addr), Arc::new(FixtureEnv))
-        .expect("build context wire provider");
+    let provider: Arc<dyn LlmProvider> = match mode {
+        Mode::Native => {
+            let mut settings = settings(addr);
+            settings.native_context_scope = Some("native-wire-account".to_string());
+            Arc::new(ResponsesProvider::new(
+                PROVIDER_ID, settings, ResponsesDialect::Openai, Arc::new(FixtureEnv),
+            ).expect("build Responses context wire provider"))
+        }
+        _ => Arc::new(OpenAiCompatProvider::new(PROVIDER_ID, settings(addr), Arc::new(FixtureEnv))
+            .expect("build context wire provider")),
+    };
 
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let captured_paths = Arc::clone(&paths);
     let captured = Arc::clone(&requests);
     let task = tokio::spawn(async move {
         let mut root_calls = 0usize;
@@ -213,7 +237,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            let Ok(body) = read_body(&mut socket).await else {
+            let Ok((path, body)) = read_body(&mut socket).await else {
                 let _ = write_error(&mut socket, 400, "Bad Request", "invalid_request").await;
                 continue;
             };
@@ -229,6 +253,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
                     false
                 } else {
                     recorded.push(request.clone());
+                    captured_paths.lock().unwrap().push(path);
                     true
                 }
             };
@@ -241,6 +266,10 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
             let streaming = request.get("stream").and_then(Value::as_bool) == Some(true);
             if streaming {
                 let reply = match (mode, root_calls) {
+                    (Mode::Native, 0) => Reply::NativeSse(false, ROOT_FIRST_RESPONSE),
+                    (Mode::Native, 1) => Reply::Overflow,
+                    (Mode::Native, 2) => Reply::NativeSse(true, ""),
+                    (Mode::Native, 3) => Reply::NativeSse(false, ROOT_RECOVERED_RESPONSE),
                     (Mode::Overflow, 0) => Reply::RootSse {
                         id: "chatcmpl-context-wire-root-1",
                         content: ROOT_FIRST_RESPONSE,
@@ -336,6 +365,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
                 let _ = write_reply(&mut socket, reply).await;
             } else {
                 let reply = match (mode, summary_calls) {
+                    (Mode::Native, 0) => Reply::NativeCompact,
                     (Mode::Overflow, 0) => Reply::SummaryJson,
                     _ => Reply::Status(500),
                 };
@@ -345,8 +375,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
         }
     });
 
-    let provider: Arc<dyn LlmProvider> = Arc::new(provider);
-    (provider, Wire { requests, task })
+    (provider, Wire { requests, paths, task })
 }
 
 fn settings(addr: SocketAddr) -> ProviderSettings {
@@ -374,6 +403,8 @@ enum Reply {
         completion_tokens: u64,
         total_tokens: u64,
     },
+    NativeSse(bool, &'static str),
+    NativeCompact,
     SummaryJson,
     Overflow,
     Status(u16),
@@ -381,6 +412,30 @@ enum Reply {
 
 async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
     match reply {
+        Reply::NativeSse(tool, text) => {
+            let output = if tool {
+                json!([
+                    {"id":"native_reasoning","type":"reasoning","status":"completed",
+                        "summary":[],"encrypted_content":NATIVE_REASONING_OPAQUE},
+                    {"id":"native_item_call","type":"function_call","status":"completed",
+                        "call_id":NATIVE_CALL_ID,"name":"read",
+                        "arguments":json!({"path":TOOL_READ_PATH}).to_string()}
+                ])
+            } else {
+                json!([{"id":"native_message","type":"message","status":"completed",
+                    "role":"assistant","content":[{"type":"output_text","text":text}]}])
+            };
+            let response = json!({"id":"native_response","object":"response","status":"completed",
+                "model":MODEL,"output":output,"usage":{"input_tokens":11,"output_tokens":7}});
+            write_sse_body(socket, &format!("event: response.completed\ndata: {}\n\n",
+                json!({"type":"response.completed","response":response}))).await
+        }
+        Reply::NativeCompact => {
+            let body = json!({"id":"native_compact","object":"response.compaction","created_at":1,
+                "output":[{"type":"compaction","id":"native_compact_item",
+                    "encrypted_content":NATIVE_OPAQUE}]}).to_string();
+            write_regular(socket, 200, "OK", "application/json", &body).await
+        }
         Reply::RootSse {
             id,
             content,
@@ -548,7 +603,7 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
         .position(|window| window == b"\r\n\r\n")
 }
 
-async fn read_body(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+async fn read_body(socket: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -572,6 +627,10 @@ async fn read_body(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
     };
 
     let headers_text = String::from_utf8_lossy(&buffer[..header_end]);
+    let path = headers_text.lines().next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request path"))?
+        .to_string();
     let mut content_length = 0usize;
     for line in headers_text.split("\r\n").skip(1) {
         let Some((name, value)) = line.split_once(':') else {
@@ -603,5 +662,5 @@ async fn read_body(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
         }
     }
     body.truncate(content_length);
-    Ok(body)
+    Ok((path, body))
 }

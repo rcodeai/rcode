@@ -458,6 +458,7 @@ mod tests {
 
     enum SummarizeReply {
         Response(LlmResponse),
+        ResponseAfterCancellation(LlmResponse),
         Error(String),
         Cancelled,
     }
@@ -540,6 +541,10 @@ mod tests {
                 .unwrap_or(SummarizeReply::Error("unexpected summarize call".into()))
             {
                 SummarizeReply::Response(response) => Ok(response),
+                SummarizeReply::ResponseAfterCancellation(response) => {
+                    self.scope.cancel();
+                    Ok(response)
+                }
                 SummarizeReply::Error(message) => Err(CoreError::External { extension: "test".into(), message }),
                 SummarizeReply::Cancelled => Err(CoreError::Cancelled),
             }
@@ -842,17 +847,18 @@ mod tests {
         assert!(matches!(failure, CoreError::Cancelled));
         assert_eq!(execution.summarize_calls().len(), 1);
 
-        // Cancellation after the response is accepted also discards the summary.
+        // The side call returns a response after cancellation; it must not become a replacement.
         let execution = FakeExecution::new();
-        execution.push_summary(SummarizeReply::Response(response("late summary", FinishReason::Stop)));
-        execution.scope.cancel();
+        execution.push_summary(SummarizeReply::ResponseAfterCancellation(response("late summary", FinishReason::Stop)));
+        let original_history = history.clone();
         let failure = block_on(incremental_summary(input(
             &execution, &config(None), &current, &history, 1, 3, None,
         )))
         .err()
         .unwrap();
         assert!(matches!(failure, CoreError::Cancelled));
-        assert!(execution.summarize_calls().is_empty());
+        assert_eq!(execution.summarize_calls().len(), 1);
+        assert_eq!(history, original_history);
     }
 
     #[test]
@@ -901,6 +907,8 @@ mod tests {
         let prompt = &calls[0].1.messages[0].content;
         assert!(prompt.contains("previous summary text"));
         assert!(prompt.contains("second user message"));
+        assert!(prompt.contains("second answer"));
+        assert!(!prompt.contains("current request"), "protected suffix is not summarized");
         assert!(!prompt.contains("old unique source text"), "previous source is not replayed");
         assert!(!prompt.contains("old answer"), "previous source is not replayed");
 
@@ -998,17 +1006,18 @@ mod tests {
         .is_err());
         assert!(execution.summarize_calls().is_empty());
 
-        // Cancellation during handoff discards the snapshot.
+        // Handoff also discards a response delivered after cancellation.
         let execution = FakeExecution::new();
-        execution.push_summary(SummarizeReply::Response(response("late", FinishReason::Stop)));
-        execution.scope.cancel();
+        execution.push_summary(SummarizeReply::ResponseAfterCancellation(response("late", FinishReason::Stop)));
+        let original_history = history.clone();
         let failure = block_on(handoff(input(
             &execution, &config, &current, &history, 0, 3, None,
         )))
         .err()
         .unwrap();
         assert!(matches!(failure, CoreError::Cancelled));
-        assert!(execution.summarize_calls().is_empty());
+        assert_eq!(execution.summarize_calls().len(), 1);
+        assert_eq!(history, original_history);
     }
 
     #[test]
@@ -1052,6 +1061,8 @@ mod tests {
         let prompt = &execution.summarize_calls()[0].1.messages[0].content;
         assert!(prompt.contains("previous handoff text"));
         assert!(prompt.contains("second user message"));
+        assert!(prompt.contains("second answer"));
+        assert!(!prompt.contains("current request"), "protected suffix is not summarized");
         assert!(!prompt.contains("old unique source text"));
     }
 

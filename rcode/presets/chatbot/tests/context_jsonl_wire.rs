@@ -972,6 +972,143 @@ async fn read_tool_local_png_normalizes_once_to_canonical_tool_result_and_image_
     drop(wire);
 }
 
+/// Native compaction uses the Responses transport while the agent retains canonical tool history.
+#[tokio::test]
+async fn native_compaction_preserves_tool_pair_and_hook_privacy() {
+    fn assert_public(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                assert!(!fields.contains_key(rcode_protocol::NATIVE_COMPACTION_KEY));
+                assert!(!fields.contains_key(rcode_protocol::PROVIDER_CONTINUATION_KEY));
+                for field in fields.values() {
+                    assert_public(field);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_public(item);
+                }
+            }
+            serde_json::Value::String(text) => {
+                assert!(!text.contains(context_wire::NATIVE_OPAQUE));
+                assert!(!text.contains(context_wire::NATIVE_REASONING_OPAQUE));
+            }
+            _ => {}
+        }
+    }
+
+    let temporary = tempfile::tempdir().expect("create native wire directory");
+    std::fs::write(temporary.path().join(context_wire::TOOL_READ_PATH), "native tool result")
+        .expect("write read fixture");
+    let (provider, wire) = context_wire::spawn_native();
+    let mut config = config(temporary.path());
+    config.insert("context_management".into(), serde_json::json!({
+        "triggers": ["context_overflow"], "strategy_order": ["native"]
+    }));
+    let (engine, task) = start_engine_with_config(provider, config).await;
+    let root = engine.root_scope();
+    let controller = root.require_service::<dyn SessionController>().expect("session controller");
+    let before = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&before);
+    root.hooks().register(&rcode_protocol::hooks::LLM_BEFORE_REQUEST, 0, move |_, payload| {
+        captured.lock().unwrap().push(serde_json::to_value(&payload.request).unwrap());
+        Box::pin(async { Ok(HookOutcome::Continue) })
+    }).expect("register request hook");
+    let after = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&after);
+    root.hooks().register(&rcode_protocol::hooks::LLM_AFTER_RESPONSE, 0, move |_, payload| {
+        captured.lock().unwrap().push(serde_json::to_value(&payload.response).unwrap());
+        Box::pin(async { Ok(HookOutcome::Continue) })
+    }).expect("register response hook");
+    let mut completed = root.event_bus().subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All).unwrap();
+    let mut responses = root.event_bus().subscribe_observer(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All).unwrap();
+    let mut sent = root.event_bus().subscribe_observer(&topics::LLM_REQUEST_SENT, ScopeFilter::All).unwrap();
+    let session = SessionId::new("native-wire-session");
+    let first = submit_turn(&root, &mut completed, &session, "native-old", OLD_INPUT, vec![]).await;
+    assert_eq!(first.status, TurnCompletionStatus::Completed);
+    let original = controller.load_session_messages(&session).await.expect("load original history");
+    let second = submit_turn(&root, &mut completed, &session, "native-new", TOOL_READ_INPUT, vec![]).await;
+    assert_eq!(second.status, TurnCompletionStatus::Completed);
+    assert_eq!(second.final_content.as_deref(), Some(context_wire::ROOT_RECOVERED_RESPONSE));
+
+    let requests = wire.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[2].get("stream").is_none(), "native compact request");
+    assert_eq!(wire.paths(), vec![
+        "/v1/responses", "/v1/responses", "/v1/responses/compact",
+        "/v1/responses", "/v1/responses",
+    ]);
+    let compact_source = requests[2]["input"].as_array().expect("compact source input");
+    assert_eq!(compact_source.len(), 2);
+    assert_eq!(compact_source[0], serde_json::json!({"role":"user","content":OLD_INPUT}));
+    assert!(compact_source[1].to_string().contains(context_wire::ROOT_FIRST_RESPONSE));
+    let compacted = serde_json::json!({"type":"compaction","id":"native_compact_item",
+        "encrypted_content":context_wire::NATIVE_OPAQUE});
+    let recovered_input = requests[3]["input"].as_array().expect("recovered Responses input");
+    assert_eq!(recovered_input, &vec![
+        compacted.clone(), serde_json::json!({"role":"user","content":TOOL_READ_INPUT}),
+    ]);
+    let input = requests[4]["input"].as_array().expect("continued Responses input");
+    assert_eq!(input.len(), 5);
+    assert_eq!(&input[..2], recovered_input.as_slice());
+    assert_eq!(input[2], serde_json::json!({
+        "id":"native_reasoning","type":"reasoning","status":"completed","summary":[],
+        "encrypted_content":context_wire::NATIVE_REASONING_OPAQUE,
+    }));
+    assert_eq!(input[3], serde_json::json!({
+        "id":"native_item_call","type":"function_call","status":"completed",
+        "call_id":context_wire::NATIVE_CALL_ID,"name":"read",
+        "arguments":serde_json::json!({"path":context_wire::TOOL_READ_PATH}).to_string(),
+    }));
+    assert_eq!(input[4]["type"], "function_call_output");
+    assert_eq!(input[4]["call_id"], context_wire::NATIVE_CALL_ID);
+    assert!(input[4]["output"].as_str().unwrap().contains("native tool result"));
+
+    let history = controller.load_session_messages(&session).await.expect("load canonical history");
+    assert_eq!(history.len(), 6);
+    assert_eq!(&history[..original.len()], original.as_slice());
+    assert_eq!(history[2].content, TOOL_READ_INPUT);
+    assert_eq!(history[3].role, Role::Assistant);
+    assert_eq!(history[4].role, Role::Tool);
+    assert_eq!(history[5].content, context_wire::ROOT_RECOVERED_RESPONSE);
+    assert_eq!(input[4]["output"].as_str(), Some(history[4].content.as_str()));
+    rcode_protocol::validate_tool_history(&history).expect("canonical tool pairing");
+    assert!(history.iter().any(|message| message.tool_calls.iter().any(|call| call.id == context_wire::NATIVE_CALL_ID)));
+    assert!(history.iter().any(|message| message.tool_call_id.as_deref() == Some(context_wire::NATIVE_CALL_ID)));
+    assert!(!serde_json::to_string(&history).unwrap().contains(context_wire::NATIVE_OPAQUE));
+    let before = before.lock().unwrap();
+    let after = after.lock().unwrap();
+    assert!(before.iter().any(|request| request["messages"].as_array().is_some_and(|messages|
+        messages.iter().any(|message| message["tool_call_id"] == context_wire::NATIVE_CALL_ID))));
+    assert!(after.iter().any(|response| response["message"]["tool_calls"].as_array().is_some_and(|calls|
+        calls.iter().any(|call| call["id"] == context_wire::NATIVE_CALL_ID))));
+    for value in before.iter().chain(after.iter()) {
+        assert_public(value);
+    }
+    drop(before);
+    drop(after);
+    let response_events = responses.drain_observer_snapshot().expect("response observer");
+    let request_events = sent.drain_observer_snapshot().expect("request observer");
+    assert_eq!(responses.lagged_count(), 0);
+    assert_eq!(sent.lagged_count(), 0);
+    assert_eq!(response_events.len(), 3);
+    assert_eq!(request_events.len(), 4);
+    for (event, index) in response_events.iter().zip([1, 3, 5]) {
+        assert_eq!(event.payload.message, history[index]);
+    }
+    let tool_response = &response_events[1].payload.message;
+    assert!(tool_response.tool_calls.iter().any(|call| call.id == context_wire::NATIVE_CALL_ID));
+    let continuation = tool_response.extra.get(rcode_protocol::PROVIDER_CONTINUATION_KEY)
+        .expect("completed tool response retains native continuation");
+    assert!(continuation.to_string().contains(context_wire::NATIVE_REASONING_OPAQUE));
+    assert!(request_events.iter().all(|event| event.payload.provider == context_wire::PROVIDER_ID));
+    for event in request_events {
+        assert_public(&serde_json::to_value(event.payload.as_ref()).unwrap());
+    }
+    assert_public(&serde_json::to_value(&second).unwrap());
+    stop_engine(&root, task).await;
+}
+
 fn copy_test_directory(source: &std::path::Path, destination: &std::path::Path) {
     std::fs::create_dir_all(destination).expect("create snapshot directory");
     for entry in std::fs::read_dir(source).expect("read snapshot directory") {
