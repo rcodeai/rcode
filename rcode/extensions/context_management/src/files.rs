@@ -204,6 +204,7 @@ pub(crate) fn decode_ref(encoded: &str, scope: u64) -> CoreResult<Reference> {
     let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| error("invalid history reference"))?;
     let reference: Reference = serde_json::from_slice(&bytes).map_err(|_| error("invalid history reference"))?;
     if reference.scope != scope { return Err(error("inaccessible history reference")); }
+    if reference.kind == 'c' { return Err(error("invalid history reference")); }
     Ok(reference)
 }
 
@@ -213,11 +214,35 @@ pub(crate) fn message_json(message: &DialogMessage) -> CoreResult<String> {
     serde_json::to_string(message).map_err(|_| error("cannot serialize canonical history"))
 }
 
+#[derive(Serialize)]
+struct PublicMessage<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: &'a Option<MessageId>,
+    role: &'a rcode_protocol::Role,
+    content: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: &'a Vec<rcode_protocol::ToolCallRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: &'a Option<String>,
+    timestamp_ms: u64,
+}
+
+fn public_message_json(message: &DialogMessage) -> CoreResult<String> {
+    serde_json::to_string(&PublicMessage {
+        id: &message.id,
+        role: &message.role,
+        content: &message.content,
+        tool_calls: &message.tool_calls,
+        tool_call_id: &message.tool_call_id,
+        timestamp_ms: message.timestamp_ms,
+    }).map_err(|_| error("cannot serialize public history"))
+}
+
 /// Decodes one scoped source reference into its stable message ID and traversal scalar offset.
 #[cfg(test)]
 pub(crate) fn decode_source_reference(encoded: &str, scope: u64) -> CoreResult<(MessageId, usize)> {
     let reference = decode_ref(encoded, scope)?;
-    if !matches!((reference.kind, reference.offset), ('s', None) | ('c', Some(_))) { return Err(error("invalid source reference")); }
+    if !matches!((reference.kind, reference.offset), ('s', None) | ('p', Some(_))) { return Err(error("invalid source reference")); }
     let id = reference.id.ok_or_else(|| error("message identity unavailable"))?;
     if id.as_str().is_empty() { return Err(error("message identity unavailable")); }
     Ok((id, reference.offset.unwrap_or(0)))
@@ -234,13 +259,13 @@ pub(crate) fn source_ref(messages: &[DialogMessage], scope: u64, index: usize) -
 /// Resolves one scoped source reference to its current canonical traversal index by stable ID.
 pub(crate) fn resolve_source_reference(messages: &[DialogMessage], scope: u64, encoded: &str) -> CoreResult<usize> {
     let reference = decode_ref(encoded, scope)?;
-    if !matches!((reference.kind, reference.offset), ('s', None) | ('c', Some(_))) { return Err(error("invalid source reference")); }
+    if !matches!((reference.kind, reference.offset), ('s', None) | ('p', Some(_))) { return Err(error("invalid source reference")); }
     let id = reference.id.as_ref().filter(|id| !id.as_str().is_empty())
         .ok_or_else(|| error("message identity unavailable"))?;
     let index = message_index_by_id(messages, id)?;
     let text = message_json(&messages[index])?;
     let offset = reference.offset.unwrap_or(0);
-    if fingerprint(&text) != reference.digest || offset > text.chars().count() {
+    if fingerprint(&text) != reference.digest || offset > public_message_json(&messages[index])?.chars().count() {
         return Err(error("stale history reference"));
     }
     Ok(index)
@@ -296,14 +321,15 @@ fn history_page(messages: &[DialogMessage], scope: u64, encoded: &str) -> CoreRe
             }
             index_page(messages, scope, offset)
         }
-        's' | 'c' if (reference.kind == 's' && reference.offset.is_none()) || (reference.kind == 'c' && reference.offset.is_some()) => {
+        's' | 'p' if (reference.kind == 's' && reference.offset.is_none()) || (reference.kind == 'p' && reference.offset.is_some()) => {
             let id = reference.id.as_ref().filter(|id| !id.as_str().is_empty())
                 .ok_or_else(|| error("message identity unavailable"))?;
             let index = message_index_by_id(messages, id)?;
-            let text = message_json(&messages[index])?;
+            let canonical = message_json(&messages[index])?;
+            let text = public_message_json(&messages[index])?;
             let offset = reference.offset.unwrap_or(0);
             let total_chars = text.chars().count();
-            if fingerprint(&text) != reference.digest || offset >= total_chars {
+            if fingerprint(&canonical) != reference.digest || offset >= total_chars {
                 return Err(error("stale history reference"));
             }
             let start_byte = text.char_indices().nth(offset).map_or(text.len(), |(index, _)| index);
@@ -313,7 +339,7 @@ fn history_page(messages: &[DialogMessage], scope: u64, encoded: &str) -> CoreRe
             let next = if end_char < total_chars {
                 Some(encode_ref(&Reference {
                     scope,
-                    kind: 'c',
+                    kind: 'p',
                     id: Some(id.clone()),
                     offset: Some(end_char),
                     digest: reference.digest,
@@ -687,6 +713,9 @@ async fn read_execution(
         }
         path if path == "history" || path.starts_with("history/") => {
             if request.intent != FileOperation::Read { return Err(error("context history is read-only")); }
+            if !crate::config::parse(&execution.scope().config_store().current())?.enable_history {
+                return Err(error("context history is disabled"));
+            }
             let messages = execution.lease().load_messages(agent).await?;
             let text = if path == "history" {
                 index_page(&messages, scope_id, 0)?
@@ -824,7 +853,7 @@ mod tests {
         let mut reference = index["entries"][0]["ref"].as_str().unwrap().to_owned();
         let mut content = String::new();
         let mut end = 0;
-        let expected = message_json(&messages[0]).unwrap();
+        let expected = public_message_json(&messages[0]).unwrap();
         loop {
             let part: serde_json::Value = serde_json::from_str(&history_page(&messages, 7, &reference).unwrap()).unwrap();
             let chunk = part["content"].as_str().unwrap();
@@ -846,10 +875,13 @@ mod tests {
     fn ctx_api_02_rejects_byte_unit_history_and_trace_cursors() {
         let messages = identify(vec![DialogMessage::system("😀".repeat(2200), 1)]);
         let mut old = decode_ref(&source_ref(&messages, 7, 0).unwrap(), 7).unwrap();
+        old.kind = 'c';
         old.offset = Some(2048);
         let old = encode_ref(&old).unwrap();
         assert!(history_page(&messages, 7, &old).is_err());
         assert!(resolve_source_reference(&messages, 7, &old).is_err());
+        assert!(decode_source_reference(&old, 7).is_err());
+        assert!(rebind_reference_scope(&old, 7, 8).is_err());
         let old_trace = URL_SAFE_NO_PAD.encode(br#"{"scope":7,"generation":1,"decision":1,"ref_offset":0,"digest":0}"#);
         assert!(decode_trace_cursor(&old_trace, 7).is_err());
     }
@@ -899,6 +931,23 @@ mod tests {
         let next = index["next"].as_str().unwrap();
         messages[0].content = "changed".into();
         assert!(history_page(&messages, 7, next).is_err());
+    }
+
+    #[test]
+    fn ctx_api_02_hidden_metadata_drift_invalidates_source_and_index_cursors() {
+        let mut messages = identify((0..33).map(|i| DialogMessage::system("😀".repeat(2200), i)).collect());
+        let index: serde_json::Value = serde_json::from_str(&index_page(&messages, 7, 0).unwrap()).unwrap();
+        let source = index["entries"][0]["ref"].as_str().unwrap();
+        let index_next = index["next"].as_str().unwrap();
+        let page: serde_json::Value = serde_json::from_str(&history_page(&messages, 7, source).unwrap()).unwrap();
+        let source_next = page["next"].as_str().unwrap();
+        assert_eq!(decode_source_reference(source_next, 7).unwrap().1, SOURCE_PART_CHARS);
+        assert_eq!(resolve_source_reference(&messages, 7, source_next).unwrap(), 0);
+        messages[0].extra.insert("private".into(), serde_json::json!("changed"));
+        assert!(history_page(&messages, 7, source).is_err());
+        assert!(history_page(&messages, 7, source_next).is_err());
+        assert!(resolve_source_reference(&messages, 7, source_next).is_err());
+        assert!(history_page(&messages, 7, index_next).is_err());
     }
 
     #[test]
@@ -1322,7 +1371,13 @@ mod tests {
         use rcode_protocol::{AcceptedReplyProof, ToolCallRequest, ToolCallResult};
 
         let f = fixture();
-        let call = ToolCallRequest { id: "call-1".into(), name: "read".into(), arguments: serde_json::Map::new() };
+        let call = ToolCallRequest {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: serde_json::from_value(serde_json::json!({
+                "extra": {"native": ["😀", {"proof": "user argument"}]}
+            })).unwrap(),
+        };
         let result = ToolCallResult {
             call_id: "call-1".into(), name: "read".into(),
             output: "😀e\u{301}\"\\\n".repeat(700), is_error: false, truncated: false, images: Vec::new(),
@@ -1342,6 +1397,8 @@ mod tests {
             );
             proof.write_to_message(&mut canonical[index]).unwrap();
         }
+        canonical[2].extra.insert("unknown_private".into(), serde_json::json!("private sentinel"));
+        canonical[2].extra.insert("native".into(), serde_json::json!({"secret": "native sentinel"}));
         f.lease_a.histories.lock().unwrap().insert("agent-1".into(), canonical.clone());
         let scope_id = scope_fingerprint("session-a", "agent-1");
         let selected = source_ref(&canonical, scope_id, 3).unwrap();
@@ -1358,7 +1415,7 @@ mod tests {
         block_on(async {
             let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
             for (path, message) in references.iter().zip(&canonical[replacement.start..replacement.end]) {
-                let expected = message_json(message).unwrap();
+                let expected = public_message_json(message).unwrap();
                 let mut path = path.strip_prefix("context://").unwrap().to_owned();
                 let mut rebuilt = String::new();
                 let mut end = 0;
@@ -1378,6 +1435,14 @@ mod tests {
                     }
                 }
                 assert_eq!(rebuilt, expected);
+                let public: serde_json::Value = serde_json::from_str(&rebuilt).unwrap();
+                assert!(public.get("extra").is_none());
+                assert!(!rebuilt.contains("private sentinel"));
+                assert!(!rebuilt.contains("native sentinel"));
+                if message.tool_calls.len() == 1 {
+                    assert_eq!(public["tool_calls"][0]["arguments"]["extra"]["native"][1]["proof"], "user argument");
+                    assert_eq!(public["tool_calls"][0]["id"], "call-1");
+                }
             }
             let path = references[0].strip_prefix("context://").unwrap();
             let (foreign_scope, foreign_agent, foreign_turn) = in_turn(&f.root, "session-b", "agent-1", "turn-2");
@@ -1385,8 +1450,55 @@ mod tests {
             f.runtime.deny_open.store(true, Ordering::SeqCst);
             assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_err());
             f.runtime.deny_open.store(false, Ordering::SeqCst);
-            f.lease_a.histories.lock().unwrap().get_mut("agent-1").unwrap()[replacement.start].content.push('!');
+            f.lease_a.histories.lock().unwrap().get_mut("agent-1").unwrap()[replacement.start].extra.insert("drift".into(), serde_json::json!(true));
             assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_err());
+        });
+    }
+
+    #[test]
+    fn ctx_api_02_history_switch_admits_each_local_and_qualified_read() {
+        let f = fixture();
+        register_child(&f.lease_a, "agent-2");
+        let mut messages = vec![DialogMessage::user("😀\"".repeat(2200), 1)];
+        messages.extend((1..33).map(|i| DialogMessage::system(format!("message {i}"), i)));
+        let messages = identify(messages);
+        f.lease_a.histories.lock().unwrap().insert("agent-1".into(), messages.clone());
+        f.lease_a.histories.lock().unwrap().insert("agent-2".into(), messages);
+        *f.trace.lock().unwrap() = Some(Arc::new(trace_sample(1, None)));
+        let (root, authority) = Scope::new_root_with_config_source(Default::default());
+        root.register_service::<dyn ContextRuntime>(f.runtime.clone()).unwrap();
+        root.register_service::<dyn ContextManager>(Arc::new(crate::Manager)).unwrap();
+        root.config_store().freeze_startup().unwrap();
+        let pinned = root.fork_pinned();
+        let (scope, agent, turn) = in_turn(&pinned, "session-a", "agent-1", "turn-1");
+        block_on(async {
+            let mut paths = Vec::new();
+            for base in ["history", "agent/agent-2/history"] {
+                let index = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, base)).await.unwrap().unwrap();
+                let index: serde_json::Value = serde_json::from_str(&index.text).unwrap();
+                let source = format!("{base}/{}", index["entries"][0]["ref"].as_str().unwrap());
+                let page = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &source)).await.unwrap().unwrap();
+                let page: serde_json::Value = serde_json::from_str(&page.text).unwrap();
+                paths.push(base.to_owned());
+                paths.push(source);
+                paths.push(format!("{base}/{}", index["next"].as_str().unwrap()));
+                paths.push(format!("{base}/{}", page["next"].as_str().unwrap()));
+            }
+            let document = |enabled| serde_json::json!({"context_management": {"enable_history": enabled}})
+                .as_object().unwrap().clone();
+            authority.propose_reload(&root, document(false)).await.unwrap();
+            let loaded = f.lease_a.messages_loaded.load(Ordering::SeqCst);
+            for path in &paths {
+                assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_err(), "{path}");
+            }
+            assert_eq!(f.lease_a.messages_loaded.load(Ordering::SeqCst), loaded);
+            for path in ["notes", "usage", "trace", "agent/agent-2/notes", "agent/agent-2/usage"] {
+                assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_ok(), "{path}");
+            }
+            authority.propose_reload(&root, document(true)).await.unwrap();
+            for path in &paths {
+                assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_ok(), "{path}");
+            }
         });
     }
 
@@ -1444,7 +1556,7 @@ mod tests {
                     &vreq(&agent_a1, &turn_a1, FileOperation::Read, &format!("history/{reference}")),
                 ).await.unwrap().unwrap();
                 let page: serde_json::Value = serde_json::from_str(&source.text).unwrap();
-                assert_eq!(page["content"].as_str().unwrap(), message_json(expected).unwrap());
+                assert_eq!(page["content"].as_str().unwrap(), public_message_json(expected).unwrap());
                 assert!(page["next"].is_null());
             }
 
@@ -2171,7 +2283,7 @@ mod tests {
         seed_state(&f.lease_a, "root-a", 1, "root notes", Some(observation_root.clone()), 5);
         let root_messages = identify(vec![DialogMessage::user("root task", 11)]);
         f.lease_a.histories.lock().unwrap().insert("root-a".to_owned(), root_messages.clone());
-        let mut page_messages = vec![DialogMessage::system("😀".repeat(1200), 20)];
+        let mut page_messages = vec![DialogMessage::system("😀".repeat(2200), 20)];
         page_messages.extend((1..33).map(|i| DialogMessage::system(format!("page message {i}"), 20 + i as u64)));
         let page_messages = identify(page_messages);
         f.lease_a.histories.lock().unwrap().insert("agent-page".to_owned(), page_messages.clone());
@@ -2230,7 +2342,7 @@ mod tests {
             let peer_ref = entries[0]["ref"].as_str().unwrap().to_owned();
             let peer_source = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-2/history/{peer_ref}"))).await.unwrap().unwrap();
             let peer_source_page: serde_json::Value = serde_json::from_str(&peer_source.text).unwrap();
-            assert_eq!(peer_source_page["content"].as_str().unwrap(), message_json(&f.messages_a2[0]).unwrap());
+            assert_eq!(peer_source_page["content"].as_str().unwrap(), public_message_json(&f.messages_a2[0]).unwrap());
 
             // Target-bound refs/cursors never cross callers or targets.
             let self_index: serde_json::Value = serde_json::from_str(&history.text).unwrap();
@@ -2278,7 +2390,7 @@ mod tests {
                 }
             }
             assert!(parts > 1, "long source must paginate");
-            assert_eq!(content, message_json(&page_messages[0]).unwrap());
+            assert_eq!(content, public_message_json(&page_messages[0]).unwrap());
 
             // Session root selected through execution.root_agent_id is readable even when it is
             // neither the caller nor registered in the child map.
@@ -2296,7 +2408,7 @@ mod tests {
             let root_ref = root_index["entries"][0]["ref"].as_str().unwrap().to_owned();
             let root_source = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/root-a/history/{root_ref}"))).await.unwrap().unwrap();
             let root_source_page: serde_json::Value = serde_json::from_str(&root_source.text).unwrap();
-            assert_eq!(root_source_page["content"].as_str().unwrap(), message_json(&root_messages[0]).unwrap());
+            assert_eq!(root_source_page["content"].as_str().unwrap(), public_message_json(&root_messages[0]).unwrap());
             let root_trace = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/root-a/trace")).await.unwrap().unwrap();
             assert_eq!(serde_json::from_str::<serde_json::Value>(&root_trace.text).unwrap()["generation"], 22);
         });

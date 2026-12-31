@@ -236,6 +236,7 @@ mod tests {
             .map(|field| field.path.as_str())
             .collect();
         let expected_context_fields = [
+            "context_management.enable_history",
             "context_management.triggers",
             "context_management.strategy_order",
             "context_management.threshold",

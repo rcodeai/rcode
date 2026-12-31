@@ -71,9 +71,9 @@
 
 **Four classes:** **Implemented / Evidence**: `[x]` records completed work with existing evidence; unchecked `Evidence` awaits verification of approved behavior. **Gap**: concrete proposed work or evaluation needing applicable approval. **Deferred**: optional future work requiring demonstrated need and approval. **Historical**: retired, unboxed and not a completion claim.
 
-### Next Context focus
+### Context focus
 
-C67: verify or close concrete gaps in bounded exact authorized lookup, provenance, opt-out and private metadata protection.
+No remaining planned priority for this retrieval group; C63–C66 remain deferred.
 
 ### Concrete gaps and optional future proposals
 
@@ -187,13 +187,13 @@ Historical entries below retain their IDs and rationale without active checkboxe
 
 ### Exact Scoped Retrieval
 
-- [x] C61 — Evidence (after: C28, C22) Focused `c61_c62`, `ctx_api_02`, history and trace tests verify a real prune marker resolves through authorized `ContextFiles.read` to exact canonical history, including omitted source units; scoped, stale and denied references fail closed.
-- [x] C62 — Evidence (after: C61) The focused retrieval tests verify exact source provenance and scalar `start_char`, `end_char` and `total_chars` bounds across 2048-character pages, separately from tool clipping and frontend pagination; injection is not required.
+- [x] C61 — Evidence (after: C28, C22) Focused `c61_c62`, `ctx_api_02`, history and trace tests verify a real prune marker resolves through authorized `ContextFiles.read` to the exact public source view under canonical validation, including omitted source units; scoped, stale and denied references fail closed.
+- [x] C62 — Evidence (after: C61) The focused retrieval tests verify public source provenance and scalar `start_char`, `end_char` and `total_chars` bounds across 2048-character pages, separately from tool clipping and frontend pagination; injection is not required.
 - [ ] C63 — Deferred (optional, after: C61) Consider metadata filters and term search only for demonstrated need; an index is not required for exact retrieval.
 - [ ] C64 — Deferred (optional, after: C61) Consider bounded symbol lookup only for demonstrated need; exact source ranges remain available without an index.
 - [ ] C65 — Deferred (optional, after: C63) If an index is justified and approved, prevent stale edited or deleted content from being returned.
 - [ ] C66 — Deferred (optional, after: C61) Consider opt-in semantic retrieval only for demonstrated need and separate approval; default remains exact-only.
-- [ ] C67 — Gap (after: C61, C62) Verify or close concrete gaps in bounded exact authorized lookup, provenance, opt-out and private metadata protection; ranking and automatic injection are not required.
+- [x] C67 — Evidence (after: C61, C62) User-approved `CTX-API-01..02` and focused tests verify bounded authorized public lookup and provenance, private metadata protection, metadata-only drift and stale cursors, qualified Unicode pages, and independent bindings. `enable_history` defaults to true; NextUse off/on is verified for local and qualified history, alongside validation and docs introspection. Ranking and automatic injection are not required.
 
 ### Strategy Orchestration
 

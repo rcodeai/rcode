@@ -2080,13 +2080,14 @@ mod tests {
     }
 
     #[test]
-    fn ctx_acc_03_projection_binding_ignores_only_triggers_across_reload_and_rollover() {
+    fn ctx_acc_03_projection_binding_ignores_triggers_and_history_across_reload_and_rollover() {
         let canonical = history();
         let request = canonical.clone();
         let target = model();
-        let enabled = serde_json::to_value(crate::config::ContextConfig::default()).unwrap();
+        let mut enabled = serde_json::to_value(crate::config::ContextConfig::default()).unwrap();
+        enabled.as_object_mut().unwrap().remove("enable_history");
         let disabled = serde_json::to_value(
-            crate::config::parse_section(Some(&json!({"triggers": []}))).unwrap(),
+            crate::config::parse_section(Some(&json!({"triggers": [], "enable_history": false}))).unwrap(),
         )
         .unwrap();
         let other = serde_json::to_value(

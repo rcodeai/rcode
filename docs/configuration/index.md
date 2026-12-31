@@ -117,7 +117,9 @@ These sections support partial TOML tables: include only the values you want to 
 
 A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 
-`[context_management]` is an optional partial section whose seven settings are independently registered under that grouping prefix with next-use timing; `triggers`, `strategy_order`, `threshold`, `output_reserve_ratio`, and `recovery_target_ratio` have built-in defaults, while `threshold_tokens` and `summary_target` stay absent unless set. Data storage has no `[data_store]` configuration section: the data root is bootstrap-only, and removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown. See [data store](/configuration/data-store) and [context management](/configuration/context-management).
+`[context_management]` is an optional partial section whose eight settings are independently registered under that grouping prefix with next-use timing. `enable_history` defaults to `true`; `triggers`, `strategy_order`, `threshold`, `output_reserve_ratio`, and `recovery_target_ratio` also have built-in defaults. `threshold_tokens` and `summary_target` stay absent unless set. See [context management](/configuration/context-management).
+
+Data storage has no `[data_store]` configuration section: the data root is bootstrap-only, and removed `data_store.shared_dir` and `data_store.local_dir` keys are rejected as unknown. See [data store](/configuration/data-store).
 
 `[skills]` is an optional partial section; see [Agent runtime](/configuration/agent-runtime#prompt-contributions-and-skills) for its global `enabled` switch.
 

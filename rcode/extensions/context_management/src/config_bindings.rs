@@ -5,6 +5,7 @@ use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, Core
 use crate::config::{self, ContextConfig};
 use crate::planner;
 
+const ENABLE_HISTORY_FIELD: FieldKey = FieldKey::new("enable_history");
 const TRIGGERS_FIELD: FieldKey = FieldKey::new("triggers");
 const STRATEGY_ORDER_FIELD: FieldKey = FieldKey::new("strategy_order");
 const THRESHOLD_FIELD: FieldKey = FieldKey::new("threshold");
@@ -13,6 +14,7 @@ const OUTPUT_RESERVE_RATIO_FIELD: FieldKey = FieldKey::new("output_reserve_ratio
 const RECOVERY_TARGET_RATIO_FIELD: FieldKey = FieldKey::new("recovery_target_ratio");
 const SUMMARY_TARGET_FIELD: FieldKey = FieldKey::new("summary_target");
 
+const ENABLE_HISTORY_PATH: FieldPath = FieldPath::new(&["context_management", "enable_history"]);
 const TRIGGERS_PATH: FieldPath = FieldPath::new(&["context_management", "triggers"]);
 const STRATEGY_ORDER_PATH: FieldPath = FieldPath::new(&["context_management", "strategy_order"]);
 const THRESHOLD_PATH: FieldPath = FieldPath::new(&["context_management", "threshold"]);
@@ -21,6 +23,8 @@ const OUTPUT_RESERVE_RATIO_PATH: FieldPath = FieldPath::new(&["context_managemen
 const RECOVERY_TARGET_RATIO_PATH: FieldPath = FieldPath::new(&["context_management", "recovery_target_ratio"]);
 const SUMMARY_TARGET_PATH: FieldPath = FieldPath::new(&["context_management", "summary_target"]);
 
+const ENABLE_HISTORY_DEFAULT: FactKey<bool> = FactKey::new("context_management.enable_history.default");
+const ENABLE_HISTORY: FactKey<bool> = FactKey::new("context_management.enable_history.final");
 const TRIGGERS_DEFAULT: FactKey<Vec<String>> = FactKey::new("context_management.triggers.default");
 const TRIGGERS: FactKey<Vec<String>> = FactKey::new("context_management.triggers.final");
 const STRATEGY_ORDER_DEFAULT: FactKey<Vec<String>> = FactKey::new("context_management.strategy_order.default");
@@ -34,6 +38,7 @@ const RECOVERY_TARGET_RATIO_DEFAULT: FactKey<f64> = FactKey::new("context_manage
 const RECOVERY_TARGET_RATIO: FactKey<f64> = FactKey::new("context_management.recovery_target_ratio.final");
 const SUMMARY_TARGET: FactKey<Option<String>> = FactKey::new("context_management.summary_target.final");
 
+const ENABLE_HISTORY_PRESENTATION: PresentationKey = PresentationKey::new("context_management.enable_history", ENABLE_HISTORY_PATH);
 const TRIGGERS_PRESENTATION: PresentationKey = PresentationKey::new("context_management.triggers", TRIGGERS_PATH);
 const STRATEGY_ORDER_PRESENTATION: PresentationKey = PresentationKey::new("context_management.strategy_order", STRATEGY_ORDER_PATH);
 const THRESHOLD_PRESENTATION: PresentationKey = PresentationKey::new("context_management.threshold", THRESHOLD_PATH);
@@ -65,6 +70,8 @@ const THRESHOLD_TOKENS_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
     rule: Some("takes precedence over threshold ratio when set"),
 });
 const SUMMARY_TARGET_SYNTAX: InputSyntax = InputSyntax::ConstrainedString("complete physical model target or @preset");
+
+const ENABLE_HISTORY_GUIDE: &str = "Enable scoped context history reads. Disabling history does not change stored history or compaction.";
 
 const TRIGGERS_GUIDE: &str = r#"# Automatic context triggers
 
@@ -246,6 +253,7 @@ fn owner_declaration() -> OwnerDeclaration {
         PartialSection::FillFieldDefaults,
         UnknownFields::Reject,
         vec![
+            defaulted_field_declaration(ENABLE_HISTORY_FIELD, ENABLE_HISTORY_PATH, ENABLE_HISTORY.id(), ENABLE_HISTORY_DEFAULT.id()),
             defaulted_field_declaration(TRIGGERS_FIELD, TRIGGERS_PATH, TRIGGERS.id(), TRIGGERS_DEFAULT.id()),
             defaulted_field_declaration(STRATEGY_ORDER_FIELD, STRATEGY_ORDER_PATH, STRATEGY_ORDER.id(), STRATEGY_ORDER_DEFAULT.id()),
             defaulted_field_declaration(THRESHOLD_FIELD, THRESHOLD_PATH, THRESHOLD.id(), THRESHOLD_DEFAULT.id()),
@@ -296,6 +304,10 @@ fn defaulted_field_declaration(key: FieldKey, path: FieldPath, final_value: Fact
 
 fn register_facts(owner: &OwnerRegistration) -> CoreResult<()> {
     let context = || ConfigResolutionContext::new(None);
+    owner.register_fact(FactDeclaration::new(ENABLE_HISTORY_DEFAULT, context(), [], [], |_, _| Ok(ContextConfig::default().enable_history)))?;
+    owner.register_fact(FactDeclaration::new(ENABLE_HISTORY, context(), [ENABLE_HISTORY_FIELD], [InputDeclaration::required(ENABLE_HISTORY_DEFAULT)], |candidate, inputs| {
+        defaulted_field(candidate, &ENABLE_HISTORY_FIELD, &ENABLE_HISTORY_DEFAULT, inputs, config::parse_enable_history_field)
+    }))?;
     owner.register_fact(FactDeclaration::new(TRIGGERS_DEFAULT, context(), [], [], |_, _| Ok(ContextConfig::default().triggers)))?;
     owner.register_fact(FactDeclaration::new(TRIGGERS, context(), [TRIGGERS_FIELD], [InputDeclaration::required(TRIGGERS_DEFAULT)], |candidate, inputs| {
         defaulted_field(candidate, &TRIGGERS_FIELD, &TRIGGERS_DEFAULT, inputs, config::parse_triggers_field)
@@ -326,6 +338,12 @@ fn register_facts(owner: &OwnerRegistration) -> CoreResult<()> {
 }
 
 fn register_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
+    owner.register_presentation(PresentationDeclaration::new(
+        ENABLE_HISTORY_PRESENTATION,
+        "enable scoped context history reads",
+        [ENABLE_HISTORY.id(), ENABLE_HISTORY_DEFAULT.id()],
+        [ENABLE_HISTORY_FIELD],
+    ).with_syntax(InputSyntax::Bool).with_guide(ENABLE_HISTORY_GUIDE))?;
     owner.register_presentation(PresentationDeclaration::new(
         TRIGGERS_PRESENTATION,
         "choose which automatic context management triggers are enabled",
@@ -408,7 +426,9 @@ fn optional_field<T: Clone + Send + Sync + 'static>(
 
 fn present(payload: &mut ConfigPresentationPayload, owner: &OwnerRegistration) -> CoreResult<()> {
     let key = *payload.request().metadata.key();
-    if key == TRIGGERS_PRESENTATION {
+    if key == ENABLE_HISTORY_PRESENTATION {
+        project_row(payload, owner, key, &ENABLE_HISTORY_FIELD, Some(&ENABLE_HISTORY_DEFAULT), &ENABLE_HISTORY, |value| SafeDisplayValue::boolean(*value))
+    } else if key == TRIGGERS_PRESENTATION {
         project_row(payload, owner, key, &TRIGGERS_FIELD, Some(&TRIGGERS_DEFAULT), &TRIGGERS, project_strings)
     } else if key == STRATEGY_ORDER_PRESENTATION {
         project_row(payload, owner, key, &STRATEGY_ORDER_FIELD, Some(&STRATEGY_ORDER_DEFAULT), &STRATEGY_ORDER, project_strings)
@@ -582,9 +602,9 @@ mod tests {
     }
 
     #[test]
-    fn declares_seven_exact_leaf_fields_with_independent_metadata() {
+    fn declares_eight_exact_leaf_fields_with_independent_metadata() {
         let declaration = owner_declaration();
-        assert_eq!(declaration.fields.len(), 7);
+        assert_eq!(declaration.fields.len(), 8);
         let fields: Vec<(&str, &FieldPath, bool, FieldAbsent, FieldNull)> = declaration
             .fields
             .iter()
@@ -598,8 +618,9 @@ mod tests {
                 )
             })
             .collect();
-        let defaults = [true, true, true, false, true, true, false];
+        let defaults = [true, true, true, true, false, true, true, false];
         let expected = [
+            ("enable_history", FieldPath::new(&["context_management", "enable_history"])),
             ("triggers", FieldPath::new(&["context_management", "triggers"])),
             ("strategy_order", FieldPath::new(&["context_management", "strategy_order"])),
             ("threshold", FieldPath::new(&["context_management", "threshold"])),
@@ -631,7 +652,7 @@ mod tests {
 
         let (_, graph) = setup(json!({}));
         let metadata: Vec<_> = graph.presentation_metadata_iter().cloned().collect();
-        assert_eq!(metadata.len(), 7);
+        assert_eq!(metadata.len(), 8);
         for metadata in &metadata {
             assert!(metadata.key().path().segments().len() == 2);
             assert_eq!(metadata.key().path().segments()[0], "context_management");
@@ -641,6 +662,8 @@ mod tests {
             assert!(metadata.member_selection().is_none());
             assert!(metadata.syntax().is_some());
         }
+        let history = metadata.iter().find(|metadata| metadata.key().name() == "context_management.enable_history").unwrap();
+        assert!(matches!(history.syntax(), Some(InputSyntax::Bool)));
         let threshold_tokens = metadata
             .iter()
             .find(|metadata| metadata.key().name() == "context_management.threshold_tokens")
@@ -663,6 +686,32 @@ mod tests {
         };
         assert_eq!(triggers.min_items, None);
         assert!(triggers.unique);
+    }
+
+    #[test]
+    fn history_presentation_reports_default_effective_and_source() {
+        let flags = SourceFlags { file: true, ..SourceFlags::default() };
+        let (scope, graph) = setup(json!({"enable_history": false}));
+        let rows = rows_for(&scope, &graph, &[("context_management.enable_history", Some(flags))]);
+        let history = row(&rows, "context_management.enable_history");
+        assert_eq!(history.default, Disclosure::Known(Some(SafeDisplayValue::boolean(true))));
+        assert_eq!(history.effective, Disclosure::Known(SafeDisplayValue::boolean(false)));
+        assert_eq!(history.apply, Disclosure::Known(ApplyTiming::NextUse));
+        assert_eq!(history.source, Disclosure::Known(flags));
+    }
+
+    #[test]
+    fn history_reload_commits_valid_values_and_rejects_invalid_candidate() {
+        let (scope, authority) = Scope::new_root_with_config_source(document(json!({})));
+        register(&scope).unwrap();
+        scope.config_store().freeze_startup().unwrap();
+        assert!(config::parse(&scope.config()).unwrap().enable_history);
+        block_on(authority.propose_reload(&scope, document(json!({"enable_history": false})))).unwrap();
+        assert!(!config::parse(&scope.config()).unwrap().enable_history);
+        assert!(block_on(authority.propose_reload(&scope, document(json!({"enable_history": "true"})))).is_err());
+        assert!(!config::parse(&scope.config()).unwrap().enable_history);
+        block_on(authority.propose_reload(&scope, document(json!({"enable_history": true})))).unwrap();
+        assert!(config::parse(&scope.config()).unwrap().enable_history);
     }
 
     #[test]
@@ -854,6 +903,9 @@ mod tests {
     #[test]
     fn validation_preserves_partial_section_and_cross_field_errors() {
         let cases = [
+            (json!({"enable_history": false}), true),
+            (json!({"enable_history": "false"}), false),
+            (json!({"enable_history": null}), false),
             (json!({"triggers": []}), true),
             (json!({"threshold": 0.8}), true),
             (json!({"threshold_tokens": "120k"}), true),

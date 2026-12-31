@@ -2209,6 +2209,7 @@ mod unix {
             &config,
             concat!(
                 "\n[context_management]\n",
+                "enable_history = true\n",
                 "triggers = [\"usage_threshold\"]\n",
                 "strategy_order = [\"incremental_summary\"]\n",
                 "threshold = 0.8\n",
@@ -2688,6 +2689,7 @@ mod unix {
             "context_management must show individual settings, not one section row: {context_content}"
         );
         for field in [
+            "enable_history",
             "triggers",
             "strategy_order",
             "threshold",

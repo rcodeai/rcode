@@ -7,7 +7,7 @@ description: Inspect usage, compact requests, use context virtual files, and nor
 
 `rcode-context-management` adds usage inspection, reversible request compaction, scoped context virtual files, and image normalization. Chatbot and daemon include it. Without this extension, text-only operation works, no `/context`, `/compact`, or `context://` provider exists, and image-bearing requests fail explicitly.
 
-The optional `context_management` section supports partial fields. Its seven settings are registered independently beneath the `context_management` grouping prefix with next-use timing; the section itself is not a registered setting. `threshold_tokens` and `summary_target` have no built-in default and stay absent when omitted. Unknown keys, invalid ratios, malformed targets, and unknown or duplicate triggers are rejected. Use `/config show context_management.<field>` (for example `/config show context_management.threshold`) to inspect an individual setting; with the configuration loader composed, `config://values/context_management.<field>` exposes the same exact setting.
+The optional `context_management` section supports partial fields. Its eight settings are registered independently beneath the `context_management` grouping prefix with next-use timing; the section itself is not a registered setting. `threshold_tokens` and `summary_target` have no built-in default and stay absent when omitted. Unknown keys, invalid ratios, malformed targets, and unknown or duplicate triggers are rejected. Use `/config show context_management.<field>` or `config://values/context_management.<field>` to inspect an individual setting.
 
 <ConfigSectionTable section="context_management" />
 
@@ -15,6 +15,7 @@ The optional `context_management` section supports partial fields. Its seven set
 
 | Field | Default | Meaning |
 | --- | --- | --- |
+| `enable_history` | `true` | Allow scoped history index, source, and continuation reads. |
 | `triggers` | `["usage_threshold", "context_overflow"]` | Ordered automatic compaction triggers; `[]` disables all automatic compaction. |
 | `strategy_order` | `["native", "incremental_summary"]` | Ordered compaction strategy names. |
 | `threshold` | `0.90` | Usage-threshold trigger as a fraction of input budget. |
@@ -108,6 +109,12 @@ The extension registers the `context://` virtual-file provider. Standard [virtua
 `context://agent/<id>/{history,usage,notes,trace}` selects the session root or a registered child of the caller's session; any session agent may read it using the same suffixes, paging, and target-bound references or cursors. Open the caller's execution, validate the target on that session, and keep policy checks on the requested path. Reject invalid or unknown targets. Unqualified paths retain their normal behavior.
 
 The selected namespace is read-only, including explicit self: history, usage, notes, and trace refuse writes and edits. Each operation uses only the caller's existing lease, never acquires a second lease, and never consumes the target agent's messages. For example: `context://agent/agent-amber-river-stone/history`, `context://agent/<root-id>/usage`, `context://agent/<id>/notes`, and `context://agent/<id>/trace/<cursor>`.
+
+`enable_history = false` denies unqualified and agent-qualified history index, source, and continuation reads, including references and cursors issued earlier. The change applies on the next admitted read without unregistering the provider. Re-enabling permits newly admitted reads under normal scope and policy checks. Canonical history, compaction, projections, usage, trace, and notes are unaffected.
+
+History index and source content expose only `id`, `role`, `content`, `tool_calls`, `tool_call_id`, and `timestamp_ms`. Tool call IDs, names, arguments, and tool-result content are preserved; `extra` and other private metadata are excluded. This public projection does not change stored history or source validation.
+
+Source parts use zero-based, half-open Unicode scalar offsets into compact serialized public JSON, including escaping, and contain at most 2048 scalar values. Stale or foreign references and continuations fail explicitly. Cursors using older incompatible units or offsets into the former canonical serialization are rejected rather than restarted or reinterpreted.
 
 Unqualified history, usage, and trace are read-only. Notes accept normal virtual-file writes and edits with version checks; an oversized or stale write fails atomically. Notes survive projection invalidation.
 

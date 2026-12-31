@@ -9,6 +9,8 @@ pub(crate) const TRIGGER_CONTEXT_OVERFLOW: &str = "context_overflow";
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ContextConfig {
+    #[serde(skip_serializing)]
+    pub(crate) enable_history: bool,
     pub(crate) triggers: Vec<String>,
     pub(crate) strategy_order: Vec<String>,
     pub(crate) threshold: f64,
@@ -27,10 +29,7 @@ impl ContextConfig {
     }
 }
 
-/// Compares serialized projection bindings while ignoring only the `triggers` field.
-///
-/// Triggers govern automatic entry points and target feedback, not projection identity or
-/// content. Every other configuration field remains binding-invalidating.
+/// Compares projection bindings while ignoring admission and automatic trigger policy.
 pub(crate) fn binding_config_matches(
     stored: &serde_json::Value,
     current: &serde_json::Value,
@@ -41,21 +40,22 @@ pub(crate) fn binding_config_matches(
     };
     let stored_fields = stored_object
         .keys()
-        .filter(|key| key.as_str() != "triggers")
+        .filter(|key| !matches!(key.as_str(), "triggers" | "enable_history"))
         .count();
     let current_fields = current_object
         .keys()
-        .filter(|key| key.as_str() != "triggers")
+        .filter(|key| !matches!(key.as_str(), "triggers" | "enable_history"))
         .count();
     stored_fields == current_fields
         && stored_object.iter().all(|(key, value)| {
-            key.as_str() == "triggers" || current_object.get(key) == Some(value)
+            matches!(key.as_str(), "triggers" | "enable_history") || current_object.get(key) == Some(value)
         })
 }
 
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
+            enable_history: true,
             triggers: vec![TRIGGER_USAGE_THRESHOLD.into(), TRIGGER_CONTEXT_OVERFLOW.into()],
             strategy_order: crate::planner::strategy_names(),
             threshold: 0.90,
@@ -173,6 +173,10 @@ fn valid_summary_target(target: &str) -> bool {
     }
 }
 
+pub(crate) fn parse_enable_history_field(raw: &serde_json::Value) -> Result<bool, ConfigDiagnostic> {
+    raw.as_bool().ok_or_else(|| diagnostic("enable_history", "use a boolean"))
+}
+
 pub(crate) fn parse_triggers_field(raw: &serde_json::Value) -> Result<Vec<String>, ConfigDiagnostic> {
     let triggers: Vec<String> = serde_json::from_value(raw.clone())
         .map_err(|_| diagnostic("triggers", "use a unique list of known trigger names, possibly empty"))?;
@@ -215,6 +219,17 @@ pub(crate) fn parse_summary_target_field(raw: &serde_json::Value) -> Result<Stri
 mod tests {
     use super::{parse_section, TRIGGER_CONTEXT_OVERFLOW, TRIGGER_USAGE_THRESHOLD};
     use serde_json::json;
+
+    #[test]
+    fn enable_history_defaults_to_true_and_requires_boolean() {
+        assert!(parse_section(None).unwrap().enable_history);
+        assert!(parse_section(Some(&json!({}))).unwrap().enable_history);
+        assert!(!parse_section(Some(&json!({"enable_history": false}))).unwrap().enable_history);
+        assert!(parse_section(Some(&json!({"enable_history": true}))).unwrap().enable_history);
+        for value in [json!(null), json!("false"), json!(0)] {
+            assert!(parse_section(Some(&json!({"enable_history": value}))).is_err());
+        }
+    }
 
     #[test]
     fn defaults_and_partial_fields_are_independent() {
@@ -282,12 +297,19 @@ mod tests {
     }
 
     #[test]
-    fn binding_config_matches_ignores_only_triggers() {
+    fn binding_config_matches_ignores_triggers_and_history_admission() {
         let enabled = serde_json::to_value(super::ContextConfig::default()).unwrap();
         let disabled =
             serde_json::to_value(parse_section(Some(&json!({"triggers": []}))).unwrap()).unwrap();
         assert!(super::binding_config_matches(&enabled, &disabled));
         assert!(super::binding_config_matches(&disabled, &enabled));
+        let mut history_disabled = serde_json::to_value(parse_section(Some(&json!({"enable_history": false}))).unwrap()).unwrap();
+        history_disabled["enable_history"] = json!(false);
+        let mut legacy = enabled.clone();
+        legacy.as_object_mut().unwrap().remove("enable_history");
+        for (stored, current) in [(&legacy, &enabled), (&legacy, &history_disabled), (&enabled, &history_disabled), (&history_disabled, &enabled)] {
+            assert!(super::binding_config_matches(stored, current));
+        }
 
         let legacy_without_triggers = json!({"threshold": 0.9});
         let mut current_with_triggers = legacy_without_triggers.clone();
