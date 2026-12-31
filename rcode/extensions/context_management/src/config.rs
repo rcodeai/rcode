@@ -27,6 +27,32 @@ impl ContextConfig {
     }
 }
 
+/// Compares serialized projection bindings while ignoring only the `triggers` field.
+///
+/// Triggers govern automatic entry points and target feedback, not projection identity or
+/// content. Every other configuration field remains binding-invalidating.
+pub(crate) fn binding_config_matches(
+    stored: &serde_json::Value,
+    current: &serde_json::Value,
+) -> bool {
+    let (Some(stored_object), Some(current_object)) = (stored.as_object(), current.as_object())
+    else {
+        return stored == current;
+    };
+    let stored_fields = stored_object
+        .keys()
+        .filter(|key| key.as_str() != "triggers")
+        .count();
+    let current_fields = current_object
+        .keys()
+        .filter(|key| key.as_str() != "triggers")
+        .count();
+    stored_fields == current_fields
+        && stored_object.iter().all(|(key, value)| {
+            key.as_str() == "triggers" || current_object.get(key) == Some(value)
+        })
+}
+
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
@@ -103,15 +129,13 @@ fn resolve_threshold_tokens(raw: &serde_json::Value) -> Result<u64, ConfigDiagno
 }
 
 fn validate_triggers(triggers: &[String]) -> Result<(), ConfigDiagnostic> {
-    if triggers.is_empty()
-        || triggers.iter().enumerate().any(|(index, trigger)| {
-            !matches!(trigger.as_str(), TRIGGER_USAGE_THRESHOLD | TRIGGER_CONTEXT_OVERFLOW)
-                || triggers[..index].contains(trigger)
-        })
-    {
+    if triggers.iter().enumerate().any(|(index, trigger)| {
+        !matches!(trigger.as_str(), TRIGGER_USAGE_THRESHOLD | TRIGGER_CONTEXT_OVERFLOW)
+            || triggers[..index].contains(trigger)
+    }) {
         return Err(diagnostic(
             "triggers",
-            "use a nonempty unique list of known trigger names",
+            "use a unique list of known trigger names, possibly empty",
         ));
     }
     Ok(())
@@ -151,7 +175,7 @@ fn valid_summary_target(target: &str) -> bool {
 
 pub(crate) fn parse_triggers_field(raw: &serde_json::Value) -> Result<Vec<String>, ConfigDiagnostic> {
     let triggers: Vec<String> = serde_json::from_value(raw.clone())
-        .map_err(|_| diagnostic("triggers", "use a nonempty unique list of known trigger names"))?;
+        .map_err(|_| diagnostic("triggers", "use a unique list of known trigger names, possibly empty"))?;
     validate_triggers(&triggers)?;
     Ok(triggers)
 }
@@ -219,12 +243,15 @@ mod tests {
         let only_threshold = parse_section(Some(&json!({"triggers": ["usage_threshold"]}))).unwrap();
         assert!(only_threshold.trigger_enabled(TRIGGER_USAGE_THRESHOLD));
         assert!(!only_threshold.trigger_enabled(TRIGGER_CONTEXT_OVERFLOW));
+        let none = parse_section(Some(&json!({"triggers": []}))).unwrap();
+        assert!(none.triggers.is_empty());
+        assert!(!none.trigger_enabled(TRIGGER_USAGE_THRESHOLD));
+        assert!(!none.trigger_enabled(TRIGGER_CONTEXT_OVERFLOW));
     }
 
     #[test]
     fn rejects_invalid_policy_and_targets() {
         for value in [
-            json!({"triggers": []}),
             json!({"triggers": ["unknown"]}),
             json!({"triggers": ["usage_threshold", "usage_threshold"]}),
             json!({"triggers": ["context_overflow", "bad"]}),
@@ -252,5 +279,44 @@ mod tests {
         }
         assert!(parse_section(Some(&json!({"summary_target": "@fast"}))).is_ok());
         assert!(parse_section(Some(&json!({"summary_target": "provider/model:default"}))).is_ok());
+    }
+
+    #[test]
+    fn binding_config_matches_ignores_only_triggers() {
+        let enabled = serde_json::to_value(super::ContextConfig::default()).unwrap();
+        let disabled =
+            serde_json::to_value(parse_section(Some(&json!({"triggers": []}))).unwrap()).unwrap();
+        assert!(super::binding_config_matches(&enabled, &disabled));
+        assert!(super::binding_config_matches(&disabled, &enabled));
+
+        let legacy_without_triggers = json!({"threshold": 0.9});
+        let mut current_with_triggers = legacy_without_triggers.clone();
+        current_with_triggers["triggers"] = json!([]);
+        assert!(super::binding_config_matches(
+            &legacy_without_triggers,
+            &current_with_triggers
+        ));
+
+        for (field, value) in [
+            ("strategy_order", json!(["incremental_summary"])),
+            ("threshold", json!(0.8)),
+            ("threshold_tokens", json!(120_000)),
+            ("output_reserve_ratio", json!(0.2)),
+            ("recovery_target_ratio", json!(0.5)),
+            ("summary_target", json!("@fast")),
+        ] {
+            let mut changed = disabled.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_string(), value);
+            assert!(
+                !super::binding_config_matches(&enabled, &changed),
+                "{field} must remain binding-invalidating"
+            );
+        }
+
+        assert!(!super::binding_config_matches(&json!(null), &json!({})));
+        assert!(super::binding_config_matches(&json!(null), &json!(null)));
     }
 }

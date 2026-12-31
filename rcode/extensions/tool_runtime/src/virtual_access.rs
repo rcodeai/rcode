@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 mod routing;
 
-pub(crate) use routing::{authorize_route, authorize_virtual_move, RouteChain};
+pub(crate) use routing::{
+    authorize_read_route, authorize_route, authorize_virtual_move, RouteChain,
+};
 
 pub(crate) struct CanonicalRegistry(pub(crate) Arc<VirtualFileRegistry>);
 

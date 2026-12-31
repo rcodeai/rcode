@@ -19,7 +19,7 @@ use rcode_protocol::{
     SessionModelPatch, SessionPromptCache, SessionStore, StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentResult, SubagentResultHookPayload, SubagentResume,
     SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel, TokenMeasurements,
-    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentation,
+    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentation,
     ToolPresentationHandle, ToolPresentationStatus, TurnCompletionStatus, TurnMetricsRecord,
     TurnMetricsSummary, OperationSource, TurnSubmittedEvent,
     TurnDisplayAnchorKind, TurnId, WorkspacePolicy, FileAction, FileOperation, FilePolicy,
@@ -7675,6 +7675,533 @@ async fn explicit_background_forked_snapshot_uses_parent_batch_while_sibling_pen
             .filter_map(|message| message.tool_call_id.as_deref())
             .collect();
         assert_eq!(result_ids, vec!["delegate-pending", "sibling-pending"]);
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn control_responder() -> Respond {
+    control_responder_with_child_gate(None)
+}
+
+fn control_responder_with_child_gate(
+    child_gate: Option<(Gate, Gate, Arc<Mutex<Option<AgentId>>>)>,
+) -> Respond {
+    Arc::new(
+        move |scope: Scope,
+              request: LlmRequest,
+              _index: usize|
+              -> BoxFuture<'static, CoreResult<LlmResponse>> {
+            let context = scope.get_inherited(&keys::AGENT_CONTEXT).ok().flatten();
+            let depth = context.as_ref().map(|context| context.depth).unwrap_or(0);
+            let child_agent_id = context.map(|context| context.agent_id);
+            let child_gate = child_gate.clone();
+            let tool = if depth == 0 {
+                match last_user_content(&request).as_str() {
+                    input if input.starts_with("spawn") => Some(last_user_content(&request)),
+                    input if input.starts_with("resume") => Some(last_user_content(&request)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let after_tool = request
+                .messages
+                .last()
+                .is_some_and(|message| message.role == Role::Tool);
+            Box::pin(async move {
+                if depth > 0 {
+                    if let Some((started, release, observed_id)) = child_gate {
+                        if let Some(id) = child_agent_id {
+                            *observed_id.lock().unwrap() = Some(id);
+                        }
+                        started.open();
+                        release.wait().await;
+                    }
+                    return Ok(common::text_response("child done"));
+                }
+                if after_tool {
+                    return Ok(common::text_response("parent done"));
+                }
+                match tool {
+                    Some(tool) => Ok(common::tool_response(
+                        "delegate",
+                        vec![common::tool_call("control-call", &tool, &[])],
+                    )),
+                    None => Ok(common::text_response("no tool")),
+                }
+            })
+        },
+    )
+}
+
+fn control_executor(
+    outcomes: Arc<Mutex<Vec<(String, CoreResult<SubagentResult>)>>>,
+    child_ids: Arc<Mutex<BTreeMap<String, AgentId>>>,
+) -> Arc<FakeExecutor> {
+    FakeExecutor::new(Arc::new(
+        move |scope: Scope,
+              _batch_id: String,
+              calls: Vec<ToolCallRequest>|
+              -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+            let outcomes = Arc::clone(&outcomes);
+            let child_ids = Arc::clone(&child_ids);
+            Box::pin(async move {
+                let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                let mut results = Vec::with_capacity(calls.len());
+                for call in calls {
+                    let ordinal = outcomes.lock().unwrap().len();
+                    let child_name = format!("Control Child {ordinal}");
+                    let spec_key = match call.name.as_str() {
+                        "spawn-isolated" | "spawn" | "resume" => "isolated",
+                        "spawn-shared" | "resume-shared" => "shared",
+                        other => {
+                            return Err(CoreError::Config(format!("unexpected tool '{other}'")))
+                        }
+                    };
+                    let result = match call.name.as_str() {
+                        "spawn-isolated" => {
+                            spawner
+                                .run_subagent(
+                                    &scope,
+                                    None,
+                                    subagent_spec(
+                                        &child_name,
+                                        "child task",
+                                        ContextMode::Isolated,
+                                    ),
+                                )
+                                .await
+                        }
+                        "spawn-shared" => {
+                            spawner
+                                .run_subagent(
+                                    &scope,
+                                    None,
+                                    subagent_spec(
+                                        &child_name,
+                                        "child task",
+                                        ContextMode::SharedWorkspace,
+                                    ),
+                                )
+                                .await
+                        }
+                        "spawn" => {
+                            spawner
+                                .run_subagent(
+                                    &scope,
+                                    None,
+                                    subagent_spec(
+                                        &child_name,
+                                        "child task",
+                                        ContextMode::Isolated,
+                                    ),
+                                )
+                                .await
+                        }
+                        "resume" | "resume-shared" => {
+                            let source = if call.name == "resume" {
+                                "spawn"
+                            } else {
+                                "spawn-shared"
+                            };
+                            let id = {
+                                let ids = child_ids.lock().unwrap();
+                                ids.get(source).cloned().expect("child id captured")
+                            };
+                            spawner
+                                .resume_subagent(
+                                    &scope,
+                                    None,
+                                    common::direct_resume(id, Some("resume task")),
+                                )
+                                .await
+                        }
+                        other => Err(CoreError::Config(format!("unexpected tool '{other}'"))),
+                    };
+                    let (output, is_error) = match &result {
+                        Ok(result) => {
+                            if call.name.starts_with("spawn") {
+                                child_ids
+                                    .lock()
+                                    .unwrap()
+                                    .insert(call.name.clone(), result.child_agent_id.clone());
+                            }
+                            (result.output.clone(), false)
+                        }
+                        Err(error) => (error.to_string(), true),
+                    };
+                    outcomes
+                        .lock()
+                        .unwrap()
+                        .push((spec_key.to_string(), result));
+                    results.push(ToolCallResult {
+                        call_id: call.id,
+                        name: call.name,
+                        output,
+                        is_error,
+                        truncated: false,
+                        images: Vec::new(),
+                    });
+                }
+                Ok(results)
+            })
+        },
+    ))
+}
+
+#[tokio::test]
+async fn disabled_subagents_reject_spawn_and_resume_but_keep_inspection_and_reenable() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let child_started = Gate::new();
+        let child_release = Gate::new();
+        let active_child_id: Arc<Mutex<Option<AgentId>>> = Arc::new(Mutex::new(None));
+        let provider = FakeProvider::new(
+            "fake",
+            control_responder_with_child_gate(Some((
+                child_started.clone(),
+                child_release.clone(),
+                Arc::clone(&active_child_id),
+            ))),
+        );
+        let outcomes: Arc<Mutex<Vec<(String, CoreResult<SubagentResult>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let child_ids: Arc<Mutex<BTreeMap<String, AgentId>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let executor = control_executor(Arc::clone(&outcomes), Arc::clone(&child_ids));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&meta.session_id, "spawn-enabled", "spawn").await;
+        within(child_started.wait()).await;
+        let child_id = active_child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("active child id captured");
+
+        let mut disabled = config.clone();
+        disabled.enable_subagents = false;
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&disabled))
+            .await
+            .expect("valid subagents toggle reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        let active_view = harness
+            .controller
+            .inspect_subagent(&meta.session_id, &child_id)
+            .await
+            .expect("active child inspection while disabled")
+            .expect("active child exists");
+        assert!(active_view.summary.running);
+        assert_eq!(active_view.summary.child_agent_id, child_id);
+
+        child_release.open();
+        let done = Harness::next_completion(&mut completed, &TurnId::new("spawn-enabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            outcomes.lock().unwrap()[0]
+                .1
+                .as_ref()
+                .expect("enabled spawn succeeds")
+                .child_agent_id,
+            child_id,
+            "active child admitted before disable must complete normally"
+        );
+
+        harness
+            .submit(&meta.session_id, "spawn-disabled", "spawn")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("spawn-disabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness
+            .submit(&meta.session_id, "resume-disabled", "resume")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("resume-disabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 3);
+            assert!(matches!(&outcomes[1].1, Err(CoreError::Config(_))));
+            assert!(matches!(&outcomes[2].1, Err(CoreError::Config(_))));
+        }
+        let children = harness
+            .controller
+            .list_subagents(&meta.session_id)
+            .await
+            .expect("child listing")
+            .expect("supported child listing");
+        assert_eq!(children.len(), 1, "disabled admission must not create children");
+        assert_eq!(children[0].child_agent_id, child_id);
+        assert!(harness
+            .controller
+            .inspect_subagent(&meta.session_id, &child_id)
+            .await
+            .expect("inspection while disabled")
+            .is_some());
+
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&config))
+            .await
+            .expect("valid subagents re-enable reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        harness
+            .submit(&meta.session_id, "resume-enabled", "resume")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("resume-enabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness.submit(&meta.session_id, "spawn-enabled-2", "spawn").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("spawn-enabled-2")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 5);
+            assert_eq!(
+                outcomes[3].1.as_ref().expect("enabled resume succeeds").output,
+                "child done"
+            );
+            assert_eq!(
+                outcomes[4].1.as_ref().expect("enabled spawn succeeds").output,
+                "child done"
+            );
+        }
+        assert_eq!(
+            harness
+                .controller
+                .list_subagents(&meta.session_id)
+                .await
+                .expect("child listing after re-enable")
+                .expect("supported child listing")
+                .len(),
+            2
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_shared_workspace_refuses_shared_admissions_but_keeps_isolated_and_reenables() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", control_responder());
+        let outcomes: Arc<Mutex<Vec<(String, CoreResult<SubagentResult>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let child_ids: Arc<Mutex<BTreeMap<String, AgentId>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let executor = control_executor(Arc::clone(&outcomes), Arc::clone(&child_ids));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness
+            .submit(&meta.session_id, "shared-initial", "spawn-shared")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("shared-initial")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        let shared_id = outcomes.lock().unwrap()[0]
+            .1
+            .as_ref()
+            .expect("initial shared spawn succeeds")
+            .child_agent_id
+            .clone();
+
+        let mut disabled = config.clone();
+        disabled.enable_shared_workspace = false;
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&disabled))
+            .await
+            .expect("valid shared workspace toggle reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+
+        harness
+            .submit(&meta.session_id, "shared-disabled", "spawn-shared")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("shared-disabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness
+            .submit(&meta.session_id, "isolated-allowed", "spawn-isolated")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("isolated-allowed")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness
+            .submit(&meta.session_id, "shared-resume-disabled", "resume-shared")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("shared-resume-disabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 4);
+            assert!(matches!(&outcomes[1].1, Err(CoreError::Config(_))));
+            assert!(outcomes[2].1.is_ok(), "isolated admissions remain enabled");
+            assert!(matches!(&outcomes[3].1, Err(CoreError::Config(_))));
+        }
+        let children = harness
+            .controller
+            .list_subagents(&meta.session_id)
+            .await
+            .expect("child listing")
+            .expect("supported child listing");
+        assert_eq!(children.len(), 2, "rejected shared admission creates no child");
+        assert!(children.iter().any(|child| child.child_agent_id == shared_id));
+        assert!(harness
+            .controller
+            .inspect_subagent(&meta.session_id, &shared_id)
+            .await
+            .expect("inspection while shared workspace disabled")
+            .is_some());
+
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&config))
+            .await
+            .expect("valid shared workspace re-enable reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        harness
+            .submit(&meta.session_id, "shared-reenabled", "spawn-shared")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("shared-reenabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness
+            .submit(&meta.session_id, "shared-resume-enabled", "resume-shared")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("shared-resume-enabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 6);
+            assert_eq!(
+                outcomes[4].1.as_ref().expect("re-enabled shared spawn succeeds").output,
+                "child done"
+            );
+            assert_eq!(
+                outcomes[5].1.as_ref().expect("re-enabled shared resume succeeds").output,
+                "child done"
+            );
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_shared_workspace_rejects_post_hook_mode_change() {
+    within(async {
+        let disabled_config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            enable_shared_workspace: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let enabled_config = AgentRuntimeConfig {
+            enable_shared_workspace: true,
+            ..disabled_config.clone()
+        };
+        let provider = FakeProvider::new("fake", control_responder());
+        let outcomes: Arc<Mutex<Vec<(String, CoreResult<SubagentResult>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let child_ids: Arc<Mutex<BTreeMap<String, AgentId>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let executor = control_executor(Arc::clone(&outcomes), Arc::clone(&child_ids));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&disabled_config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_for_hook = Arc::clone(&hook_calls);
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_BEFORE_SUBAGENT_SPAWN,
+                0,
+                move |_scope: &Scope, payload: &mut SubagentSpawnHookPayload| {
+                    let hook_calls = Arc::clone(&hook_calls_for_hook);
+                    Box::pin(async move {
+                        if payload.request.task == "child task" {
+                            hook_calls.fetch_add(1, Ordering::SeqCst);
+                            payload.request.context_mode = ContextMode::SharedWorkspace;
+                        }
+                        Ok(HookOutcome::Continue)
+                    })
+                },
+            )
+            .unwrap();
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness
+            .submit(&meta.session_id, "hook-shared-disabled", "spawn")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("hook-shared-disabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 1);
+            assert!(matches!(&outcomes[0].1, Err(CoreError::Config(_))));
+        }
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            store.child_conversations(&meta.session_id).is_empty(),
+            "post-hook SharedWorkspace admission must not register a child while disabled"
+        );
+
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&enabled_config))
+            .await
+            .expect("valid shared workspace enable reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        harness
+            .submit(&meta.session_id, "hook-shared-enabled", "spawn")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("hook-shared-enabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(
+                outcomes[1].1.as_ref().expect("post-hook SharedWorkspace spawn succeeds").output,
+                "child done"
+            );
+        }
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        let children = store.child_conversations(&meta.session_id);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].context_mode, ContextMode::SharedWorkspace);
         harness.stop().await;
     })
     .await;

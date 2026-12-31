@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const CONFIG_SOURCE_ID: &str = "config";
+pub(crate) const DEFAULT_SKILLS_ENABLED: bool = true;
 pub(crate) const DEFAULT_ENABLED: bool = true;
 pub(crate) const DEFAULT_MAX_DESCRIPTION_BYTES: usize = 4096;
 pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 131072;
@@ -39,6 +40,7 @@ impl ParsedSkillItem {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedSkillsConfig {
+    pub(crate) enabled: bool,
     pub(crate) default_enabled: bool,
     pub(crate) max_description_bytes: usize,
     pub(crate) max_body_bytes: usize,
@@ -49,6 +51,7 @@ pub(crate) struct ParsedSkillsConfig {
 impl ParsedSkillsConfig {
     pub(crate) fn defaults() -> Self {
         Self {
+            enabled: DEFAULT_SKILLS_ENABLED,
             default_enabled: DEFAULT_ENABLED,
             max_description_bytes: DEFAULT_MAX_DESCRIPTION_BYTES,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -488,7 +491,8 @@ pub(crate) fn parse_config(
     for key in section.keys() {
         if !matches!(
             key.as_str(),
-            "default_enabled"
+            "enabled"
+                | "default_enabled"
                 | "max_description_bytes"
                 | "max_body_bytes"
                 | "trusted_roots"
@@ -497,10 +501,21 @@ pub(crate) fn parse_config(
             return Err(diagnostic(
                 "skills",
                 "unknown_field",
-                "remove unsupported keys from [skills]; allowed keys are default_enabled, max_description_bytes, max_body_bytes, trusted_roots, and items",
+                "remove unsupported keys from [skills]; allowed keys are enabled, default_enabled, max_description_bytes, max_body_bytes, trusted_roots, and items",
             ));
         }
     }
+    let enabled = match section.get("enabled") {
+        None => DEFAULT_SKILLS_ENABLED,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(diagnostic(
+                "enabled",
+                "type",
+                "use a boolean value for enabled",
+            ))
+        }
+    };
     let default_enabled = match section.get("default_enabled") {
         None => DEFAULT_ENABLED,
         Some(Value::Bool(value)) => *value,
@@ -713,6 +728,7 @@ pub(crate) fn parse_config(
     }
 
     Ok(ParsedSkillsConfig {
+        enabled,
         default_enabled,
         max_description_bytes,
         max_body_bytes,

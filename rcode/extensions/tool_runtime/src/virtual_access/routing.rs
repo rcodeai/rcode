@@ -10,11 +10,13 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     parse_virtual_target, ApprovalBroker, ApprovalDecision, ApprovalOperation, ApprovalUnavailable,
     FileAction, FileOperation, VirtualFileCommit, VirtualFileCommitResult,
-    VirtualFileForwardTarget, VirtualFileInstanceId, VirtualFileProviderHandle, VirtualFileRequest,
-    VirtualFileRoute, VirtualFileSnapshot, WorkspacePolicy,
+    VirtualFileForwardTarget, VirtualFileInstanceId, VirtualFileProvider,
+    VirtualFileProviderHandle, VirtualFileRequest, VirtualFileRoute, VirtualFileSnapshot,
+    WorkspacePolicy,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Maximum number of `Forward` hops allowed in one pinned chain.
 ///
@@ -144,6 +146,8 @@ pub(crate) struct RouteChain {
     final_access: FinalAccess,
     scope: Scope,
     redactor: Redactor,
+    /// Read-chain decision applied only when routing/reading the canonical artifact provider.
+    read_decision: Option<bool>,
 }
 
 impl RouteChain {
@@ -246,12 +250,14 @@ impl RouteChain {
             ));
         };
         self.revalidate()?;
-        let snapshot = access
-            .handle
-            .provider()
-            .read(scope, &access.request)
-            .await
-            .map_err(|error| self.redact_error(error))?;
+        let snapshot = read_provider(
+            scope,
+            access.handle.provider(),
+            &access.request,
+            self.read_decision,
+        )
+        .await
+        .map_err(|error| self.redact_error(error))?;
         self.revalidate()?;
         Ok(snapshot)
     }
@@ -290,6 +296,7 @@ impl RouteChain {
 /// any cycle and any invalid/reserved/unregistered/unresolvable target fails closed.
 ///
 /// Spec: TOOL-API-06, PROTO-API-04, PROTO-INV-05, TOOL-ACC-17, PROTO-ACC-25
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_route(
     scope: &Scope,
     policy: &WorkspacePolicy,
@@ -298,6 +305,51 @@ pub(crate) async fn authorize_route(
     call_id: &str,
     description: Option<&str>,
     preview: FileApprovalPreviewSource<'_>,
+) -> CoreResult<RouteChain> {
+    authorize_route_with_decision(
+        scope, policy, action, path, call_id, description, preview, None,
+    )
+    .await
+}
+
+/// Resolves, authorizes and pins a read route with the read chain's explicit artifact read
+/// decision, applied only when routing and reading the canonical artifact provider.
+///
+/// Spec: TOOL-API-02, DIR-INV-09
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authorize_read_route(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    path: &str,
+    call_id: &str,
+    description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
+    read_decision: bool,
+) -> CoreResult<RouteChain> {
+    authorize_route_with_decision(
+        scope,
+        policy,
+        action,
+        path,
+        call_id,
+        description,
+        preview,
+        Some(read_decision),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_route_with_decision(
+    scope: &Scope,
+    policy: &WorkspacePolicy,
+    action: FileOperation,
+    path: &str,
+    call_id: &str,
+    description: Option<&str>,
+    preview: FileApprovalPreviewSource<'_>,
+    read_decision: Option<bool>,
 ) -> CoreResult<RouteChain> {
     let (raw_prefix, suffix) = parse_endpoint(scope, path, "invalid virtual file target")?;
     let (agent, turn) = trusted_identity(scope)?;
@@ -348,7 +400,7 @@ pub(crate) async fn authorize_route(
         let route = {
             let provider = current.handle.provider();
             tokio::select! {
-                result = provider.route(scope, &current.request) => result,
+                result = route_provider(scope, provider, &current.request, read_decision) => result,
                 _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
             }
         }
@@ -377,6 +429,7 @@ pub(crate) async fn authorize_route(
                     final_access: FinalAccess::Virtual(access),
                     scope: scope.clone(),
                     redactor,
+                    read_decision,
                 });
             }
             VirtualFileRoute::Forward(target) => {
@@ -434,6 +487,7 @@ pub(crate) async fn authorize_route(
                             final_access: FinalAccess::Disk(access),
                             scope: scope.clone(),
                             redactor,
+                            read_decision,
                         });
                     }
                     VirtualFileForwardTarget::Virtual { uri } => {
@@ -722,6 +776,7 @@ pub(crate) async fn authorize_virtual_move(
         final_access: FinalAccess::Virtual(source_access),
         scope: scope.clone(),
         redactor: Redactor::new(source),
+        read_decision: None,
     };
 
     let mut destination_chains = Vec::with_capacity(parsed_destinations.len());
@@ -748,6 +803,7 @@ pub(crate) async fn authorize_virtual_move(
             final_access: FinalAccess::Virtual(access),
             scope: scope.clone(),
             redactor: Redactor::new(&destination),
+            read_decision: None,
         });
     }
     Ok((source_chain, destination_chains))
@@ -915,6 +971,38 @@ async fn approve_virtual(
         }
     }
     Ok(())
+}
+
+async fn route_provider(
+    scope: &Scope,
+    provider: &Arc<dyn VirtualFileProvider>,
+    request: &VirtualFileRequest,
+    read_decision: Option<bool>,
+) -> CoreResult<VirtualFileRoute> {
+    if let Some(decision) = read_decision {
+        if let Some(result) =
+            crate::tools::fs::artifact::route_canonical(scope, provider, request, decision).await
+        {
+            return result;
+        }
+    }
+    provider.route(scope, request).await
+}
+
+async fn read_provider(
+    scope: &Scope,
+    provider: &Arc<dyn VirtualFileProvider>,
+    request: &VirtualFileRequest,
+    read_decision: Option<bool>,
+) -> CoreResult<Option<VirtualFileSnapshot>> {
+    if let Some(decision) = read_decision {
+        if let Some(result) =
+            crate::tools::fs::artifact::read_canonical(scope, provider, request, decision).await
+        {
+            return result;
+        }
+    }
+    provider.read(scope, request).await
 }
 
 async fn route_move_endpoint(

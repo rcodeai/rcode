@@ -15,6 +15,27 @@ The runtime rejects values below the numeric minimums above and rejects removed 
 
 Workspace, file, virtual file, and shell policy, plus built-in visibility, are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or narrowing policy does not cancel work already in progress.
 
+## Optional capability controls
+
+`tool_runtime` exposes four independent booleans that default to `true`. Each disables one optional capability without restart: committed changes apply to subsequent resolutions or invocations, while accepted in-flight work keeps its execution semantics. Disabling a capability never deletes stored data or widens unrelated permissions.
+
+| Field | Default | When `false` |
+| --- | --- | --- |
+| `enable_bgtask` | `true` | Implicit and `auto` executions stay foreground, and explicit `background` admission fails before execution. The framework schema, `bgtask` controls, and delivery for already-admitted tasks remain. |
+| `enable_dynamic_tool` | `true` | Hide the `dynamic_tool` bridge and reject new bridge dispatch while keeping its reserved name and implementation. Deferred tools are never exposed as a fallback. |
+| `enable_result_capture` | `true` | Bypass preimage staging, private-result storage, and `artifact://ID` locator generation; ordinary truncation still applies. |
+| `enable_result_read` | `true` | Deny `artifact://` reads before lookup, including through forwarding. Existing captured results remain stored, and ordinary files remain available. |
+
+`enable_result_capture` and `enable_result_read` are independent: disabling capture does not deny reads of existing results, and disabling reads does not prevent later captures. Both retain already stored results.
+
+Each switch is independent; disabling one leaves the others unchanged. For example, this disables background transfer and the dynamic tool bridge while keeping result capture and recall enabled:
+
+```toml
+[tool_runtime]
+enable_bgtask = false
+enable_dynamic_tool = false
+```
+
 ## Session-relative workspaces
 
 For a tool call belonging to a session with a recorded `SessionMeta.directory`, each relative workspace boundary—including `workspace_root` and relative ancestor roots—is resolved against that canonical absolute session directory. The default `"."` therefore gives each such session a workspace rooted in its own directory.
@@ -63,7 +84,7 @@ Fresh child registration is admitted atomically and compares titles case-sensiti
 
 - `"isolated"`: start with an empty history seeded by the task.
 - `"forked_snapshot"`: copy the parent's current conversation history into a separate child history.
-- `"shared_workspace"`: start with fresh history while inheriting shared artifact access from ancestor agents.
+- `"shared_workspace"`: start with fresh history while inheriting shared artifact access from ancestor agents. New admissions require `agent_runtime.enable_shared_workspace = true`; when `false`, they are rejected and existing shared artifacts remain.
 
 The optional `allowed_tools` value is a list of tool names such as `["read", "shell"]`. Omit it to inherit the effective permissions from the parent and role; pass `[]` to disable all tools; specify a subset only to restrict tools further. The child's final set can only be the intersection of its effective inherited tools and the requested list.
 
@@ -92,6 +113,8 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
 - Current authorization, an available role, and current parent/workspace restrictions are intersected with the original ceilings; hooks cannot retarget or elevate the child. A supplied task passes through the before-spawn gate again and may be denied; an input-free retry does not rerun input hooks.
 - The tool is visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled. The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and a child launched by `spawn_custom_subagent` requires `enable_custom_subagent`.
 - Both switches are sampled together when a resume is admitted; enabling only the other switch rejects the resume, and a later switch change does not change a child's original launch kind. Children launched directly through the runtime service, not through either tool bridge, are not resumable by this tool.
+
+New child spawns and resumes also require `agent_runtime.enable_subagents = true`. When it is `false`, spawn and resume calls are refused, including direct spawner calls; active children continue running and inspection remains available.
 
 ## Tool result presentation
 
@@ -153,6 +176,8 @@ Omitting `bgtask` uses `auto` with policy `always`. The background task descript
 
 Transferred work keeps its original authorization, workspace policy, limits, and output bounds, including private-result capture of oversized deliverable text. After handoff the session task service owns execution lifecycle; the artifact's agent and optional trusted supervised execution identities remain provenance, not a read restriction, so any agent or task in the same trusted session may recall the result under current VFS policy and owner checks. Observing a background report does not transfer execution control, consume another agent's messages, or grant write access. Without a session task service, a call with `bgtask` omitted or set to `foreground` runs in the foreground, and explicit non-foreground modes fail.
 
+`tool_runtime.enable_bgtask = false` keeps `bgtask`-omitted and `auto` calls in the foreground and rejects explicit `background` admission before execution. Provider schemas still reserve the framework fields and controls, and tasks already admitted as background keep their delivery and reports.
+
 Shell background jobs started with `&` and `coproc` are distinct from `bgtask`: they run within a single `shell` invocation and are not separate session tasks. Use shell `wait` within that invocation to wait for its jobs; `bgtask_wait` instead waits for transferred tool invocations by their task IDs.
 
 Policy gates only automatic continuation wakes; the terminal report is persisted under every policy, including when the owner is idle or the policy is `never`. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback, while the true result is saved once as a separate model-visible `Role::System` report. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for wake debounce, presentation, and recovery behavior.
@@ -196,6 +221,8 @@ Validation covers framework fields separately from tool arguments, including aft
 
 Oversized deliverable tool text is captured into immutable private results before each actual truncation boundary, including merged shell streams and managed foreground and background execution (`TOOL-API-03`, `PROTO-API-16`). Capture stages at most the `PROTO-API-16` capacity before bytes are lost, publishes only after final delivery authorization and hook settlement, and discards preimages when a result is rewritten, denied, or withheld. File operations (`read`, `write`, `edit`) and VFS targets are excluded: they re-read the original path or target rather than capturing private results. Configuration, managed secrets, approvals, diagnostics, and nontext data are also excluded. Text is never scanned for guessed secrets, and capture failure never reruns the tool, changes its outcome, or implies that a reference exists.
 
+`tool_runtime.enable_result_capture` (default `true`) gates capture. When `false`, no preimage is staged, no private result is stored, and no `artifact://ID` locator is generated, while ordinary truncation still applies. `tool_runtime.enable_result_read` (default `true`) gates recall: when `false`, `artifact://` reads are denied before lookup, including through forwarding. Neither switch deletes existing results or implies the other.
+
 A successful capture prefixes the bounded excerpt with `artifact://ID`, the source tool, and completeness, keeping that information inside both the tool and any applicable background report budgets. An incomplete capture stays explicitly incomplete and is never presented as a full result; already-truncated history is unrecoverable and request excerpts remain bounded. Capture failure or an unavailable session service is explicit and does not fabricate a reference.
 
 Private results are immutable per-session objects stored under the existing session lease, separate from collaborative artifacts (`shared.artifacts`). Each nonempty item is limited to 8 MiB of retained UTF-8 text and each session to 64 MiB, evicting the oldest entries first on insertion. Missing or evicted references return absent; corruption and I/O failures are errors; an existing ID is never overwritten. `Memory` and the runtime fallback are ephemeral, while JSONL reopens committed entries. Private results are never copied by history forks, carry no replay or recovery authority, and are removed with their session.
@@ -234,7 +261,7 @@ For the built-in `config://` provider, when no rule matches, a metadata `read` o
 
 Trace exposes only bounded 2048-byte decision pages with nullable count/byte metrics and token fields, accepted measurements and cache only from a real accepted response, ordered decisions including lowercase `unknown` legacy attribution, and no message content; see [trace diagnostics](/configuration/context-management#trace-diagnostics). References bind stable message identities, not positional ordinals. Unmatched access uses the provider default under the same virtual-file policy. Without the extension, no `context://` provider exists. See [context virtual files](/configuration/context-management#virtual-files).
 
-`rcode-tool-runtime` registers the built-in `artifact://ID` read-only provider for private tool results (`PROTO-API-16`). Unmatched reads default to `allow`; explicit rules still override it, and every recall observes current VFS policy and mandatory owner checks. See [Private tool results](#private-tool-results).
+`rcode-tool-runtime` registers the built-in `artifact://ID` read-only provider for private tool results (`PROTO-API-16`). Unmatched reads default to `allow`; explicit rules still override it, and every recall observes current VFS policy and mandatory owner checks. When `tool_runtime.enable_result_read = false`, `artifact://` reads are denied before lookup, including through forwarding. See [Private tool results](#private-tool-results).
 
 A trailing `*` on a rule path declares literal prefix matching, and a terminal `\*` matches one literal trailing `*`. Without either, the whole opaque suffix must match exactly. Only those terminal forms are special; all other `*` characters, backslashes, slashes, and characters are literal. No globbing, wildcards, decoding, normalization, or trailing-slash inference applies.
 
@@ -342,6 +369,10 @@ bgtask_wake_delay_ms = 5000
 max_output_bytes = 65536
 max_parallel_calls = 8
 enable_builtin_fs = true
+enable_bgtask = true
+enable_dynamic_tool = true
+enable_result_capture = true
+enable_result_read = true
 enable_builtin_subagent_tool = true
 enable_custom_subagent = false
 ```
@@ -376,6 +407,8 @@ For `[shell]` configuration, ordered `execute_policy` rules, approvals, and TOML
 ## Reload behavior
 
 All `tool_runtime` fields are hot-reloadable; no tool runtime setting requires a restart. `edit_mode` and `edit_rules` affect future session captures only, while other changes apply to calls and batches that capture policy after the reload commits (`TOOL-API-02`).
+
+`enable_bgtask`, `enable_dynamic_tool`, `enable_result_capture`, and `enable_result_read` hot-reload without restart for subsequent resolutions and invocations. Accepted in-flight work keeps its original execution semantics, and disabling a capability retains stored results and other durable data.
 
 A call already running keeps its original workspace boundary, file policy, virtual file policy, timeout, output limit, and captured background-transfer timing. A rejected candidate leaves the active policy, edit selection, and built-in visibility unchanged.
 

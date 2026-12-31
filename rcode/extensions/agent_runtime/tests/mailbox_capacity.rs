@@ -9,7 +9,7 @@ use common::{
     Gate, Harness, Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_core::{BoxFuture, ConfigReloadStatus, CoreResult, Scope};
+use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, QuiescePhase, Scope};
 use rcode_protocol::{
     keys, topics, AgentId, AgentMailbox, AgentMailboxMessage, ContextMode, DataApplied,
     DataCommit, DataEntry, DataExpectation, DataMutationOutcome, LlmRequest, LlmResponse,
@@ -540,6 +540,166 @@ async fn session_created_after_reload_uses_new_mailbox_capacity() {
         let done = Harness::next_completion(&mut completed, &TurnId::new("new-main")).await;
         assert_eq!(done.status, TurnCompletionStatus::Completed);
         assert_eq!(done.final_content.as_deref(), Some("new main done"));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_mailbox_rejects_deliveries_skips_injection_and_restores_on_reenable() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope,
+             _request: LlmRequest,
+             _index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async move { Ok(common::text_response("ok")) })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let queued = AgentMailboxMessage {
+            session_id: meta.session_id.clone(),
+            from: AgentId::new("peer"),
+            to: root_agent.clone(),
+            kind: "note".to_string(),
+            body: "queued while enabled".to_string(),
+            message_id: MessageId::new("mailbox-disabled-queued"),
+        };
+        let outcome = harness
+            .controller
+            .send_agent_mailbox_message(queued.clone())
+            .await
+            .expect("enabled mailbox delivery");
+        assert!(matches!(outcome.mutation, DataMutationOutcome::Applied(_)));
+
+        let mut disabled = config.clone();
+        disabled.enable_mailbox = false;
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&disabled))
+            .await
+            .expect("valid mailbox toggle reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+
+        let direct = AgentMailboxMessage {
+            session_id: meta.session_id.clone(),
+            from: AgentId::new("peer"),
+            to: root_agent.clone(),
+            kind: "note".to_string(),
+            body: "rejected direct".to_string(),
+            message_id: MessageId::new("mailbox-disabled-direct"),
+        };
+        assert!(matches!(
+            harness.controller.send_agent_mailbox_message(direct).await,
+            Err(CoreError::Config(_))
+        ));
+        harness
+            .publish(
+                &topics::AGENT_MAILBOX_MESSAGE,
+                AgentMailboxMessage {
+                    session_id: meta.session_id.clone(),
+                    from: AgentId::new("peer"),
+                    to: root_agent.clone(),
+                    kind: "note".to_string(),
+                    body: "rejected event".to_string(),
+                    message_id: MessageId::new("mailbox-disabled-event"),
+                },
+            )
+            .await;
+        // Drain the reliable receiver while still disabled so the rejected publication cannot
+        // race a later re-enable.
+        harness.quiesce(QuiescePhase::DrainProducers).await;
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "disabled-mailbox", "first")
+            .await;
+        let first = Harness::next_completion(&mut completed, &TurnId::new("disabled-mailbox")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+        let mailbox = provider
+            .scope(0)
+            .get_inherited(&keys::AGENT_MAILBOX)
+            .expect("mailbox lookup")
+            .expect("mailbox state");
+        assert_eq!(mailbox.len(), 1, "queued mailbox entry must be preserved");
+        assert!(
+            provider
+                .request(0)
+                .messages
+                .iter()
+                .all(|message| message.content != queued.body),
+            "disabled mailbox must not inject queued messages into prompts"
+        );
+        let history = harness
+            .controller
+            .load_session_messages(&meta.session_id)
+            .await
+            .expect("load history while mailbox disabled");
+        assert!(
+            history
+                .iter()
+                .all(|message| message.content != queued.body),
+            "disabled mailbox must not consume history notices"
+        );
+
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&config))
+            .await
+            .expect("valid mailbox re-enable reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        harness
+            .submit(&meta.session_id, "enabled-mailbox", "second")
+            .await;
+        let second = Harness::next_completion(&mut completed, &TurnId::new("enabled-mailbox")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+        let second_request = provider.request(1);
+        let notice = second_request
+            .messages
+            .iter()
+            .find(|message| message.content == queued.body)
+            .expect("re-enabled turn injects the preserved mailbox message");
+        assert_eq!(notice.role, Role::System);
+        assert_eq!(
+            notice.extra.get("mailbox_from"),
+            Some(&serde_json::Value::String("peer".to_string()))
+        );
+        let mailbox = provider
+            .scope(1)
+            .get_inherited(&keys::AGENT_MAILBOX)
+            .expect("mailbox lookup")
+            .expect("mailbox state");
+        assert!(mailbox.is_empty(), "re-enabled turn consumes the queued message");
+        let history = harness
+            .controller
+            .load_session_messages(&meta.session_id)
+            .await
+            .expect("load history after re-enable");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|message| {
+                    message.role == Role::System && message.content == queued.body
+                })
+                .count(),
+            1,
+            "preserved mailbox notice is appended exactly once"
+        );
+        assert!(history
+            .iter()
+            .all(|message| message.content != "rejected direct"
+                && message.content != "rejected event"));
         harness.stop().await;
     })
     .await;

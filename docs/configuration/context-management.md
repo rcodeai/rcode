@@ -7,7 +7,7 @@ description: Inspect usage, compact requests, use context virtual files, and nor
 
 `rcode-context-management` adds usage inspection, reversible request compaction, scoped context virtual files, and image normalization. Chatbot and daemon include it. Without this extension, text-only operation works, no `/context`, `/compact`, or `context://` provider exists, and image-bearing requests fail explicitly.
 
-The optional `context_management` section supports partial fields. Its seven settings are registered independently beneath the `context_management` grouping prefix with next-use timing; the section itself is not a registered setting. `threshold_tokens` and `summary_target` have no built-in default and stay absent when omitted. Unknown keys, invalid ratios, malformed targets, and invalid trigger lists are rejected. Use `/config show context_management.<field>` (for example `/config show context_management.threshold`) to inspect an individual setting; with the configuration loader composed, `config://values/context_management.<field>` exposes the same exact setting.
+The optional `context_management` section supports partial fields. Its seven settings are registered independently beneath the `context_management` grouping prefix with next-use timing; the section itself is not a registered setting. `threshold_tokens` and `summary_target` have no built-in default and stay absent when omitted. Unknown keys, invalid ratios, malformed targets, and unknown or duplicate triggers are rejected. Use `/config show context_management.<field>` (for example `/config show context_management.threshold`) to inspect an individual setting; with the configuration loader composed, `config://values/context_management.<field>` exposes the same exact setting.
 
 <ConfigSectionTable section="context_management" />
 
@@ -15,7 +15,7 @@ The optional `context_management` section supports partial fields. Its seven set
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `triggers` | `["usage_threshold", "context_overflow"]` | Ordered automatic compaction triggers. |
+| `triggers` | `["usage_threshold", "context_overflow"]` | Ordered automatic compaction triggers; `[]` disables all automatic compaction. |
 | `strategy_order` | `["native", "incremental_summary"]` | Ordered compaction strategy names. |
 | `threshold` | `0.90` | Usage-threshold trigger as a fraction of input budget. |
 | `threshold_tokens` | omitted | Positive token count or base-1000 decimal string (`k`/`m`/`g`/`t`) for `usage_threshold`; overrides `threshold`. |
@@ -23,11 +23,18 @@ The optional `context_management` section supports partial fields. Its seven set
 | `recovery_target_ratio` | `0.65` | Target fraction of input budget for subsequent observed usage after compaction or recovery. |
 | `summary_target` | omitted | Complete physical target or `@preset` for summary calls. |
 
-Ratios must be finite and strictly between zero and one, with `recovery_target_ratio` below `threshold`. `triggers` must be a nonempty unique array containing only `"usage_threshold"` and `"context_overflow"`; both are enabled by default in that order.
+Ratios must be finite and strictly between zero and one, with `recovery_target_ratio` below `threshold`. `triggers` must be a unique array containing only `"usage_threshold"` and `"context_overflow"`; `[]` disables all automatic compaction, and both are enabled by default in that order.
 
 `strategy_order` must be nonempty, and each name is lowercase ASCII letters, digits, or underscores; unknown names are skipped during automatic chains and rejected by explicit strategy selection.
 
 When `summary_target` is omitted, summary calls use the current physical target. An explicit target is resolved against the session's captured model configuration and never silently falls back.
+
+To disable all automatic compaction, set an empty trigger list. A committed change applies on the next use without restart; existing derived state and notes are retained, and manual `/compact` operations remain available.
+
+```toml
+[context_management]
+triggers = []
+```
 
 ## Automatic compaction
 
@@ -39,11 +46,13 @@ Derived state uses stable IDs. Source references bind each message's stable iden
 
 Derived projections and notes persist in the session's opaque per-agent `context_management` blob. JSONL sessions reopen valid state after restart only when source message identities, scope, agent identity, and bindings match; stale or corrupt derived state is discarded or rejected without rewriting history, while valid notes stay independent. Memory-backed sessions lose derived state on process end and start clean.
 
-Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage disables this trigger, not manual operations or `context_overflow`.
+Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage disables this trigger, not manual operations or `context_overflow`. An empty list disables all automatic attempts, including overflow recovery, while manual `/compact` operations remain available.
 
 When `threshold_tokens` is set, `usage_threshold` triggers at or above that fixed token count, taking precedence over the ratio calculation even when the current effective route window is unknown. It accepts a positive integer or a base-1000 decimal string using `k`, `m`, `g`, or `t` (case-insensitive, e.g., `"120k"`, `"1.5m"`). `/context` and the context status keys continue displaying the real route window. When omitted, triggering uses `threshold` of the current effective route window's input budget; a prior observation's window is never used for ratios, and an unknown current effective window then disables only this trigger.
 
 `context_overflow` is enabled by default alongside `usage_threshold`. It handles any provider-reported context-too-long response, including HTTP failures and structured mid-stream or progress errors, regardless of meter data, known window, or streaming progress. It runs before ordinary retry or failover and shares the at-most-one compaction and retry budget per logical request. When overflow recovery is disabled or inapplicable, it returns `None` without committing and leaves ordinary bounded routing intact (`PROTO-API-05`).
+
+Setting `triggers = []` disables both automatic triggers, including overflow recovery. Removing only `context_overflow` leaves `usage_threshold` active; manual `/compact` operations are independent of `triggers` and remain available.
 
 With `usage_threshold` enabled, a successful automatic compaction arms a single evaluation of the next accepted root observation. On the same physical target with a known current input budget, measured usage strictly above `recovery_target_ratio` of that input budget and newly eligible confirmed history permit one additional compaction on the next dispatch. Overlapping triggers are coalesced; this supplemental action does not rearm itself, reuse a consumed measurement, or carry feedback across a target change, invalidated projection, or fork, and it never extends the logical-call overflow budget. The target governs subsequent observed usage, not a projected request's size, and does not promise that a summary fits.
 
@@ -111,6 +120,8 @@ Large decision reference groups are split across pages. Every segment carries `d
 `context://agent/<id>/trace` and `context://agent/<id>/trace/<cursor>` expose a registered same-session peer's most recent dispatch with the same pages and target-bound cursors, read-only and non-consuming. Invalid or unknown targets and foreign cursors are rejected.
 
 Trace never includes message text, prompts, tool arguments, schemas, native data, provider secrets, or internal error strings. Stale, invalid, and foreign cursors are rejected, and unavailable snapshots are reported explicitly. A trace is memory-only and diagnostic: it is not persisted, forked, or carried into a new live session, and it never alters requests, hooks, events, stored messages, or policy.
+
+When `agent_runtime.enable_context_trace = false`, the runtime stops producing new dispatch traces. Already recorded snapshots are retained, not cleared, and context accounting is unchanged.
 
 ## Images
 

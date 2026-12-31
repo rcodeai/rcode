@@ -69,6 +69,7 @@ impl Tool for StubBackgroundTool {
 
 struct ReportContinuationExecutor {
     gate: Gate,
+    context_mode: ContextMode,
 }
 
 #[async_trait]
@@ -102,7 +103,11 @@ impl ToolExecutor for ReportContinuationExecutor {
         match call.name.as_str() {
             "delegate" => {
                 let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                let mut spec = subagent_spec("report child", "child initial task", ContextMode::Isolated);
+                let mut spec = subagent_spec(
+                    "report child",
+                    "child initial task",
+                    self.context_mode,
+                );
                 spec.role = Some("worker".to_string());
                 spec.allowed_tools = Some(vec!["launch_bg".to_string()]);
                 let result = spawner.run_subagent(scope, None, spec).await?;
@@ -228,6 +233,7 @@ async fn idle_completed_child_continues_from_durable_report_with_current_ceiling
         let store = MemoryStore::new();
         let executor: Arc<dyn ToolExecutor> = Arc::new(ReportContinuationExecutor {
             gate: gate.clone(),
+            context_mode: ContextMode::Isolated,
         });
         let harness = Harness::start(&config, {
             let provider = Arc::clone(&provider);
@@ -522,4 +528,238 @@ async fn idle_completed_child_continues_from_durable_report_with_current_ceiling
 
         deadline.gate("stopping harness", harness.stop()).await;
     }
+}
+
+async fn deferred_child_wake_until_reenabled(
+    context_mode: ContextMode,
+    disable_subagents: bool,
+) {
+    let deadline = ScenarioDeadline::new();
+    let mut roles = BTreeMap::new();
+    roles.insert(
+        "worker".to_string(),
+        AgentRoleConfig {
+            description: "worker role".to_string(),
+            allowed_tools: Some(vec!["launch_bg".to_string()]),
+            ..AgentRoleConfig::default()
+        },
+    );
+    let config = AgentRuntimeConfig {
+        default_provider: "fake".to_string(),
+        stream_responses: false,
+        roles,
+        ..AgentRuntimeConfig::default()
+    };
+    let gate = Gate::new();
+    let responder: Respond = Arc::new(
+        |scope: Scope,
+         request: LlmRequest,
+         _index: usize|
+         -> BoxFuture<'static, CoreResult<LlmResponse>> {
+            Box::pin(async move {
+                let context = scope
+                    .get_inherited(&keys::AGENT_CONTEXT)
+                    .expect("context lookup")
+                    .expect("agent context");
+                if context.depth == 0 {
+                    let last_is_tool = request
+                        .messages
+                        .last()
+                        .is_some_and(|message| message.role == Role::Tool);
+                    return Ok(if last_is_tool {
+                        common::text_response("root done")
+                    } else {
+                        common::tool_response(
+                            "delegate to child",
+                            vec![common::tool_call("delegate-call", "delegate", &[])],
+                        )
+                    });
+                }
+                if request.messages.iter().any(|message| {
+                    message.content.contains("Background task report")
+                }) {
+                    return Ok(common::text_response("continued child done"));
+                }
+                let last_is_tool = request
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.role == Role::Tool);
+                Ok(if last_is_tool {
+                    common::text_response("initial child done")
+                } else {
+                    common::tool_response(
+                        "launch background work",
+                        vec![common::tool_call("bg-call-1", "launch_bg", &[])],
+                    )
+                })
+            })
+        },
+    );
+    let provider = FakeProvider::new("fake", responder);
+    let store = MemoryStore::new();
+    let executor: Arc<dyn ToolExecutor> = Arc::new(ReportContinuationExecutor {
+        gate: gate.clone(),
+        context_mode,
+    });
+    let harness = Harness::start(&config, {
+        let provider = Arc::clone(&provider);
+        let store = Arc::clone(&store);
+        let executor = Arc::clone(&executor);
+        move |root, providers, _tools| {
+            providers.declare_provider(as_provider(provider));
+            root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+        }
+    })
+    .await;
+    let meta = harness.create_session().await;
+    let mut turn_completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+    let mut subagent_completed = harness.subscribe(&topics::AGENT_SUBAGENT_COMPLETED);
+
+    deadline
+        .gate(
+            "submitting root turn",
+            harness.submit(&meta.session_id, "root-turn", "root task"),
+        )
+        .await;
+    let root_done = deadline
+        .gate(
+            "waiting for root turn completion",
+            Harness::next_completion(&mut turn_completed, &TurnId::new("root-turn")),
+        )
+        .await;
+    assert_eq!(root_done.status, TurnCompletionStatus::Completed);
+    let registrations = store.child_conversations(&meta.session_id);
+    assert_eq!(registrations.len(), 1);
+    let child_id = registrations[0].child_agent_id.clone();
+    deadline
+        .gate("waiting for initial child completion event", async {
+            loop {
+                let event = subagent_completed
+                    .recv()
+                    .await
+                    .expect("subagent completed receiver");
+                if event.payload.child_agent_id != child_id {
+                    continue;
+                }
+                if event.payload.status == TurnCompletionStatus::Completed
+                    && event.payload.output == "initial child done"
+                {
+                    break;
+                }
+                panic!(
+                    "initial child completed unexpectedly: status={:?} output={:?}",
+                    event.payload.status, event.payload.output
+                );
+            }
+        })
+        .await;
+    let calls_before = provider.call_count();
+
+    let mut disabled = config.clone();
+    if disable_subagents {
+        disabled.enable_subagents = false;
+    } else {
+        disabled.enable_shared_workspace = false;
+    }
+    let reload = deadline
+        .gate(
+            "reloading disabled capability",
+            harness
+                .config_source
+                .propose_reload(&harness.root, config_document(&disabled)),
+        )
+        .await
+        .expect("reload disabled capability");
+    assert_eq!(reload.status, ConfigReloadStatus::Applied);
+    gate.open();
+
+    deadline
+        .gate("waiting for durable report while disabled", async {
+            loop {
+                if store
+                    .messages(&meta.session_id, &child_id)
+                    .iter()
+                    .any(|message| message.content.contains("Background task report"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        provider.call_count(),
+        calls_before,
+        "disabled child wake must defer without dispatching or spinning"
+    );
+    let child_history = store.messages(&meta.session_id, &child_id);
+    assert!(
+        child_history
+            .iter()
+            .any(|message| message.content.contains("Background task report")),
+        "durable mandatory report must remain preserved while wake is deferred"
+    );
+    assert!(
+        child_history
+            .iter()
+            .all(|message| message.content != "continued child done"),
+        "disabled wake must not execute the continuation"
+    );
+
+    let reload = deadline
+        .gate(
+            "reloading enabled capability",
+            harness
+                .config_source
+                .propose_reload(&harness.root, config_document(&config)),
+        )
+        .await
+        .expect("reload enabled capability");
+    assert_eq!(reload.status, ConfigReloadStatus::Applied);
+    let continuation_event = deadline
+        .gate("waiting for deferred child wake after re-enable", async {
+            loop {
+                let event = subagent_completed
+                    .recv()
+                    .await
+                    .expect("subagent completed receiver");
+                if event.payload.child_agent_id != child_id {
+                    continue;
+                }
+                if event.payload.status == TurnCompletionStatus::Completed
+                    && event.payload.output == "continued child done"
+                {
+                    break event.payload.clone();
+                }
+                panic!(
+                    "deferred child continuation ended unexpectedly: status={:?} output={:?}",
+                    event.payload.status, event.payload.output
+                );
+            }
+        })
+        .await;
+    assert_eq!(continuation_event.output, "continued child done");
+    assert_eq!(
+        provider.call_count(),
+        calls_before + 1,
+        "re-enable runs exactly one preserved continuation without timer retries"
+    );
+    assert!(provider
+        .request(calls_before)
+        .messages
+        .iter()
+        .any(|message| message.content.contains("Background task report")));
+    deadline.gate("stopping harness", harness.stop()).await;
+}
+
+#[tokio::test]
+async fn disabled_subagents_defer_child_wake_until_reenable() {
+    deferred_child_wake_until_reenabled(ContextMode::Isolated, true).await;
+}
+
+#[tokio::test]
+async fn disabled_shared_workspace_defers_child_wake_until_reenable() {
+    deferred_child_wake_until_reenabled(ContextMode::SharedWorkspace, false).await;
 }

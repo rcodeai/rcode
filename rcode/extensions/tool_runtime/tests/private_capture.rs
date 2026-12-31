@@ -6,23 +6,24 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    call, caller, caller_with_policy, config_document, execute, init, policy, register_tool,
-    section, LongOutputTool,
+    call, caller, caller_with_policy, config_document, execute, init, policy, post_init,
+    register_tool, section, section_with, LongOutputTool, PinnedRun,
 };
 use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey};
 use rcode_protocol::{
     hooks, keys, topics, AgentId, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId,
     BgTaskInvocation, BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
     BgTaskSummary, BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, PrivateResultAccess,
-    PrivateToolResult, SessionId, ToolCallRequest, ToolCallResult, ToolExecutor,
-    ToolPresentation, ToolPresentationHandle, ToolPresentationOwner, ToolResultHookPayload,
-    TurnId, BGTASK_RECORD_VERSION,
+    PrivateToolResult, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ToolExecutor, ToolPresentation, ToolPresentationHandle, ToolPresentationOwner,
+    ToolResultHookPayload, TurnId, WorkspacePolicy, BGTASK_RECORD_VERSION,
 };
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 const SEEN_OUTPUTS: StateKey<Arc<Mutex<Vec<String>>>> =
     StateKey::new("test.private_capture.seen_outputs");
@@ -451,12 +452,202 @@ async fn execute_enrolled(
 }
 
 fn long_workspace() -> (TempDir, std::path::PathBuf, Scope) {
+    long_workspace_with(json!({}))
+}
+
+fn long_workspace_with(overrides: Value) -> (TempDir, std::path::PathBuf, Scope) {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
-    let root = Scope::new_root(config_document(section(&workspace)));
+    let root = Scope::new_root(config_document(section_with(&workspace, overrides)));
     register_tool(&root, Arc::new(LongOutputTool)).expect("long output tool");
     (temp, workspace, root)
+}
+
+struct GatedLongTool {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for GatedLongTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "gated_long".to_string(),
+            description: "block until released then emit long output".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok("g".repeat(6_000))
+    }
+}
+
+#[tokio::test]
+async fn disabled_capture_keeps_ordinary_truncation_and_ordinary_files() {
+    let (_temp, workspace, root) = long_workspace_with(json!({
+        "enable_result_capture": false,
+    }));
+    std::fs::write(workspace.join("ordinary.txt"), "ordinary-file-payload")
+        .expect("ordinary file fixture");
+    let grant = Arc::new(MockGrant::default());
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let grant_handle: Arc<dyn PrivateResultAccess> = grant.clone();
+    caller.set_local(&keys::PRIVATE_RESULTS, grant_handle);
+
+    let results = execute(
+        &caller,
+        vec![call("off", "long_output", json!({"unit": "x", "size": 6000}))],
+    )
+    .await;
+    let result = &results[0];
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.truncated);
+    assert_eq!(result.output, "x".repeat(4096));
+    assert!(!result.output.contains("artifact"));
+    assert!(grant.captures().is_empty());
+
+    let read = execute(
+        &caller,
+        vec![call("read", "read", json!({"path": "ordinary.txt"}))],
+    )
+    .await;
+    assert!(!read[0].is_error, "{}", read[0].output);
+    assert!(
+        read[0].output.contains("ordinary-file-payload"),
+        "{}",
+        read[0].output
+    );
+    assert!(grant.captures().is_empty());
+}
+
+#[tokio::test]
+async fn capture_hot_reload_toggles_future_invocations_and_keeps_inflight_semantics() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, authority) = Scope::new_root_with_config_source(config_document(
+        section_with(&workspace, json!({"enable_result_capture": true})),
+    ));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    register_tool(&root, Arc::new(LongOutputTool)).expect("long output tool");
+    register_tool(
+        &root,
+        Arc::new(GatedLongTool {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }),
+    )
+    .expect("gated tool");
+    let grant = Arc::new(MockGrant::default());
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let caller = caller(&root);
+    let grant_handle: Arc<dyn PrivateResultAccess> = grant.clone();
+    caller.set_local(&keys::PRIVATE_RESULTS, grant_handle);
+
+    // An in-flight invocation sampled capture enabled before the reload off keeps its semantics.
+    let inflight_scope = caller.clone();
+    let task = tokio::spawn(async move {
+        execute(&inflight_scope, vec![call("inflight", "gated_long", json!({}))]).await
+    });
+    entered.notified().await;
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_result_capture": false}),
+    )))
+    .await;
+    release.notify_one();
+    let results = task.await.expect("inflight join");
+    let result = &results[0];
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.truncated);
+    assert!(
+        result
+            .output
+            .starts_with("artifact://amber-river-0 (tool: gated_long; completeness: complete)"),
+        "{}",
+        &result.output[..result.output.len().min(140)]
+    );
+    assert_eq!(grant.captures().len(), 1);
+
+    // Future invocations after the committed reload use ordinary truncation only.
+    let after = execute(
+        &caller,
+        vec![call("after", "long_output", json!({"unit": "y", "size": 6000}))],
+    )
+    .await;
+    assert!(after[0].truncated);
+    assert_eq!(after[0].output, "y".repeat(4096));
+    assert!(!after[0].output.contains("artifact"));
+    assert_eq!(grant.captures().len(), 1);
+
+    // Re-enabling capture leaves retained preimages untouched and captures new results.
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_result_capture": true}),
+    )))
+    .await;
+    let resumed = execute(
+        &caller,
+        vec![call("resumed", "long_output", json!({"unit": "z", "size": 6000}))],
+    )
+    .await;
+    assert!(
+        resumed[0]
+            .output
+            .starts_with("artifact://amber-river-1 (tool: long_output; completeness: complete)"),
+        "{}",
+        &resumed[0].output[..resumed[0].output.len().min(140)]
+    );
+    assert_eq!(grant.captures().len(), 2);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn capture_stays_enabled_when_result_read_is_disabled() {
+    let (_temp, _workspace, root) = long_workspace_with(json!({
+        "enable_result_read": false,
+    }));
+    let grant = Arc::new(MockGrant::default());
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let grant_handle: Arc<dyn PrivateResultAccess> = grant.clone();
+    caller.set_local(&keys::PRIVATE_RESULTS, grant_handle);
+
+    let results = execute(
+        &caller,
+        vec![call("capture", "long_output", json!({"unit": "x", "size": 6000}))],
+    )
+    .await;
+    let result = &results[0];
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.truncated);
+    assert!(
+        result
+            .output
+            .starts_with("artifact://amber-river-0 (tool: long_output; completeness: complete)"),
+        "{}",
+        &result.output[..result.output.len().min(140)]
+    );
+    let captures = grant.captures();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].1, "x".repeat(6000));
 }
 
 #[tokio::test]

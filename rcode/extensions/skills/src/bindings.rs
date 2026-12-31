@@ -24,18 +24,21 @@ const OWNER: &str = "skills";
 const NAMESPACE: &str = "skills";
 const VALIDATOR_ID: &str = "skills.validate";
 
+const ENABLED_FIELD: FieldKey = FieldKey::new("enabled");
 const DEFAULT_ENABLED_FIELD: FieldKey = FieldKey::new("default_enabled");
 const MAX_DESCRIPTION_FIELD: FieldKey = FieldKey::new("max_description_bytes");
 const MAX_BODY_FIELD: FieldKey = FieldKey::new("max_body_bytes");
 const TRUSTED_ROOTS_FIELD: FieldKey = FieldKey::new("trusted_roots");
 const ITEMS_FIELD: FieldKey = FieldKey::new("items");
 
+const ENABLED_PATH: FieldPath = FieldPath::new(&["skills", "enabled"]);
 const DEFAULT_ENABLED_PATH: FieldPath = FieldPath::new(&["skills", "default_enabled"]);
 const MAX_DESCRIPTION_PATH: FieldPath = FieldPath::new(&["skills", "max_description_bytes"]);
 const MAX_BODY_PATH: FieldPath = FieldPath::new(&["skills", "max_body_bytes"]);
 const TRUSTED_ROOTS_PATH: FieldPath = FieldPath::new(&["skills", "trusted_roots"]);
 const ITEMS_PATH: FieldPath = FieldPath::new(&["skills", "items"]);
 
+const ENABLED_KEY: PresentationKey = PresentationKey::new("skills.enabled", ENABLED_PATH);
 const DEFAULT_ENABLED_KEY: PresentationKey =
     PresentationKey::new("skills.default_enabled", DEFAULT_ENABLED_PATH);
 const MAX_DESCRIPTION_KEY: PresentationKey =
@@ -201,7 +204,16 @@ static ITEM_SELECTION_FIELDS: &[(&'static str, MemberSelection)] = &[
 static ITEM_SELECTION: MemberSelection = MemberSelection::Fields(ITEM_SELECTION_FIELDS);
 static ITEMS_SELECTION: MemberSelection = MemberSelection::Map(&ITEM_SELECTION);
 
-const DEFAULT_ENABLED_GUIDE: &str = r#"`skills.default_enabled` sets the inherited enabled state for skill items that omit their own `enabled`. An item's explicit `enabled` overrides it. Disabled items are still fully validated, but they are omitted from the skill catalog, `SkillUsage` prompt, and `skill://` reads. A committed change applies on the next turn.
+const ENABLED_GUIDE: &str = r#"`skills.enabled` is the global switch for the skills capability and defaults to `true`. When set to `false`, it overrides every item's `enabled` and `skills.default_enabled`: the effective skill catalog is empty, no `SkillUsage` prompt entry is contributed, activation is denied, and `skill://` content reads are denied. Configuration is still fully validated and the configured skill data is retained, so setting `skills.enabled` back to `true` restores the same catalog without a restart. A committed change applies on the next turn.
+
+Synthetic example (illustrative only):
+
+```toml
+[skills]
+enabled = false
+```"#;
+
+const DEFAULT_ENABLED_GUIDE: &str = r#"`skills.default_enabled` sets the inherited enabled state for skill items that omit their own `enabled`. An item's explicit `enabled` overrides it, but the global `skills.enabled` switch overrides both when false. Disabled items are still fully validated, but they are omitted from the skill catalog, `SkillUsage` prompt, and `skill://` reads. A committed change applies on the next turn.
 
 Synthetic example (illustrative only):
 
@@ -297,6 +309,18 @@ pub(crate) fn register(
         UnknownFields::Reject,
         vec![
             FieldDeclaration::new(
+                ENABLED_FIELD,
+                ENABLED_PATH,
+                SKILLS_VALUE.id(),
+                Some(SKILLS_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::NextTurn,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
                 DEFAULT_ENABLED_FIELD,
                 DEFAULT_ENABLED_PATH,
                 SKILLS_VALUE.id(),
@@ -370,6 +394,7 @@ pub(crate) fn register(
         SKILLS_VALUE,
         clone_context(context),
         [
+            ENABLED_FIELD,
             DEFAULT_ENABLED_FIELD,
             MAX_DESCRIPTION_FIELD,
             MAX_BODY_FIELD,
@@ -379,6 +404,17 @@ pub(crate) fn register(
         [InputDeclaration::required(SKILLS_DEFAULT)],
         compute_skills_config,
     ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            ENABLED_KEY,
+            "enable or disable the skills capability globally",
+            [],
+            [ENABLED_FIELD],
+        )
+        .with_guide(ENABLED_GUIDE)
+        .with_member_selection(MemberSelection::Scalar)
+        .with_syntax(InputSyntax::Bool),
+    )?;
     owner.register_presentation(
         PresentationDeclaration::new(
             DEFAULT_ENABLED_KEY,
@@ -495,7 +531,9 @@ fn compute_skills_config(
 }
 
 fn field_for_key(key: PresentationKey) -> Option<FieldKey> {
-    if key == DEFAULT_ENABLED_KEY {
+    if key == ENABLED_KEY {
+        Some(ENABLED_FIELD)
+    } else if key == DEFAULT_ENABLED_KEY {
         Some(DEFAULT_ENABLED_FIELD)
     } else if key == MAX_DESCRIPTION_KEY {
         Some(MAX_DESCRIPTION_FIELD)
@@ -511,7 +549,9 @@ fn field_for_key(key: PresentationKey) -> Option<FieldKey> {
 }
 
 fn default_display_for_key(config: &ParsedSkillsConfig, key: PresentationKey) -> SafeDisplayValue {
-    if key == DEFAULT_ENABLED_KEY {
+    if key == ENABLED_KEY {
+        SafeDisplayValue::boolean(config.enabled)
+    } else if key == DEFAULT_ENABLED_KEY {
         SafeDisplayValue::boolean(config.default_enabled)
     } else if key == MAX_DESCRIPTION_KEY {
         SafeDisplayValue::integer(config.max_description_bytes as i128)
@@ -641,8 +681,9 @@ mod tests {
         let metadata = registry
             .presentation_metadata()
             .expect("verified presentation metadata");
-        assert_eq!(metadata.len(), 5);
+        assert_eq!(metadata.len(), 6);
         for (key, guide) in [
+            (ENABLED_KEY, ENABLED_GUIDE),
             (DEFAULT_ENABLED_KEY, DEFAULT_ENABLED_GUIDE),
             (MAX_DESCRIPTION_KEY, MAX_DESCRIPTION_GUIDE),
             (MAX_BODY_KEY, MAX_BODY_GUIDE),

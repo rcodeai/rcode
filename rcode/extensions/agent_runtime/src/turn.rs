@@ -2708,12 +2708,17 @@ impl RuntimeCore {
             let iteration_scope = turn_scope.fork();
 
             // Snapshot unread messages; acknowledge each only after its history notice commits.
-            let drained = match recovery.as_ref() {
-                Some(recovery) => match recovery.begin_mailbox_commit().await {
-                    Ok(batch) => batch,
-                    Err(error) => return TurnOutcome::failed(error),
-                },
-                None => mailbox.unread(),
+            // Disabled mailboxes keep queued messages intact without consuming or injecting them.
+            let drained = if config.enable_mailbox {
+                match recovery.as_ref() {
+                    Some(recovery) => match recovery.begin_mailbox_commit().await {
+                        Ok(batch) => batch,
+                        Err(error) => return TurnOutcome::failed(error),
+                    },
+                    None => mailbox.unread(),
+                }
+            } else {
+                Vec::new()
             };
             let mailbox_history = if drained.is_empty() {
                 Vec::new()
@@ -3904,7 +3909,7 @@ impl RuntimeCore {
             {
                 return TurnOutcome::failed(error);
             }
-            if trusted_completion_accepted {
+            if trusted_completion_accepted && config.enable_context_trace {
                 if let Some(attempt) = attempt.as_ref() {
                     session.dispatch_traces.attach_measurements(
                         &agent.agent_id,
@@ -4936,7 +4941,10 @@ impl RuntimeCore {
                 Err(error) => return Err(LlmFailure::PreDispatch(error)),
             };
 
-            let trace_execution = manager.as_ref().map(|_| execution);
+            let trace_execution = manager
+                .as_ref()
+                .filter(|_| config.enable_context_trace)
+                .map(|_| execution);
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,

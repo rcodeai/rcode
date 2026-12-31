@@ -32,6 +32,13 @@ use std::sync::Arc;
 
 /// Defaults shared by the public config type and its typed CQC default facts.
 pub(crate) mod defaults {
+    pub(crate) const ENABLE_MAILBOX: bool = true;
+    pub(crate) const ENABLE_SHARED_WORKSPACE: bool = true;
+    pub(crate) const ENABLE_INJECTION: bool = true;
+    pub(crate) const ENABLE_SUBAGENTS: bool = true;
+    pub(crate) const ENABLE_MODEL_INFO: bool = true;
+    pub(crate) const ENABLE_SESSION_CONTEXT: bool = true;
+    pub(crate) const ENABLE_CONTEXT_TRACE: bool = true;
     pub(crate) const DEFAULT_PROVIDER: &str = "openai";
     pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
     pub(crate) const DEFAULT_THINKING_LEVEL: &str = "default";
@@ -109,6 +116,83 @@ macro_rules! define_field {
 
 use rcode_config_contract::{Candidate, DeclaredInputs, FactId, InputDeclaration};
 
+define_field!(
+    enable_mailbox,
+    enable_mailbox,
+    bool,
+    defaults::ENABLE_MAILBOX,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "enable or disable new mailbox deliveries and injection"
+);
+define_field!(
+    enable_shared_workspace,
+    enable_shared_workspace,
+    bool,
+    defaults::ENABLE_SHARED_WORKSPACE,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "enable or disable new SharedWorkspace subagent admissions"
+);
+define_field!(
+    enable_injection,
+    enable_injection,
+    bool,
+    defaults::ENABLE_INJECTION,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "enable or disable ordinary new injection requests"
+);
+define_field!(
+    enable_subagents,
+    enable_subagents,
+    bool,
+    defaults::ENABLE_SUBAGENTS,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "enable or disable new child subagent spawn and resume"
+);
+define_field!(
+    enable_model_info,
+    enable_model_info,
+    bool,
+    defaults::ENABLE_MODEL_INFO,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "include or omit the built-in model information prompt contribution"
+);
+define_field!(
+    enable_session_context,
+    enable_session_context,
+    bool,
+    defaults::ENABLE_SESSION_CONTEXT,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "include or omit the built-in session context prompt contribution"
+);
+define_field!(
+    enable_context_trace,
+    enable_context_trace,
+    bool,
+    defaults::ENABLE_CONTEXT_TRACE,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "enable or disable new context dispatch traces"
+);
 define_field!(
     default_provider,
     default_provider,
@@ -784,6 +868,113 @@ static SYSTEM_PROMPT_RULE_MEMBER_FIELDS: [(&str, MemberSelection); 8] = [
 const SYSTEM_PROMPTS_MEMBER_SCHEMA: MemberSelection = MemberSelection::Array(
     &MemberSelection::Fields(&SYSTEM_PROMPT_RULE_MEMBER_FIELDS),
 );
+
+const ENABLE_MAILBOX_GUIDE: &str = r#"# Mailbox delivery and injection
+
+`enable_mailbox` controls whether new mailbox work is accepted and injected. It defaults to `true`.
+
+When `true`, new routed mailbox deliveries are accepted, unread messages are injected into turns, and routing proceeds normally. When `false`, new routed deliveries are rejected, mailbox injection is skipped, and queued messages are preserved for later instead of being dropped. Already accepted work completes and mandatory reports still settle.
+
+`mailbox_capacity` continues to control the creation capacity of agent mailboxes regardless of this switch; disabling the capability never erases retained durable messages, resizes existing mailboxes, or removes stable service registrations.
+
+Source and timing: `NextTurn` with hot accepted snapshots for new admissions outside turns; each turn uses the value pinned in its configuration snapshot, so reloads affect later admissions and turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_mailbox = false
+```
+"#;
+
+const ENABLE_SHARED_WORKSPACE_GUIDE: &str = r#"# Shared workspace subagents
+
+`enable_shared_workspace` controls whether new `SharedWorkspace` subagent admissions are allowed. It defaults to `true`.
+
+When `true`, new `SharedWorkspace` subagent sessions are admitted and workspace sharing through that mode is active. When `false`, new `SharedWorkspace` admissions are rejected and sharing through that mode is suspended without removing previously stored artifacts. `artifact://` results are unaffected, already accepted work completes, retained data remains available, and other context modes are unaffected.
+
+Source and timing: `NextTurn` with hot accepted snapshots for new admissions outside turns; each turn uses the value pinned in its configuration snapshot, so reloads affect later admissions and turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_shared_workspace = false
+```
+"#;
+
+const ENABLE_INJECTION_GUIDE: &str = r#"# Ordinary injection requests
+
+`enable_injection` controls whether ordinary new injection requests are accepted. It defaults to `true`.
+
+When `false`, ordinary new injection requests are refused without disabling internal reporting; mandatory reports still settle. Existing accepted work and queued or retained data are not discarded, and unrelated runtime behavior is unaffected.
+
+Source and timing: `NextTurn` with hot accepted snapshots for new admissions outside turns; each turn uses the value pinned in its configuration snapshot, so reloads affect later admissions and turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_injection = false
+```
+"#;
+
+const ENABLE_SUBAGENTS_GUIDE: &str = r#"# Child subagent admission
+
+`enable_subagents` controls whether new child subagents may start. It defaults to `true`.
+
+When `false`, new child spawn and resume requests are refused, including direct spawner calls, without terminating active children or preventing inspection of existing children. Existing children continue to run to completion, retained data is preserved, and depth and concurrency limits remain unchanged.
+
+Source and timing: `NextTurn` with hot accepted snapshots for new admissions outside turns; each turn uses the value pinned in its configuration snapshot, so reloads affect later admissions and turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_subagents = false
+```
+"#;
+
+const ENABLE_MODEL_INFO_GUIDE: &str = r#"# Model information prompt contribution
+
+`enable_model_info` controls whether the built-in model information prompt contribution is included. It defaults to `true`.
+
+When `false`, the built-in model information contribution is omitted from prompts; other built-in and configured prompt sections are unaffected. Existing accepted work completes and retained data is preserved.
+
+Source and timing: `NextTurn`; each turn uses the value pinned in its configuration snapshot, so reloads affect subsequent turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_model_info = false
+```
+"#;
+
+const ENABLE_SESSION_CONTEXT_GUIDE: &str = r#"# Session context prompt contribution
+
+`enable_session_context` controls whether the built-in session context prompt contribution is included. It defaults to `true`.
+
+When `false`, the built-in session context contribution is omitted from prompts independently of other prompt contributions. Existing accepted work completes and retained data is preserved.
+
+Source and timing: `NextTurn`; each turn uses the value pinned in its configuration snapshot, so reloads affect subsequent turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_session_context = false
+```
+"#;
+
+const ENABLE_CONTEXT_TRACE_GUIDE: &str = r#"# Context dispatch traces
+
+`enable_context_trace` controls whether new context dispatch traces are produced. It defaults to `true`.
+
+When `false`, new dispatch traces stop being produced. Already recorded trace snapshots are not cleared, context accounting is unchanged, and restoring the switch resumes trace production for later dispatches without rewriting prior records.
+
+Source and timing: `NextTurn`; each turn uses the value pinned in its configuration snapshot, so reloads affect subsequent dispatches and turns only.
+
+Illustrative synthetic example (not a default):
+```toml
+[agent_runtime]
+enable_context_trace = false
+```
+"#;
 
 const DEFAULT_MODEL_SPLIT_GUIDE: &str = r#"# Default model selection
 
@@ -1532,6 +1723,13 @@ fn owner_declaration() -> OwnerDeclaration {
         PartialSection::FillFieldDefaults,
         UnknownFields::Reject,
         vec![
+            declare_field!(enable_mailbox),
+            declare_field!(enable_shared_workspace),
+            declare_field!(enable_injection),
+            declare_field!(enable_subagents),
+            declare_field!(enable_model_info),
+            declare_field!(enable_session_context),
+            declare_field!(enable_context_trace),
             declare_field!(default_provider),
             declare_field!(default_model),
             declare_field!(default_thinking_level),
@@ -1716,6 +1914,13 @@ impl AgentRuntimeBindings {
     ) -> CoreResult<AgentRuntimeConfig> {
         let evaluation = self.owner.evaluation(graph, snapshot)?;
         Ok(AgentRuntimeConfig {
+            enable_mailbox: *evaluation.get(&enable_mailbox::FINAL)?,
+            enable_shared_workspace: *evaluation.get(&enable_shared_workspace::FINAL)?,
+            enable_injection: *evaluation.get(&enable_injection::FINAL)?,
+            enable_subagents: *evaluation.get(&enable_subagents::FINAL)?,
+            enable_model_info: *evaluation.get(&enable_model_info::FINAL)?,
+            enable_session_context: *evaluation.get(&enable_session_context::FINAL)?,
+            enable_context_trace: *evaluation.get(&enable_context_trace::FINAL)?,
             default_provider: evaluation.get(&default_provider::FINAL)?.as_ref().clone(),
             default_model: evaluation.get(&default_model::FINAL)?.as_ref().clone(),
             default_thinking_level: evaluation
@@ -1750,6 +1955,13 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
     let owner = registry.register_owner(owner_declaration());
 
+    register_field!(owner, enable_mailbox)?;
+    register_field!(owner, enable_shared_workspace)?;
+    register_field!(owner, enable_injection)?;
+    register_field!(owner, enable_subagents)?;
+    register_field!(owner, enable_model_info)?;
+    register_field!(owner, enable_session_context)?;
+    register_field!(owner, enable_context_trace)?;
     register_field!(owner, default_provider)?;
     register_field!(owner, default_model)?;
     register_field!(owner, default_thinking_level)?;
@@ -1804,6 +2016,13 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
         validate_session_roles,
     )?;
 
+    register_presentation!(owner, enable_mailbox, guide: ENABLE_MAILBOX_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, enable_shared_workspace, guide: ENABLE_SHARED_WORKSPACE_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, enable_injection, guide: ENABLE_INJECTION_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, enable_subagents, guide: ENABLE_SUBAGENTS_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, enable_model_info, guide: ENABLE_MODEL_INFO_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, enable_session_context, guide: ENABLE_SESSION_CONTEXT_GUIDE, InputSyntax::Bool);
+    register_presentation!(owner, enable_context_trace, guide: ENABLE_CONTEXT_TRACE_GUIDE, InputSyntax::Bool);
     register_presentation!(owner, default_provider, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use a nonempty provider name without whitespace or slash."));
     register_presentation!(owner, default_model, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use a nonempty model name without whitespace that forms a valid target with the provider and thinking level."));
     register_presentation!(owner, default_thinking_level, guide: DEFAULT_MODEL_SPLIT_GUIDE, InputSyntax::ConstrainedString("Use default, auto, none, or a thinking level token without whitespace, colon, or comma."));
@@ -1883,6 +2102,13 @@ fn project_owner_payload(
 ) -> CoreResult<()> {
     let key = *payload.request().metadata.key();
     if payload.is_default_only() {
+        project_default_if_requested!(payload, owner, key, enable_mailbox);
+        project_default_if_requested!(payload, owner, key, enable_shared_workspace);
+        project_default_if_requested!(payload, owner, key, enable_injection);
+        project_default_if_requested!(payload, owner, key, enable_subagents);
+        project_default_if_requested!(payload, owner, key, enable_model_info);
+        project_default_if_requested!(payload, owner, key, enable_session_context);
+        project_default_if_requested!(payload, owner, key, enable_context_trace);
         project_default_if_requested!(payload, owner, key, default_provider);
         project_default_if_requested!(payload, owner, key, default_model);
         project_default_if_requested!(payload, owner, key, default_thinking_level);
@@ -1907,6 +2133,13 @@ fn project_owner_payload(
         project_default_if_requested!(payload, owner, key, time_context);
         return Ok(());
     }
+    project_if_requested!(payload, owner, key, enable_mailbox);
+    project_if_requested!(payload, owner, key, enable_shared_workspace);
+    project_if_requested!(payload, owner, key, enable_injection);
+    project_if_requested!(payload, owner, key, enable_subagents);
+    project_if_requested!(payload, owner, key, enable_model_info);
+    project_if_requested!(payload, owner, key, enable_session_context);
+    project_if_requested!(payload, owner, key, enable_context_trace);
     project_if_requested!(payload, owner, key, default_provider);
     project_if_requested!(payload, owner, key, default_model);
     project_if_requested!(payload, owner, key, default_thinking_level);
@@ -2428,6 +2661,9 @@ mod tests {
                 "default_thinking_level": "high",
                 "request_timeout_ms": "2m",
                 "streaming_timeout_ms": "1h",
+                "enable_mailbox": false,
+                "enable_model_info": false,
+                "enable_context_trace": false,
                 "roles": {
                     "worker": {
                         "description": "Worker role",
@@ -2480,6 +2716,13 @@ mod tests {
         assert_eq!(pinned_config.default_thinking_level, "high");
         assert_eq!(pinned_config.request_timeout_ms, 120_000);
         assert_eq!(pinned_config.streaming_timeout_ms, 3_600_000);
+        assert!(!pinned_config.enable_mailbox);
+        assert!(!pinned_config.enable_model_info);
+        assert!(!pinned_config.enable_context_trace);
+        assert!(pinned_config.enable_shared_workspace);
+        assert!(pinned_config.enable_injection);
+        assert!(pinned_config.enable_subagents);
+        assert!(pinned_config.enable_session_context);
         assert_eq!(
             pinned_config.roles["worker"]
                 .system_prompt
@@ -2487,6 +2730,9 @@ mod tests {
             Some("private role prompt")
         );
         assert_eq!(effective_config.default_model, "effective-model");
+        assert!(effective_config.enable_mailbox);
+        assert!(effective_config.enable_model_info);
+        assert!(effective_config.enable_context_trace);
         assert_eq!(
             effective_config.default_thinking_level,
             defaults::DEFAULT_THINKING_LEVEL
@@ -2593,8 +2839,40 @@ mod tests {
         // AGT-ACC-35, CQC-API-02: every public field has static syntax.
         let (bindings, _) = register_bindings(ConfigDocument::new());
         let metadata = bindings.registry.presentation_metadata().expect("verified metadata");
-        assert_eq!(metadata.len(), 22);
+        assert_eq!(metadata.len(), 29);
         assert!(metadata.iter().all(|item| item.syntax().is_some()));
+        for name in [
+            "agent_runtime.enable_mailbox",
+            "agent_runtime.enable_shared_workspace",
+            "agent_runtime.enable_injection",
+            "agent_runtime.enable_subagents",
+            "agent_runtime.enable_model_info",
+            "agent_runtime.enable_session_context",
+            "agent_runtime.enable_context_trace",
+        ] {
+            let item = metadata
+                .iter()
+                .find(|item| item.key().name() == name)
+                .unwrap_or_else(|| panic!("missing enable switch metadata {name}"));
+            assert_eq!(
+                item.syntax(),
+                Some(rcode_config_contract::InputSyntax::Bool),
+                "{name} must declare boolean syntax"
+            );
+            assert!(
+                !item.description().trim().is_empty(),
+                "{name} must describe the setting"
+            );
+            let guide = item.guide().unwrap_or_else(|| panic!("{name} must have a guide"));
+            assert!(
+                guide.contains("defaults to `true`"),
+                "{name} guide must document its default"
+            );
+            assert!(
+                guide.contains("NextTurn"),
+                "{name} guide must document its timing"
+            );
+        }
         let roles = metadata.iter().find(|item| item.key().name() == "agent_runtime.roles")
             .expect("roles metadata");
         let Some(rcode_config_contract::InputSyntax::Map(map)) = roles.syntax() else {
@@ -2666,6 +2944,7 @@ mod tests {
                 "temperature": 0.5,
                 "max_tokens": null,
                 "stream_responses": false,
+                "enable_context_trace": false,
                 "max_concurrent_sessions": 12
             }),
         );
@@ -2684,6 +2963,7 @@ mod tests {
             "agent_runtime.temperature",
             "agent_runtime.max_tokens",
             "agent_runtime.stream_responses",
+            "agent_runtime.enable_context_trace",
             "agent_runtime.max_concurrent_sessions",
         ];
         let entries = names
@@ -2843,6 +3123,14 @@ mod tests {
             Disclosure::Known(SafeDisplayValue::boolean(false))
         );
         assert_eq!(
+            row("agent_runtime.enable_context_trace").effective,
+            Disclosure::Known(SafeDisplayValue::boolean(false))
+        );
+        assert_eq!(
+            row("agent_runtime.enable_context_trace").apply,
+            Disclosure::Known(ApplyTiming::NextTurn)
+        );
+        assert_eq!(
             row("agent_runtime.max_concurrent_sessions").effective,
             Disclosure::Known(SafeDisplayValue::integer(12u64))
         );
@@ -2869,6 +3157,13 @@ mod tests {
             .presentation_metadata()
             .expect("verified presentation metadata");
         let names = [
+            "agent_runtime.enable_mailbox",
+            "agent_runtime.enable_shared_workspace",
+            "agent_runtime.enable_injection",
+            "agent_runtime.enable_subagents",
+            "agent_runtime.enable_model_info",
+            "agent_runtime.enable_session_context",
+            "agent_runtime.enable_context_trace",
             "agent_runtime.default_provider",
             "agent_runtime.default_thinking_level",
             "agent_runtime.fallback_models",
@@ -2912,6 +3207,21 @@ mod tests {
                 .find(|row| row.key.name() == name)
                 .expect("default-only row")
         };
+        for name in [
+            "agent_runtime.enable_mailbox",
+            "agent_runtime.enable_shared_workspace",
+            "agent_runtime.enable_injection",
+            "agent_runtime.enable_subagents",
+            "agent_runtime.enable_model_info",
+            "agent_runtime.enable_session_context",
+            "agent_runtime.enable_context_trace",
+        ] {
+            assert_eq!(
+                row(name).default,
+                Disclosure::Known(Some(SafeDisplayValue::boolean(true))),
+                "{name} must default to true"
+            );
+        }
         assert_eq!(
             row("agent_runtime.default_provider").default,
             Disclosure::Known(Some(SafeDisplayValue::string(

@@ -98,7 +98,10 @@ impl BuiltinBindings {
         updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.edit, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.shell, visibility(shell.enabled)));
-        updates.push((&self.dynamic_tool, ToolVisibility::Visible));
+        updates.push((
+            &self.dynamic_tool,
+            visibility(configuration.enable_dynamic_tool),
+        ));
         if self.spawner_bound {
             updates.push((
                 &self.spawn_subagent,
@@ -198,6 +201,58 @@ impl EditModeSampler {
     }
 }
 
+/// Optional tool capability switches sampled by consumers for one invocation.
+///
+/// Each switch is independent and defaults to true; a committed reload changes future samples
+/// while work already admitted keeps the semantics it captured.
+///
+/// Spec: TOOL-API-02, DIR-INV-09
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToolFlags {
+    pub(crate) enable_bgtask: bool,
+    pub(crate) enable_dynamic_tool: bool,
+    pub(crate) enable_result_capture: bool,
+    pub(crate) enable_result_read: bool,
+}
+
+impl Default for ToolFlags {
+    fn default() -> Self {
+        let configuration = ToolRuntimeConfig::default();
+        Self {
+            enable_bgtask: configuration.enable_bgtask,
+            enable_dynamic_tool: configuration.enable_dynamic_tool,
+            enable_result_capture: configuration.enable_result_capture,
+            enable_result_read: configuration.enable_result_read,
+        }
+    }
+}
+
+/// Hot-reloadable optional capability switch state sampled once per invocation.
+///
+/// Spec: TOOL-API-02, DIR-INV-09
+#[derive(Debug, Default)]
+pub(crate) struct ToolFlagSampler {
+    current: RwLock<ToolFlags>,
+}
+
+impl ToolFlagSampler {
+    /// Samples every switch as one consistent snapshot for an invocation.
+    pub(crate) fn sample(&self) -> ToolFlags {
+        *self.current.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Applies a committed effective configuration.
+    pub(crate) fn apply(&self, configuration: &ToolRuntimeConfig) {
+        let flags = ToolFlags {
+            enable_bgtask: configuration.enable_bgtask,
+            enable_dynamic_tool: configuration.enable_dynamic_tool,
+            enable_result_capture: configuration.enable_result_capture,
+            enable_result_read: configuration.enable_result_read,
+        };
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = flags;
+    }
+}
+
 /// Official tool-runtime extension.
 ///
 /// Spec: TOOL-API-01
@@ -205,6 +260,7 @@ pub struct ToolRuntimeExtension {
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
     edit_mode_default: Arc<EditModeSampler>,
+    tool_flags: Arc<ToolFlagSampler>,
     builtins: Mutex<Option<BuiltinBindings>>,
     config_bindings: Mutex<Option<ConfigurationOwners>>,
     resolution: Arc<ConfigResolutionContext>,
@@ -228,6 +284,7 @@ impl ToolRuntimeExtension {
             max_parallel_calls: Arc::new(AtomicUsize::new(1)),
             bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
             edit_mode_default: Arc::new(EditModeSampler::default()),
+            tool_flags: Arc::new(ToolFlagSampler::default()),
             builtins: Mutex::new(None),
             config_bindings: Mutex::new(None),
             resolution: Arc::new(ConfigResolutionContext::new(home)),
@@ -308,7 +365,11 @@ impl Extension for ToolRuntimeExtension {
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
         let virtual_registry = scope.get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
-        tools::fs::artifact::register(scope, &virtual_registry)?;
+        tools::fs::artifact::register(
+            scope,
+            &virtual_registry,
+            Arc::clone(&self.tool_flags),
+        )?;
         scope.register_service::<virtual_access::CanonicalRegistry>(Arc::new(virtual_access::CanonicalRegistry(virtual_registry)))?;
         scope.register_service::<ApprovalBroker>(Arc::new(ApprovalBroker::default()))?;
         let prompt_registry = scope.get_or_init_service::<rcode_system_prompt_contract::SystemPromptRegistry, _>(
@@ -365,6 +426,7 @@ impl Extension for ToolRuntimeExtension {
             Arc::clone(&self.bgtask_timing),
             Arc::clone(&self.edit_mode_default),
             Arc::clone(&subagent_limits),
+            Arc::clone(&self.tool_flags),
         ));
 
         *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
@@ -426,6 +488,7 @@ impl Extension for ToolRuntimeExtension {
             CoreError::Config(format!("{diagnostic} ({})", diagnostic.code()))
         })?;
         self.edit_mode_default.apply(&configuration);
+        self.tool_flags.apply(&configuration);
         // Session defaults and rules are captured per session; the shared per-agent edit state
         // remains attached once here and keeps its snapshots across contextual mode changes.
         let edit_state = Arc::new(tools::EditState::new(Arc::clone(&self.edit_mode_default)));
@@ -470,7 +533,7 @@ impl Extension for ToolRuntimeExtension {
         bindings.registry.register_reserved(
             &bindings.dynamic_tool,
             Arc::clone(&bindings.dynamic_tool_tool),
-            ToolVisibility::Visible,
+            visibility(configuration.enable_dynamic_tool),
         )?;
         // Management tools are ordinary visible built-ins bound unconditionally: the per-batch
         // `BgTaskOwner` is resolved from the caller scope at execution because composition does
@@ -668,6 +731,7 @@ impl ToolRuntimeExtension {
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
         self.bgtask_timing.apply(&configuration);
         self.edit_mode_default.apply(&configuration);
+        self.tool_flags.apply(&configuration);
     }
 }
 
@@ -1070,6 +1134,136 @@ mod tests {
             extension.bgtask_timing.sample(),
             BgtaskTiming { auto_after_ms: 2_000, wake_delay_ms: 250 }
         );
+    }
+
+    #[tokio::test]
+    async fn initial_disabled_dynamic_flag_hides_the_reserved_bridge() {
+        let mut document = document(json!("."));
+        document.insert(
+            config::NAMESPACE.to_string(),
+            json!({
+                "workspace_root": ".",
+                "enable_builtin_fs": true,
+                "enable_dynamic_tool": false,
+                "enable_builtin_subagent_tool": true,
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+        let registry = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+        assert!(registry.is_reserved("dynamic_tool"));
+        assert!(registry.is_registered("dynamic_tool"));
+        assert!(registry.get("dynamic_tool").is_none());
+        assert!(!extension.tool_flags.sample().enable_dynamic_tool);
+        assert!(extension.tool_flags.sample().enable_bgtask);
+        assert!(extension.tool_flags.sample().enable_result_capture);
+        assert!(extension.tool_flags.sample().enable_result_read);
+    }
+
+    #[tokio::test]
+    async fn committed_flag_reload_switches_capabilities_and_dynamic_bridge_hot() {
+        let (scope, authority) = Scope::new_root_with_config_source(document(json!(".")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        let sampler = Arc::clone(&extension.tool_flags);
+        assert_eq!(
+            sampler.sample(),
+            ToolFlags {
+                enable_bgtask: true,
+                enable_dynamic_tool: true,
+                enable_result_capture: true,
+                enable_result_read: true,
+            }
+        );
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+        let registry = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+        assert!(registry.is_reserved("dynamic_tool"));
+        assert!(registry.is_registered("dynamic_tool"));
+        assert!(registry.get("dynamic_tool").is_some());
+
+        let mut disabled = document(json!("."));
+        let section = disabled
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("enable_bgtask".to_string(), json!(false));
+        section.insert("enable_dynamic_tool".to_string(), json!(false));
+        section.insert("enable_result_capture".to_string(), json!(false));
+        section.insert("enable_result_read".to_string(), json!(false));
+        let outcome = authority
+            .propose_reload(&scope, disabled)
+            .await
+            .expect("flag reload commits");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        extension.apply_reload(&scope);
+        assert_eq!(
+            sampler.sample(),
+            ToolFlags {
+                enable_bgtask: false,
+                enable_dynamic_tool: false,
+                enable_result_capture: false,
+                enable_result_read: false,
+            }
+        );
+        assert!(registry.is_reserved("dynamic_tool"));
+        assert!(registry.is_registered("dynamic_tool"));
+        assert!(registry.get("dynamic_tool").is_none());
+
+        let mut invalid = document(json!("."));
+        let section = invalid
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("enable_dynamic_tool".to_string(), json!("true"));
+        assert!(authority.propose_reload(&scope, invalid).await.is_err());
+        extension.apply_reload(&scope);
+        assert!(!sampler.sample().enable_dynamic_tool);
+        assert!(registry.get("dynamic_tool").is_none());
+
+        let mut reenabled = document(json!("."));
+        let section = reenabled
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("enable_bgtask".to_string(), json!(false));
+        section.insert("enable_result_capture".to_string(), json!(false));
+        section.insert("enable_result_read".to_string(), json!(false));
+        let outcome = authority
+            .propose_reload(&scope, reenabled)
+            .await
+            .expect("selective re-enable commits");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        extension.apply_reload(&scope);
+        assert_eq!(
+            sampler.sample(),
+            ToolFlags {
+                enable_bgtask: false,
+                enable_dynamic_tool: true,
+                enable_result_capture: false,
+                enable_result_read: false,
+            }
+        );
+        assert!(registry.get("dynamic_tool").is_some());
     }
 
     #[tokio::test]

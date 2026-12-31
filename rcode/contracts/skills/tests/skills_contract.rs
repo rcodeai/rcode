@@ -287,6 +287,83 @@ impl SkillContentProvider for NarrowingProvider {
     }
 }
 
+struct CountingProvider {
+    calls: Arc<AtomicUsize>,
+    content: String,
+}
+
+impl CountingProvider {
+    fn new(calls: Arc<AtomicUsize>, content: &str) -> Self {
+        Self {
+            calls,
+            content: content.to_string(),
+        }
+    }
+}
+
+impl SkillContentProvider for CountingProvider {
+    fn load<'a>(
+        &'a self,
+        _scope: &'a Scope,
+        entry: &'a SkillMetadata,
+        _resource: &'a SkillResourceKind,
+    ) -> SkillFuture<'a, CoreResult<Option<SkillContent>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let content = self.content.clone();
+        let version = entry.version.clone();
+        Box::pin(ready::<CoreResult<Option<SkillContent>>>(Ok(Some(
+            SkillContent {
+                text: content,
+                version,
+                media_type: "text/markdown",
+            },
+        ))))
+    }
+}
+
+struct DisablingProvider {
+    registry: Arc<SkillRegistry>,
+    registration: SkillRegistration,
+    revision: u64,
+    entries: Vec<SkillMetadata>,
+    budget: usize,
+    content: String,
+}
+
+impl SkillContentProvider for DisablingProvider {
+    fn load<'a>(
+        &'a self,
+        _scope: &'a Scope,
+        entry: &'a SkillMetadata,
+        _resource: &'a SkillResourceKind,
+    ) -> SkillFuture<'a, CoreResult<Option<SkillContent>>> {
+        let registry = Arc::clone(&self.registry);
+        let registration = self.registration.clone();
+        let revision = self.revision;
+        let entries = self.entries.clone();
+        let budget = self.budget;
+        let content = self.content.clone();
+        let version = entry.version.clone();
+        Box::pin(async move {
+            registry
+                .replace_config_source(
+                    &registration,
+                    revision,
+                    false,
+                    entries,
+                    budget,
+                    Arc::new(TestProvider::new("disabled-replacement")),
+                )
+                .unwrap();
+            Ok::<Option<SkillContent>, CoreError>(Some(SkillContent {
+                text: content,
+                version,
+                media_type: "text/markdown",
+            }))
+        })
+    }
+}
+
 struct PendingActivationService;
 
 impl SkillActivationService for PendingActivationService {
@@ -2116,6 +2193,279 @@ fn reads_leave_allowed_tools_and_activation_state_unchanged() {
         .unwrap();
     assert_eq!(after, context);
     assert_eq!(after.allowed_tools, Some(vec!["read".to_string()]));
+}
+
+#[test]
+fn config_availability_gates_callbacks_and_preserves_sources_across_reenable() {
+    let scope = scope();
+    let gate = Arc::new(MockGate::new());
+    let gate_trait: Arc<dyn SkillTrustGate> = gate.clone();
+    scope.register_service::<dyn SkillTrustGate>(gate_trait).unwrap();
+    let registry = SkillRegistry::new();
+    let config_registration = registry.register_source(sid("config")).unwrap();
+    let extension_registration = registry.register_source(sid("extension")).unwrap();
+    let config_calls = Arc::new(AtomicUsize::new(0));
+    let extension_calls = Arc::new(AtomicUsize::new(0));
+
+    let config_entries = vec![
+        metadata("alpha", "config", true, "v1"),
+        metadata("dup", "config", true, "v1"),
+    ];
+    let extension_entries = vec![
+        metadata("beta", "extension", true, "v1"),
+        metadata("dup", "extension", true, "v1"),
+    ];
+    registry
+        .replace_config_source(
+            &config_registration,
+            1,
+            true,
+            config_entries.clone(),
+            4096,
+            Arc::new(CountingProvider::new(
+                Arc::clone(&config_calls),
+                "config-body",
+            )),
+        )
+        .unwrap();
+    registry
+        .replace_source(
+            &extension_registration,
+            1,
+            extension_entries.clone(),
+            4096,
+            Arc::new(CountingProvider::new(
+                Arc::clone(&extension_calls),
+                "extension-body",
+            )),
+        )
+        .unwrap();
+
+    let enabled_snapshot = registry.catalog(&scope, None).unwrap();
+    assert_eq!(enabled_snapshot.entries.len(), 2);
+    assert_eq!(enabled_snapshot.omitted.len(), 2);
+    assert!(gate.calls() > 0);
+    let loaded_beta =
+        block_on(registry.load_resource(&scope, &kid("beta"), &SkillResourceKind::Body))
+            .unwrap()
+            .unwrap();
+    assert_eq!(loaded_beta.text, "extension-body");
+    assert_eq!(extension_calls.load(Ordering::SeqCst), 1);
+
+    // Disable atomically with the config source generation.
+    registry
+        .replace_config_source(
+            &config_registration,
+            2,
+            false,
+            config_entries.clone(),
+            4096,
+            Arc::new(CountingProvider::new(
+                Arc::clone(&config_calls),
+                "config-body-disabled",
+            )),
+        )
+        .unwrap();
+
+    let gate_calls_before = gate.calls();
+    let config_calls_before = config_calls.load(Ordering::SeqCst);
+    let extension_calls_before = extension_calls.load(Ordering::SeqCst);
+    let disabled_snapshot = registry.catalog(&scope, None).unwrap();
+    assert_eq!(disabled_snapshot.generation, enabled_snapshot.generation + 1);
+    assert_eq!(disabled_snapshot.configured_byte_budget, 4096);
+    assert!(disabled_snapshot.entries.is_empty());
+    assert!(disabled_snapshot.omitted.is_empty());
+    assert_eq!(gate.calls(), gate_calls_before);
+
+    for id in [kid("alpha"), kid("beta"), kid("dup")] {
+        let metadata_error = registry.get_metadata(&scope, &id).unwrap_err();
+        assert!(matches!(
+            metadata_error,
+            CoreError::External { ref extension, .. } if extension.as_str() == "skills"
+        ));
+        let load_error = block_on(registry.load_resource(&scope, &id, &SkillResourceKind::Body))
+            .unwrap_err();
+        assert!(matches!(
+            load_error,
+            CoreError::External { ref extension, .. } if extension.as_str() == "skills"
+        ));
+    }
+    assert_eq!(gate.calls(), gate_calls_before);
+    assert_eq!(config_calls.load(Ordering::SeqCst), config_calls_before);
+    assert_eq!(extension_calls.load(Ordering::SeqCst), extension_calls_before);
+
+    // Independent source publications cannot re-enable the registry.
+    let mut updated_extension_entries = extension_entries.clone();
+    updated_extension_entries.push(metadata("gamma", "extension", true, "v1"));
+    registry
+        .replace_source(
+            &extension_registration,
+            2,
+            updated_extension_entries,
+            4096,
+            Arc::new(CountingProvider::new(
+                Arc::clone(&extension_calls),
+                "extension-body-2",
+            )),
+        )
+        .unwrap();
+    let still_disabled = registry.catalog(&scope, None).unwrap();
+    assert!(still_disabled.entries.is_empty());
+    assert!(still_disabled.omitted.is_empty());
+
+    // Non-config registrations and invalid candidates cannot change availability.
+    let unauthorized = registry
+        .replace_config_source(
+            &extension_registration,
+            3,
+            true,
+            vec![],
+            4096,
+            Arc::new(TestProvider::new("unauthorized")),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        unauthorized,
+        CoreError::External { ref extension, .. } if extension.as_str() == "skills"
+    ));
+    let duplicate_candidate = registry
+        .replace_config_source(
+            &config_registration,
+            3,
+            true,
+            vec![
+                metadata("alpha", "config", true, "v2"),
+                metadata("alpha", "config", true, "v2"),
+            ],
+            4096,
+            Arc::new(TestProvider::new("duplicate")),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        duplicate_candidate,
+        CoreError::External { ref extension, .. } if extension.as_str() == "skills"
+    ));
+    assert!(registry.catalog(&scope, None).unwrap().entries.is_empty());
+
+    // Re-enable through the same config publication path restores every preserved source.
+    let gate_calls_reenabled = gate.calls();
+    registry
+        .replace_config_source(
+            &config_registration,
+            3,
+            true,
+            config_entries,
+            4096,
+            Arc::new(CountingProvider::new(
+                Arc::clone(&config_calls),
+                "config-body-reenabled",
+            )),
+        )
+        .unwrap();
+    let reenabled = registry.catalog(&scope, None).unwrap();
+    assert_eq!(
+        reenabled
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta", "gamma"]
+    );
+    assert_eq!(reenabled.omitted.len(), 2);
+    assert!(gate.calls() > gate_calls_reenabled);
+    let loaded_beta_again =
+        block_on(registry.load_resource(&scope, &kid("gamma"), &SkillResourceKind::Body))
+            .unwrap()
+            .unwrap();
+    assert_eq!(loaded_beta_again.text, "extension-body-2");
+    assert_eq!(extension_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn load_resource_rechecks_availability_after_async_load() {
+    let scope = scope();
+    let registry = Arc::new(SkillRegistry::new());
+    let registration = registry.register_source(sid("config")).unwrap();
+    let entry = metadata("alpha", "config", true, "v1");
+    registry
+        .replace_config_source(
+            &registration,
+            1,
+            true,
+            vec![entry.clone()],
+            4096,
+            Arc::new(DisablingProvider {
+                registry: Arc::clone(&registry),
+                registration: registration.clone(),
+                revision: 2,
+                entries: vec![entry],
+                budget: 4096,
+                content: "stale-body".to_string(),
+            }),
+        )
+        .unwrap();
+
+    let error =
+        block_on(registry.load_resource(&scope, &kid("alpha"), &SkillResourceKind::Body))
+            .unwrap_err();
+    assert!(matches!(
+        error,
+        CoreError::External { ref extension, .. } if extension.as_str() == "skills"
+    ));
+    let snapshot = registry.catalog(&scope, None).unwrap();
+    assert!(snapshot.entries.is_empty());
+    assert!(snapshot.omitted.is_empty());
+    assert!(registry.get_metadata(&scope, &kid("alpha")).is_err());
+}
+
+#[test]
+fn disabled_catalog_enforces_effective_empty_envelope_budget() {
+    let scope = scope();
+    let registry = SkillRegistry::new();
+    let registration = registry.register_source(sid("config")).unwrap();
+    registry
+        .replace_config_source(
+            &registration,
+            1,
+            false,
+            Vec::new(),
+            usize::MAX,
+            Arc::new(TestProvider::new("body")),
+        )
+        .unwrap();
+
+    let empty_len = render_catalog(&[], &[]).len();
+    let full = registry.catalog(&scope, None).unwrap();
+    assert_eq!(full.configured_byte_budget, usize::MAX);
+    assert!(full.entries.is_empty());
+    assert!(full.omitted.is_empty());
+
+    let capped = registry.catalog(&scope, Some(empty_len)).unwrap();
+    assert!(capped.entries.is_empty());
+    assert_eq!(capped.generation, full.generation);
+    let error = registry.catalog(&scope, Some(empty_len - 1)).unwrap_err();
+    assert!(matches!(
+        error,
+        CoreError::LimitExceeded { ref resource, limit }
+            if resource.as_str() == "skills.catalog" && limit == empty_len - 1
+    ));
+
+    registry
+        .replace_config_source(
+            &registration,
+            2,
+            false,
+            Vec::new(),
+            empty_len - 1,
+            Arc::new(TestProvider::new("body")),
+        )
+        .unwrap();
+    let error = registry.catalog(&scope, None).unwrap_err();
+    assert!(matches!(
+        error,
+        CoreError::LimitExceeded { ref resource, limit }
+            if resource.as_str() == "skills.catalog" && limit == empty_len - 1
+    ));
 }
 
 #[test]

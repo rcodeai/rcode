@@ -6,11 +6,13 @@
 mod common;
 
 use common::{
-    as_executor, as_provider, subagent_spec, text_response, tool_call, tool_response, within,
-    FakeExecutor, FakeProvider, Gate, Harness, Respond,
+    as_executor, as_provider, config_document, operation_context, subagent_spec, text_response,
+    tool_call, tool_response, within, FakeExecutor, FakeProvider, Gate, Harness, Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, Scope};
+use rcode_core::{
+    BoxFuture, ConfigReloadStatus, CoreError, CoreResult, EventReceiver, Scope,
+};
 use rcode_protocol::{
     topics, AgentId, ContextMode, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
     LlmRequest, LlmResponse, Role, SessionId, SubagentActivity, SubagentResult,
@@ -1888,6 +1890,148 @@ async fn committed_child_injections_are_captured_for_active_inspection() {
             );
         }
         wait_for_no_injection_targets(&harness, &meta.session_id).await;
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_injection_refuses_new_requests_preserves_pending_and_reenables() {
+    within(async {
+        let config = fake_config();
+        let first_started = Gate::new();
+        let first_release = Gate::new();
+        let responder: Respond = Arc::new({
+            let first_started = first_started.clone();
+            let first_release = first_release.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let first_started = first_started.clone();
+                let first_release = first_release.clone();
+                Box::pin(async move {
+                    if index == 0 {
+                        first_started.open();
+                        first_release.wait().await;
+                        Ok(text_response("first"))
+                    } else {
+                        let before = request_contains(&request, "accepted before disable");
+                        let after = request_contains(&request, "accepted after reenable");
+                        Ok(text_response(if before && after {
+                            "delivered"
+                        } else {
+                            "missing"
+                        }))
+                    }
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "inject-disabled", "work")
+            .await;
+        within(first_started.wait()).await;
+        let target = root_injection_target(&harness, &meta.session_id).await;
+
+        let before = harness
+            .controller
+            .enqueue_injection(
+                operation_context(),
+                &target,
+                injection_request(InjectionRole::User, "accepted before disable", None),
+            )
+            .await
+            .expect("enabled ordinary injection")
+            .outcome;
+
+        let mut disabled = config.clone();
+        disabled.enable_injection = false;
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&disabled))
+            .await
+            .expect("valid injection toggle reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+
+        assert!(matches!(
+            harness
+                .controller
+                .enqueue_injection(
+                    operation_context(),
+                    &target,
+                    injection_request(InjectionRole::User, "rejected single", None),
+                )
+                .await,
+            Err(CoreError::Config(_))
+        ));
+        assert!(matches!(
+            harness
+                .controller
+                .enqueue_injections(
+                    operation_context(),
+                    &target,
+                    vec![
+                        injection_request(InjectionRole::User, "rejected batch user", None),
+                        injection_request(InjectionRole::System, "rejected batch system", None),
+                    ],
+                )
+                .await,
+            Err(CoreError::Config(_))
+        ));
+        assert_eq!(
+            harness
+                .controller
+                .list_injections(&target)
+                .await
+                .expect("pending injection remains inspectable while disabled"),
+            vec![before.clone()],
+            "disabled admission must preserve accepted pending entries"
+        );
+
+        let reload = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&config))
+            .await
+            .expect("valid injection re-enable reload");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        let after = harness
+            .controller
+            .enqueue_injection(
+                operation_context(),
+                &target,
+                injection_request(InjectionRole::User, "accepted after reenable", None),
+            )
+            .await
+            .expect("re-enabled ordinary injection")
+            .outcome;
+        assert_eq!(
+            harness
+                .controller
+                .list_injections(&target)
+                .await
+                .expect("list injections after re-enable"),
+            vec![before, after]
+        );
+
+        first_release.open();
+        let done = Harness::next_completion(&mut completed, &TurnId::new("inject-disabled")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("delivered"));
+        assert!(
+            provider.request(1).messages.iter().all(|message| {
+                message.content != "rejected single"
+                    && message.content != "rejected batch user"
+                    && message.content != "rejected batch system"
+            }),
+            "rejected injection requests must never reach a prompt"
+        );
         harness.stop().await;
     })
     .await;

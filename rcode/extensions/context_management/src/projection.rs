@@ -609,7 +609,9 @@ fn replacement_base_valid(
     if replacement.strategy.is_empty() {
         return Ok(false);
     }
-    if &replacement.model != binding.target || &replacement.config != binding.config {
+    if &replacement.model != binding.target
+        || !crate::config::binding_config_matches(&replacement.config, binding.config)
+    {
         return Ok(false);
     }
     if replacement.start >= replacement.end || replacement.end > canonical.len() {
@@ -1087,7 +1089,7 @@ fn validate_apply_replacement(
         || replacement.agent_id.as_str() != binding.agent_id
         || replacement.strategy.is_empty()
         || &replacement.model != binding.target
-        || &replacement.config != binding.config
+        || !crate::config::binding_config_matches(&replacement.config, binding.config)
     {
         return Err(error("replacement binding does not match the current request"));
     }
@@ -2029,6 +2031,118 @@ mod tests {
         let mut appended = request.clone();
         appended.push(identified(DialogMessage::user("hook tail", 9), "hook-tail"));
         assert!(replacement_valid(&replacement, &canonical, &appended, &binding).unwrap());
+    }
+
+    #[test]
+    fn ctx_acc_03_projection_binding_ignores_only_triggers_across_reload_and_rollover() {
+        let canonical = history();
+        let request = canonical.clone();
+        let target = model();
+        let enabled = serde_json::to_value(crate::config::ContextConfig::default()).unwrap();
+        let disabled = serde_json::to_value(
+            crate::config::parse_section(Some(&json!({"triggers": []}))).unwrap(),
+        )
+        .unwrap();
+        let other = serde_json::to_value(
+            crate::config::parse_section(Some(&json!({"triggers": [], "threshold": 0.8})))
+                .unwrap(),
+        )
+        .unwrap();
+        let enabled_binding = BindingParams {
+            session_id: "session-1",
+            agent_id: "agent-1",
+            target: &target,
+            config: &enabled,
+        };
+        let disabled_binding = BindingParams {
+            session_id: "session-1",
+            agent_id: "agent-1",
+            target: &target,
+            config: &disabled,
+        };
+        let other_binding = BindingParams {
+            session_id: "session-1",
+            agent_id: "agent-1",
+            target: &target,
+            config: &other,
+        };
+
+        // A legacy replacement created with both triggers survives reload with empty triggers
+        // and re-enabling them.
+        let legacy_replacement = replacement(
+            &canonical,
+            2,
+            4,
+            vec![DialogMessage::system("summary", 9)],
+            &enabled_binding,
+            "incremental_summary",
+        );
+        let state = ProjectionState {
+            logical_start: 0,
+            replacements: vec![legacy_replacement],
+            native: None,
+        };
+        for binding in [&disabled_binding, &enabled_binding] {
+            assert!(
+                replacement_valid(&state.replacements[0], &canonical, &request, binding).unwrap()
+            );
+            assert!(validate_candidate(&state, &canonical, &request, binding).is_ok());
+            let mut reloaded = state.clone();
+            let report = validate_state(&mut reloaded, &canonical, &request, binding).unwrap();
+            assert!(!report.changed());
+            assert!(reloaded == state);
+        }
+        assert!(!replacement_valid(&state.replacements[0], &canonical, &request, &other_binding).unwrap());
+        let mut drifted = state.clone();
+        let report = validate_state(&mut drifted, &canonical, &request, &other_binding).unwrap();
+        assert!(report.changed());
+        assert!(drifted.replacements.is_empty());
+
+        // A replacement created while triggers are disabled remains compatible when re-enabled.
+        let new_replacement = replacement(
+            &canonical,
+            2,
+            4,
+            vec![DialogMessage::system("summary", 9)],
+            &disabled_binding,
+            "incremental_summary",
+        );
+        let new_state = ProjectionState {
+            logical_start: 0,
+            replacements: vec![new_replacement],
+            native: None,
+        };
+        assert!(validate_candidate(&new_state, &canonical, &request, &enabled_binding).is_ok());
+
+        // A rollover handoff and logical window survive the same reload/re-enable cycle.
+        let handoff = replacement(
+            &canonical,
+            0,
+            4,
+            vec![DialogMessage::system("handoff", 9)],
+            &enabled_binding,
+            "handoff",
+        );
+        let rollover = ProjectionState {
+            logical_start: 4,
+            replacements: vec![handoff],
+            native: None,
+        };
+        for binding in [&disabled_binding, &enabled_binding] {
+            assert!(validate_candidate(&rollover, &canonical, &request, binding).is_ok());
+            let mut reloaded = rollover.clone();
+            let report = validate_state(&mut reloaded, &canonical, &request, binding).unwrap();
+            assert!(!report.changed());
+            assert!(reloaded == rollover);
+            let output = apply(&reloaded, &canonical, binding).unwrap();
+            assert_eq!(output[0].content, "handoff");
+            assert_eq!(&output[1..], &canonical[4..]);
+        }
+        let mut rollover_drift = rollover.clone();
+        let report = validate_state(&mut rollover_drift, &canonical, &request, &other_binding).unwrap();
+        assert!(report.changed());
+        assert_eq!(rollover_drift.logical_start, 0);
+        assert!(rollover_drift.replacements.is_empty());
     }
 
     #[test]

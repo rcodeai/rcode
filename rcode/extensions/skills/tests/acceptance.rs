@@ -1702,6 +1702,217 @@ async fn forwarded_resource_routes_follow_the_accepted_generation_snapshot() {
 }
 
 #[tokio::test]
+async fn master_enabled_switch_disables_and_restores_without_restart() {
+    let items = json!({
+        "alpha": {
+            "name": "Alpha",
+            "description": "Master switch skill",
+            "body": "Alpha body",
+            "enabled": true,
+            "resources_dir": "trusted/alpha",
+        },
+        "beta": {
+            "name": "Beta",
+            "description": "Explicitly enabled item",
+            "body": "Beta body",
+            "enabled": true,
+        }
+    });
+    let h = harness(
+        json!({
+            "skills": {
+                "default_enabled": false,
+                "trusted_roots": ["trusted"],
+                "items": items.clone()
+            }
+        }),
+        true,
+        true,
+    )
+    .await;
+    let caller = install_caller(&h.scope);
+    let provider = vfs(&h.scope);
+    let service = h
+        .scope
+        .require_service::<dyn SkillActivationService>()
+        .expect("activation service");
+    let alpha_id = SkillId::new("alpha").expect("id");
+
+    let before_index = provider
+        .read(&h.scope, &request(&caller, "index", FileOperation::Read))
+        .await
+        .expect("index")
+        .expect("index exists");
+    assert!(before_index.text.contains("\"alpha\""));
+    let before_meta = provider
+        .read(
+            &h.scope,
+            &request(&caller, "skills/alpha/meta.json", FileOperation::Read),
+        )
+        .await
+        .expect("meta")
+        .expect("meta exists");
+    let before_meta_json: Value = serde_json::from_str(&before_meta.text).expect("meta json");
+    let before_body = provider
+        .read(
+            &h.scope,
+            &request(&caller, "skills/alpha/SKILL.md", FileOperation::Read),
+        )
+        .await
+        .expect("body")
+        .expect("body exists");
+    assert!(skill_usage(&h.scope, &caller)
+        .expect("usage prompt")
+        .contains("alpha"));
+    provider
+        .route(
+            &h.scope,
+            &request(&caller, "skills/alpha/files/doc.txt", FileOperation::Read),
+        )
+        .await
+        .expect("resource route allowed while enabled");
+    service
+        .activate(&h.scope, &alpha_id, SkillActivationOrigin::ExplicitUser)
+        .await
+        .expect("activation allowed while enabled");
+
+    let bad_enabled = invalid_reason(
+        h.reload_skills(json!({"enabled": "off"}))
+            .await
+            .expect_err("enabled must be a boolean"),
+    );
+    assert_eq!(bad_enabled.owner(), "skills");
+    assert_eq!(bad_enabled.code(), "type");
+
+    h.reload_skills(json!({
+        "enabled": false,
+        "default_enabled": true,
+        "trusted_roots": ["trusted"],
+        "items": items.clone()
+    }))
+    .await
+    .expect("disabled reload accepted");
+
+    let disabled_index = provider
+        .read(&h.scope, &request(&caller, "index", FileOperation::Read))
+        .await
+        .expect("disabled index")
+        .expect("disabled index exists");
+    assert_eq!(disabled_index.text, "{\"items\":[],\"omitted\":[]}");
+    assert_ne!(disabled_index.version, before_index.version);
+    assert!(skill_usage(&h.scope, &caller).is_none());
+
+    for path in [
+        "skills/alpha/meta.json",
+        "skills/alpha/SKILL.md",
+        "skills/beta/meta.json",
+        "skills/beta/SKILL.md",
+    ] {
+        let error = provider
+            .read(&h.scope, &request(&caller, path, FileOperation::Read))
+            .await
+            .expect_err("disabled skill content must be denied");
+        assert_unavailable(error);
+    }
+    let file_error = provider
+        .route(
+            &h.scope,
+            &request(&caller, "skills/alpha/files/doc.txt", FileOperation::Read),
+        )
+        .await
+        .expect_err("disabled resource route must be denied");
+    assert_unavailable(file_error);
+    let activation_error = service
+        .activate(&h.scope, &alpha_id, SkillActivationOrigin::ExplicitUser)
+        .await
+        .expect_err("activation must be denied while disabled");
+    assert!(matches!(
+        activation_error,
+        CoreError::External { extension, .. } if extension == "skills"
+    ));
+    assert!(
+        h.scope
+            .get_local(&skill_keys::SKILLS_ACTIVATIONS)
+            .expect("local read")
+            .is_some_and(|activations| activations.get(&alpha_id).is_some()),
+        "disabling skills preserves existing activation records"
+    );
+
+    let disabled_invalid = invalid_reason(
+        h.reload_skills(json!({
+            "enabled": false,
+            "max_body_bytes": 256,
+            "items": {
+                "alpha": {
+                    "name": "Alpha",
+                    "description": "Too large while disabled",
+                    "body": "x".repeat(257)
+                }
+            }
+        }))
+        .await
+        .expect_err("disabled configuration still validates items"),
+    );
+    assert_eq!(disabled_invalid.code(), "body_too_large");
+    let still_disabled = provider
+        .read(&h.scope, &request(&caller, "index", FileOperation::Read))
+        .await
+        .expect("still disabled index")
+        .expect("still disabled index exists");
+    assert_eq!(still_disabled.text, "{\"items\":[],\"omitted\":[]}");
+
+    h.reload_skills(json!({
+        "enabled": true,
+        "default_enabled": false,
+        "trusted_roots": ["trusted"],
+        "items": items
+    }))
+    .await
+    .expect("re-enabled reload accepted");
+
+    let after_index = provider
+        .read(&h.scope, &request(&caller, "index", FileOperation::Read))
+        .await
+        .expect("re-enabled index")
+        .expect("re-enabled index exists");
+    assert_eq!(after_index.text, before_index.text);
+    assert_ne!(after_index.version, disabled_index.version);
+    let after_meta = provider
+        .read(
+            &h.scope,
+            &request(&caller, "skills/alpha/meta.json", FileOperation::Read),
+        )
+        .await
+        .expect("meta")
+        .expect("meta exists");
+    let after_meta_json: Value = serde_json::from_str(&after_meta.text).expect("meta json");
+    assert_eq!(after_meta_json["version"], before_meta_json["version"]);
+    let after_body = provider
+        .read(
+            &h.scope,
+            &request(&caller, "skills/alpha/SKILL.md", FileOperation::Read),
+        )
+        .await
+        .expect("body")
+        .expect("body exists");
+    assert_eq!(after_body.text, before_body.text);
+    assert!(skill_usage(&h.scope, &caller)
+        .expect("re-enabled usage prompt")
+        .contains("alpha"));
+    provider
+        .route(
+            &h.scope,
+            &request(&caller, "skills/alpha/files/doc.txt", FileOperation::Read),
+        )
+        .await
+        .expect("resource route restored after re-enable");
+    service
+        .activate(&h.scope, &alpha_id, SkillActivationOrigin::ExplicitUser)
+        .await
+        .expect("activation restored after re-enable");
+}
+
+#[tokio::test]
 async fn quiesce_and_shutdown_retain_vfs_registration() {
     let h = harness(
         json!({

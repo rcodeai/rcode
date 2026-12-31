@@ -87,7 +87,13 @@ impl SkillsShared {
                 "skills catalog source revision is exhausted".to_string(),
             ));
         }
-        let entries = parsed.entries();
+        let published_entries = parsed.entries();
+        let entries = if parsed.enabled {
+            published_entries.clone()
+        } else {
+            Vec::new()
+        };
+        let enabled = parsed.enabled;
         let configured_byte_budget = parsed.max_description_bytes;
         let provider: Arc<dyn SkillContentProvider> = Arc::new(GenerationProvider {
             shared: Arc::downgrade(self),
@@ -97,17 +103,21 @@ impl SkillsShared {
         let state = Arc::new(ConfigCatalogState {
             snapshot,
             source_revision: revision,
-            entries: entries.clone(),
+            entries,
             config: parsed,
         });
         let registration = lock_recover(&self.registration)
             .clone()
             .ok_or_else(unavailable_error)?;
         *lock_write(&self.current) = Some(Arc::clone(&state));
-        match self
-            .registry
-            .replace_source(&registration, revision, entries, configured_byte_budget, provider)
-        {
+        match self.registry.replace_config_source(
+            &registration,
+            revision,
+            enabled,
+            published_entries,
+            configured_byte_budget,
+            provider,
+        ) {
             Ok(()) => Ok(true),
             Err(error) => {
                 let mut current = lock_write(&self.current);

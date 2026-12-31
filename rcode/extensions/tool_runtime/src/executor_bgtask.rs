@@ -75,9 +75,17 @@ pub(crate) fn resolve_background_options(
 ///
 /// Absent options are defaulted to plain foreground behavior when no owner is available;
 /// explicit `foreground` is also a plain foreground request. Any explicit other mode requires an
-/// owner.
+/// owner when the background facility is enabled.
 pub(crate) fn requests_background(options: &BgTaskOptions) -> bool {
     options.mode != BgTaskMode::Foreground
+}
+
+/// Whether the options explicitly request admission and transfer to background execution.
+///
+/// `Auto` is not an explicit background request: a disabled background facility runs it inline
+/// in the foreground.
+pub(crate) fn requests_explicit_background(options: &BgTaskOptions) -> bool {
+    options.mode == BgTaskMode::Background
 }
 
 /// Resolved `BgTaskOwner` service for one caller scope with a synchronous handoff signal.

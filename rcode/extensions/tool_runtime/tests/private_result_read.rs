@@ -5,15 +5,19 @@
 mod common;
 
 use async_trait::async_trait;
-use common::{call, caller, execute, initialized, section_with};
+use common::{
+    call, caller, config_document, execute, init, initialized, post_init, register_tool,
+    section_with, PinnedRun,
+};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
-    keys, AgentId, FileAction, FileOperation, PrivateResultAccess, PrivateToolResult,
-    ToolCallResult, VirtualFileCommit, VirtualFileCommitResult, VirtualFileForwardTarget,
+    keys, AgentContextState, AgentId, ApprovalBroker, FileAction, FileOperation,
+    PrivateResultAccess, PrivateToolResult, SessionId, Tool, ToolCallResult, ToolDefinition,
+    TurnState, VirtualFileCommit, VirtualFileCommitResult, VirtualFileForwardTarget,
     VirtualFileProvider, VirtualFileRegistry, VirtualFileRequest, VirtualFileRoute,
-    VirtualFileSnapshot,
+    VirtualFileSnapshot, VirtualFileVersion, WorkspacePolicy,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -168,6 +172,72 @@ fn register_alias(root: &Scope) {
     registry
         .register("alias", Arc::new(ForwardingAliasProvider))
         .expect("register alias provider");
+}
+
+struct ThirdPartyProbeProvider {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    inner_denied: Arc<Mutex<Option<bool>>>,
+}
+
+#[async_trait]
+impl VirtualFileProvider for ThirdPartyProbeProvider {
+    async fn route(
+        &self,
+        _scope: &Scope,
+        _request: &VirtualFileRequest,
+    ) -> CoreResult<VirtualFileRoute> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(VirtualFileRoute::Local)
+    }
+
+    async fn read(
+        &self,
+        scope: &Scope,
+        request: &VirtualFileRequest,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        let registry = scope
+            .require_service::<VirtualFileRegistry>()
+            .expect("virtual file registry");
+        let artifact_handle = registry.get("artifact").expect("artifact provider handle");
+        let artifact_request = VirtualFileRequest {
+            agent: request.agent.clone(),
+            turn: request.turn.clone(),
+            intent: FileOperation::Read,
+            path: "amber-fox-glow".to_string(),
+        };
+        let artifact_read = artifact_handle
+            .provider()
+            .read(scope, &artifact_request)
+            .await;
+        *self.inner_denied.lock().unwrap() = Some(artifact_read.is_err());
+        Ok(Some(VirtualFileSnapshot {
+            text: "probe-body".to_string(),
+            version: VirtualFileVersion("probe-version".to_string()),
+            feedback: None,
+        }))
+    }
+
+    async fn commit(
+        &self,
+        _scope: &Scope,
+        _request: &VirtualFileRequest,
+        _commit: VirtualFileCommit,
+    ) -> CoreResult<VirtualFileCommitResult> {
+        Err(CoreError::External {
+            extension: "probe_test".to_string(),
+            message: "probe provider is read-only".to_string(),
+        })
+    }
+
+    async fn default_action(&self, request: &VirtualFileRequest) -> FileAction {
+        if request.intent == FileOperation::Read {
+            FileAction::Allow
+        } else {
+            FileAction::Deny
+        }
+    }
 }
 
 async fn read(scope: &Scope, arguments: Value) -> ToolCallResult {
@@ -779,6 +849,489 @@ async fn forwarded_alias_uses_only_requested_locator_in_provenance_and_feedback(
         tight.output
     );
     assert!(!tight.output.contains("amber-fox-glow"));
+}
+
+#[tokio::test]
+async fn disabled_result_read_denies_direct_and_forwarded_before_lookup_and_reloads() {
+    let temp = TempDir::new().unwrap();
+    let secret = "DISABLED-READ-SECRET-PAYLOAD";
+    let grant = Arc::new(TestGrant::default());
+    grant.insert(
+        "amber-fox-glow",
+        Entry::Found(artifact("amber-fox-glow", "shell", secret, true)),
+    );
+    let (root, authority) = Scope::new_root_with_config_source(config_document(
+        section_with(temp.path(), json!({ "enable_result_read": false })),
+    ));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    register_alias(&root);
+    let scope = caller_with_grant(&root, Arc::clone(&grant));
+
+    let direct = read(
+        &scope,
+        json!({ "path": "artifact://amber-fox-glow" }),
+    )
+    .await;
+    assert!(direct.is_error, "{}", direct.output);
+    assert!(
+        error_text(&direct).contains("artifact:// reads are disabled"),
+        "{}",
+        direct.output
+    );
+    assert!(!direct.output.contains(secret));
+    assert_eq!(grant.recalls(), 0);
+
+    let forwarded = read(
+        &scope,
+        json!({ "path": "alias://visible-name" }),
+    )
+    .await;
+    assert!(forwarded.is_error, "{}", forwarded.output);
+    assert!(
+        error_text(&forwarded).contains("artifact:// reads are disabled"),
+        "{}",
+        forwarded.output
+    );
+    assert!(!forwarded.output.contains(secret));
+    assert!(
+        !forwarded.output.contains("amber-fox-glow"),
+        "forwarded destination leaked: {}",
+        forwarded.output
+    );
+    assert_eq!(grant.recalls(), 0);
+
+    // Direct provider invocation bypasses route resolution but still denies before recall.
+    let handle = root
+        .require_service::<VirtualFileRegistry>()
+        .expect("virtual file registry")
+        .get("artifact")
+        .expect("artifact provider handle");
+    let request = VirtualFileRequest {
+        agent: scope
+            .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+            .expect("agent context state")
+            .expect("agent context"),
+        turn: scope
+            .get_inherited::<TurnState>(&keys::TURN_STATE)
+            .expect("turn state")
+            .expect("turn state value"),
+        intent: FileOperation::Read,
+        path: "amber-fox-glow".to_string(),
+    };
+    let direct_error = handle
+        .provider()
+        .read(&scope, &request)
+        .await
+        .expect_err("direct provider read must deny when reads are disabled");
+    assert!(
+        direct_error.to_string().contains("artifact:// reads are disabled"),
+        "{direct_error}"
+    );
+    assert_eq!(grant.recalls(), 0);
+
+    std::fs::write(temp.path().join("ordinary.txt"), "ordinary-file-content")
+        .expect("ordinary file fixture");
+    let ordinary = read(&scope, json!({ "path": "ordinary.txt" })).await;
+    assert!(!ordinary.is_error, "{}", ordinary.output);
+    assert!(
+        ordinary.output.contains("ordinary-file-content"),
+        "{}",
+        ordinary.output
+    );
+    assert_eq!(grant.recalls(), 0);
+
+    run.reload(config_document(section_with(
+        temp.path(),
+        json!({ "enable_result_read": true }),
+    )))
+    .await;
+    let reenabled = read(
+        &scope,
+        json!({ "path": "artifact://amber-fox-glow" }),
+    )
+    .await;
+    assert!(!reenabled.is_error, "{}", reenabled.output);
+    assert_eq!(output(&reenabled), format!("{COMPLETE_PREFIX}{secret}"));
+    assert_eq!(grant.recalls(), 1);
+
+    let forwarded_again = read(
+        &scope,
+        json!({ "path": "alias://visible-name" }),
+    )
+    .await;
+    assert!(!forwarded_again.is_error, "{}", forwarded_again.output);
+    assert_eq!(grant.recalls(), 2);
+
+    run.reload(config_document(section_with(
+        temp.path(),
+        json!({ "enable_result_read": false }),
+    )))
+    .await;
+    let disabled_again = read(
+        &scope,
+        json!({ "path": "artifact://amber-fox-glow" }),
+    )
+    .await;
+    assert!(disabled_again.is_error, "{}", disabled_again.output);
+    assert_eq!(grant.recalls(), 2, "retained data is not deleted");
+    assert!(!disabled_again.output.contains(secret));
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn pinned_result_read_decision_survives_reload_across_approval_and_forwarding() {
+    let temp = TempDir::new().unwrap();
+    let secret = "PINNED-READ-SECRET";
+    let grant = Arc::new(TestGrant::default());
+    grant.insert(
+        "amber-fox-glow",
+        Entry::Found(artifact("amber-fox-glow", "shell", secret, true)),
+    );
+    let rules = json!([
+        { "path": "alias://*", "operation": "read", "action": "ask" }
+    ]);
+    let (root, authority) = Scope::new_root_with_config_source(config_document(
+        section_with(
+            temp.path(),
+            json!({
+                "enable_result_read": true,
+                "virtual_files": rules.clone(),
+            }),
+        ),
+    ));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    register_alias(&root);
+    let scope = caller_with_grant(&root, Arc::clone(&grant));
+    let owner = root
+        .require_service::<ApprovalBroker>()
+        .expect("approval broker")
+        .subscribe_session(SessionId::new("session-1"))
+        .expect("approval session");
+    let mut responded = std::collections::HashSet::new();
+    let mut revision = owner.revision();
+
+    let task_scope = scope.clone();
+    let task = tokio::spawn(async move {
+        execute(
+            &task_scope,
+            vec![call(
+                "ask-allow",
+                "read",
+                json!({ "path": "alias://visible-name" }),
+            )],
+        )
+        .await
+    });
+    let first = loop {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| !responded.contains(&request.request_id))
+        {
+            break request;
+        }
+        let Some(next) = owner.wait_for_change(revision).await else {
+            panic!("approval channel closed before first request");
+        };
+        revision = next;
+    };
+    responded.insert(first.request_id.clone());
+    run.reload(config_document(section_with(
+        temp.path(),
+        json!({
+            "enable_result_read": false,
+            "virtual_files": rules.clone(),
+        }),
+    )))
+    .await;
+    owner
+        .respond(&first.request_id, true, None)
+        .expect("allow first approval");
+    let results = task.await.expect("first read task");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(
+        output(&results[0]),
+        format!("alias://visible-name (tool: shell; completeness: complete)\n{secret}")
+    );
+    assert!(
+        !results[0].output.contains("artifact://amber-fox-glow"),
+        "hidden forwarded target must not appear: {}",
+        results[0].output
+    );
+    assert!(
+        !output(&results[0]).contains("amber-fox-glow"),
+        "hidden forwarded id must not appear: {}",
+        results[0].output
+    );
+    assert_eq!(grant.recalls(), 1);
+
+    revision = owner.revision();
+    let task_scope = scope.clone();
+    let task = tokio::spawn(async move {
+        execute(
+            &task_scope,
+            vec![call(
+                "ask-deny",
+                "read",
+                json!({ "path": "alias://visible-name" }),
+            )],
+        )
+        .await
+    });
+    let second = loop {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| !responded.contains(&request.request_id))
+        {
+            break request;
+        }
+        let Some(next) = owner.wait_for_change(revision).await else {
+            panic!("approval channel closed before second request");
+        };
+        revision = next;
+    };
+    responded.insert(second.request_id.clone());
+    run.reload(config_document(section_with(
+        temp.path(),
+        json!({
+            "enable_result_read": true,
+            "virtual_files": rules,
+        }),
+    )))
+    .await;
+    owner
+        .respond(&second.request_id, true, None)
+        .expect("allow second approval");
+    let results = task.await.expect("second read task");
+    assert!(results[0].is_error, "{}", results[0].output);
+    assert!(
+        error_text(&results[0]).contains("artifact:// reads are disabled"),
+        "{}",
+        results[0].output
+    );
+    assert!(!results[0].output.contains(secret));
+    assert_eq!(grant.recalls(), 1);
+    run.stop().await;
+}
+
+struct DelayedDirectReadTool {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    denied: Arc<Mutex<Option<bool>>>,
+}
+
+#[async_trait]
+impl Tool for DelayedDirectReadTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "delayed_direct_read".to_string(),
+            description: "block then directly read the artifact provider".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        let registry = scope
+            .require_service::<VirtualFileRegistry>()
+            .expect("virtual file registry");
+        let handle = registry.get("artifact").expect("artifact provider handle");
+        let request = VirtualFileRequest {
+            agent: scope
+                .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+                .expect("agent context state")
+                .expect("agent context"),
+            turn: scope
+                .get_inherited::<TurnState>(&keys::TURN_STATE)
+                .expect("turn state")
+                .expect("turn state value"),
+            intent: FileOperation::Read,
+            path: "amber-fox-glow".to_string(),
+        };
+        let result = handle.provider().read(scope, &request).await;
+        *self.denied.lock().unwrap() = Some(result.is_err());
+        Ok("done".to_string())
+    }
+}
+
+#[tokio::test]
+async fn unrelated_long_tool_direct_provider_read_samples_live_state() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let grant = Arc::new(TestGrant::default());
+    grant.insert(
+        "amber-fox-glow",
+        Entry::Found(artifact("amber-fox-glow", "shell", "LIVE-READ-SECRET", true)),
+    );
+    let (root, authority) = Scope::new_root_with_config_source(config_document(
+        section_with(&workspace, json!({"enable_result_read": true})),
+    ));
+    let tool = Arc::new(DelayedDirectReadTool {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        denied: Arc::new(Mutex::new(None)),
+    });
+    register_tool(&root, tool.clone()).expect("register delayed direct read tool");
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let scope = caller_with_grant(&root, Arc::clone(&grant));
+
+    let task_scope = scope.clone();
+    let task = tokio::spawn(async move {
+        execute(
+            &task_scope,
+            vec![call("slow", "delayed_direct_read", json!({}))],
+        )
+        .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tool.entered.notified(),
+    )
+    .await
+    .expect("tool entered");
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_result_read": false}),
+    )))
+    .await;
+    tool.release.notify_one();
+    let results = task.await.expect("slow tool task");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "done");
+    assert_eq!(
+        *tool.denied.lock().unwrap(),
+        Some(true),
+        "direct provider read inside an unrelated tool must sample the live disabled switch"
+    );
+    assert_eq!(grant.recalls(), 0);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn third_party_provider_direct_artifact_read_samples_live_state_inside_pinned_route() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let grant = Arc::new(TestGrant::default());
+    grant.insert(
+        "amber-fox-glow",
+        Entry::Found(artifact("amber-fox-glow", "shell", "PROBE-SECRET", true)),
+    );
+    let (root, authority) = Scope::new_root_with_config_source(config_document(
+        section_with(&workspace, json!({"enable_result_read": true})),
+    ));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let probe = Arc::new(ThirdPartyProbeProvider {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        inner_denied: Arc::new(Mutex::new(None)),
+    });
+    root.require_service::<VirtualFileRegistry>()
+        .expect("virtual file registry")
+        .register("probe", probe.clone())
+        .expect("register probe provider");
+    let scope = caller_with_grant(&root, Arc::clone(&grant));
+
+    let task_scope = scope.clone();
+    let task = tokio::spawn(async move {
+        execute(
+            &task_scope,
+            vec![call(
+                "probe-read",
+                "read",
+                json!({"path": "probe://note"}),
+            )],
+        )
+        .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        probe.entered.notified(),
+    )
+    .await
+    .expect("probe entered");
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_result_read": false}),
+    )))
+    .await;
+    probe.release.notify_one();
+    let results = task.await.expect("probe read task");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(
+        output(&results[0]).contains("probe-body"),
+        "{}",
+        results[0].output
+    );
+    assert_eq!(
+        *probe.inner_denied.lock().unwrap(),
+        Some(true),
+        "third-party direct artifact read must sample the live disabled switch"
+    );
+    assert_eq!(grant.recalls(), 0);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_capture_does_not_block_existing_artifact_reads() {
+    let temp = TempDir::new().unwrap();
+    let (root, _extension) = initialized(section_with(
+        temp.path(),
+        json!({ "enable_result_capture": false }),
+    ))
+    .await;
+    let grant = Arc::new(TestGrant::default());
+    grant.insert(
+        "amber-fox-glow",
+        Entry::Found(artifact(
+            "amber-fox-glow",
+            "shell",
+            "existing-captured-payload",
+            true,
+        )),
+    );
+    let scope = caller_with_grant(&root, Arc::clone(&grant));
+    let result = read(
+        &scope,
+        json!({ "path": "artifact://amber-fox-glow" }),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.output);
+    assert_eq!(
+        output(&result),
+        format!("{COMPLETE_PREFIX}existing-captured-payload")
+    );
+    assert_eq!(grant.recalls(), 1);
+    assert_eq!(grant.captures(), 0);
 }
 
 #[tokio::test]

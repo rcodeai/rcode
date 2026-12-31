@@ -19,12 +19,53 @@ Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents
 
 `default_provider`, `model_presets`, `default_model`, `default_thinking_level`, and `fallback_models` apply at `NewSession`: creation captures them into the session's immutable settings object. A selected main role overlays its own `model` and nonempty `fallback_models` onto those captured defaults for initialization and reset. Resets sample current global defaults for unroled sessions and frozen defaults for roled sessions without changing captured settings (`AGT-API-03`, `CQC-INV-90`).
 
+## Optional capability controls
+
+`agent_runtime` exposes seven independent booleans that default to `true`. Each disables one optional capability without restart: a committed reload applies to new admissions and subsequent turns, while turns already in flight keep their pinned settings. Accepted work completes, mandatory reports still settle, and disabling a capability never deletes stored data or removes stable service registrations.
+
+| Field | Default | When `false` |
+| --- | --- | --- |
+| `enable_mailbox` | `true` | Reject new routed mailbox deliveries and skip mailbox injection; queued messages stay preserved for later. `mailbox_capacity` still controls creation capacity only. |
+| `enable_shared_workspace` | `true` | Reject new `shared_workspace` child admissions and suspend artifact sharing through that mode. Existing shared artifacts are retained, and `artifact://` private results are unaffected. |
+| `enable_injection` | `true` | Refuse new ordinary turn-injection requests (`/inject`, `turn.injection.*`). Internal reporting and durable background task reports still deliver. |
+| `enable_subagents` | `true` | Refuse new child spawns and resumes, including direct spawner calls. Active children continue running and remain inspectable. |
+| `enable_model_info` | `true` | Omit the built-in model-info prompt contribution. |
+| `enable_session_context` | `true` | Omit the built-in session-context prompt contribution. |
+| `enable_context_trace` | `true` | Stop recording new `context://trace` dispatch snapshots. Existing snapshots are retained and context accounting is unchanged. |
+
+### Prompt contributions and skills
+
+`enable_model_info` and `enable_session_context` independently omit the built-in `agent_runtime.model_info` (active target and model capabilities) and `agent_runtime.session_context` (session and agent identity, directory, role, depth, context mode, allowed tools, and iteration limit) prompt contributions. They affect only prompt content; routing, metadata, and context accounting are unchanged.
+
+`[skills]` supports partial tables; see the [configuration overview](/configuration/) for section discovery and reload behavior. Its `enabled` switch (default `true`) globally overrides item `enabled` and `default_enabled`: when `false`, no skills appear in `skill://index`, no `SkillUsage` prompt entry is contributed, activation is denied, `skill://` content reads are denied, and new source discovery is skipped.
+
+Skill configuration remains validated, source data stays intact, and re-enabling restores a consistent catalog generation. `skills.enabled` is independent of the `agent_runtime` switches above and hot-reloads to apply on the next turn without restart.
+
+Each switch is independent; disabling one leaves the others unchanged. This example disables mailbox delivery, ordinary injection, subagents, and all skills while keeping everything else at its default:
+
+```toml
+[agent_runtime]
+enable_mailbox = false
+enable_injection = false
+enable_subagents = false
+
+[skills]
+enabled = false
+```
+
 ## Complete TOML example
 
 This complete example includes every field. Replace `default_provider`, `default_model`, and `default_thinking_level` with values supported by your configured provider, and ensure each fallback target names a configured provider and supported model.
 
 ```toml
 [agent_runtime]
+enable_mailbox = true
+enable_shared_workspace = true
+enable_injection = true
+enable_subagents = true
+enable_model_info = true
+enable_session_context = true
+enable_context_trace = true
 default_provider = "openai"
 default_model = "gpt-4o-mini"
 default_thinking_level = "high"
@@ -75,7 +116,7 @@ Role `system_prompt`, `max_iterations`, `temperature`, and `max_tokens` override
 
 ## Private configuration inspection
 
-For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `default_thinking_level`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, and `stream_responses`.
+For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `enable_mailbox`, `enable_shared_workspace`, `enable_injection`, `enable_subagents`, `enable_model_info`, `enable_session_context`, `enable_context_trace`, `default_provider`, `default_model`, `default_thinking_level`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, and `stream_responses`.
 
 The declared typed fields also include `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, `model_presets`, and the `roles` map.
 
@@ -183,6 +224,8 @@ New session creation and subagent work use the newly effective limits. Existing 
 
 `mailbox_capacity` is also hot-reloadable, but it is a creation-time setting: active agents' mailboxes are not resized. New main-agent contexts and subagents created after the reload use the new capacity; a subagent spawned by an already-running turn uses that turn's pinned value.
 
+`enable_mailbox`, `enable_shared_workspace`, `enable_injection`, `enable_subagents`, `enable_model_info`, `enable_session_context`, and `enable_context_trace` are independent and hot-reloadable without restart. A committed change applies to new admissions and subsequent turns; accepted work completes under its original settings, mandatory reports still settle, and stored data stays intact.
+
 ## Turn injection queue
 
 Every live root or child execution owns a fresh injection target: `session_id`, `agent_id`, and an opaque `execution_id`. Retries and resumes use new targets. Each target has two independent bounded FIFO queues, one for `user` and one for `system`; ordinary input always uses `user`. Overflow and invalid admission reject atomically without eviction or partial admission, and stale or closed targets fail explicitly without redirecting to another execution.
@@ -197,13 +240,15 @@ The runtime drops incomplete output, settles retained writes, tool batches, and 
 
 Pending entries are process-local and never persisted; only committed messages enter history. `pop` withdraws the newest pending entry of a role and `remove` withdraws one matching pending ID; claimed entries cannot be withdrawn. On iteration exhaustion the runtime does not claim remaining work. On any closure, undelivered entries fail explicitly and are never redirected to a later execution. Manage entries with the shared `/inject` command or daemon `turn.injection.*` methods.
 
-Background task reports use the same owner-context delivery path but are distinct from these process-local pending entries. They are durable, are never listed, popped, or removed by `/inject` or `turn.injection.*`, and delivery does not require a live execution.
+Background task reports use the same owner-context delivery path but are distinct from these process-local pending entries. They are durable, are never listed, popped, or removed by `/inject` or `turn.injection.*`, and delivery does not require a live execution. With `enable_injection = false`, new ordinary injection requests are refused, while accepted entries and background task reports still settle.
 
 Canonical committed messages retain the requested role and carry `extra.turn_injection = {"id", "source_id"}` provenance. Chat Completions and Responses preserve injected system messages in place. Anthropic Messages and adapters that do not preserve positional system messages receive a provider-facing copy that projects each marked system injection as a labelled user notice at the same position. The canonical history, native continuation prefix, and system prompt are unchanged, and the marker is not sent to the model. See [LLM providers](/configuration/llm-providers#turn-injection-projection).
 
 ## Background tool tasks
 
 Background task execution is session-owned; each agent context owns its task namespace. Each task keeps a control ID unique within that context, independent of tool call IDs. An omitted ID becomes `toolname-count`; explicit collisions fail before side effects. Child tasks retain their own context and never route reports to a parent agent. Background-capable calls use the reserved `bgtask` control described under [Tool runtime](/configuration/tool-runtime#background-tool-calls).
+
+Background transfer is gated by `tool_runtime.enable_bgtask`. When it is `false`, new implicit and `auto` calls stay foreground and explicit `background` admission is rejected; tasks already admitted as background keep their delivery and reports.
 
 Background task reads are session-wide. `bgtask_list`, `bgtask_get`, and `bgtask_wait` accept an optional nonblank `agent_id`; omitting it uses the caller, while an explicit value targets one same-session agent's namespace for the whole query, including grouped waits. The control ID is unchanged: `{"id": "shell-1", "agent_id": "agent-amber-river-stone"}` reads that agent's `shell-1`. A miss never falls back to another namespace, invalid or unknown targets are rejected, and `bgtask_stop` has no target selector and remains caller-only.
 

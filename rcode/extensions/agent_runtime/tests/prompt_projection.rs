@@ -14,7 +14,7 @@ use rcode_core::{
 };
 use rcode_protocol::{
     keys, topics,
-    AgentContextState, AgentId, ContextMode, DialogMessage, LlmEventStream, LlmProvider,
+    AgentContextState, AgentId, AgentMailboxMessage, ContextMode, DialogMessage, LlmEventStream, LlmProvider, MessageId,
     LlmRequest, LlmResponse, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
     ProviderContinuation, Role, SessionId, SessionMeta, ToolExecutor, TurnId,
     TurnState, ACCEPTED_REPLY_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
@@ -2815,5 +2815,289 @@ async fn identity_projection_rejects_incompatible_native_compaction_before_dispa
         base,
         "native compaction source prefix does not match a settled request boundary",
     )
+    .await;
+}
+
+// Spec: DIR-INV-09, AGT-API-02: independent off switches for built-in prompt contributions,
+// dispatch traces, and mailbox consumption/injection, pinned per turn and live-reloadable.
+
+#[tokio::test]
+async fn model_info_and_session_context_switches_apply_from_pinned_config() {
+    within(async {
+        let initial = runtime_config(json!({
+            "time_context": "off",
+            "stream_responses": false,
+            "max_retries": 0,
+        }));
+        let provider = FakeProvider::new("fake", text_responder("reply"));
+        let provider_setup = Arc::clone(&provider);
+        let harness = Harness::start(&initial, move |_root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_setup));
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&session.session_id, "default-prompt", "one").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("default-prompt")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let default_prompt = provider
+            .request(0)
+            .system_prompt
+            .expect("default built-in prompt contributions");
+        assert!(default_prompt.contains("Active model: "));
+        assert!(default_prompt.contains("fake/model-a"));
+        assert!(default_prompt.contains(&format!("Session: {}", session.session_id.0)));
+
+        let mut both_off = initial.clone();
+        both_off.enable_model_info = false;
+        both_off.enable_session_context = false;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&both_off))
+            .await
+            .expect("valid off-switch reload must commit");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        harness.submit(&session.session_id, "both-off", "two").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("both-off")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let both_off_request = provider.request(1);
+        let both_off_prompt = both_off_request
+            .system_prompt
+            .as_deref()
+            .unwrap_or_default();
+        assert!(!both_off_prompt.contains("Active model: "));
+        assert!(!both_off_prompt.contains("Session: "));
+
+        let mut model_only = both_off.clone();
+        model_only.enable_model_info = true;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&model_only))
+            .await
+            .expect("reload with model info enabled");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        harness.submit(&session.session_id, "model-only", "three").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("model-only")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let model_only_prompt = provider
+            .request(2)
+            .system_prompt
+            .expect("model info contribution alone");
+        assert!(model_only_prompt.contains("Active model: "));
+        assert!(!model_only_prompt.contains("Session: "));
+
+        let mut session_only = model_only.clone();
+        session_only.enable_model_info = false;
+        session_only.enable_session_context = true;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&session_only))
+            .await
+            .expect("reload with session context enabled");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        harness.submit(&session.session_id, "session-only", "four").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("session-only")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let session_only_prompt = provider
+            .request(3)
+            .system_prompt
+            .expect("session context contribution alone");
+        assert!(!session_only_prompt.contains("Active model: "));
+        assert!(session_only_prompt.contains(&format!(
+            "Session: {}",
+            session.session_id.0
+        )));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_context_trace_skips_new_snapshots_and_keeps_previous() {
+    within(async {
+        let initial = runtime_config(json!({
+            "time_context": "off",
+            "stream_responses": false,
+            "max_retries": 0,
+        }));
+        let provider = FakeProvider::new("fake", text_responder("reply"));
+        let manager = IdentityPromptManager::identity();
+        let provider_setup = Arc::clone(&provider);
+        let manager_setup = Arc::clone(&manager);
+        let harness = Harness::start(&initial, move |root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_setup));
+            root.register_service::<dyn ContextManager>(manager_setup)
+                .expect("register context manager");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&session.session_id, "trace-on", "one").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("trace-on")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let first_trace = open_prompt_trace(&harness, &session.session_id, &root_agent)
+            .await
+            .expect("enabled trace publishes a dispatch snapshot");
+        assert_eq!(first_trace.decisions, manager.last_staged());
+        assert!(!first_trace.decisions.is_empty());
+
+        let mut disabled = initial.clone();
+        disabled.enable_context_trace = false;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&disabled))
+            .await
+            .expect("valid trace reload must commit");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        harness.submit(&session.session_id, "trace-off", "two").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("trace-off")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 2);
+        assert_eq!(
+            manager.staged.lock().unwrap().len(),
+            2,
+            "the context manager still projects while trace publication is off"
+        );
+        let retained_trace = open_prompt_trace(&harness, &session.session_id, &root_agent)
+            .await
+            .expect("previously recorded dispatch snapshot stays readable");
+        assert_eq!(
+            *retained_trace, *first_trace,
+            "disabled trace production must not create, mutate, or clear snapshots"
+        );
+
+        let mut reenabled = disabled.clone();
+        reenabled.enable_context_trace = true;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&reenabled))
+            .await
+            .expect("reload with trace enabled");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        harness.submit(&session.session_id, "trace-on-again", "three").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("trace-on-again")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let next_trace = open_prompt_trace(&harness, &session.session_id, &root_agent)
+            .await
+            .expect("re-enabled trace publishes a new snapshot");
+        assert!(next_trace.generation > first_trace.generation);
+        assert_eq!(next_trace.decisions, manager.last_staged());
+        assert_ne!(*next_trace, *first_trace);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_mailbox_keeps_queued_messages_until_reenabled() {
+    within(async {
+        let initial = runtime_config(json!({
+            "time_context": "off",
+            "stream_responses": false,
+            "max_retries": 0,
+        }));
+        let provider = FakeProvider::new("fake", text_responder("reply"));
+        let provider_setup = Arc::clone(&provider);
+        let harness = Harness::start(&initial, move |_root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_setup));
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let message = AgentMailboxMessage {
+            session_id: session.session_id.clone(),
+            from: AgentId::new("peer"),
+            to: root_agent,
+            kind: "note".to_string(),
+            body: "queued notice".to_string(),
+            message_id: MessageId::new("mail-disabled-1"),
+        };
+        let outcome = harness
+            .controller
+            .send_agent_mailbox_message(message)
+            .await
+            .expect("send mailbox message while enabled");
+        assert!(matches!(
+            outcome.mutation,
+            rcode_protocol::DataMutationOutcome::Applied(_)
+        ));
+
+        let mut disabled = initial.clone();
+        disabled.enable_mailbox = false;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&disabled))
+            .await
+            .expect("valid mailbox reload must commit");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&session.session_id, "mail-off", "one").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("mail-off")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let off_request = provider.request(0);
+        assert!(
+            off_request
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("queued notice")),
+            "disabled mailbox must not inject queued notices"
+        );
+        let mailbox = provider
+            .scope(0)
+            .get_inherited(&keys::AGENT_MAILBOX)
+            .expect("mailbox lookup")
+            .expect("mailbox in scope");
+        assert_eq!(mailbox.len(), 1, "queued message must be preserved");
+        assert_eq!(mailbox.unread()[0].body, "queued notice");
+        let history = harness
+            .controller
+            .load_session_messages(&session.session_id)
+            .await
+            .expect("load history after disabled turn");
+        assert!(history
+            .iter()
+            .all(|entry| !entry.content.contains("queued notice")));
+
+        let mut enabled = disabled.clone();
+        enabled.enable_mailbox = true;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&enabled))
+            .await
+            .expect("reload with mailbox enabled");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        harness.submit(&session.session_id, "mail-on", "two").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("mail-on")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        let on_request = provider.request(1);
+        let notices: Vec<&DialogMessage> = on_request
+            .messages
+            .iter()
+            .filter(|entry| entry.role == Role::System && entry.content == "queued notice")
+            .collect();
+        assert_eq!(notices.len(), 1, "preserved message is injected exactly once");
+        assert_eq!(
+            notices[0].extra.get("mailbox_from"),
+            Some(&Value::String("peer".to_string()))
+        );
+        let mailbox = provider
+            .scope(1)
+            .get_inherited(&keys::AGENT_MAILBOX)
+            .expect("mailbox lookup")
+            .expect("mailbox in scope");
+        assert!(
+            mailbox.is_empty(),
+            "re-enabled mailbox acknowledges the delivered message"
+        );
+        harness.stop().await;
+    })
     .await;
 }

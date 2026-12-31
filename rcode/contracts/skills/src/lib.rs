@@ -330,13 +330,28 @@ struct RegisteredSource {
 
 struct RegistryInner {
     generation: u64,
+    enabled: bool,
+    configured_byte_budget: usize,
     sources: BTreeMap<SkillSourceId, RegisteredSource>,
 }
 
+const CONFIG_SOURCE_ID: &str = "config";
+
 struct PublishedSnapshot {
+    enabled: bool,
     generation: u64,
     configured_byte_budget: usize,
     sources: Vec<Arc<PublishedSource>>,
+}
+
+fn tightest_configured_budget(inner: &RegistryInner) -> usize {
+    inner
+        .sources
+        .values()
+        .filter_map(|source| source.published.as_ref())
+        .map(|published| published.configured_byte_budget)
+        .min()
+        .unwrap_or(usize::MAX)
 }
 
 /// Canonical root service for skill catalog publication, disclosure, and lazy content loading.
@@ -363,6 +378,8 @@ impl SkillRegistry {
             registry_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(RegistryInner {
                 generation: 0,
+                enabled: true,
+                configured_byte_budget: usize::MAX,
                 sources: BTreeMap::new(),
             }),
         }
@@ -415,6 +432,53 @@ impl SkillRegistry {
         configured_byte_budget: usize,
         provider: Arc<dyn SkillContentProvider>,
     ) -> CoreResult<()> {
+        self.publish_source(
+            registration,
+            revision,
+            None,
+            entries,
+            configured_byte_budget,
+            provider,
+        )
+    }
+
+    /// Atomically publishes the config-owned source generation together with global availability.
+    ///
+    /// Only the `"config"` source registration is authorized to commit `enabled`; independent
+    /// source publications preserve the committed availability bit. Validation and revision checks
+    /// complete before any state changes, so a rejected publication leaves both the catalog and
+    /// availability unchanged.
+    pub fn replace_config_source(
+        &self,
+        registration: &SkillRegistration,
+        revision: u64,
+        enabled: bool,
+        entries: Vec<SkillMetadata>,
+        configured_byte_budget: usize,
+        provider: Arc<dyn SkillContentProvider>,
+    ) -> CoreResult<()> {
+        if registration.source_id.as_str() != CONFIG_SOURCE_ID {
+            return Err(Self::invalid_registration());
+        }
+        self.publish_source(
+            registration,
+            revision,
+            Some(enabled),
+            entries,
+            configured_byte_budget,
+            provider,
+        )
+    }
+
+    fn publish_source(
+        &self,
+        registration: &SkillRegistration,
+        revision: u64,
+        enabled: Option<bool>,
+        entries: Vec<SkillMetadata>,
+        configured_byte_budget: usize,
+        provider: Arc<dyn SkillContentProvider>,
+    ) -> CoreResult<()> {
         if registration.registry_id != self.registry_id {
             return Err(Self::invalid_registration());
         }
@@ -447,17 +511,24 @@ impl SkillRegistry {
                 .checked_add(1)
                 .ok_or_else(|| skill_error("skill catalog generation is exhausted"))?;
             inner.generation = next_generation;
-            let source = inner
-                .sources
-                .get_mut(&registration.source_id)
-                .expect("validated source exists");
-            source.last_revision = revision;
-            let published = Arc::new(PublishedSource {
-                entries: map,
-                configured_byte_budget,
-                provider,
-            });
-            source.published.replace(published)
+            if let Some(enabled) = enabled {
+                inner.enabled = enabled;
+            }
+            let retired = {
+                let source = inner
+                    .sources
+                    .get_mut(&registration.source_id)
+                    .expect("validated source exists");
+                source.last_revision = revision;
+                let published = Arc::new(PublishedSource {
+                    entries: map,
+                    configured_byte_budget,
+                    provider,
+                });
+                source.published.replace(published)
+            };
+            inner.configured_byte_budget = tightest_configured_budget(&inner);
+            retired
         };
         drop(retired);
         Ok(())
@@ -492,30 +563,34 @@ impl SkillRegistry {
                 .sources
                 .remove(&registration.source_id)
                 .expect("validated source exists");
+            inner.configured_byte_budget = tightest_configured_budget(&inner);
             removed.published
         };
         drop(retired);
         Ok(())
     }
 
-    fn current_generation(&self) -> u64 {
-        self.lock_inner().generation
+    fn availability_at_generation(&self, generation: u64) -> bool {
+        let inner = self.lock_inner();
+        inner.enabled && inner.generation == generation
     }
 
     fn published_snapshot(&self) -> PublishedSnapshot {
         let inner = self.lock_inner();
-        let mut configured_byte_budget = usize::MAX;
-        let mut sources = Vec::new();
-        for source in inner.sources.values() {
-            if let Some(published) = &source.published {
-                configured_byte_budget =
-                    configured_byte_budget.min(published.configured_byte_budget);
-                sources.push(Arc::clone(published));
-            }
-        }
+        let sources = if inner.enabled {
+            inner
+                .sources
+                .values()
+                .filter_map(|source| source.published.as_ref())
+                .map(Arc::clone)
+                .collect()
+        } else {
+            Vec::new()
+        };
         PublishedSnapshot {
+            enabled: inner.enabled,
             generation: inner.generation,
-            configured_byte_budget,
+            configured_byte_budget: inner.configured_byte_budget,
             sources,
         }
     }
@@ -523,8 +598,11 @@ impl SkillRegistry {
     fn matching_sources_snapshot(
         &self,
         id: &SkillId,
-    ) -> (u64, Vec<Arc<PublishedSource>>, bool) {
+    ) -> (bool, u64, Vec<Arc<PublishedSource>>, bool) {
         let inner = self.lock_inner();
+        if !inner.enabled {
+            return (false, inner.generation, Vec::new(), false);
+        }
         let mut sources = Vec::new();
         let mut any_match = false;
         for source in inner.sources.values() {
@@ -535,7 +613,7 @@ impl SkillRegistry {
                 }
             }
         }
-        (inner.generation, sources, any_match)
+        (true, inner.generation, sources, any_match)
     }
 
     /// Returns the canonical accepted catalog projection under trust, scope, and byte budgets.
@@ -547,6 +625,19 @@ impl SkillRegistry {
         caller_byte_cap: Option<usize>,
     ) -> CoreResult<SkillCatalogSnapshot> {
         let snapshot = self.published_snapshot();
+        let configured_byte_budget = snapshot.configured_byte_budget;
+        let effective_bound = configured_byte_budget.min(caller_byte_cap.unwrap_or(usize::MAX));
+        if !snapshot.enabled {
+            if catalog_frame_bytes() > effective_bound {
+                return Err(catalog_limit_error(effective_bound));
+            }
+            return Ok(SkillCatalogSnapshot {
+                generation: snapshot.generation,
+                configured_byte_budget,
+                entries: Vec::new(),
+                omitted: Vec::new(),
+            });
+        }
         let policy = resolve_scope_policy(scope)?;
         let gate = scope.service::<dyn SkillTrustGate>();
         let gate_ref = gate.as_deref();
@@ -588,9 +679,6 @@ impl SkillRegistry {
         items.sort_by(|left, right| {
             (&left.id, &left.source.source_id).cmp(&(&right.id, &right.source.source_id))
         });
-
-        let configured_byte_budget = snapshot.configured_byte_budget;
-        let effective_bound = configured_byte_budget.min(caller_byte_cap.unwrap_or(usize::MAX));
 
         let mut item_costs: Vec<usize> = items.iter().map(item_bytes).collect();
         let mut items_sum = 0usize;
@@ -650,7 +738,11 @@ impl SkillRegistry {
         scope: &Scope,
         id: &SkillId,
     ) -> CoreResult<Option<(u64, SkillMetadata)>> {
-        let (captured_generation, sources, any_match) = self.matching_sources_snapshot(id);
+        let (enabled, captured_generation, sources, any_match) =
+            self.matching_sources_snapshot(id);
+        if !enabled {
+            return Err(skill_error("skill is unavailable"));
+        }
         let policy = resolve_scope_policy(scope)?;
         let gate = scope.service::<dyn SkillTrustGate>();
         let gate_ref = gate.as_deref();
@@ -679,7 +771,7 @@ impl SkillRegistry {
                 // Recheck the accepted generation after trust/scope eligibility evaluation so a
                 // publication during that evaluation cannot pair a retired metadata snapshot with
                 // a live generation.
-                if self.current_generation() != captured_generation {
+                if !self.availability_at_generation(captured_generation) {
                     return Err(skill_error("skill is unavailable"));
                 }
                 Ok(Some((captured_generation, (*eligible[0]).clone())))
@@ -700,7 +792,11 @@ impl SkillRegistry {
         id: &SkillId,
         resource: &SkillResourceKind,
     ) -> CoreResult<Option<SkillContent>> {
-        let (captured_generation, sources, any_match) = self.matching_sources_snapshot(id);
+        let (enabled, captured_generation, sources, any_match) =
+            self.matching_sources_snapshot(id);
+        if !enabled {
+            return Err(skill_error("skill is unavailable"));
+        }
         let policy = resolve_scope_policy(scope)?;
         let gate = scope.service::<dyn SkillTrustGate>();
         let eligible = collect_eligible(&sources, id, scope, gate.as_deref(), &policy);
@@ -714,17 +810,20 @@ impl SkillRegistry {
         if eligible.len() > 1 {
             return Err(skill_error("skill identifier is ambiguous"));
         }
+        if !self.availability_at_generation(captured_generation) {
+            return Err(skill_error("skill is unavailable"));
+        }
         let (metadata, provider) = eligible[0].clone();
 
         let loaded = provider.load(scope, &metadata, resource).await?;
+        let (still_enabled, current_generation, current_sources, _) =
+            self.matching_sources_snapshot(id);
+        if !still_enabled || current_generation != captured_generation {
+            return Err(skill_error("skill is unavailable"));
+        }
         let Some(mut content) = loaded else {
             return Ok(None);
         };
-
-        let (current_generation, current_sources, _) = self.matching_sources_snapshot(id);
-        if current_generation != captured_generation {
-            return Err(skill_error("skill is unavailable"));
-        }
         let current_policy = resolve_scope_policy(scope)?;
         let current_gate = scope.service::<dyn SkillTrustGate>();
         let current_eligible =
@@ -742,7 +841,7 @@ impl SkillRegistry {
         }
         // Recheck the accepted generation after the final trust/scope eligibility evaluation so a
         // publication during that evaluation cannot release bytes from a retired snapshot.
-        if self.current_generation() != captured_generation {
+        if !self.availability_at_generation(captured_generation) {
             return Err(skill_error("skill is unavailable"));
         }
         // The served version is always the entry's declaration version, never derived from bytes.

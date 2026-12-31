@@ -51,6 +51,13 @@ pub fn create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_cor
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentRuntimeConfig {
+    pub enable_mailbox: bool,
+    pub enable_shared_workspace: bool,
+    pub enable_injection: bool,
+    pub enable_subagents: bool,
+    pub enable_model_info: bool,
+    pub enable_session_context: bool,
+    pub enable_context_trace: bool,
     pub default_provider: String,
     pub default_model: String,
     pub default_thinking_level: String,
@@ -134,6 +141,13 @@ For subagent model precedence, an omitted model continues to inherit under the r
 - Rejected reloads return `Err(CoreError::ConfigReloadRejected { .. })`, keeping the active snapshot intact.
 
 Defaults (`AGT-API-02`): `AgentRuntimeConfig` uses `#[serde(default, deny_unknown_fields)]`, so both an absent `"agent_runtime"` section and a partial `"agent_runtime"` table fill omitted fields from `AgentRuntimeConfig::default()`: `default_provider = "openai"`, `default_model = "gpt-4o-mini"`, `default_thinking_level = "default"`, `fallback_models = []` (the shipped code default; no fallback candidates are implied), `system_prompt = None`, `temperature = None`, `max_tokens = None`, `request_timeout_ms = 120000`, `streaming_timeout_ms = 120000`, `max_retries = 2`, `stream_responses = true`, `max_tool_iterations = 128`, `max_concurrent_sessions = 8`, `max_subagent_depth = 3`, `max_concurrent_subagents = 4`, `tool_batch_timeout_ms = 3600000`, `auto_create_session = false`, `mailbox_capacity = 32`, `system_prompts = []`, and `time_context = "date"`.
+
+`DIR-INV-09`: Each `enable_*` field above for mailbox, shared workspace, injection, subagents, model info, session context and context trace defaults to true, independently configurable, Ordinary, NextTurn with hot accepted snapshots for new admissions outside turns. Retain stable service registrations and previous durable data. Existing accepted work completes and mandatory reports still settle. The following switches qualify the corresponding runtime guarantees throughout this spec:
+
+- `enable_mailbox`: when off reject new routed deliveries, skip mailbox injection and preserve queued messages for later. `mailbox_capacity` still controls creation capacity only.
+- `enable_shared_workspace`: reject new SharedWorkspace admissions and suspend sharing through that mode without removing previously stored artifacts. Do not affect `artifact://` results.
+- `enable_injection`: refuse ordinary new injection requests without disabling internal reporting. `enable_subagents`: refuse new child spawn and resume including direct spawner calls, without terminating active children or preventing inspection.
+- `enable_model_info` and `enable_session_context`: omit the respective built-in prompt contributions independently. `enable_context_trace`: stop producing new dispatch traces; do not clear already recorded snapshots or change context accounting.
 
 Pin both timeouts for each execution and its recovery settings. Streaming uses the provider deadlines in `PROTO-API-05`, without a whole-stream deadline. Preserve cancellation and retry budgets; automatically retry timeouts only before visible text or nonempty thinking progress.
 Unknown keys inside a present `"agent_runtime"` section are rejected by owner validation. The validator records a value-free reason and returns `HookOutcome::ShortCircuit`, which Core surfaces as `CoreError::ConfigReloadRejected` at startup and on reload; a validator `Err` is a `HookExecutionFailed` at startup. Direct errors from non-validator APIs retain their own variants.

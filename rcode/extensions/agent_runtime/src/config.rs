@@ -26,7 +26,14 @@ const STREAMING_TIMEOUT_FIELD: &str = "streaming_timeout_ms";
 const TOOL_BATCH_TIMEOUT_FIELD: &str = "tool_batch_timeout_ms";
 
 /// Public static agent_runtime fields in declaration order for deterministic diagnostics.
-const AGENT_RUNTIME_FIELDS: [&str; 22] = [
+const AGENT_RUNTIME_FIELDS: [&str; 29] = [
+    "enable_mailbox",
+    "enable_shared_workspace",
+    "enable_injection",
+    "enable_subagents",
+    "enable_model_info",
+    "enable_session_context",
+    "enable_context_trace",
     "default_provider",
     "default_model",
     "default_thinking_level",
@@ -827,6 +834,27 @@ fn valid_selection_syntax(value: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentRuntimeConfig {
+    /// When true, accept new routed mailbox deliveries and inject unread messages; when false,
+    /// reject new routed deliveries, skip mailbox injection, and preserve queued messages.
+    pub enable_mailbox: bool,
+    /// When true, admit `SharedWorkspace` subagents and share workspace state through that mode;
+    /// when false, reject new `SharedWorkspace` admissions and suspend sharing without removing
+    /// stored artifacts or affecting `artifact://` results.
+    pub enable_shared_workspace: bool,
+    /// When true, accept ordinary new injection requests; when false, refuse them without
+    /// disabling internal reporting.
+    pub enable_injection: bool,
+    /// When true, allow new child subagent spawn and resume; when false, refuse new spawn and
+    /// resume including direct spawner calls without terminating active children or preventing
+    /// inspection.
+    pub enable_subagents: bool,
+    /// When true, include the built-in model information prompt contribution; when false, omit it.
+    pub enable_model_info: bool,
+    /// When true, include the built-in session context prompt contribution; when false, omit it.
+    pub enable_session_context: bool,
+    /// When true, produce dispatch traces for new dispatches; when false, stop producing new
+    /// traces without clearing already recorded snapshots or changing context accounting.
+    pub enable_context_trace: bool,
     /// Provider ID paired with `default_model` and `default_thinking_level` at `NewSession`.
     pub default_provider: String,
     /// Model name paired with `default_provider` and `default_thinking_level` at `NewSession`.
@@ -881,6 +909,13 @@ pub struct AgentRuntimeConfig {
 impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
+            enable_mailbox: defaults::ENABLE_MAILBOX,
+            enable_shared_workspace: defaults::ENABLE_SHARED_WORKSPACE,
+            enable_injection: defaults::ENABLE_INJECTION,
+            enable_subagents: defaults::ENABLE_SUBAGENTS,
+            enable_model_info: defaults::ENABLE_MODEL_INFO,
+            enable_session_context: defaults::ENABLE_SESSION_CONTEXT,
+            enable_context_trace: defaults::ENABLE_CONTEXT_TRACE,
             default_provider: defaults::DEFAULT_PROVIDER.to_string(),
             default_model: defaults::DEFAULT_MODEL.to_string(),
             default_thinking_level: defaults::DEFAULT_THINKING_LEVEL.to_string(),
@@ -1243,7 +1278,15 @@ fn validate_raw_field(
                 .map_err(|_| field_type_diagnostic(field, "use a non-negative integer"))?;
             Ok(None)
         }
-        "stream_responses" | "auto_create_session" => {
+        "stream_responses"
+        | "auto_create_session"
+        | "enable_mailbox"
+        | "enable_shared_workspace"
+        | "enable_injection"
+        | "enable_subagents"
+        | "enable_model_info"
+        | "enable_session_context"
+        | "enable_context_trace" => {
             serde_json::from_value::<bool>(value.clone())
                 .map_err(|_| field_type_diagnostic(field, "use true or false"))?;
             Ok(None)
@@ -1546,6 +1589,13 @@ mod tests {
         assert_eq!(config.streaming_timeout_ms, 120_000);
         assert_eq!(config.tool_batch_timeout_ms, 3_600_000);
         assert_eq!(config.max_tool_iterations, 128);
+        assert!(config.enable_mailbox);
+        assert!(config.enable_shared_workspace);
+        assert!(config.enable_injection);
+        assert!(config.enable_subagents);
+        assert!(config.enable_model_info);
+        assert!(config.enable_session_context);
+        assert!(config.enable_context_trace);
         assert_eq!(config.default_thinking_level, "default");
         assert_eq!(
             config
@@ -1554,6 +1604,51 @@ mod tests {
                 .to_string(),
             "openai/gpt-4o-mini:default"
         );
+    }
+
+    #[test]
+    fn enable_switches_are_independent_booleans_and_reject_non_booleans() {
+        let fields = [
+            "enable_mailbox",
+            "enable_shared_workspace",
+            "enable_injection",
+            "enable_subagents",
+            "enable_model_info",
+            "enable_session_context",
+            "enable_context_trace",
+        ];
+        for (index, field) in fields.iter().enumerate() {
+            let mut section = serde_json::Map::new();
+            section.insert((*field).to_string(), json!(false));
+            let scope = Scope::new_root(document(Value::Object(section)));
+            let config = resolve_section(&scope.config()).expect("boolean enable switch");
+            let flags = [
+                config.enable_mailbox,
+                config.enable_shared_workspace,
+                config.enable_injection,
+                config.enable_subagents,
+                config.enable_model_info,
+                config.enable_session_context,
+                config.enable_context_trace,
+            ];
+            for (other, enabled) in flags.iter().enumerate() {
+                assert_eq!(
+                    *enabled,
+                    other != index,
+                    "{field} must toggle independently of {}",
+                    fields[other]
+                );
+            }
+        }
+        for invalid in [json!("false"), json!(0), json!(null), json!(["true"])] {
+            let mut section = serde_json::Map::new();
+            section.insert("enable_mailbox".to_string(), invalid.clone());
+            let scope = Scope::new_root(document(Value::Object(section)));
+            assert!(
+                resolve_section(&scope.config()).is_err(),
+                "enable_mailbox value {invalid} must be rejected"
+            );
+        }
     }
 
     #[test]

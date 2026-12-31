@@ -424,7 +424,8 @@ fn prune_consumed(handle: &SessionHandle, agent_id: &AgentId, owner: &mut OwnerW
 /// Drops the dispatch claim and resolves pending reports according to the dispatch outcome.
 ///
 /// Busy/deferred dispatches keep the attempted reports pending so the next real owner
-/// settlement re-evaluates them; skipped or failed dispatches stop without spinning.
+/// settlement or configuration enable re-evaluates them; skipped or failed dispatches stop
+/// without spinning.
 fn settle_dispatch_claim(
     handle: &SessionHandle,
     agent_id: &AgentId,
@@ -434,7 +435,8 @@ fn settle_dispatch_claim(
     owner.dispatching = false;
     prune_consumed(handle, agent_id, owner);
     match outcome {
-        crate::subagent::ReportContinuationOutcome::Busy => {
+        crate::subagent::ReportContinuationOutcome::Busy
+        | crate::subagent::ReportContinuationOutcome::Deferred => {
             for pending in owner.pending.values_mut() {
                 pending.attempted = false;
             }
@@ -469,11 +471,13 @@ pub(crate) async fn owner_settled(
     reconcile_owner(runtime.clone(), handle.clone(), agent_id.clone()).await;
 }
 
-/// Re-evaluates pending child wakes after a session quota permit is released.
+/// Re-evaluates pending child wakes after a session quota permit is released or configuration is
+/// reloaded.
 ///
-/// Respects each owner's trailing-edge deadline and dispatch claim, and never waits on quota
-/// itself: a child whose continuation finds no permit returns `Busy` without re-arming or
-/// spinning until the next real settlement/permit release.
+/// Respects each owner's trailing-edge deadline, and never waits on quota itself: a child whose
+/// continuation finds no permit returns `Busy` without re-arming or spinning until the next real
+/// settlement/permit release. An in-flight dispatch is flagged for one post-release
+/// re-evaluation so a reload committed before the dispatch returns cannot stall its pending wake.
 pub(crate) async fn reconsider_pending_children(
     runtime: &Arc<RuntimeCore>,
     handle: &Arc<SessionHandle>,
@@ -484,9 +488,7 @@ pub(crate) async fn reconsider_pending_children(
             .owners
             .iter()
             .filter(|(agent_id, owner)| {
-                *agent_id != &handle.agent_id
-                    && !owner.dispatching
-                    && !owner.pending.is_empty()
+                *agent_id != &handle.agent_id && !owner.pending.is_empty()
             })
             .map(|(agent_id, _)| agent_id.clone())
             .collect()
@@ -543,8 +545,9 @@ async fn finish_child_dispatch(
         owner.settled_during_dispatch = false;
         settle_dispatch_claim(handle, agent_id, owner, outcome);
         match outcome {
-            // Busy is deferred until an actual settlement/permit release signal.
-            crate::subagent::ReportContinuationOutcome::Busy => settled,
+            // Busy/deferred wait for an actual settlement, permit release, or config enable.
+            crate::subagent::ReportContinuationOutcome::Busy
+            | crate::subagent::ReportContinuationOutcome::Deferred => settled,
             crate::subagent::ReportContinuationOutcome::Skipped
             | crate::subagent::ReportContinuationOutcome::Attempted => true,
         }
@@ -571,6 +574,14 @@ async fn reconcile_owner(
     {
         return;
     }
+    if agent_id != handle.agent_id
+        && !matches!(
+            runtime.read_config_snapshot(&handle.scope.config()),
+            Ok(config) if config.enable_subagents
+        )
+    {
+        return;
+    }
     let now = Instant::now();
     let action = {
         let mut state = lock_or_recover(&handle.background.wake.state);
@@ -578,6 +589,7 @@ async fn reconcile_owner(
             return;
         };
         if owner.dispatching {
+            owner.settled_during_dispatch = true;
             return;
         }
         prune_consumed(&handle, &agent_id, owner);
@@ -1049,6 +1061,54 @@ mod tests {
         drop(state);
         // A Busy dispatch must not immediately respawn; pending stays intact until settlement.
         tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(pending_reports(&fixture.handle, &child).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deferred_child_claim_reload_rearms_one_reconciliation() {
+        let fixture = wake_fixture("wake-deferred-reload");
+        let child = AgentId::new("child-agent");
+        let mut report = test_report(&fixture, "job-deferred-reload");
+        report.origin.agent_id = child.clone();
+        publish_report(&fixture, &report, 5_000, false);
+        {
+            let mut state = lock_or_recover(&fixture.handle.background.wake.state);
+            let owner = state.owners.get_mut(&child).expect("child owner wake");
+            if let Some(timer) = owner.timer.take() {
+                timer.abort();
+            }
+            owner.deadline = None;
+            owner.dispatching = true;
+            owner.settled_during_dispatch = false;
+            for pending in owner.pending.values_mut() {
+                pending.attempted = true;
+            }
+        }
+        reconsider_pending_children(&fixture.runtime, &fixture.handle).await;
+        {
+            let mut state = lock_or_recover(&fixture.handle.background.wake.state);
+            let owner = state.owners.get_mut(&child).expect("child owner wake");
+            assert!(
+                owner.settled_during_dispatch,
+                "reload during dispatch must signal retry without losing the pending wake"
+            );
+            owner.deadline = Some(Instant::now() + Duration::from_secs(5));
+        }
+        finish_child_dispatch(
+            &fixture.runtime,
+            &fixture.handle,
+            &child,
+            crate::subagent::ReportContinuationOutcome::Deferred,
+        )
+        .await;
+        let state = lock_or_recover(&fixture.handle.background.wake.state);
+        let owner = state.owners.get(&child).expect("child owner wake");
+        assert!(!owner.dispatching);
+        assert!(
+            owner.timer.is_some(),
+            "deferred release after reload must schedule re-evaluation exactly once"
+        );
+        drop(state);
         assert_eq!(pending_reports(&fixture.handle, &child).len(), 1);
     }
 

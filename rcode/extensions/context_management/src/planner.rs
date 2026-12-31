@@ -2035,6 +2035,98 @@ mod tests {
     }
 
     #[test]
+    fn projection_bindings_survive_trigger_reload_empty_and_reenable() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let legacy_replacement = replacement("prune", &canonical, 1, 3, "[omitted]");
+            assert_eq!(
+                legacy_replacement.config["triggers"],
+                serde_json::json!(["usage_threshold", "context_overflow"])
+            );
+            let replacement_state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes::default(),
+                observation: None,
+                projection: Some(ProjectionState {
+                    logical_start: 0,
+                    replacements: vec![legacy_replacement],
+                    native: None,
+                }),
+            };
+            let rollover_state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes::default(),
+                observation: None,
+                projection: Some(ProjectionState {
+                    logical_start: 2,
+                    replacements: vec![replacement("handoff", &canonical, 0, 2, "handoff")],
+                    native: None,
+                }),
+            };
+
+            for (label, configuration) in [
+                ("empty reload", serde_json::json!({"triggers": []})),
+                (
+                    "re-enabled",
+                    serde_json::json!({"triggers": ["usage_threshold", "context_overflow"]}),
+                ),
+            ] {
+                let mut exec =
+                    self::execution(canonical.clone(), Some(stored_blob(&replacement_state)));
+                exec.scope = scope_with(configuration.clone());
+                let projection =
+                    before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                        .await
+                        .unwrap();
+                assert_eq!(projection.messages.len(), 3, "{label}");
+                assert_eq!(projection.messages[1].content, "[omitted]", "{label}");
+                assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0, "{label}");
+
+                let mut exec =
+                    self::execution(canonical.clone(), Some(stored_blob(&rollover_state)));
+                exec.scope = scope_with(configuration);
+                let projection =
+                    before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                        .await
+                        .unwrap();
+                assert_eq!(projection.messages.len(), 3, "{label}");
+                assert_eq!(projection.messages[0].content, "handoff", "{label}");
+                assert_eq!(&projection.messages[1..], &canonical[2..], "{label}");
+                assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0, "{label}");
+            }
+
+            // Any other config drift still invalidates replacements and rollovers.
+            let mut exec =
+                self::execution(canonical.clone(), Some(stored_blob(&replacement_state)));
+            exec.scope = scope_with(serde_json::json!({"triggers": [], "threshold": 0.8}));
+            let projection = before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                .await
+                .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 1);
+
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&rollover_state)));
+            exec.scope = scope_with(serde_json::json!({"triggers": [], "threshold": 0.8}));
+            let projection = before_dispatch(&exec, &request(canonical.clone()), &target(), None)
+                .await
+                .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
     fn before_dispatch_discards_stale_replacement_and_preserves_independent_state() {
         block_on(async {
             let canonical = identified(vec![
@@ -2215,6 +2307,48 @@ mod tests {
                     .unwrap();
             assert_eq!(projection.messages, canonical);
             assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0);
+
+            // Empty triggers disable both automatic triggers including overflow, while manual compaction stays.
+            let mut disabled_document = rcode_core::ConfigDocument::new();
+            disabled_document.insert(
+                "context_management".into(),
+                serde_json::json!({"triggers": []}),
+            );
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            exec.scope = Scope::new_root(disabled_document);
+            exec.summary = Some("should not run".into());
+            let projection =
+                before_dispatch(&exec, &request(canonical.clone()), &target(), Some(1000))
+                    .await
+                    .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0);
+
+            let mut disabled_overflow = rcode_core::ConfigDocument::new();
+            disabled_overflow.insert(
+                "context_management".into(),
+                serde_json::json!({"triggers": []}),
+            );
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            exec.scope = Scope::new_root(disabled_overflow);
+            exec.summary = Some("should not run".into());
+            let result = on_overflow(&exec, &request(canonical.clone()), &target(), Some(1000))
+                .await
+                .unwrap();
+            assert!(result.is_none());
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0);
+
+            let mut manual_document = rcode_core::ConfigDocument::new();
+            manual_document.insert(
+                "context_management".into(),
+                serde_json::json!({"triggers": []}),
+            );
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            exec.scope = Scope::new_root(manual_document);
+            exec.summary = Some("manual summary".into());
+            let message = manual(&exec, &ManualAction::Chain).await.unwrap();
+            assert_eq!(message, "Compacted context using incremental summary");
+            assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 1);
 
             // Context overflow recovers without any usage observation or effective window.
             let mut overflow_only = rcode_core::ConfigDocument::new();

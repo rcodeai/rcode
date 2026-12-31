@@ -2145,7 +2145,8 @@ async fn read_virtual_route(
     credit_id: &str,
     selection: &ReadSelection,
 ) -> CoreResult<RouteReadSuccess> {
-    let chain = crate::virtual_access::authorize_route(
+    let read_decision = artifact::current_read_enabled(scope);
+    let chain = crate::virtual_access::authorize_read_route(
         scope,
         workspace_policy,
         FileOperation::Read,
@@ -2153,6 +2154,7 @@ async fn read_virtual_route(
         call_id,
         description,
         FileApprovalPreviewSource::Read(*selection),
+        read_decision,
     )
     .await?;
     if chain.virtual_target().is_some() {

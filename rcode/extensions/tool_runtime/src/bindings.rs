@@ -24,6 +24,10 @@ const BGTASK_WAKE_DELAY_MS_FIELD: FieldKey = FieldKey::new("bgtask_wake_delay_ms
 const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
+const ENABLE_BGTASK_FIELD: FieldKey = FieldKey::new("enable_bgtask");
+const ENABLE_DYNAMIC_TOOL_FIELD: FieldKey = FieldKey::new("enable_dynamic_tool");
+const ENABLE_RESULT_CAPTURE_FIELD: FieldKey = FieldKey::new("enable_result_capture");
+const ENABLE_RESULT_READ_FIELD: FieldKey = FieldKey::new("enable_result_read");
 const EDIT_MODE_FIELD: FieldKey = FieldKey::new("edit_mode");
 const EDIT_RULES_FIELD: FieldKey = FieldKey::new("edit_rules");
 const FILE_POLICY_FIELD: FieldKey = FieldKey::new("file_policy");
@@ -32,7 +36,7 @@ const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 13] = [
+const DECLARED_FIELDS: [FieldKey; 17] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
@@ -40,6 +44,10 @@ const DECLARED_FIELDS: [FieldKey; 13] = [
     MAX_OUTPUT_BYTES_FIELD,
     MAX_PARALLEL_CALLS_FIELD,
     ENABLE_BUILTIN_FS_FIELD,
+    ENABLE_BGTASK_FIELD,
+    ENABLE_DYNAMIC_TOOL_FIELD,
+    ENABLE_RESULT_CAPTURE_FIELD,
+    ENABLE_RESULT_READ_FIELD,
     EDIT_MODE_FIELD,
     EDIT_RULES_FIELD,
     FILE_POLICY_FIELD,
@@ -62,6 +70,14 @@ const MAX_PARALLEL_CALLS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_parallel_calls"]);
 const ENABLE_BUILTIN_FS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_fs"]);
+const ENABLE_BGTASK_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_bgtask"]);
+const ENABLE_DYNAMIC_TOOL_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_dynamic_tool"]);
+const ENABLE_RESULT_CAPTURE_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_result_capture"]);
+const ENABLE_RESULT_READ_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_result_read"]);
 const EDIT_MODE_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_mode"]);
 const EDIT_RULES_PATH: FieldPath = FieldPath::new(&["tool_runtime", "edit_rules"]);
 const FILE_POLICY_PATH: FieldPath = FieldPath::new(&["tool_runtime", "file_policy"]);
@@ -85,6 +101,14 @@ const MAX_PARALLEL_CALLS_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_parallel_calls");
 const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_fs");
+const ENABLE_BGTASK_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_bgtask");
+const ENABLE_DYNAMIC_TOOL_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_dynamic_tool");
+const ENABLE_RESULT_CAPTURE_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_result_capture");
+const ENABLE_RESULT_READ_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_result_read");
 const EDIT_MODE_DEFAULT: FactKey<EditMode> =
     FactKey::new("tool_runtime.owner_default.edit_mode");
 const EDIT_RULES_DEFAULT: FactKey<Vec<EditRule>> =
@@ -112,6 +136,14 @@ const MAX_PARALLEL_CALLS_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_parallel_calls");
 const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_fs");
+const ENABLE_BGTASK_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_bgtask");
+const ENABLE_DYNAMIC_TOOL_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_dynamic_tool");
+const ENABLE_RESULT_CAPTURE_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_result_capture");
+const ENABLE_RESULT_READ_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_result_read");
 const EDIT_MODE_FINAL: FactKey<EditMode> =
     FactKey::new("tool_runtime.owner_value.edit_mode");
 const EDIT_RULES_FINAL: FactKey<Vec<EditRule>> =
@@ -143,6 +175,16 @@ const MAX_PARALLEL_CALLS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_parallel_calls", MAX_PARALLEL_CALLS_PATH);
 const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_builtin_fs", ENABLE_BUILTIN_FS_PATH);
+const ENABLE_BGTASK_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.enable_bgtask", ENABLE_BGTASK_PATH);
+const ENABLE_DYNAMIC_TOOL_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.enable_dynamic_tool", ENABLE_DYNAMIC_TOOL_PATH);
+const ENABLE_RESULT_CAPTURE_PRESENTATION: PresentationKey = PresentationKey::new(
+    "tool_runtime.enable_result_capture",
+    ENABLE_RESULT_CAPTURE_PATH,
+);
+const ENABLE_RESULT_READ_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.enable_result_read", ENABLE_RESULT_READ_PATH);
 const EDIT_MODE_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.edit_mode", EDIT_MODE_PATH);
 const EDIT_RULES_PRESENTATION: PresentationKey =
@@ -338,6 +380,52 @@ Synthetic example (illustrative only):
 enable_builtin_fs = false
 ```"#;
 
+const ENABLE_BGTASK_GUIDE: &str = r#"`enable_bgtask` allows moving long-running tool calls to background execution. It defaults to `true`; disable it to keep all tool calls in the foreground.
+
+- While disabled, implicit and automatic background execution stay foreground, and explicit background requests are rejected before the tool runs.
+- The framework argument schema, controls, management tools, and delivery for tasks admitted earlier remain available.
+- A committed change applies to future invocations without a restart; calls already admitted keep their execution semantics.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+enable_bgtask = false
+```"#;
+
+const ENABLE_DYNAMIC_TOOL_GUIDE: &str = r#"`enable_dynamic_tool` exposes the `dynamic_tool` bridge for invoking tools added through the inherited tool overlay. It defaults to `true`; disable it to hide the bridge and reject new bridge dispatch.
+
+The reserved `dynamic_tool` name and implementation are kept so the bridge can be enabled again without a restart. Disabling never exposes deferred tools as a fallback. A committed change applies to future tool resolutions without a restart; calls already admitted keep their execution semantics.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+enable_dynamic_tool = false
+```"#;
+
+const ENABLE_RESULT_CAPTURE_GUIDE: &str = r#"`enable_result_capture` captures oversized deliverable tool results as `artifact://ID` references. It defaults to `true`; disable it to bypass all capture staging, storage, and locator generation while retaining ordinary output truncation.
+
+Disabling capture does not delete stored artifacts, does not disable `enable_result_read` (reads of artifacts stored earlier can still be enabled), and never blocks ordinary files. A committed change applies to future invocations without a restart; accepted work and stored data are preserved.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+enable_result_capture = false
+```"#;
+
+const ENABLE_RESULT_READ_GUIDE: &str = r#"`enable_result_read` allows reading stored results through the read-only `artifact://` virtual provider. It defaults to `true`; disable it to deny `artifact://` reads before lookup, including through forwarding.
+
+Disabling reads does not delete stored artifacts and does not imply disabling `enable_result_capture`; newly captured results may still be stored and remain readable after the switch is re-enabled. Ordinary files remain available. A committed change applies to future reads without a restart; reads already accepted keep their execution semantics.
+
+Synthetic example (illustrative only):
+
+```toml
+[tool_runtime]
+enable_result_read = false
+```"#;
+
 const SUBAGENT_TOOLS_GUIDE: &str = r#"`enable_builtin_subagent_tool` exposes `spawn_subagent` and lets that child be resumed; `enable_custom_subagent` exposes `spawn_custom_subagent` for custom model, prompt, or iteration overrides and lets that child be resumed. `resume_subagent` is exposed while either switch is enabled.
 
 The bridges are bound once after startup validation only when a subagent spawner service is present. If no spawner was available then, later enabling these switches cannot create the missing bridge. Changes affect future tool lookups; a call that already resolved its tool keeps it. Both spawn tools describe `allowed_tools` as optional: omit it to inherit parent and role permissions, pass a subset to narrow them, or pass `[]` to disable all tools.
@@ -379,6 +467,10 @@ impl OwnerBindings {
             max_output_bytes: *evaluation.get(&MAX_OUTPUT_BYTES_FINAL)?,
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
+            enable_bgtask: *evaluation.get(&ENABLE_BGTASK_FINAL)?,
+            enable_dynamic_tool: *evaluation.get(&ENABLE_DYNAMIC_TOOL_FINAL)?,
+            enable_result_capture: *evaluation.get(&ENABLE_RESULT_CAPTURE_FINAL)?,
+            enable_result_read: *evaluation.get(&ENABLE_RESULT_READ_FINAL)?,
             edit_mode: *evaluation.get(&EDIT_MODE_FINAL)?,
             edit_rules: (*evaluation.get(&EDIT_RULES_FINAL)?).clone(),
             file_policy: (*evaluation.get(&FILE_POLICY_FINAL)?).clone(),
@@ -430,6 +522,22 @@ impl OwnerBindings {
         if let Some(value) = object.get(ENABLE_BUILTIN_FS_FIELD.name()) {
             configuration.enable_builtin_fs =
                 parse_bool(value, context, ENABLE_BUILTIN_FS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_BGTASK_FIELD.name()) {
+            configuration.enable_bgtask =
+                parse_bool(value, context, ENABLE_BGTASK_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_DYNAMIC_TOOL_FIELD.name()) {
+            configuration.enable_dynamic_tool =
+                parse_bool(value, context, ENABLE_DYNAMIC_TOOL_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_RESULT_CAPTURE_FIELD.name()) {
+            configuration.enable_result_capture =
+                parse_bool(value, context, ENABLE_RESULT_CAPTURE_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_RESULT_READ_FIELD.name()) {
+            configuration.enable_result_read =
+                parse_bool(value, context, ENABLE_RESULT_READ_FIELD.name())?;
         }
         if let Some(value) = object.get(EDIT_MODE_FIELD.name()) {
             configuration.edit_mode =
@@ -543,6 +651,42 @@ pub(crate) fn register(
         ENABLE_BUILTIN_FS_FINAL,
         default_enable_builtin_fs,
         enable_builtin_fs,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_BGTASK_FIELD,
+        ENABLE_BGTASK_DEFAULT,
+        ENABLE_BGTASK_FINAL,
+        default_enable_bgtask,
+        enable_bgtask,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_DYNAMIC_TOOL_FIELD,
+        ENABLE_DYNAMIC_TOOL_DEFAULT,
+        ENABLE_DYNAMIC_TOOL_FINAL,
+        default_enable_dynamic_tool,
+        enable_dynamic_tool,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_RESULT_CAPTURE_FIELD,
+        ENABLE_RESULT_CAPTURE_DEFAULT,
+        ENABLE_RESULT_CAPTURE_FINAL,
+        default_enable_result_capture,
+        enable_result_capture,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_RESULT_READ_FIELD,
+        ENABLE_RESULT_READ_DEFAULT,
+        ENABLE_RESULT_READ_FINAL,
+        default_enable_result_read,
+        enable_result_read,
     )?;
     register_field(
         &registration,
@@ -675,6 +819,34 @@ fn declaration() -> OwnerDeclaration {
                 ENABLE_BUILTIN_FS_PATH,
                 ENABLE_BUILTIN_FS_FINAL,
                 ENABLE_BUILTIN_FS_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                ENABLE_BGTASK_FIELD,
+                ENABLE_BGTASK_PATH,
+                ENABLE_BGTASK_FINAL,
+                ENABLE_BGTASK_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                ENABLE_DYNAMIC_TOOL_FIELD,
+                ENABLE_DYNAMIC_TOOL_PATH,
+                ENABLE_DYNAMIC_TOOL_FINAL,
+                ENABLE_DYNAMIC_TOOL_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                ENABLE_RESULT_CAPTURE_FIELD,
+                ENABLE_RESULT_CAPTURE_PATH,
+                ENABLE_RESULT_CAPTURE_FINAL,
+                ENABLE_RESULT_CAPTURE_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                ENABLE_RESULT_READ_FIELD,
+                ENABLE_RESULT_READ_PATH,
+                ENABLE_RESULT_READ_FINAL,
+                ENABLE_RESULT_READ_DEFAULT,
                 FieldAbsent::DefaultFact,
             ),
             FieldDeclaration::new(
@@ -850,6 +1022,46 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         ENABLE_BUILTIN_FS_FIELD,
         ENABLE_BUILTIN_FS_DEFAULT,
         ENABLE_BUILTIN_FS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_BGTASK_PRESENTATION,
+        "allow moving long-running tool calls to background execution",
+        Some(ENABLE_BGTASK_GUIDE),
+        Some(InputSyntax::Bool),
+        ENABLE_BGTASK_FIELD,
+        ENABLE_BGTASK_DEFAULT,
+        ENABLE_BGTASK_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_DYNAMIC_TOOL_PRESENTATION,
+        "enable the dynamic_tool bridge for overlay-added tools",
+        Some(ENABLE_DYNAMIC_TOOL_GUIDE),
+        Some(InputSyntax::Bool),
+        ENABLE_DYNAMIC_TOOL_FIELD,
+        ENABLE_DYNAMIC_TOOL_DEFAULT,
+        ENABLE_DYNAMIC_TOOL_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_RESULT_CAPTURE_PRESENTATION,
+        "capture oversized tool results as artifact references",
+        Some(ENABLE_RESULT_CAPTURE_GUIDE),
+        Some(InputSyntax::Bool),
+        ENABLE_RESULT_CAPTURE_FIELD,
+        ENABLE_RESULT_CAPTURE_DEFAULT,
+        ENABLE_RESULT_CAPTURE_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_RESULT_READ_PRESENTATION,
+        "allow reading captured artifact results",
+        Some(ENABLE_RESULT_READ_GUIDE),
+        Some(InputSyntax::Bool),
+        ENABLE_RESULT_READ_FIELD,
+        ENABLE_RESULT_READ_DEFAULT,
+        ENABLE_RESULT_READ_FINAL,
     )?;
     register_presentation(
         registration,
@@ -1073,6 +1285,50 @@ fn present(
             ENABLE_BUILTIN_FS_FIELD,
             ENABLE_BUILTIN_FS_DEFAULT,
             ENABLE_BUILTIN_FS_FINAL,
+            project_bool,
+        );
+    }
+    if selected == ENABLE_BGTASK_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_BGTASK_PRESENTATION,
+            ENABLE_BGTASK_FIELD,
+            ENABLE_BGTASK_DEFAULT,
+            ENABLE_BGTASK_FINAL,
+            project_bool,
+        );
+    }
+    if selected == ENABLE_DYNAMIC_TOOL_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_DYNAMIC_TOOL_PRESENTATION,
+            ENABLE_DYNAMIC_TOOL_FIELD,
+            ENABLE_DYNAMIC_TOOL_DEFAULT,
+            ENABLE_DYNAMIC_TOOL_FINAL,
+            project_bool,
+        );
+    }
+    if selected == ENABLE_RESULT_CAPTURE_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_RESULT_CAPTURE_PRESENTATION,
+            ENABLE_RESULT_CAPTURE_FIELD,
+            ENABLE_RESULT_CAPTURE_DEFAULT,
+            ENABLE_RESULT_CAPTURE_FINAL,
+            project_bool,
+        );
+    }
+    if selected == ENABLE_RESULT_READ_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_RESULT_READ_PRESENTATION,
+            ENABLE_RESULT_READ_FIELD,
+            ENABLE_RESULT_READ_DEFAULT,
+            ENABLE_RESULT_READ_FINAL,
             project_bool,
         );
     }
@@ -1330,6 +1586,22 @@ fn default_enable_builtin_fs(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreR
     Ok(ToolRuntimeConfig::default().enable_builtin_fs)
 }
 
+fn default_enable_bgtask(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_bgtask)
+}
+
+fn default_enable_dynamic_tool(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_dynamic_tool)
+}
+
+fn default_enable_result_capture(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_result_capture)
+}
+
+fn default_enable_result_read(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_result_read)
+}
+
 fn default_edit_mode(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<EditMode> {
     Ok(ToolRuntimeConfig::default().edit_mode)
 }
@@ -1444,6 +1716,55 @@ fn enable_builtin_fs(
         inputs,
         &ENABLE_BUILTIN_FS_FIELD,
         &ENABLE_BUILTIN_FS_DEFAULT,
+        parse_bool,
+    )
+}
+
+fn enable_bgtask(candidate: &Candidate<'_>, inputs: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_BGTASK_FIELD,
+        &ENABLE_BGTASK_DEFAULT,
+        parse_bool,
+    )
+}
+
+fn enable_dynamic_tool(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_DYNAMIC_TOOL_FIELD,
+        &ENABLE_DYNAMIC_TOOL_DEFAULT,
+        parse_bool,
+    )
+}
+
+fn enable_result_capture(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_RESULT_CAPTURE_FIELD,
+        &ENABLE_RESULT_CAPTURE_DEFAULT,
+        parse_bool,
+    )
+}
+
+fn enable_result_read(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_RESULT_READ_FIELD,
+        &ENABLE_RESULT_READ_DEFAULT,
         parse_bool,
     )
 }
@@ -1732,6 +2053,10 @@ mod tests {
             "max_output_bytes": 4_096,
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
+            "enable_bgtask": true,
+            "enable_dynamic_tool": true,
+            "enable_result_capture": true,
+            "enable_result_read": true,
             "edit_mode": "sloppy",
             "edit_rules": [],
             "file_policy": [],
@@ -1753,6 +2078,10 @@ mod tests {
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
         assert!(defaults.enable_builtin_fs);
+        assert!(defaults.enable_bgtask);
+        assert!(defaults.enable_dynamic_tool);
+        assert!(defaults.enable_result_capture);
+        assert!(defaults.enable_result_read);
         assert_eq!(defaults.edit_mode, EditMode::Sloppy);
         assert!(defaults.edit_rules.is_empty());
         assert!(defaults.file_policy.is_empty());
@@ -1778,6 +2107,10 @@ mod tests {
         assert_eq!(minimal.max_output_bytes, 64 * 1024);
         assert_eq!(minimal.max_parallel_calls, 8);
         assert!(!minimal.enable_builtin_fs);
+        assert!(minimal.enable_bgtask);
+        assert!(minimal.enable_dynamic_tool);
+        assert!(minimal.enable_result_capture);
+        assert!(minimal.enable_result_read);
         assert_eq!(minimal.edit_mode, EditMode::Sloppy);
         assert!(minimal.edit_rules.is_empty());
         assert!(minimal.file_policy.is_empty());
@@ -1808,6 +2141,10 @@ mod tests {
             ("max_output_bytes", json!("not-a-size")),
             ("max_parallel_calls", json!(1.5)),
             ("enable_builtin_fs", json!(1)),
+            ("enable_bgtask", json!("true")),
+            ("enable_dynamic_tool", json!(null)),
+            ("enable_result_capture", json!(1)),
+            ("enable_result_read", json!([])),
             ("enable_builtin_subagent_tool", json!("true")),
             ("enable_custom_subagent", json!(null)),
             ("edit_mode", json!(1)),
@@ -1859,6 +2196,43 @@ mod tests {
                 configuration.validate().is_err(),
                 "existing bounds must reject: {field}"
             );
+        }
+    }
+
+    #[test]
+    fn owner_facts_evaluate_optional_capability_flags() {
+        let root_scope = scope(None);
+        let owner = owner(&root_scope);
+        let mut section = complete_section();
+        let object = section.as_object_mut().expect("section object");
+        object.insert("enable_bgtask".to_string(), json!(false));
+        object.insert("enable_result_read".to_string(), json!(false));
+        let candidate = scope(Some(section));
+        let configuration = owner
+            .evaluate_snapshot(candidate.config())
+            .expect("flags evaluate");
+        assert!(!configuration.enable_bgtask);
+        assert!(configuration.enable_dynamic_tool);
+        assert!(configuration.enable_result_capture);
+        assert!(!configuration.enable_result_read);
+        assert!(configuration.validate().is_ok());
+
+        let metadata = owner
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        for name in [
+            "tool_runtime.enable_bgtask",
+            "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.enable_result_capture",
+            "tool_runtime.enable_result_read",
+        ] {
+            let item = metadata
+                .iter()
+                .find(|item| item.key().name() == name)
+                .expect("flag metadata");
+            assert!(!item.description().is_empty());
+            assert!(item.guide().is_some_and(|guide| guide.contains("defaults to `true`")));
         }
     }
 
@@ -1946,7 +2320,7 @@ mod tests {
     #[test]
     fn edit_session_fields_are_new_session_and_other_fields_are_next_use() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 13);
+        assert_eq!(declaration.fields.len(), 17);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
         assert!(declaration.fields.iter().all(|field| {
@@ -1989,6 +2363,10 @@ mod tests {
         ));
         for name in [
             "tool_runtime.enable_builtin_fs",
+            "tool_runtime.enable_bgtask",
+            "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.enable_result_capture",
+            "tool_runtime.enable_result_read",
             "tool_runtime.enable_builtin_subagent_tool",
             "tool_runtime.enable_custom_subagent",
         ] {
@@ -2027,6 +2405,10 @@ mod tests {
             "tool_runtime.bgtask_auto_after_ms",
             "tool_runtime.bgtask_wake_delay_ms",
             "tool_runtime.enable_builtin_fs",
+            "tool_runtime.enable_bgtask",
+            "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.enable_result_capture",
+            "tool_runtime.enable_result_read",
             "tool_runtime.edit_mode",
             "tool_runtime.edit_rules",
             "tool_runtime.file_policy",
@@ -2056,7 +2438,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.len(), 12);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -2082,6 +2464,18 @@ mod tests {
             row("tool_runtime.enable_builtin_fs").default,
             Disclosure::Known(Some(SafeDisplayValue::boolean(true)))
         );
+        for name in [
+            "tool_runtime.enable_bgtask",
+            "tool_runtime.enable_dynamic_tool",
+            "tool_runtime.enable_result_capture",
+            "tool_runtime.enable_result_read",
+        ] {
+            assert_eq!(
+                row(name).default,
+                Disclosure::Known(Some(SafeDisplayValue::boolean(true))),
+                "{name} must default to true"
+            );
+        }
         assert_eq!(
             row("tool_runtime.edit_mode").default,
             Disclosure::Known(Some(SafeDisplayValue::string("sloppy")))

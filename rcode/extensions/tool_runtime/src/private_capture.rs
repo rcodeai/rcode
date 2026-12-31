@@ -64,7 +64,16 @@ pub(crate) fn tool_eligible(tool: &str, is_file_tool: bool) -> bool {
 }
 
 impl CaptureGuard {
-    pub(crate) fn new(scope: &Scope, tool: &str, eligible: bool) -> Self {
+    pub(crate) fn new(
+        scope: &Scope,
+        tool: &str,
+        eligible: bool,
+        capture_enabled: bool,
+    ) -> Self {
+        // A disabled capture facility bypasses preimage staging, storage and locator generation
+        // while ordinary output truncation still applies. `eligible` gates later re-enablement
+        // through `observe_scope` when the facility is disabled for this invocation.
+        let eligible = eligible && capture_enabled;
         let enabled = eligible
             && scope
                 .get_inherited(&keys::PRIVATE_RESULTS)
@@ -119,12 +128,11 @@ impl CaptureGuard {
     }
 
     /// Runs the actual tool future with this invocation's staging context installed.
+    ///
+    /// The invocation-local context is installed even when this invocation disables capture, so
+    /// a nested tool invocation can never observe and stage into an outer invocation's guard.
     pub(crate) async fn track<F: Future>(&self, future: F) -> F::Output {
-        if self.enabled() {
-            CAPTURE.scope(Arc::clone(&self.state), future).await
-        } else {
-            future.await
-        }
+        CAPTURE.scope(Arc::clone(&self.state), future).await
     }
 
     fn store(&self, preimage: Preimage) {
@@ -394,4 +402,49 @@ pub(crate) fn reference_prefix(id: &str, tool: &str, complete: bool) -> String {
 pub(crate) fn unavailable_prefix(tool: &str) -> String {
     let tool = bounded_tool_label(tool);
     format!("artifact capture unavailable (tool: {tool}); full output was not retained")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enabled, stage_shell, CaptureGuard, CaptureState};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    fn guard(tool: &str, enabled: bool) -> CaptureGuard {
+        CaptureGuard {
+            state: Arc::new(CaptureState {
+                eligible: enabled,
+                enabled: AtomicBool::new(enabled),
+                tool: tool.to_string(),
+                preimage: Mutex::new(None),
+                cap_truncated: AtomicBool::new(false),
+                discarded: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_nested_guard_masks_outer_capture_staging() {
+        let outer = guard("outer", true);
+        let inner = guard("inner", false);
+        outer
+            .track(async {
+                assert!(enabled());
+                inner
+                    .track(async {
+                        assert!(!enabled());
+                        stage_shell("inner-secret".repeat(100), true);
+                    })
+                    .await;
+                assert!(enabled(), "outer guard is restored after the nested call");
+                assert!(
+                    !outer.has_preimage(),
+                    "inner output must never stage into the outer capture"
+                );
+                stage_shell("outer-output".repeat(100), true);
+            })
+            .await;
+        assert!(outer.has_preimage());
+        assert!(!inner.has_preimage());
+    }
 }

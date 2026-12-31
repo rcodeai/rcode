@@ -477,9 +477,23 @@ impl RuntimeCore {
                 "subagent launch kind must be builtin, custom, or direct".to_string(),
             ));
         }
+        let config = self.read_config_snapshot(&parent_scope.config())?;
+        if !config.enable_subagents {
+            return Err(CoreError::Config(
+                "subagent execution is disabled by agent_runtime configuration".to_string(),
+            ));
+        }
         // A fresh launch requires a nonblank name before allocating or reserving a child.
         // Spec: AGT-API-05, PROTO-API-06
         let spec = SubagentSpec::try_from(SubagentSpawnHookRequest::from(spec))?;
+        if spec.context_mode == ContextMode::SharedWorkspace
+            && !config.enable_shared_workspace
+        {
+            return Err(CoreError::Config(
+                "SharedWorkspace subagent admissions are disabled by agent_runtime configuration"
+                    .to_string(),
+            ));
+        }
 
         let parent = parent_scope
             .get_inherited(&keys::AGENT_CONTEXT)?
@@ -514,7 +528,6 @@ impl RuntimeCore {
             .as_ref()
             .map(|handle| handle.snapshot().execution_id)
             .filter(|execution_id| !execution_id.is_empty());
-        let config = self.read_config_snapshot(&parent_scope.config())?;
         let presets = crate::config_bindings::session_model_presets(&session.meta())?;
         // Reject an invalid requested preset before reserving a child; hook replacements are
         // resolved separately after the trusted launch reservation.
@@ -584,6 +597,14 @@ impl RuntimeCore {
             }
             Err(error) => return Err(error),
         };
+        if spec.context_mode == ContextMode::SharedWorkspace
+            && !config.enable_shared_workspace
+        {
+            return Err(CoreError::Config(
+                "SharedWorkspace subagent admissions are disabled by agent_runtime configuration"
+                    .to_string(),
+            ));
+        }
         // Spec: AGT-API-05, AGT-ACC-16
         let role_config = match current_role_config(&config, spec.role.as_deref()) {
             None => {
@@ -761,6 +782,11 @@ impl RuntimeCore {
             .map(|handle| handle.snapshot().execution_id)
             .filter(|execution_id| !execution_id.is_empty());
         let config = self.read_config_snapshot(&parent_scope.config())?;
+        if !config.enable_subagents {
+            return Err(CoreError::Config(
+                "subagent execution is disabled by agent_runtime configuration".to_string(),
+            ));
+        }
         let lease = parent_scope
             .get_inherited(&crate::runtime_state::RUNTIME_SESSION_LEASE)?
             .ok_or_else(|| {
@@ -800,6 +826,14 @@ impl RuntimeCore {
         {
             return Err(CoreError::Config(
                 "subagent resume authorization failed".to_string(),
+            ));
+        }
+        if registration.context_mode == ContextMode::SharedWorkspace
+            && !config.enable_shared_workspace
+        {
+            return Err(CoreError::Config(
+                "SharedWorkspace subagent admissions are disabled by agent_runtime configuration"
+                    .to_string(),
             ));
         }
         let claim = ChildExecutionClaim::acquire(&session, resume.agent_id.clone())?;
@@ -1237,10 +1271,14 @@ impl RuntimeCore {
         if let Some(policy) = &child_policy {
             child_scope.set_local(&keys::WORKSPACE_POLICY, policy.clone());
         }
-        if let Some(artifacts) = parent_scope.get_inherited(&keys::SHARED_ARTIFACTS)? {
-            child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
-        } else if let Some(artifacts) = restored_artifacts {
-            child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
+        let share_artifacts = child_context.context_mode != ContextMode::SharedWorkspace
+            || config.enable_shared_workspace;
+        if share_artifacts {
+            if let Some(artifacts) = parent_scope.get_inherited(&keys::SHARED_ARTIFACTS)? {
+                child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
+            } else if let Some(artifacts) = restored_artifacts {
+                child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
+            }
         }
 
         if let Some(FreshChildLaunch { params, name }) = fresh_launch {
@@ -1586,6 +1624,9 @@ pub(crate) enum ReportContinuationOutcome {
     /// No continuation ran and the report remains durable; Wake may drop this dispatch attempt
     /// without spinning.
     Skipped,
+    /// Configuration disables this child execution; the report and pending wake stay durable
+    /// until a later configuration enable re-evaluates them without timer retries.
+    Deferred,
     /// `run_child` was invoked; the request boundary owns history ingestion or the run failed
     /// before a provider request and must not be retried on a timer.
     Attempted,
@@ -1948,6 +1989,10 @@ pub(crate) async fn continue_report(
     {
         return Ok(ReportContinuationOutcome::Skipped);
     }
+    let config = runtime.read_config_snapshot(&handle.scope.config())?;
+    if !config.enable_subagents {
+        return Ok(ReportContinuationOutcome::Deferred);
+    }
     // Busy children are left to their active execution's own settlement; never mark history on
     // Busy because that execution may still receive the report at its next request boundary.
     let Some(claim) = ChildExecutionClaim::try_acquire(&handle, agent_id.clone()) else {
@@ -2014,6 +2059,10 @@ async fn continue_report_with_lease(
     lease: &Arc<dyn rcode_protocol::SessionLease>,
     claim: ChildExecutionClaim<'_>,
 ) -> CoreResult<ReportContinuationOutcome> {
+    let config = runtime.read_config_snapshot(&scope.config())?;
+    if !config.enable_subagents {
+        return Ok(ReportContinuationOutcome::Deferred);
+    }
     if !crate::injection_wake::should_run_continuation(handle, agent_id) {
         let pending = crate::injection_wake::pending_reports(handle, agent_id);
         return Ok(if pending.is_empty() {
@@ -2046,6 +2095,11 @@ async fn continue_report_with_lease(
     };
     if registration.child_agent_id != *agent_id {
         return Ok(ReportContinuationOutcome::Skipped);
+    }
+    if registration.context_mode == ContextMode::SharedWorkspace
+        && !config.enable_shared_workspace
+    {
+        return Ok(ReportContinuationOutcome::Deferred);
     }
     let plan = match plan_child_report_continuation(runtime, handle, lease, scope, registration)
         .await

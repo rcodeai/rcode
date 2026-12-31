@@ -7,18 +7,31 @@
 //! Spec: PROTO-API-16, PROTO-API-04, TOOL-API-06
 
 use crate::policy;
+use crate::ToolFlagSampler;
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, FileAction, FileOperation, PrivateResultAccess, VirtualFileCommit,
     VirtualFileCommitResult, VirtualFileFeedback, VirtualFileProvider, VirtualFileRegistry,
-    VirtualFileRequest, VirtualFileSnapshot, VirtualFileVersion,
+    VirtualFileRequest, VirtualFileRoute, VirtualFileSnapshot, VirtualFileVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 const ARTIFACT_PREFIX: &str = "artifact";
 const ARTIFACT_ID_MAX_BYTES: usize = 64;
+
+/// Samples the current read switch from the canonical registered provider's config sampler.
+pub(crate) fn current_read_enabled(scope: &Scope) -> bool {
+    scope
+        .service::<ArtifactProviderMarker>()
+        .map(|marker| marker.artifact.tool_flags.sample().enable_result_read)
+        .unwrap_or(true)
+}
+
+fn read_allowed(tool_flags: &ToolFlagSampler, pinned: Option<bool>) -> bool {
+    pinned.unwrap_or_else(|| tool_flags.sample().enable_result_read)
+}
 
 /// Trusted provenance for one recall, projected using only the requested alias.
 ///
@@ -131,6 +144,10 @@ fn read_only_error() -> CoreError {
     policy::tool_error("artifact:// references are read-only")
 }
 
+fn read_disabled_error() -> CoreError {
+    policy::tool_error("artifact:// reads are disabled")
+}
+
 fn missing_access_error() -> CoreError {
     policy::tool_error("private artifact access is unavailable")
 }
@@ -204,17 +221,35 @@ pub(crate) fn requested_provenance(
 /// Canonical read-only private artifact provider.
 ///
 /// Spec: PROTO-API-16, PROTO-API-04
-pub(crate) struct ArtifactFileProvider;
+pub(crate) struct ArtifactFileProvider {
+    tool_flags: Arc<ToolFlagSampler>,
+}
 
-#[async_trait]
-impl VirtualFileProvider for ArtifactFileProvider {
-    async fn read(
+impl ArtifactFileProvider {
+    async fn route_with_decision(
+        &self,
+        request: &VirtualFileRequest,
+        read_decision: Option<bool>,
+    ) -> CoreResult<VirtualFileRoute> {
+        if request.intent == FileOperation::Read
+            && !read_allowed(&self.tool_flags, read_decision)
+        {
+            return Err(read_disabled_error());
+        }
+        Ok(VirtualFileRoute::Local)
+    }
+
+    async fn read_with_decision(
         &self,
         scope: &Scope,
         request: &VirtualFileRequest,
+        read_decision: Option<bool>,
     ) -> CoreResult<Option<VirtualFileSnapshot>> {
         if request.intent != FileOperation::Read {
             return Err(read_only_error());
+        }
+        if !read_allowed(&self.tool_flags, read_decision) {
+            return Err(read_disabled_error());
         }
         if !valid_artifact_id(&request.path) {
             return Err(invalid_reference_error());
@@ -263,6 +298,32 @@ impl VirtualFileProvider for ArtifactFileProvider {
             feedback: Some(feedback),
         }))
     }
+}
+
+#[async_trait]
+impl VirtualFileProvider for ArtifactFileProvider {
+    /// Denies artifact reads before lookup when the read facility is disabled.
+    ///
+    /// Every direct and forwarded read hop resolves through this gate before the pinned chain
+    /// can retrieve stored content; data is retained and later reloads (or other unrelated
+    /// capabilities) are unaffected.
+    ///
+    /// Spec: TOOL-API-02, DIR-INV-09
+    async fn route(
+        &self,
+        _scope: &Scope,
+        request: &VirtualFileRequest,
+    ) -> CoreResult<VirtualFileRoute> {
+        self.route_with_decision(request, None).await
+    }
+
+    async fn read(
+        &self,
+        scope: &Scope,
+        request: &VirtualFileRequest,
+    ) -> CoreResult<Option<VirtualFileSnapshot>> {
+        self.read_with_decision(scope, request, None).await
+    }
 
     async fn commit(
         &self,
@@ -284,15 +345,68 @@ impl VirtualFileProvider for ArtifactFileProvider {
 
 /// Root-scoped identity of the canonical provider registration, used to distinguish trusted
 /// artifact reads from third-party virtual providers.
-struct ArtifactProviderMarker(Arc<dyn VirtualFileProvider>);
+struct ArtifactProviderMarker {
+    provider: Arc<dyn VirtualFileProvider>,
+    artifact: Arc<ArtifactFileProvider>,
+}
 
 /// Registers the canonical `artifact://ID` provider and its trusted identity on `init`.
 ///
 /// Spec: PROTO-API-16, TOOL-API-06
-pub(crate) fn register(scope: &Scope, registry: &VirtualFileRegistry) -> CoreResult<()> {
-    let provider: Arc<dyn VirtualFileProvider> = Arc::new(ArtifactFileProvider);
+pub(crate) fn register(
+    scope: &Scope,
+    registry: &VirtualFileRegistry,
+    tool_flags: Arc<ToolFlagSampler>,
+) -> CoreResult<()> {
+    let artifact = Arc::new(ArtifactFileProvider { tool_flags });
+    let provider: Arc<dyn VirtualFileProvider> = artifact.clone();
     registry.register(ARTIFACT_PREFIX, Arc::clone(&provider))?;
-    scope.register_service::<ArtifactProviderMarker>(Arc::new(ArtifactProviderMarker(provider)))
+    scope.register_service::<ArtifactProviderMarker>(Arc::new(ArtifactProviderMarker {
+        provider,
+        artifact,
+    }))
+}
+
+/// Routes through the canonical artifact provider only when the pinned provider is that
+/// registration, applying the read chain's explicit decision. Third-party providers are never
+/// wrapped by this decision.
+pub(crate) async fn route_canonical(
+    scope: &Scope,
+    provider: &Arc<dyn VirtualFileProvider>,
+    request: &VirtualFileRequest,
+    read_decision: bool,
+) -> Option<CoreResult<VirtualFileRoute>> {
+    let marker = scope.service::<ArtifactProviderMarker>()?;
+    if !Arc::ptr_eq(provider, &marker.provider) {
+        return None;
+    }
+    Some(
+        marker
+            .artifact
+            .route_with_decision(request, Some(read_decision))
+            .await,
+    )
+}
+
+/// Reads through the canonical artifact provider only when the pinned provider is that
+/// registration, applying the read chain's explicit decision. Third-party providers are never
+/// wrapped by this decision.
+pub(crate) async fn read_canonical(
+    scope: &Scope,
+    provider: &Arc<dyn VirtualFileProvider>,
+    request: &VirtualFileRequest,
+    read_decision: bool,
+) -> Option<CoreResult<Option<VirtualFileSnapshot>>> {
+    let marker = scope.service::<ArtifactProviderMarker>()?;
+    if !Arc::ptr_eq(provider, &marker.provider) {
+        return None;
+    }
+    Some(
+        marker
+            .artifact
+            .read_with_decision(scope, request, Some(read_decision))
+            .await,
+    )
 }
 
 /// Whether this pinned route final destination is the canonical artifact provider registration.
@@ -307,5 +421,5 @@ pub(crate) fn is_trusted_route(
     };
     chain
         .virtual_target()
-        .is_some_and(|access| Arc::ptr_eq(access.handle.provider(), &marker.0))
+        .is_some_and(|access| Arc::ptr_eq(access.handle.provider(), &marker.provider))
 }

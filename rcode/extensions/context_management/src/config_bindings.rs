@@ -45,10 +45,10 @@ const SUMMARY_TARGET_PRESENTATION: PresentationKey = PresentationKey::new("conte
 const RATIO: InputSyntax = InputSyntax::Float(&FloatSyntax { min: Some("0.0"), max: Some("1.0"), finite: true, rule: Some("strictly between zero and one") });
 const TRIGGERS_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     items: InputSyntax::ConstrainedString("usage_threshold or context_overflow"),
-    min_items: Some(1),
+    min_items: None,
     max_items: None,
     unique: true,
-    rule: None,
+    rule: Some("an empty list disables all automatic compaction including overflow recovery; manual compaction remains available"),
 });
 const STRATEGY_ORDER_SYNTAX: InputSyntax = InputSyntax::Array(&ArraySyntax {
     items: InputSyntax::ConstrainedString("lowercase strategy name"),
@@ -68,12 +68,12 @@ const SUMMARY_TARGET_SYNTAX: InputSyntax = InputSyntax::ConstrainedString("compl
 
 const TRIGGERS_GUIDE: &str = r#"# Automatic context triggers
 
-`triggers` is a non-empty, unique subset of `usage_threshold` and `context_overflow`; an empty list is rejected because it cannot disable both triggers. Omit the key to use both built-in triggers.
+`triggers` is a unique subset of `usage_threshold` and `context_overflow`. An empty list disables all automatic compaction, including usage-threshold triggering and overflow recovery; manual `/compact` operations remain available. Omit the key to use both built-in triggers.
 
 - `usage_threshold` compares the latest accepted real root model observation for the current physical target against either `threshold_tokens` (when set and positive) or the ratio calculation using `threshold`, `output_reserve_ratio`, and the current effective window. Input and output counts must both be known; cached input is counted once. Missing usage disables this trigger; an unknown current effective window disables only the ratio form when `threshold_tokens` is absent, never manual operations or `context_overflow`.
 - `context_overflow` reacts to any provider-reported context-too-long outcome, including synchronous errors and mid-stream or progress failures, independently of measured usage and window. It runs before ordinary retry or failover and allows at most one compaction and one retry per logical call; later overflow is terminal. Disabled or inapplicable overflow recovery returns `None` without committing and leaves ordinary bounded routing intact (`PROTO-API-05`).
 
-The triggers are independent: keeping only one disables the other. Manual `/compact` operations remain available regardless.
+The triggers are independent: keeping only one disables the other. Setting `triggers = []` disables both automatic triggers, including overflow recovery, while manual `/compact` operations remain available regardless.
 
 Source and timing: `NextUse`; the effective list comes from the latest accepted configuration for each policy evaluation. Trigger decisions use only accepted measurements, never local estimates or child or sibling usage.
 
@@ -661,7 +661,7 @@ mod tests {
         let InputSyntax::Array(triggers) = triggers.syntax().expect("triggers syntax") else {
             panic!("expected array syntax for triggers")
         };
-        assert_eq!(triggers.min_items, Some(1));
+        assert_eq!(triggers.min_items, None);
         assert!(triggers.unique);
     }
 
@@ -821,6 +821,16 @@ mod tests {
         }
         assert!(strategy.contains("need not be registered"));
 
+        let triggers = metadata
+            .iter()
+            .find(|entry| entry.key().name() == "context_management.triggers")
+            .expect("triggers metadata")
+            .guide()
+            .expect("triggers guide");
+        assert!(triggers.contains("An empty list disables all automatic compaction"));
+        assert!(triggers.contains("including usage-threshold triggering and overflow recovery"));
+        assert!(triggers.contains("manual `/compact` operations remain available"));
+
         let summary = metadata
             .iter()
             .find(|entry| entry.key().name() == "context_management.summary_target")
@@ -844,6 +854,7 @@ mod tests {
     #[test]
     fn validation_preserves_partial_section_and_cross_field_errors() {
         let cases = [
+            (json!({"triggers": []}), true),
             (json!({"threshold": 0.8}), true),
             (json!({"threshold_tokens": "120k"}), true),
             (json!({"threshold": 0.6, "recovery_target_ratio": 0.5}), true),

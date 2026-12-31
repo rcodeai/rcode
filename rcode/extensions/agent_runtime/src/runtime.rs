@@ -492,6 +492,12 @@ fn injection_target_error() -> CoreError {
     CoreError::Config("injection target is not live".to_string())
 }
 
+fn ordinary_injection_disabled_error() -> CoreError {
+    CoreError::Config(
+        "ordinary injection is disabled by agent_runtime configuration".to_string(),
+    )
+}
+
 fn prune_injection_registry(registry: &mut InjectionRegistry) {
     registry.retain(|_, registration| {
         !(registration.execution_cancelled)()
@@ -1848,7 +1854,32 @@ impl RuntimeCore {
         let routes: Arc<dyn rcode_protocol::RoutePreferenceRuntime> = service.clone();
         scope.register_service::<dyn rcode_protocol::RoutePreferenceRuntime>(routes)?;
         let spawner: Arc<dyn SubagentSpawner> = service;
-        scope.register_service::<dyn SubagentSpawner>(spawner)
+        scope.register_service::<dyn SubagentSpawner>(spawner)?;
+        let wake_runtime = Arc::downgrade(&runtime);
+        scope.config_store().register_observer(
+            "agent_runtime.child_wakes",
+            move |_active, _effective| {
+                let Some(runtime) = wake_runtime.upgrade() else {
+                    return;
+                };
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                handle.spawn(async move {
+                    let sessions: Vec<_> = lock_or_recover(&runtime.sessions)
+                        .values()
+                        .cloned()
+                        .collect();
+                    for session in sessions {
+                        if session.scope.cancellation().is_cancelled() {
+                            continue;
+                        }
+                        crate::injection_wake::reconsider_pending_children(&runtime, &session)
+                            .await;
+                    }
+                });
+            },
+        )
     }
 
     /// Publishes a typed event under the caller's scope, returning its event id.
@@ -3482,6 +3513,21 @@ impl RuntimeCore {
         Arc::clone(&self.admission).try_admit()
     }
 
+    /// Whether ordinary new injection requests are enabled by the current accepted snapshot.
+    fn ordinary_injection_enabled(&self) -> CoreResult<bool> {
+        Ok(self
+            .read_config_snapshot(&self.root.config())?
+            .enable_injection)
+    }
+
+    /// Live session owner scope for an injection target, falling back to the root scope.
+    fn injection_owner_scope(&self, target: &InjectionTarget) -> Scope {
+        lock_or_recover(&self.sessions)
+            .get(&target.session_id)
+            .map(|handle| handle.scope.clone())
+            .unwrap_or_else(|| self.root.clone())
+    }
+
     /// Runs one synchronous injection action against the exact current live session incarnation.
     ///
     /// Holding the live-session registry lock across lookup and the queue operation fences
@@ -4324,6 +4370,12 @@ impl RuntimeCore {
         &self,
         message: AgentMailboxMessage,
     ) -> CoreResult<rcode_protocol::MailboxPushOutcome> {
+        let config = self.read_config_snapshot(&self.root.config())?;
+        if !config.enable_mailbox {
+            return Err(CoreError::Config(
+                "agent mailbox is disabled by agent_runtime configuration".to_string(),
+            ));
+        }
         let key = (message.session_id.clone(), message.to.clone());
         let Some(mailbox) = lock_or_recover(&self.agent_mailboxes)
             .get(&key)
@@ -6288,9 +6340,16 @@ impl SessionController for RuntimeCore {
     ) -> CoreResult<OperationResult<PendingInjection>> {
         let _admission = self.admit_lifecycle()?;
         let source_id = operation.source().to_string();
-        let (owner_scope, result) = self.with_live_injection_queue(target, |queue| {
-            queue.enqueue(request, source_id)
-        });
+        let (owner_scope, result) = match self.ordinary_injection_enabled() {
+            Ok(true) => self.with_live_injection_queue(target, |queue| {
+                queue.enqueue(request, source_id)
+            }),
+            Ok(false) => (
+                self.injection_owner_scope(target),
+                Err(ordinary_injection_disabled_error()),
+            ),
+            Err(error) => (self.injection_owner_scope(target), Err(error)),
+        };
         self.finish_operation(
             operation,
             "injection.enqueue",
@@ -6313,9 +6372,16 @@ impl SessionController for RuntimeCore {
     ) -> CoreResult<OperationResult<Vec<PendingInjection>>> {
         let _admission = self.admit_lifecycle()?;
         let source_id = operation.source().to_string();
-        let (owner_scope, result) = self.with_live_injection_queue(target, |queue| {
-            queue.enqueue_batch(requests, source_id)
-        });
+        let (owner_scope, result) = match self.ordinary_injection_enabled() {
+            Ok(true) => self.with_live_injection_queue(target, |queue| {
+                queue.enqueue_batch(requests, source_id)
+            }),
+            Ok(false) => (
+                self.injection_owner_scope(target),
+                Err(ordinary_injection_disabled_error()),
+            ),
+            Err(error) => (self.injection_owner_scope(target), Err(error)),
+        };
         self.finish_operation(
             operation,
             "injection.enqueue_batch",

@@ -32,10 +32,205 @@ fn partial_agent_runtime_section_uses_default_values_for_missing_fields() {
         ..AgentRuntimeConfig::default()
     };
     assert_eq!(actual.default_thinking_level, "default");
+    assert!(actual.enable_mailbox);
+    assert!(actual.enable_shared_workspace);
+    assert!(actual.enable_injection);
+    assert!(actual.enable_subagents);
+    assert!(actual.enable_model_info);
+    assert!(actual.enable_session_context);
+    assert!(actual.enable_context_trace);
     assert_eq!(
         serde_json::to_value(actual).expect("actual config must serialize"),
         serde_json::to_value(expected).expect("expected config must serialize"),
     );
+}
+
+/// Spec: AGT-API-02, DIR-INV-09
+#[tokio::test]
+async fn enable_switches_reload_hot_independently_and_reject_non_booleans() {
+    within(async {
+        let config = AgentRuntimeConfig::default();
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        let names = [
+            "enable_mailbox",
+            "enable_shared_workspace",
+            "enable_injection",
+            "enable_subagents",
+            "enable_model_info",
+            "enable_session_context",
+            "enable_context_trace",
+        ];
+        let active = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("active agent runtime config");
+        assert!(
+            active.enable_mailbox
+                && active.enable_shared_workspace
+                && active.enable_injection
+                && active.enable_subagents
+                && active.enable_model_info
+                && active.enable_session_context
+                && active.enable_context_trace,
+            "all enable switches must default to true"
+        );
+
+        let mut expected_version = harness.root.config().version();
+        for (index, name) in names.iter().enumerate() {
+            let mut section = serde_json::Map::new();
+            section.insert((*name).to_string(), serde_json::json!(false));
+            let mut document = ConfigDocument::new();
+            document.insert(
+                "agent_runtime".to_string(),
+                serde_json::Value::Object(section),
+            );
+            let outcome = harness
+                .config_source
+                .propose_reload(&harness.root, document)
+                .await
+                .unwrap_or_else(|error| panic!("{name} reload failed: {error:?}"));
+            assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+            assert!(
+                outcome.pending_paths.is_empty(),
+                "{name} must hot reload without restart-required paths"
+            );
+            expected_version += 1;
+            assert_eq!(outcome.version, expected_version);
+
+            let active = harness
+                .root
+                .config()
+                .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+                .expect("reloaded agent runtime config");
+            let flags = [
+                active.enable_mailbox,
+                active.enable_shared_workspace,
+                active.enable_injection,
+                active.enable_subagents,
+                active.enable_model_info,
+                active.enable_session_context,
+                active.enable_context_trace,
+            ];
+            for (other, enabled) in flags.iter().enumerate() {
+                assert_eq!(
+                    *enabled,
+                    other != index,
+                    "{name} must toggle independently of {}",
+                    names[other]
+                );
+            }
+        }
+
+        let active_version = harness.root.config().version();
+        let mut invalid = ConfigDocument::new();
+        invalid.insert(
+            "agent_runtime".to_string(),
+            serde_json::json!({ "enable_subagents": "maybe" }),
+        );
+        let error = harness
+            .config_source
+            .propose_reload(&harness.root, invalid)
+            .await
+            .expect_err("non-boolean enable switch must be rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert_eq!(reason.owner(), "agent_runtime");
+                assert_eq!(reason.field(), "enable_subagents");
+                assert_eq!(reason.code(), "invalid_type");
+                assert!(
+                    !reason.to_string().contains("maybe"),
+                    "diagnostic must not expose the raw value: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(harness.root.config().version(), active_version);
+        let active = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("active config remains available after rejection");
+        assert!(!active.enable_context_trace);
+        assert!(active.enable_subagents);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-API-02, AGT-API-06, DIR-INV-09
+#[tokio::test]
+async fn enable_switches_reload_for_new_work_while_pinned_snapshot_keeps_old_values() {
+    within(async {
+        let config = AgentRuntimeConfig::default();
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        let pinned_scope = harness.root.fork_pinned();
+        let pinned_snapshot = pinned_scope.config();
+        let pinned_before = pinned_snapshot
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("pinned agent runtime config");
+        assert!(
+            pinned_before.enable_mailbox
+                && pinned_before.enable_shared_workspace
+                && pinned_before.enable_injection
+                && pinned_before.enable_subagents
+                && pinned_before.enable_model_info
+                && pinned_before.enable_session_context
+                && pinned_before.enable_context_trace
+        );
+
+        let mut reloaded = config.clone();
+        reloaded.enable_mailbox = false;
+        reloaded.enable_shared_workspace = false;
+        reloaded.enable_injection = false;
+        reloaded.enable_subagents = false;
+        reloaded.enable_model_info = false;
+        reloaded.enable_session_context = false;
+        reloaded.enable_context_trace = false;
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("disabling all enable switches must reload atomically");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        assert!(outcome.pending_paths.is_empty());
+
+        let pinned_after = pinned_snapshot
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("pinned agent runtime config retains old values");
+        assert!(
+            pinned_after.enable_mailbox
+                && pinned_after.enable_shared_workspace
+                && pinned_after.enable_injection
+                && pinned_after.enable_subagents
+                && pinned_after.enable_model_info
+                && pinned_after.enable_session_context
+                && pinned_after.enable_context_trace,
+            "pinned snapshot must keep previous enable switches"
+        );
+        assert_eq!(
+            serde_json::to_value(&pinned_after).expect("pinned config serializes"),
+            serde_json::to_value(&pinned_before).expect("pinned config serializes"),
+        );
+
+        let effective = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("effective agent runtime config");
+        assert!(
+            !effective.enable_mailbox
+                && !effective.enable_shared_workspace
+                && !effective.enable_injection
+                && !effective.enable_subagents
+                && !effective.enable_model_info
+                && !effective.enable_session_context
+                && !effective.enable_context_trace,
+            "new admissions must observe the reloaded enable switches"
+        );
+        harness.stop().await;
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use crate::tools::{
     SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits, CALL_ID_ARGUMENT,
     EDIT_MODE_ARGUMENT,
 };
-use crate::{BgtaskTimingSampler, EditModeSampler};
+use crate::{BgtaskTimingSampler, EditModeSampler, ToolFlagSampler};
 use futures_util::pin_mut;
 use futures_util::stream::{self, StreamExt};
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
@@ -653,6 +653,7 @@ pub(crate) struct ToolRuntimeExecutor {
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
     edit_mode_default: Arc<EditModeSampler>,
+    tool_flags: Arc<ToolFlagSampler>,
     subagent_limits: Arc<RwLock<SubagentLimits>>,
     edit_state: RwLock<Option<Arc<EditState>>>,
     bound_fs_tools: RwLock<Option<BoundFsTools>>,
@@ -668,6 +669,7 @@ impl ToolRuntimeExecutor {
         bgtask_timing: Arc<BgtaskTimingSampler>,
         edit_mode_default: Arc<EditModeSampler>,
         subagent_limits: Arc<RwLock<SubagentLimits>>,
+        tool_flags: Arc<ToolFlagSampler>,
     ) -> Self {
         Self {
             registry,
@@ -676,6 +678,7 @@ impl ToolRuntimeExecutor {
             max_parallel_calls,
             bgtask_timing,
             edit_mode_default,
+            tool_flags,
             subagent_limits,
             edit_state: RwLock::new(None),
             bound_fs_tools: RwLock::new(None),
@@ -696,6 +699,15 @@ impl ToolRuntimeExecutor {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|bound| Arc::ptr_eq(tool, bound))
+    }
+
+    /// Canonical registry visibility is authoritative even when a child scope overrides the
+    /// registry service with a retained handle to the bound bridge.
+    fn canonical_dynamic_bridge_visible(&self) -> bool {
+        self.registry
+            .public_names()
+            .iter()
+            .any(|name| name == DYNAMIC_TOOL_BRIDGE_NAME)
     }
 
     pub(crate) fn set_edit_state(&self, state: Arc<EditState>) {
@@ -1107,6 +1119,7 @@ impl ToolRuntimeExecutor {
         presentation: ToolPresentationHandle,
     ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
+        let flags = self.tool_flags.sample();
         let timing = self.bgtask_timing.sample();
         let bgtask_delays = BgTaskDelays {
             auto_after_ms: timing.auto_after_ms,
@@ -1230,10 +1243,23 @@ impl ToolRuntimeExecutor {
         let outer_call_name = name.clone();
         let mut bridge_target_name: Option<String> = None;
         let mut outer_background: Option<rcode_protocol::BgTaskOptions> = None;
-        if !resolved_from_overlay
+        let bound_dynamic_bridge = !resolved_from_overlay
             && name == DYNAMIC_TOOL_BRIDGE_NAME
-            && self.is_bound_dynamic_tool(&tool)
-        {
+            && self.is_bound_dynamic_tool(&tool);
+        if bound_dynamic_bridge && !self.canonical_dynamic_bridge_visible() {
+            return self
+                .reject_pre_capture_with_start(
+                    scope,
+                    caller,
+                    &presentation,
+                    &id,
+                    &name,
+                    format!("unknown tool '{name}'"),
+                    started,
+                )
+                .await;
+        }
+        if bound_dynamic_bridge {
             // Reserved bridge arguments plus framework description/bgtask; validate the bridge
             // schema with its own sampled definition before resolving the strict target.
             outer_background = match executor_bgtask::extract_background_options(&mut arguments) {
@@ -1252,6 +1278,24 @@ impl ToolRuntimeExecutor {
                         .await;
                 }
             };
+            // An explicit background request on the outer bridge call is rejected before any
+            // target resolution regardless of inner foreground/auto overrides.
+            if !flags.enable_bgtask {
+                if let Some(options) = outer_background.as_ref() {
+                    if executor_bgtask::requests_explicit_background(options) {
+                        return self
+                            .reject_disabled_background_with_start(
+                                scope,
+                                caller,
+                                &presentation,
+                                &id,
+                                &name,
+                                started,
+                            )
+                            .await;
+                    }
+                }
+            }
             let outer_description = match extract_validated_description(&mut arguments, false) {
                 Ok(description) => description,
                 Err(error) => {
@@ -1501,7 +1545,14 @@ impl ToolRuntimeExecutor {
         } else {
             None
         };
-        let resolved_owner = executor_bgtask::ResolvedOwner::from_scope(scope);
+        // With the background facility disabled, implicit and explicit Auto executions stay
+        // foreground and never consult a manager; an explicit background request is rejected
+        // before execution below. In-flight accepted invocations keep their sampled flags.
+        let resolved_owner = if flags.enable_bgtask {
+            executor_bgtask::ResolvedOwner::from_scope(scope)
+        } else {
+            None
+        };
 
         if let Some(allowed) = allowed_tools.as_ref() {
             if !allowed.iter().any(|allowed_name| allowed_name == &name) {
@@ -1541,6 +1592,22 @@ impl ToolRuntimeExecutor {
             }
         };
         let mut explicit_background = extracted_background.or(outer_background);
+        if !flags.enable_bgtask {
+            if let Some(options) = explicit_background.as_ref() {
+                if executor_bgtask::requests_explicit_background(options) {
+                    return self
+                        .reject_disabled_background_with_start(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            started,
+                        )
+                        .await;
+                }
+            }
+        }
 
         // Capture the resolved provider with the original assistant call after framework
         // extraction (and before normalization or hooks) so display rendering and reports use
@@ -1845,7 +1912,22 @@ impl ToolRuntimeExecutor {
             presentation.mark_hook_rewritten();
         }
 
-        if resolved_owner.is_none() {
+        if !flags.enable_bgtask {
+            if let Some(options) = explicit_background.as_ref() {
+                if executor_bgtask::requests_explicit_background(options) {
+                    return self
+                        .reject_disabled_background(
+                            scope,
+                            caller,
+                            &presentation,
+                            &call.id,
+                            &call.name,
+                            started,
+                        )
+                        .await;
+                }
+            }
+        } else if resolved_owner.is_none() {
             if let Some(options) = explicit_background.as_ref() {
                 if executor_bgtask::requests_background(options) {
                     return self
@@ -2065,7 +2147,12 @@ impl ToolRuntimeExecutor {
             let work_read_credit_mode = read_credit_mode;
             let max_output_bytes = workspace_policy.max_output_bytes;
             let inline_scope = scope.clone();
-            let capture = CaptureGuard::new(scope, &resolved_tool_name, capture_eligible);
+            let capture = CaptureGuard::new(
+                scope,
+                &resolved_tool_name,
+                capture_eligible,
+                flags.enable_result_capture,
+            );
             let work_capture = capture.clone();
             let delivery_capture = capture.clone();
             let delivery_inline_scope = inline_scope.clone();
@@ -2243,7 +2330,12 @@ impl ToolRuntimeExecutor {
             }
         }
         let policy = &workspace_policy;
-        let capture = CaptureGuard::new(scope, &resolved_tool_name, capture_eligible);
+        let capture = CaptureGuard::new(
+            scope,
+            &resolved_tool_name,
+            capture_eligible,
+            flags.enable_result_capture,
+        );
         let mut read_credit = ReadCreditGuard::new(
             read_credit_state,
             read_credit_mode,
@@ -2873,6 +2965,54 @@ impl ToolRuntimeExecutor {
         };
         *meta.lock().unwrap_or_else(PoisonError::into_inner) = Some(ManagedMeta { status, feedback });
         result
+    }
+
+    /// Rejects an explicit background request when the background facility is disabled.
+    async fn reject_disabled_background(
+        &self,
+        scope: &Scope,
+        caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
+        call_id: &str,
+        tool_name: &str,
+        started: Instant,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
+        self.reject_pre_capture(
+            scope,
+            caller,
+            presentation,
+            call_id,
+            tool_name,
+            format!(
+                "background task execution is unavailable for tool '{}': background task execution is disabled",
+                tool_name
+            ),
+            started,
+            ToolPresentationStatus::Failed,
+        )
+        .await
+    }
+
+    /// Publishes the generic running start snapshot and rejects a disabled background request.
+    async fn reject_disabled_background_with_start(
+        &self,
+        scope: &Scope,
+        caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
+        call_id: &str,
+        tool_name: &str,
+        started: Instant,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
+        publish_presentation_start(scope, presentation).await;
+        self.reject_disabled_background(
+            scope,
+            caller,
+            presentation,
+            call_id,
+            tool_name,
+            started,
+        )
+        .await
     }
 
     /// Publishes the generic running start snapshot and then applies the pre-capture rejection

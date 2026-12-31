@@ -231,7 +231,9 @@ impl SystemPromptProvider for CurrentTurnTimeProvider {
     }
 }
 
-struct ModelInfoProvider;
+struct ModelInfoProvider {
+    bindings: Arc<AgentRuntimeBindings>,
+}
 
 impl SystemPromptProvider for ModelInfoProvider {
     fn id(&self) -> &'static str {
@@ -247,6 +249,10 @@ impl SystemPromptProvider for ModelInfoProvider {
     }
 
     fn render(&self, ctx: &PromptContext<'_>) -> CoreResult<Option<String>> {
+        let config = self.bindings.evaluate_snapshot(ctx.pinned_config)?;
+        if !config.enable_model_info {
+            return Ok(None);
+        }
         let Some(model) = ctx.active_model.or(ctx.primary_model) else {
             return Ok(None);
         };
@@ -305,6 +311,9 @@ impl SystemPromptProvider for SessionContextProvider {
             return Ok(None);
         };
         let config = self.bindings.evaluate_snapshot(ctx.pinned_config)?;
+        if !config.enable_session_context {
+            return Ok(None);
+        }
         let mut lines = vec![format!("Session: {}", session_id.0)];
         if let Some(directory) = ctx
             .session_meta
@@ -366,7 +375,9 @@ pub(crate) fn register_builtins(
         bindings: Arc::clone(&bindings),
         offset_minutes,
     }))?;
-    registry.register(Arc::new(ModelInfoProvider))?;
+    registry.register(Arc::new(ModelInfoProvider {
+        bindings: Arc::clone(&bindings),
+    }))?;
     registry.register(Arc::new(SessionContextProvider { bindings }))?;
     Ok(())
 }

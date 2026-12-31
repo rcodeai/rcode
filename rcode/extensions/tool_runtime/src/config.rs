@@ -798,6 +798,14 @@ struct RawToolRuntimeConfig {
     #[serde(default, deserialize_with = "present_value")]
     enable_builtin_fs: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
+    enable_bgtask: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_dynamic_tool: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_result_capture: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_result_read: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
     edit_mode: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     edit_rules: Option<Value>,
@@ -849,6 +857,26 @@ impl RawToolRuntimeConfig {
                 .map_err(|_| ConfigReadError::Section)?,
             None => defaults.enable_builtin_fs,
         };
+        let enable_bgtask = match self.enable_bgtask {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_bgtask,
+        };
+        let enable_dynamic_tool = match self.enable_dynamic_tool {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_dynamic_tool,
+        };
+        let enable_result_capture = match self.enable_result_capture {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_result_capture,
+        };
+        let enable_result_read = match self.enable_result_read {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_result_read,
+        };
         let edit_mode = match self.edit_mode {
             Some(value) => parse_edit_mode(&value, context, EDIT_MODE_FIELD)
                 .map_err(ConfigReadError::Config)?,
@@ -887,6 +915,10 @@ impl RawToolRuntimeConfig {
             max_output_bytes,
             max_parallel_calls,
             enable_builtin_fs,
+            enable_bgtask,
+            enable_dynamic_tool,
+            enable_result_capture,
+            enable_result_read,
             edit_mode,
             edit_rules,
             file_policy,
@@ -977,6 +1009,14 @@ pub struct ToolRuntimeConfig {
     pub max_parallel_calls: usize,
     /// Exposes the built-in `read`, `write`, and `edit` tools when true.
     pub enable_builtin_fs: bool,
+    /// Allows moving long-running tool calls to background execution when true.
+    pub enable_bgtask: bool,
+    /// Exposes the `dynamic_tool` bridge for explicit overlay additions when true.
+    pub enable_dynamic_tool: bool,
+    /// Captures oversized deliverable tool results as artifact references when true.
+    pub enable_result_capture: bool,
+    /// Allows reading captured artifact results through `artifact://` when true.
+    pub enable_result_read: bool,
     /// Default `edit` grammar captured at `NewSession` when no `edit_rules` entry matches.
     pub edit_mode: EditMode,
     /// Ordered conjunctive rules overriding `edit_mode` per agent, role, or model at `NewSession`.
@@ -1004,6 +1044,10 @@ impl Default for ToolRuntimeConfig {
             max_output_bytes: 64 * 1024,
             max_parallel_calls: 8,
             enable_builtin_fs: true,
+            enable_bgtask: true,
+            enable_dynamic_tool: true,
+            enable_result_capture: true,
+            enable_result_read: true,
             edit_mode: EditMode::Sloppy,
             edit_rules: Vec::new(),
             file_policy: Vec::new(),
@@ -1173,6 +1217,10 @@ mod tests {
             "max_output_bytes": 4_096,
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
+            "enable_bgtask": true,
+            "enable_dynamic_tool": true,
+            "enable_result_capture": true,
+            "enable_result_read": true,
             "edit_mode": "sloppy",
             "edit_rules": [],
             "file_policy": [],
@@ -1202,6 +1250,11 @@ mod tests {
         assert_eq!(configuration.bgtask_wake_delay_ms, 5_000);
         assert_eq!(configuration.max_output_bytes, 64 * 1024);
         assert_eq!(configuration.max_parallel_calls, 8);
+        assert!(configuration.enable_builtin_fs);
+        assert!(configuration.enable_bgtask);
+        assert!(configuration.enable_dynamic_tool);
+        assert!(configuration.enable_result_capture);
+        assert!(configuration.enable_result_read);
         assert_eq!(configuration.edit_mode, EditMode::Sloppy);
         assert!(configuration.edit_rules.is_empty());
         assert!(configuration.file_policy.is_empty());
@@ -1261,6 +1314,34 @@ mod tests {
                 ConfigReadError::Value(error)
                     if error.kind() == ConfigValueErrorKind::UnsupportedUnit
             ));
+        }
+    }
+
+    #[test]
+    fn optional_capability_flags_default_true_and_resolve_independently() {
+        for (field, value) in [
+            ("enable_bgtask", false),
+            ("enable_dynamic_tool", false),
+            ("enable_result_capture", false),
+            ("enable_result_read", false),
+        ] {
+            let mut overrides = serde_json::Map::new();
+            overrides.insert(field.to_string(), json!(value));
+            let configuration = resolve(Value::Object(overrides), None)
+                .expect("explicit flag resolves");
+            let values = [
+                configuration.enable_bgtask,
+                configuration.enable_dynamic_tool,
+                configuration.enable_result_capture,
+                configuration.enable_result_read,
+            ];
+            let expected = [
+                field != "enable_bgtask",
+                field != "enable_dynamic_tool",
+                field != "enable_result_capture",
+                field != "enable_result_read",
+            ];
+            assert_eq!(values, expected, "{field}");
         }
     }
 
@@ -1396,6 +1477,10 @@ mod tests {
             (json!({ "bgtask_wake_delay_ms": "1w" }), "bgtask_wake_delay_ms", "unsupported_unit"),
             (json!({ "max_output_bytes": "not-a-size" }), "max_output_bytes", "invalid_syntax"),
             (json!({ "enable_builtin_fs": "true" }), "enable_builtin_fs", "invalid_type"),
+            (json!({ "enable_bgtask": "true" }), "enable_bgtask", "invalid_type"),
+            (json!({ "enable_dynamic_tool": 1 }), "enable_dynamic_tool", "invalid_type"),
+            (json!({ "enable_result_capture": null }), "enable_result_capture", "invalid_type"),
+            (json!({ "enable_result_read": [] }), "enable_result_read", "invalid_type"),
             (json!({ "max_parallel_calls": 1.5 }), "max_parallel_calls", "invalid_type"),
             (json!({ "default_timeout_ms": 49 }), "default_timeout_ms", "range"),
             (json!({ "max_parallel_calls": 0 }), "max_parallel_calls", "range"),
@@ -1544,6 +1629,10 @@ mod tests {
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
         assert_eq!(defaults.max_parallel_calls, 8);
         assert!(defaults.enable_builtin_fs);
+        assert!(defaults.enable_bgtask);
+        assert!(defaults.enable_dynamic_tool);
+        assert!(defaults.enable_result_capture);
+        assert!(defaults.enable_result_read);
         assert_eq!(defaults.edit_mode, EditMode::Sloppy);
         assert!(defaults.edit_rules.is_empty());
         assert!(defaults.file_policy.is_empty());
@@ -1564,6 +1653,10 @@ mod tests {
         assert_eq!(partial.default_timeout_ms, 1_800_000);
         assert_eq!(partial.workspace_root, PathBuf::from("."));
         assert!(!partial.enable_builtin_fs);
+        assert!(partial.enable_bgtask);
+        assert!(partial.enable_dynamic_tool);
+        assert!(partial.enable_result_capture);
+        assert!(partial.enable_result_read);
         assert_eq!(partial.edit_mode, EditMode::Sloppy);
         assert!(partial.edit_rules.is_empty());
         assert!(partial.file_policy.is_empty());

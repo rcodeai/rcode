@@ -7,8 +7,8 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    call, caller, config_document, execute, init, post_init, register_tool, section, section_with,
-    EchoTool, LongOutputTool, PinnedRun, SpawnerMock,
+    call, caller, caller_with_allowed, config_document, execute, init, post_init, register_tool,
+    section, section_with, EchoTool, LongOutputTool, PinnedRun, SpawnerMock,
 };
 use futures_util::FutureExt;
 use rcode_core::{
@@ -18,10 +18,10 @@ use rcode_protocol::{
     hooks, keys, topics, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId, BgTaskInvocation,
     BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
     BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ParamType, ParameterSpec, SubagentSpawner,
-    Tool,
-    ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentation,
-    ToolPresentationHints, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
-    ToolResultDisplay, BACKGROUND_TASK_ARGUMENT, BGTASK_RECORD_VERSION,
+    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolOverlay,
+    ToolPresentation, ToolPresentationHints, ToolPresentationHandle, ToolPresentationOwner,
+    ToolPresentationStatus, ToolRegistry, ToolResultDisplay, BACKGROUND_TASK_ARGUMENT,
+    BGTASK_RECORD_VERSION, DYNAMIC_TOOL_BRIDGE_NAME,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -548,6 +548,15 @@ fn install_owner(caller: &Scope, mock: &Arc<MockOwner>) {
     caller
         .register_service::<dyn BgTaskOwner>(service)
         .expect("owner service registration");
+}
+
+fn install_overlay(scope: &Scope, tool: Arc<dyn Tool>) {
+    scope.set_local(&keys::TOOL_OVERLAY, ToolOverlay::new());
+    scope
+        .update_local(&keys::TOOL_OVERLAY, |overlay| overlay.insert("test-overlay", tool))
+        .expect("overlay update")
+        .expect("local overlay present")
+        .expect("overlay insert");
 }
 
 #[tokio::test]
@@ -1790,4 +1799,453 @@ async fn required_description_background_uses_original_while_hook_rewrite_execut
             .expect("object")],
         "required tools execute with the post-hook validated description and no bgtask"
     );
+}
+
+#[tokio::test]
+async fn disabled_background_keeps_auto_and_implicit_foreground_and_rejects_explicit_background() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"enable_bgtask": false, "bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 0}),
+    )));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("echo registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+
+    let implicit = execute(
+        &caller,
+        vec![call("implicit", "echo", json!({"tag": "implicit"}))],
+    )
+    .await;
+    assert!(!implicit[0].is_error, "{}", implicit[0].output);
+    assert_eq!(implicit[0].output, "echo:implicit");
+
+    let automatic = execute(
+        &caller,
+        vec![call(
+            "auto",
+            "echo",
+            json!({
+                "tag": "auto",
+                "description": "auto job",
+                "bgtask": {"mode": "auto"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!automatic[0].is_error, "{}", automatic[0].output);
+    assert_eq!(automatic[0].output, "echo:auto");
+
+    let foreground = execute(
+        &caller,
+        vec![call(
+            "fg",
+            "echo",
+            json!({
+                "tag": "fg",
+                "description": "fg job",
+                "bgtask": {"mode": "foreground"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!foreground[0].is_error, "{}", foreground[0].output);
+    assert_eq!(foreground[0].output, "echo:fg");
+
+    let explicit = execute(
+        &caller,
+        vec![call(
+            "bg",
+            "echo",
+            json!({
+                "tag": "bg",
+                "description": "bg job",
+                "bgtask": {"id": "blocked", "mode": "background"}
+            }),
+        )],
+    )
+    .await;
+    assert!(explicit[0].is_error, "{}", explicit[0].output);
+    assert!(
+        explicit[0]
+            .output
+            .contains("background task execution is unavailable"),
+        "{}",
+        explicit[0].output
+    );
+    assert_eq!(mock.admissions(), 0);
+    assert_eq!(mock.transfers(), 0);
+    assert_eq!(echo.executions.load(Ordering::SeqCst), 3);
+
+    // Without an owner as well, explicit Auto stays inline when the facility is disabled.
+    let no_owner = common::caller(&root);
+    let inline_auto = execute(
+        &no_owner,
+        vec![call(
+            "auto-no-owner",
+            "echo",
+            json!({
+                "tag": "no-owner",
+                "description": "no owner auto",
+                "bgtask": {"mode": "auto"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!inline_auto[0].is_error, "{}", inline_auto[0].output);
+    assert_eq!(inline_auto[0].output, "echo:no-owner");
+}
+
+#[tokio::test]
+async fn disabled_background_hot_reload_runs_auto_inline_and_preserves_admitted_tasks() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
+        &workspace,
+        json!({"bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 0}),
+    )));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("echo registration");
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let caller = caller(&root);
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let poll_gate = Arc::new(Notify::new());
+    mock.hold_poll_until(Arc::clone(&poll_gate));
+
+    let admitted = execute(
+        &caller,
+        vec![call(
+            "admitted",
+            "echo",
+            json!({
+                "tag": "admitted",
+                "description": "admitted job",
+                "bgtask": {"id": "admitted", "mode": "background"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!admitted[0].is_error, "{}", admitted[0].output);
+    assert_eq!(mock.admissions(), 1);
+    assert_eq!(mock.transfers(), 1);
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_bgtask": false, "bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 0}),
+    )))
+    .await;
+
+    poll_gate.notify_one();
+    let job = mock.take_job("admitted").expect("admitted job");
+    let real = job.await.expect("admitted job completion");
+    assert!(!real.is_error, "{}", real.output);
+    assert_eq!(real.output, "echo:admitted");
+
+    let automatic = execute(
+        &caller,
+        vec![call(
+            "auto",
+            "echo",
+            json!({
+                "tag": "auto",
+                "description": "auto job",
+                "bgtask": {"mode": "auto"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!automatic[0].is_error, "{}", automatic[0].output);
+    assert_eq!(automatic[0].output, "echo:auto");
+    assert_eq!(mock.admissions(), 1);
+    assert_eq!(mock.transfers(), 1);
+
+    let explicit = execute(
+        &caller,
+        vec![call(
+            "bg-after-reload",
+            "echo",
+            json!({
+                "tag": "bg",
+                "description": "bg job",
+                "bgtask": {"mode": "background"}
+            }),
+        )],
+    )
+    .await;
+    assert!(explicit[0].is_error, "{}", explicit[0].output);
+    assert!(
+        explicit[0]
+            .output
+            .contains("background task execution is unavailable"),
+        "{}",
+        explicit[0].output
+    );
+    assert_eq!(mock.admissions(), 1);
+    assert_eq!(mock.transfers(), 1);
+    assert_eq!(echo.executions.load(Ordering::SeqCst), 2);
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_bgtask": true, "bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 0}),
+    )))
+    .await;
+    let transferred = execute(
+        &caller,
+        vec![call(
+            "auto-again",
+            "echo",
+            json!({
+                "tag": "auto2",
+                "description": "auto2 job",
+                "bgtask": {"mode": "auto"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!transferred[0].is_error, "{}", transferred[0].output);
+    assert_eq!(mock.admissions(), 2);
+    assert_eq!(mock.transfers(), 2);
+    poll_gate.notify_one();
+    let job = mock.take_latest_job().expect("auto job");
+    let real = job.await.expect("auto job completion");
+    assert_eq!(real.output, "echo:auto2");
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_background_rejects_bridge_outer_background_before_resolution() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({"enable_bgtask": false, "bgtask_auto_after_ms": 0, "bgtask_wake_delay_ms": 0}),
+    )));
+    let _extension = init(&root).await;
+    let caller = caller_with_allowed(
+        &root,
+        Some(vec![
+            DYNAMIC_TOOL_BRIDGE_NAME.to_string(),
+            "overlay_echo".to_string(),
+        ]),
+    );
+    let mock = Arc::new(MockOwner::new(root.clone()));
+    install_owner(&caller, &mock);
+    let target = Arc::new(EchoTool::new("overlay_echo"));
+    install_overlay(&caller, target.clone());
+
+    // Inner foreground/auto precedence never rescues an explicit outer background request.
+    for (id, inner_mode) in [("inner-fg", "foreground"), ("inner-auto", "auto")] {
+        let result = execute(
+            &caller,
+            vec![call(
+                id,
+                DYNAMIC_TOOL_BRIDGE_NAME,
+                json!({
+                    "name": "overlay_echo",
+                    "arguments": {
+                        "tag": "x",
+                        "bgtask": {"mode": inner_mode}
+                    },
+                    "description": "outer background job",
+                    "bgtask": {"id": "outer-bg", "mode": "background"}
+                }),
+            )],
+        )
+        .await;
+        assert!(result[0].is_error, "{}", result[0].output);
+        assert!(
+            result[0]
+                .output
+                .contains("background task execution is unavailable"),
+            "{}",
+            result[0].output
+        );
+    }
+
+    let inner_background = execute(
+        &caller,
+        vec![call(
+            "inner-bg",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({
+                "name": "overlay_echo",
+                "arguments": {
+                    "tag": "x",
+                    "bgtask": {"mode": "background"}
+                },
+                "description": "outer auto job",
+                "bgtask": {"mode": "auto"}
+            }),
+        )],
+    )
+    .await;
+    assert!(inner_background[0].is_error, "{}", inner_background[0].output);
+    assert!(
+        inner_background[0]
+            .output
+            .contains("background task execution is unavailable"),
+        "{}",
+        inner_background[0].output
+    );
+    assert_eq!(target.executions.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.admissions(), 0);
+    assert_eq!(mock.transfers(), 0);
+}
+
+#[tokio::test]
+async fn disabled_dynamic_bridge_rejects_new_dispatch_and_reloads() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
+        &workspace,
+        json!({"enable_dynamic_tool": false}),
+    )));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let caller = caller_with_allowed(
+        &root,
+        Some(vec![
+            DYNAMIC_TOOL_BRIDGE_NAME.to_string(),
+            "overlay_echo".to_string(),
+        ]),
+    );
+    let target = Arc::new(EchoTool::new("overlay_echo"));
+    install_overlay(&caller, target.clone());
+
+    let disabled = execute(
+        &caller,
+        vec![call(
+            "disabled",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({
+                "name": "overlay_echo",
+                "arguments": {"tag": "one"}
+            }),
+        )],
+    )
+    .await;
+    assert!(disabled[0].is_error, "{}", disabled[0].output);
+    assert!(disabled[0].output.contains("unknown tool"), "{}", disabled[0].output);
+    assert_eq!(target.executions.load(Ordering::SeqCst), 0);
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_dynamic_tool": true}),
+    )))
+    .await;
+    let enabled = execute(
+        &caller,
+        vec![call(
+            "enabled",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({
+                "name": "overlay_echo",
+                "arguments": {"tag": "two"}
+            }),
+        )],
+    )
+    .await;
+    assert!(!enabled[0].is_error, "{}", enabled[0].output);
+    assert_eq!(enabled[0].output, "echo:two");
+    assert_eq!(target.executions.load(Ordering::SeqCst), 1);
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_dynamic_tool": false}),
+    )))
+    .await;
+    let disabled_again = execute(
+        &caller,
+        vec![call(
+            "disabled-again",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({
+                "name": "overlay_echo",
+                "arguments": {"tag": "three"}
+            }),
+        )],
+    )
+    .await;
+    assert!(disabled_again[0].is_error, "{}", disabled_again[0].output);
+    assert!(disabled_again[0].output.contains("unknown tool"), "{}", disabled_again[0].output);
+    assert_eq!(target.executions.load(Ordering::SeqCst), 1);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn child_registry_cannot_dispatch_canonical_bridge_after_canonical_disable() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
+        &workspace,
+        json!({"enable_dynamic_tool": true}),
+    )));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+    let mut run = PinnedRun::start(&extension, &root, &authority);
+    let bridge = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry")
+        .get(DYNAMIC_TOOL_BRIDGE_NAME)
+        .expect("visible bridge handle");
+    let shadow_registry = Arc::new(ToolRegistry::new());
+    shadow_registry
+        .register(bridge)
+        .expect("retain canonical bridge in child registry");
+    let caller = caller_with_allowed(
+        &root,
+        Some(vec![
+            DYNAMIC_TOOL_BRIDGE_NAME.to_string(),
+            "overlay_echo".to_string(),
+        ]),
+    );
+    caller
+        .register_service::<ToolRegistry>(shadow_registry)
+        .expect("child registry service");
+    let target = Arc::new(EchoTool::new("overlay_echo"));
+    install_overlay(&caller, target.clone());
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({"enable_dynamic_tool": false}),
+    )))
+    .await;
+    let result = execute(
+        &caller,
+        vec![call(
+            "stale-bridge",
+            DYNAMIC_TOOL_BRIDGE_NAME,
+            json!({
+                "name": "overlay_echo",
+                "arguments": {"tag": "x"}
+            }),
+        )],
+    )
+    .await;
+    assert!(result[0].is_error, "{}", result[0].output);
+    assert!(result[0].output.contains("unknown tool"), "{}", result[0].output);
+    assert_eq!(target.executions.load(Ordering::SeqCst), 0);
+    run.stop().await;
 }

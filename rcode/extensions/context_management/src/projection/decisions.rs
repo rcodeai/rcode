@@ -52,7 +52,7 @@ fn replacement_applies(
     if replacement.session_id.as_str() != binding.session_id
         || replacement.agent_id.as_str() != binding.agent_id
         || &replacement.model != binding.target
-        || &replacement.config != binding.config
+        || !crate::config::binding_config_matches(&replacement.config, binding.config)
     {
         return false;
     }
@@ -518,6 +518,8 @@ mod tests {
         };
         let target = target();
         let config = json!({});
+        let disabled_config = json!({"triggers": []});
+        let disabled_binding = binding(&target, &disabled_config);
         let binding = binding(&target, &config);
         let effective = apply(&state, &canonical.clone(), &binding).unwrap();
         assert_eq!(effective[2], marker);
@@ -528,6 +530,19 @@ mod tests {
         assert_eq!(decisions[2].reason, ContextDecisionReason::Summary);
         assert_eq!(decisions[2].refs.len(), 3);
         assert!(decisions.iter().all(|decision| decision.token_delta.is_none()));
+
+        assert_eq!(
+            compute(
+                &canonical,
+                &effective,
+                &state,
+                None,
+                &request,
+                &target,
+                &disabled_binding
+            ),
+            decisions
+        );
     }
 
     #[test]
