@@ -232,6 +232,124 @@ fn role_delegate_executor(
 }
 
 #[tokio::test]
+async fn child_context_blob_isolation_and_reattached_resume() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let children = Arc::new(Mutex::new(Vec::<AgentId>::new()));
+        let seen_children = Arc::clone(&children);
+        let responder: Respond = Arc::new(move |scope, request, _index| {
+            let children = Arc::clone(&seen_children);
+            Box::pin(async move {
+                let agent = scope.get_inherited(&keys::AGENT_CONTEXT)?.unwrap();
+                if agent.depth > 0 {
+                    let runtime = scope.require_service::<dyn rcode_protocol::ContextRuntime>()?;
+                    let parent = agent.parent_agent_id.as_ref().unwrap();
+                    assert!(runtime.open(&scope, &agent.session_id, parent).await.is_err());
+                    let execution = runtime.open(&scope, &agent.session_id, &agent.agent_id).await?;
+                    let parent_blob = execution.lease().load_agent_blob(parent, "phase2").await?.unwrap();
+                    assert_eq!(parent_blob.payload, b"parent");
+                    let task = last_user_content(&request);
+                    let known_children = children.lock().unwrap().clone();
+                    if task == "resume child" {
+                        assert_eq!(agent.agent_id, known_children[0]);
+                        let original = execution.lease().load_agent_blob(&agent.agent_id, "phase2").await?.unwrap();
+                        assert_eq!(original.payload, b"first child");
+                        let sibling = execution.lease().load_agent_blob(&known_children[1], "phase2").await?.unwrap();
+                        assert_eq!(sibling.payload, b"second child");
+                        let blob = rcode_protocol::AgentBlob { version: 1, revision: 2, payload: b"resumed child".to_vec() };
+                        assert!(execution.save_agent_blob("phase2", Some(1), blob).await?);
+                    } else {
+                        if let Some(sibling) = known_children.first() {
+                            let sibling_blob = execution.lease().load_agent_blob(sibling, "phase2").await?.unwrap();
+                            assert_eq!(sibling_blob.payload, b"first child");
+                        }
+                        let blob = rcode_protocol::AgentBlob { version: 1, revision: 1, payload: task.into_bytes() };
+                        assert!(execution.save_agent_blob("phase2", None, blob).await?);
+                        children.lock().unwrap().push(agent.agent_id.clone());
+                    }
+                    execution.close().await?;
+                    Ok(common::text_response("child done"))
+                } else if last_is_tool_result(&request) {
+                    Ok(common::text_response("parent done"))
+                } else {
+                    let tool = if last_user_content(&request) == "resume parent" { "resume" } else { "delegate" };
+                    Ok(common::tool_response("delegate", vec![common::tool_call("c1", tool, &[])]))
+                }
+            })
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let resume_children = Arc::clone(&children);
+        let executor = FakeExecutor::new(Arc::new(move |scope, _, calls| {
+            let children = Arc::clone(&resume_children);
+            Box::pin(async move {
+                let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                if calls.iter().any(|call| call.name == "resume") {
+                    let child = children.lock().unwrap()[0].clone();
+                    let result = spawner.resume_subagent(&scope, None, common::direct_resume(child.clone(), Some("resume child"))).await?;
+                    assert_eq!(result.child_agent_id, child);
+                    assert_eq!(result.status, TurnCompletionStatus::Completed);
+                } else {
+                    for task in ["first child", "second child"] {
+                        let result = spawner.run_subagent(&scope, None, subagent_spec(task, task, ContextMode::Isolated)).await?;
+                        assert_eq!(result.status, TurnCompletionStatus::Completed);
+                    }
+                }
+                Ok(common::ok_results(&calls))
+            })
+        }));
+        let harness = Harness::start(&config, |root, providers, _| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor))).unwrap();
+        }).await;
+        let session = harness.create_session().await;
+        let parent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let runtime = harness.root.require_service::<dyn rcode_protocol::ContextRuntime>().unwrap();
+        let execution = runtime.open(&harness.root, &session.session_id, &parent).await.unwrap();
+        let parent_blob = rcode_protocol::AgentBlob { version: 1, revision: 1, payload: b"parent".to_vec() };
+        assert!(execution.save_agent_blob("phase2", None, parent_blob.clone()).await.unwrap());
+        execution.close().await.unwrap();
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session.session_id, "phase2-child", "parent task").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("phase2-child")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        let children = children.lock().unwrap().clone();
+        assert_eq!(children.len(), 2);
+        let execution = runtime.open(&harness.root, &session.session_id, &parent).await.unwrap();
+        assert_eq!(execution.lease().load_agent_blob(&parent, "phase2").await.unwrap(), Some(parent_blob.clone()));
+        for (child, expected) in children.iter().zip([b"first child".as_slice(), b"second child".as_slice()]) {
+            assert_eq!(execution.lease().load_agent_blob(child, "phase2").await.unwrap().unwrap().payload, expected);
+        }
+        execution.close().await.unwrap();
+        harness.controller.close_session(common::operation_context(), &session.session_id, "reattach child context".to_string()).await.unwrap();
+        harness.controller.attach_session(common::operation_context(), &session.session_id).await.unwrap();
+        let execution = runtime.open(&harness.root, &session.session_id, &parent).await.unwrap();
+        assert_eq!(execution.lease().load_agent_blob(&parent, "phase2").await.unwrap(), Some(parent_blob.clone()));
+        for (child, expected) in children.iter().zip([b"first child".as_slice(), b"second child".as_slice()]) {
+            assert!(execution.lease().load_child_conversation(child).await.unwrap().is_some());
+            assert_eq!(execution.lease().load_agent_blob(child, "phase2").await.unwrap().unwrap().payload, expected);
+        }
+        execution.close().await.unwrap();
+        harness.submit(&session.session_id, "resume-child", "resume parent").await;
+        let resumed = Harness::next_completion(&mut completed, &TurnId::new("resume-child")).await;
+        assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+        let execution = runtime.open(&harness.root, &session.session_id, &parent).await.unwrap();
+        assert_eq!(execution.lease().load_agent_blob(&parent, "phase2").await.unwrap(), Some(parent_blob));
+        let child_blob = execution.lease().load_agent_blob(&children[0], "phase2").await.unwrap().unwrap();
+        assert_eq!(child_blob.revision, 2);
+        assert_eq!(child_blob.payload, b"resumed child");
+        let sibling_blob = execution.lease().load_agent_blob(&children[1], "phase2").await.unwrap().unwrap();
+        assert_eq!(sibling_blob.revision, 1);
+        assert_eq!(sibling_blob.payload, b"second child");
+        execution.close().await.unwrap();
+        harness.stop().await;
+    }).await;
+}
+
+#[tokio::test]
 async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
     within(async {
         let config = AgentRuntimeConfig {

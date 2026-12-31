@@ -2820,6 +2820,134 @@ mod tests {
     }
 
     #[test]
+    fn ctx_acc_03_saved_replacement_reload_rejects_source_drift_and_restoration_stays_noop() {
+        block_on(async {
+            let (canonical, execution, persisted) = primary_recovery_fixture().await;
+            let replacement = &persisted.projection.as_ref().unwrap().replacements[0];
+            assert_eq!(
+                replacement.source_generation,
+                projection::source_generation(&canonical[..replacement.end]).unwrap()
+            );
+            let reference = replacement.reference.clone();
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+
+            let reloaded = self::execution(canonical.clone(), Some(blob.clone()));
+            let projection = before_dispatch(
+                &reloaded, &request(canonical.clone()), &target(), Some(1000),
+            ).await.unwrap();
+            assert!(projection.messages.iter().any(|message| message.content == "first summary"));
+            assert_eq!(reloaded.lease.saves.load(Ordering::SeqCst), 0);
+
+            let mut reordered = self::execution(canonical.clone(), Some(blob.clone()));
+            reordered.scope = scope_with(serde_json::json!({
+                "strategy_order": ["incremental_summary"]
+            }));
+            let projection = before_dispatch(
+                &reordered, &request(canonical.clone()), &target(), Some(1000),
+            ).await.unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(reordered.summary_calls.load(Ordering::SeqCst), 0);
+            let saved = reordered.lease.blob.lock().unwrap().clone().unwrap();
+            let state: StoredState = serde_json::from_slice(&saved.payload).unwrap();
+            assert!(state.projection.is_none());
+
+            for model in [
+                ModelSpec::parse("other/model:default").unwrap(),
+                ModelSpec::parse("provider/other:default").unwrap(),
+            ] {
+                let changed = self::execution(canonical.clone(), Some(blob.clone()));
+                let projection = before_dispatch(
+                    &changed, &request(canonical.clone()), &model, Some(1000),
+                ).await.unwrap();
+                assert_eq!(projection.messages, canonical);
+                assert_eq!(changed.summary_calls.load(Ordering::SeqCst), 0);
+                let saved = changed.lease.blob.lock().unwrap().clone().unwrap();
+                let state: StoredState = serde_json::from_slice(&saved.payload).unwrap();
+                assert!(state.projection.is_none());
+            }
+
+            let mut drifted = canonical.clone();
+            drifted[2].content = "changed answer".into();
+            let drifted_execution = self::execution(drifted.clone(), Some(blob));
+            let projection = before_dispatch(
+                &drifted_execution, &request(drifted.clone()), &target(), Some(1000),
+            ).await.unwrap();
+            assert_eq!(projection.messages, drifted);
+            let saved = drifted_execution.lease.blob.lock().unwrap().clone().unwrap();
+            let state: StoredState = serde_json::from_slice(&saved.payload).unwrap();
+            assert!(state.projection.is_none());
+
+            assert_eq!(
+                manual(&execution, &ManualAction::Restore(reference)).await.unwrap(),
+                "Restored compacted context"
+            );
+            let restored = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let reloaded = self::execution(canonical.clone(), Some(restored));
+            for model in [
+                ModelSpec::parse("other/model:default").unwrap(),
+                ModelSpec::parse("provider/other:default").unwrap(),
+                target(),
+            ] {
+                let projection = before_dispatch(
+                    &reloaded, &request(canonical.clone()), &model, Some(1000),
+                ).await.unwrap();
+                assert_eq!(projection.messages, canonical);
+            }
+            assert_eq!(reloaded.summary_calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn ctx_acc_03_saved_native_reload_withholds_changed_prefix() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let original_request = request(canonical.clone());
+            let model = target();
+            let mut execution = self::execution(canonical.clone(), None);
+            execution.native = Some(NativeCompaction {
+                version: 1,
+                provider: model.provider.clone(),
+                model: model.model.clone(),
+                dialect: rcode_protocol::NativeContinuationDialect::OpenaiResponses,
+                scope: "scope".into(),
+                source_prefix: native::prefix_digest(&original_request, 3).unwrap(),
+                payload: serde_json::json!({}),
+            });
+            let result = on_overflow(&execution, &original_request, &model, None)
+                .await.unwrap().unwrap();
+            assert!(result.native.is_some());
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let stored: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(
+                stored.projection.as_ref().unwrap().native.as_ref().unwrap().source_prefix,
+                native::prefix_digest(&original_request, 3).unwrap()
+            );
+
+            let reloaded = self::execution(canonical.clone(), Some(blob.clone()));
+            let projection = before_dispatch(&reloaded, &original_request, &model, None)
+                .await.unwrap();
+            assert!(projection.native.is_some());
+
+            let mut changed_request = original_request.clone();
+            changed_request.messages[1].content = "changed first".into();
+            let reloaded = self::execution(canonical.clone(), Some(blob));
+            let projection = before_dispatch(&reloaded, &changed_request, &model, None)
+                .await.unwrap();
+            assert!(projection.native.is_none());
+            assert_eq!(projection.messages, changed_request.messages);
+            let projection = before_dispatch(&reloaded, &changed_request, &model, None)
+                .await.unwrap();
+            assert!(projection.native.is_none());
+            assert_eq!(projection.messages, changed_request.messages);
+        });
+    }
+
+    #[test]
     fn consumed_measurement_is_not_reused_after_target_change_manual_reset_or_drift() {
         block_on(async {
             // Route A -> B -> A without a fresh accepted response never reuses A's measurement.

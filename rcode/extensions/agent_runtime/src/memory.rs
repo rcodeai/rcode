@@ -2307,6 +2307,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_context_blob_lease_reacquisition_rejects_stale_writes() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("phase2-child-lease");
+        let session = meta.session_id.clone();
+        let parent = AgentId::new("parent");
+        let child = AgentId::new("child");
+        let sibling = AgentId::new("sibling");
+        let parent_blob = rcode_protocol::AgentBlob { version: 1, revision: 1, payload: b"parent".to_vec() };
+        let child_blob = rcode_protocol::AgentBlob { version: 1, revision: 1, payload: b"child".to_vec() };
+        let sibling_blob = rcode_protocol::AgentBlob { version: 1, revision: 1, payload: b"sibling".to_vec() };
+        let stale_blob = rcode_protocol::AgentBlob { version: 1, revision: 2, payload: b"stale".to_vec() };
+        store.create_session(meta).await.unwrap();
+        let stale = store.lease_session(&session).await.unwrap();
+        for (agent, blob) in [(&parent, &parent_blob), (&child, &child_blob), (&sibling, &sibling_blob)] {
+            assert!(stale.save_agent_blob(agent, "context", None, blob).await.unwrap());
+        }
+        stale.release().await.unwrap();
+
+        let reattached = store.lease_session(&session).await.unwrap();
+        assert!(stale.save_agent_blob(&child, "context", Some(1), &stale_blob).await.is_err());
+        assert_eq!(reattached.load_agent_blob(&child, "context").await.unwrap(), Some(child_blob));
+        assert_eq!(reattached.load_agent_blob(&parent, "context").await.unwrap(), Some(parent_blob));
+        assert_eq!(reattached.load_agent_blob(&sibling, "context").await.unwrap(), Some(sibling_blob));
+        reattached.release().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn fallback_agent_blob_cas_fork_and_deletion_proto_api_06() {
         let store = Arc::new(InMemorySessionStore::new());
         let meta = session_meta("blob-session");

@@ -3440,6 +3440,72 @@ async fn str_acc_opaque_memory_blob_cas_fork_and_delete() {
 }
 
 #[tokio::test]
+async fn str_acc_14_context_blob_jsonl_reopen_release_and_corrupt_envelope() {
+    use rcode_protocol::AgentBlob;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("blob-reopen");
+    let parent = AgentId::new("parent");
+    let child = AgentId::new("child");
+    harness.store.create_session(rich_meta(&session, 1)).await.unwrap();
+    let lease = harness.store.lease_session(&session).await.unwrap();
+    let old = AgentBlob { version: 1, revision: 1, payload: vec![0, 255, 1] };
+    let new = AgentBlob { version: 2, revision: 2, payload: vec![2, 0, 3] };
+    assert!(lease.save_agent_blob(&parent, "context", None, &old).await.unwrap());
+    lease.append_message(&parent, DialogMessage::user("source", 1)).await.unwrap();
+    lease.fork_child_messages(&parent, &child, None).await.unwrap();
+    lease.release().await.unwrap();
+    assert!(lease.load_agent_blob(&parent, "context").await.is_err());
+    assert!(lease.save_agent_blob(&parent, "context", Some(1), &new).await.is_err());
+    drop(lease);
+    drop(harness);
+
+    let agents = temp.path().join("sessions").join(&session.0).join("agents");
+    let path = agents.join("parent.blobs.json");
+    let staged = serde_json::to_vec(&json!({
+        "agent_id": &parent,
+        "blobs": { "context": &new }
+    })).unwrap();
+    std::fs::write(agents.join("parent.blobs.json.tmp.900000001"), &staged).unwrap();
+    std::fs::write(agents.join("parent.blobs.json.tmp.900000002"), &staged[..staged.len() / 2]).unwrap();
+    let reopened = setup(config.clone()).await;
+    let lease = reopened.store.lease_session(&session).await.unwrap();
+    assert_eq!(lease.load_agent_blob(&parent, "context").await.unwrap(), Some(old.clone()));
+    assert_eq!(lease.load_agent_blob(&child, "context").await.unwrap(), Some(old));
+    assert!(lease.save_agent_blob(&parent, "context", Some(1), &new).await.unwrap());
+    assert!(lease.save_agent_blob(&parent, "context", Some(1), &new).await.is_err());
+    lease.release().await.unwrap();
+    let rejected = AgentBlob { version: 3, revision: 3, payload: vec![9] };
+    assert!(lease.save_agent_blob(&parent, "context", Some(2), &rejected).await.is_err());
+    drop(lease);
+    drop(reopened);
+
+    let reopened = setup(config.clone()).await;
+    let lease = reopened.store.lease_session(&session).await.unwrap();
+    assert_eq!(lease.load_agent_blob(&parent, "context").await.unwrap(), Some(new));
+    lease.release().await.unwrap();
+    drop(lease);
+    drop(reopened);
+
+    for corrupt in [
+        &br#"{"agent_id":"parent","blobs":{"context":"#[..],
+        &br#"{"agent_id":"wrong","blobs":{}}"#[..],
+    ] {
+        std::fs::write(&path, corrupt).unwrap();
+        let reopened = setup(config.clone()).await;
+        let lease = reopened.store.lease_session(&session).await.unwrap();
+        assert!(lease.load_agent_blob(&parent, "context").await.is_err());
+        assert!(lease.save_agent_blob(&parent, "context", None, &AgentBlob {
+            version: 1, revision: 1, payload: vec![9],
+        }).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        lease.release().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn memory_prompt_cache_is_process_local() {
     let memory = Arc::new(MemorySessionStore::new());
     let session = SessionId::new("memory-prompt-cache");

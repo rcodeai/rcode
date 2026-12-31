@@ -9,7 +9,7 @@ use context_harness::*;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
     topics, AgentBlob, AgentId, ContextDecisionAction, ContextDecisionReason, ContextExecution,
-    ContextManager, ContextProjection, ContextRequestCounts, ContextRuntime, DialogMessage,
+    CommandContext, CommandRegistry, ContextManager, ContextProjection, ContextRequestCounts, ContextRuntime, DialogMessage,
     ImageAttachment, ImageAttachments, ImageInput, LlmRequest, LlmResponse, ModelSpec,
     NativeCompaction, OperationContext, OperationIdIssuer, Role, SessionController, SessionId,
     SessionLease, SessionStore, TokenMeasurements, ToolRegistry, TurnCompletionStatus,
@@ -970,5 +970,307 @@ async fn read_tool_local_png_normalizes_once_to_canonical_tool_result_and_image_
         "canonical history verification issues no provider calls"
     );
     drop(wire);
+}
+
+fn copy_test_directory(source: &std::path::Path, destination: &std::path::Path) {
+    std::fs::create_dir_all(destination).expect("create snapshot directory");
+    for entry in std::fs::read_dir(source).expect("read snapshot directory") {
+        let entry = entry.expect("read snapshot entry");
+        let target = destination.join(entry.file_name());
+        if entry.file_type().expect("snapshot entry type").is_dir() {
+            copy_test_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy snapshot file");
+        }
+    }
+}
+
+fn parity_config(data_dir: &std::path::Path) -> rcode_core::ConfigDocument {
+    let mut document = config(data_dir);
+    document.get_mut("agent_runtime").expect("agent runtime config")["time_context"] =
+        serde_json::json!("off");
+    document
+}
+
+// The continuation's input and reply have fresh identities and timestamps in each run.
+fn parity_message(value: &mut serde_json::Value) {
+    let message = value.as_object_mut().expect("serialized message");
+    if let Some(id) = message.get("id") {
+        assert!(id.as_str().is_some_and(|value| !value.is_empty()), "message ID must be nonempty");
+    }
+    message.remove("id");
+    message.remove("timestamp_ms");
+    if let Some(anchor) = message.get_mut("extra")
+        .and_then(|extra| extra.get_mut(rcode_protocol::TURN_DISPLAY_ANCHOR_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let record = anchor.get("record_id").and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty()).expect("nonempty root record ID");
+        assert_eq!(anchor.get("root_record_id").and_then(serde_json::Value::as_str), Some(record));
+        anchor.remove("record_id");
+        anchor.remove("root_record_id");
+    }
+}
+
+async fn assert_no_pending_event<T: Send + Sync + 'static>(
+    receiver: &mut rcode_core::EventReceiver<T>,
+    label: &str,
+) {
+    let mut next = std::pin::pin!(receiver.recv());
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(matches!(next.as_mut().poll(cx), std::task::Poll::Pending))
+    }).await;
+    assert!(pending, "unexpected additional or closed {label} event");
+}
+
+fn assert_compact_feedback(
+    messages: &mut rcode_core::EventReceiver<rcode_protocol::OperationMessage>,
+    activities: &mut rcode_core::EventReceiver<rcode_protocol::ActivityCompletedEvent>,
+    operation_id: &rcode_protocol::OperationId,
+    source: rcode_protocol::OperationSource,
+    session_id: &SessionId,
+    expected: &str,
+) {
+    let messages = messages.drain_observer_snapshot().expect("operation message snapshot");
+    let activities = activities.drain_observer_snapshot().expect("activity snapshot");
+    assert_eq!(messages.len(), 1, "exactly one operation message");
+    assert_eq!(activities.len(), 1, "exactly one activity completion");
+    let message = &messages[0].payload;
+    assert_eq!(message.operation_id.as_ref(), Some(operation_id));
+    assert_eq!(message.kind, rcode_protocol::operation_message_kinds::CONTEXT_COMPACT);
+    assert_eq!(message.source, source);
+    assert_eq!(message.status, rcode_protocol::ActivityStatus::Succeeded);
+    assert_eq!(message.content, expected);
+    let activity = &activities[0].payload;
+    assert_eq!(&activity.operation_id, operation_id);
+    assert_eq!(activity.kind, "context.compact");
+    assert_eq!(activity.status, rcode_protocol::ActivityStatus::Succeeded);
+    assert_eq!(activity.session_id.as_ref(), Some(session_id));
+}
+
+async fn parity_continuation(root: &Scope, session: &SessionId) -> serde_json::Value {
+    let before = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let after = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&before);
+    root.hooks().register(&rcode_protocol::hooks::LLM_BEFORE_REQUEST, 0, move |_, payload| {
+        let mut request = serde_json::to_value(&payload.request).expect("serialize hook request");
+        parity_message(request["messages"].as_array_mut().expect("hook messages")
+            .last_mut().expect("continuation input"));
+        captured.lock().unwrap().push(request);
+        Box::pin(async { Ok(HookOutcome::Continue) })
+    }).expect("register request hook");
+    let captured = Arc::clone(&after);
+    root.hooks().register(&rcode_protocol::hooks::LLM_AFTER_RESPONSE, 0, move |_, payload| {
+        let mut response = serde_json::to_value(&payload.response).expect("serialize hook response");
+        parity_message(&mut response["message"]);
+        response.as_object_mut().unwrap().remove("request_output_duration_ns");
+        captured.lock().unwrap().push(response);
+        Box::pin(async { Ok(HookOutcome::Continue) })
+    }).expect("register response hook");
+    let mut started = root.event_bus().subscribe(&topics::SESSION_TURN_STARTED, ScopeFilter::All).unwrap();
+    let mut sent = root.event_bus().subscribe(&topics::LLM_REQUEST_SENT, ScopeFilter::All).unwrap();
+    let mut responses = root.event_bus().subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All).unwrap();
+    let mut completed = root.event_bus().subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All).unwrap();
+    let turn = submit_turn(root, &mut completed, session, "parity-turn", "parity continuation", Vec::new()).await;
+    assert_eq!(turn.status, TurnCompletionStatus::Completed);
+    let started_event = bounded("turn started", started.recv()).await.expect("started event");
+    let sent_event = bounded("request sent", sent.recv()).await.expect("request event");
+    let response = bounded("response completed", responses.recv()).await.expect("response event");
+    assert_no_pending_event(&mut started, "turn-started").await;
+    assert_no_pending_event(&mut sent, "request-sent").await;
+    assert_no_pending_event(&mut responses, "response-completed").await;
+    assert_no_pending_event(&mut completed, "turn-completed").await;
+    let message = &response.payload.message;
+    let proof: rcode_protocol::AcceptedReplyProof = serde_json::from_value(
+        message.extra.get(rcode_protocol::ACCEPTED_REPLY_KEY)
+            .expect("response has accepted reply proof").clone()
+    ).expect("decode accepted reply proof");
+    assert!(proof.is_valid_for_message(message));
+    assert_eq!(&proof.session_id, session);
+    assert_eq!(proof.agent_id, turn.agent_id);
+    let store = root.require_service::<dyn SessionStore>().expect("session store");
+    let lease = bounded("lease continuation history", store.lease_session(session))
+        .await.expect("lease continuation history");
+    let history = lease.load_messages(&turn.agent_id).await.expect("load continuation history");
+    let input = &history[history.len() - 2];
+    let reply = history.last().expect("persisted response");
+    assert_eq!(input.id.as_ref(), Some(&proof.input_id));
+    assert_eq!(reply.id.as_ref(), Some(&proof.reply_id));
+    assert_eq!(reply, message);
+    lease.release().await.expect("release continuation history");
+    let mut response_event = serde_json::to_value(response.payload.as_ref()).unwrap();
+    parity_message(&mut response_event["message"]);
+    let proof = response_event["message"]["extra"][rcode_protocol::ACCEPTED_REPLY_KEY]
+        .as_object_mut().expect("serialized accepted reply proof");
+    proof.remove("input_id");
+    proof.remove("reply_id");
+    response_event.as_object_mut().unwrap().remove("llm_call_id");
+    let mut turn_event = serde_json::to_value(&turn).unwrap();
+    // Turn metrics include elapsed durations and execution-generated identities.
+    turn_event.as_object_mut().unwrap().remove("turn_metrics");
+    turn_event.as_object_mut().unwrap().remove("operation_id");
+    let mut started_event = serde_json::to_value(started_event.payload.as_ref()).unwrap();
+    started_event.as_object_mut().unwrap().remove("operation_id");
+    let trace = open_authorized_trace(root, session, &turn.agent_id).await.expect("continuation trace");
+    assert_eq!(trace.measurements.as_ref().map(|usage| (usage.input_tokens, usage.output_tokens)),
+        Some((Some(31), Some(9))));
+    let before = before.lock().unwrap().clone();
+    let after = after.lock().unwrap().clone();
+    assert_eq!(before.len(), 1, "one request hook invocation");
+    assert_eq!(after.len(), 1, "one response hook invocation");
+    serde_json::json!({
+        "before": before,
+        "after": after,
+        "started": started_event,
+        "sent": sent_event.payload.as_ref(),
+        "response": response_event,
+        "turn": turn_event,
+        "usage": trace.measurements.as_ref(),
+    })
+}
+
+/// `CTX-API-03`, `CTX-API-05`, `PROTO-API-14`, `STR-API-01`: a settled tool
+/// group is pruned and restored through the real command and durable context manager.
+#[tokio::test]
+async fn manual_prune_restore_settled_tool_group_survives_jsonl_reopen() {
+    let temporary = tempfile::tempdir().expect("create isolated data directory");
+    let data_dir = temporary.path();
+    std::fs::write(data_dir.join(context_wire::TOOL_READ_PATH), TINY_PNG_BYTES)
+        .expect("write read-tool input");
+    let session_id = SessionId::new("manual-prune-restore-wire");
+    let agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
+    let (provider, wire) = context_wire::spawn_independent();
+    let (engine, task) = start_engine_with_config(provider.clone(), parity_config(data_dir)).await;
+    let root = engine.root_scope();
+    let mut completed = root.event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("subscribe to turn completions");
+    for (id, input) in [("tool-turn", TOOL_READ_INPUT), ("recent-turn", "recent user turn")] {
+        let turn = submit_turn(&root, &mut completed, &session_id, id, input, Vec::new()).await;
+        assert_eq!(turn.status, TurnCompletionStatus::Completed);
+    }
+    let trace = open_authorized_trace(&root, &session_id, &agent_id)
+        .await.expect("recent dispatch trace");
+    assert_eq!(trace.measurements.as_ref().map(|usage| (usage.input_tokens, usage.output_tokens)),
+        Some((Some(23), Some(7))));
+    let reference = trace.decisions.iter()
+        .find(|decision| decision.refs.len() == 2)
+        .expect("settled tool call and result have scoped references").refs[0].clone();
+    assert!(!reference.is_empty());
+    let store = root.require_service::<dyn SessionStore>().expect("session store");
+    let lease = store.lease_session(&session_id).await.expect("lease session");
+    let canonical = lease.load_messages(&agent_id).await.expect("load canonical history");
+    let metadata = lease.route_metadata().await.expect("load session metadata");
+    let request = projection_request(&canonical, &model_target());
+    let manager = root.require_service::<dyn ContextManager>().expect("context manager");
+    let execution = SavedContextExecution::new(&root, &lease, &agent_id);
+    let baseline = manager.before_dispatch(&execution, &request, &model_target(), None)
+        .await.expect("baseline projection");
+    assert_eq!(baseline.messages, canonical);
+    lease.release().await.expect("release session");
+    stop_engine(&root, task).await;
+    let snapshot = tempfile::tempdir().expect("create baseline snapshot");
+    copy_test_directory(data_dir, snapshot.path());
+    let mut baseline_config = parity_config(data_dir);
+    baseline_config.insert("session_store".to_string(), serde_json::json!({
+        "backend": "jsonl", "fsync_on_append": true,
+        "data_dir": snapshot.path().to_string_lossy()
+    }));
+    let (baseline_engine, baseline_task) = start_engine_with_config(provider.clone(), baseline_config).await;
+    let baseline_root = baseline_engine.root_scope();
+    let baseline_controller = baseline_root.require_service::<dyn SessionController>().expect("baseline controller");
+    let baseline_issuer = baseline_root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    baseline_controller.attach_session(
+        OperationContext::new(baseline_issuer.issue().expect("baseline attach id")), &session_id
+    ).await.expect("attach baseline snapshot");
+    let baseline_store = baseline_root.require_service::<dyn SessionStore>().expect("baseline store");
+    let baseline_lease = baseline_store.lease_session(&session_id).await.expect("lease baseline snapshot");
+    assert_eq!(baseline_lease.load_messages(&agent_id).await.expect("baseline canonical"), canonical);
+    baseline_lease.release().await.expect("release baseline snapshot");
+    let baseline_observation = parity_continuation(&baseline_root, &session_id).await;
+    stop_engine(&baseline_root, baseline_task).await;
+
+    let (engine, task) = start_engine_with_config(provider.clone(), parity_config(data_dir)).await;
+    let root = engine.root_scope();
+    let controller = root.require_service::<dyn SessionController>().expect("session controller");
+    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    controller.attach_session(OperationContext::new(issuer.issue().expect("attach id")), &session_id)
+        .await.expect("attach original session");
+    let store = root.require_service::<dyn SessionStore>().expect("session store");
+    let manager = root.require_service::<dyn ContextManager>().expect("context manager");
+    assert_eq!(wire.requests().len(), 4, "only the baseline continuation dispatched");
+
+    let commands = root.require_service::<CommandRegistry>().expect("command registry");
+    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    let command_context = CommandContext { session_id: Some(session_id.clone()), extra: Default::default() };
+    let mut messages = root.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
+    let mut activities = root.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
+    let prepared = commands.prepare(&format!("/compact prune {reference}")).expect("prepare prune");
+    assert_eq!(prepared.feedback(), rcode_protocol::CommandFeedback::OperationMessage);
+    let prune_id = issuer.issue().expect("prune operation id");
+    let prune_source = rcode_protocol::OperationSource::cli(true);
+    let output = commands.execute(&root, Some(OperationContext::new(prune_id.clone()).with_source(prune_source)),
+        &command_context, prepared).await.expect("prune settled group");
+    assert_eq!(output.content, "Pruned selected context history");
+    assert_compact_feedback(&mut messages, &mut activities, &prune_id, prune_source, &session_id, "Pruned selected context history");
+
+    let lease = store.lease_session(&session_id).await.expect("lease after prune");
+    let saved = lease.load_agent_blob(&agent_id, CONTEXT_NAMESPACE).await
+        .expect("load context blob").expect("prune persisted context");
+    let execution = SavedContextExecution::new(&root, &lease, &agent_id);
+    let pruned = manager.before_dispatch(&execution, &request, &model_target(), None)
+        .await.expect("project pruned history");
+    assert!(pruned.messages.iter().any(|message| message.content.contains("[context_management:prune omitted;")));
+    assert!(!pruned.messages.iter().any(|message| message.tool_call_id.as_deref() == Some(context_wire::TOOL_READ_CALL_ID)));
+    assert!(!pruned.messages.iter().any(|message| message.tool_calls.iter().any(|call| call.id == context_wire::TOOL_READ_CALL_ID)));
+    assert!(pruned.messages.iter().any(|message| message.content == "recent user turn"));
+    assert_eq!(lease.load_messages(&agent_id).await.expect("history after prune"), canonical);
+    assert_eq!(lease.route_metadata().await.expect("metadata after prune"), metadata);
+    lease.release().await.expect("release after prune");
+    stop_engine(&root, task).await;
+
+    let (reopened, task) = start_engine_with_config(provider, parity_config(data_dir)).await;
+    let root = reopened.root_scope();
+    let controller = root.require_service::<dyn SessionController>().expect("session controller");
+    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    controller.attach_session(OperationContext::new(issuer.issue().expect("attach operation id")), &session_id)
+        .await.expect("attach reopened session");
+    let store = root.require_service::<dyn SessionStore>().expect("reopened session store");
+    let lease = store.lease_session(&session_id).await.expect("lease reopened session");
+    assert_eq!(lease.load_agent_blob(&agent_id, CONTEXT_NAMESPACE).await.expect("load reopened blob"), Some(saved));
+    let manager = root.require_service::<dyn ContextManager>().expect("reopened context manager");
+    let execution = SavedContextExecution::new(&root, &lease, &agent_id);
+    assert_eq!(manager.before_dispatch(&execution, &request, &model_target(), None)
+        .await.expect("project reopened history"), pruned);
+    assert_eq!(lease.load_messages(&agent_id).await.expect("reopened history"), canonical);
+    assert_eq!(lease.route_metadata().await.expect("reopened metadata"), metadata);
+    lease.release().await.expect("release reopened session");
+
+    let commands = root.require_service::<CommandRegistry>().expect("reopened command registry");
+    let mut messages = root.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
+    let mut activities = root.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
+    let prepared = commands.prepare(&format!("/compact restore {reference}")).expect("prepare restore");
+    assert_eq!(prepared.feedback(), rcode_protocol::CommandFeedback::OperationMessage);
+    let restore_id = issuer.issue().expect("restore operation id");
+    let restore_source = rcode_protocol::OperationSource::cli(true);
+    let output = commands.execute(&root, Some(OperationContext::new(restore_id.clone()).with_source(restore_source)),
+        &command_context, prepared).await.expect("restore settled group");
+    assert_eq!(output.content, "Restored compacted context");
+    assert_compact_feedback(&mut messages, &mut activities, &restore_id, restore_source, &session_id, "Restored compacted context");
+    let lease = store.lease_session(&session_id).await.expect("lease after restore");
+    let execution = SavedContextExecution::new(&root, &lease, &agent_id);
+    assert_eq!(manager.before_dispatch(&execution, &request, &model_target(), None)
+        .await.expect("project restored history"), baseline);
+    assert_eq!(lease.load_messages(&agent_id).await.expect("history after restore"), canonical);
+    assert_eq!(lease.route_metadata().await.expect("metadata after restore"), metadata);
+    lease.release().await.expect("release after restore");
+    let restored_observation = parity_continuation(&root, &session_id).await;
+    for field in ["before", "after", "started", "sent", "response", "turn", "usage"] {
+        assert_eq!(restored_observation[field], baseline_observation[field], "parity field: {field}");
+    }
+    let requests = wire.requests();
+    assert_eq!(requests.len(), 5, "manual operations and reopen do not dispatch");
+    assert_eq!(requests[4], requests[3], "restored provider request differs");
+    stop_engine(&root, task).await;
 }
 

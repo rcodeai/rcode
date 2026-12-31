@@ -272,6 +272,20 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
                         completion_tokens: 4,
                         total_tokens: 21,
                     },
+                    (Mode::Independent, 2) => Reply::RootSse {
+                        id: "chatcmpl-context-wire-recent",
+                        content: "context-wire-recent-final",
+                        prompt_tokens: 23,
+                        completion_tokens: 7,
+                        total_tokens: 30,
+                    },
+                    (Mode::Independent, 3 | 4) => Reply::RootSse {
+                        id: "chatcmpl-context-wire-parity",
+                        content: "context-wire-parity-final",
+                        prompt_tokens: 31,
+                        completion_tokens: 9,
+                        total_tokens: 40,
+                    },
                     (Mode::Artifact, 0) => Reply::ToolCallSse {
                         id: "chatcmpl-context-wire-shell-call",
                         call_id: ARTIFACT_SHELL_CALL_ID,

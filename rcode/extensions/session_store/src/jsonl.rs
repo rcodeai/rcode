@@ -4528,6 +4528,35 @@ mod agent_blob_tests {
     use super::*;
 
     #[test]
+    fn str_acc_14_context_blob_publication_cancellation_and_sync_failure_preserve_complete_envelopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = AgentId::new("agent");
+        let path = blob_path(temp.path(), &agent);
+        let old = AgentBlob { version: 1, revision: 1, payload: vec![0, 255] };
+        let new = AgentBlob { version: 2, revision: 2, payload: vec![3, 0, 4] };
+        let mut blobs = BTreeMap::new();
+        blobs.insert("context".to_owned(), old.clone());
+        let old_bytes = encode_blobs(&agent, &blobs).unwrap();
+        blobs.insert("context".to_owned(), new.clone());
+        let new_bytes = encode_blobs(&agent, &blobs).unwrap();
+        std::fs::write(&path, &old_bytes).unwrap();
+
+        let state = Arc::new(AtomicU8::new(0));
+        drop(PublicationCancel(Arc::clone(&state)));
+        assert!(matches!(publish_data_sync(&path, &new_bytes, &state), Err(CoreError::Cancelled)));
+        assert_eq!(std::fs::read(&path).unwrap(), old_bytes);
+        assert_eq!(read_blobs_sync(&path, &agent).unwrap().get("context"), Some(&old));
+
+        let state = AtomicU8::new(0);
+        let error = publish_data_sync_with(&path, &new_bytes, &state, |_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        }).unwrap();
+        assert!(error.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), new_bytes);
+        assert_eq!(read_blobs_sync(&path, &agent).unwrap().get("context"), Some(&new));
+    }
+
+    #[test]
     fn cancelled_publication_preserves_committed_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("data.json");
