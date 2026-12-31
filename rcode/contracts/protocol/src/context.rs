@@ -77,6 +77,16 @@ pub trait ContextExecution: Send + Sync {
     async fn validate_projection(&self, _request: &LlmRequest, _projection: &ContextProjection) -> CoreResult<()> {
         Err(rcode_core::CoreError::Config("context replay validation is unavailable".into()))
     }
+    /// Saves opaque per-agent state for this execution's agent (`PROTO-API-14`).
+    ///
+    /// Rejects a cancelled scope before delegating to the execution lease; the default provides
+    /// no shielding from dropped futures.
+    async fn save_agent_blob(&self, namespace: &str, expected_revision: Option<u64>, blob: AgentBlob) -> CoreResult<bool> {
+        if self.scope().cancellation().is_cancelled() {
+            return Err(rcode_core::CoreError::Cancelled);
+        }
+        self.lease().save_agent_blob(self.agent_id(), namespace, expected_revision, &blob).await
+    }
     async fn close(self: Box<Self>) -> CoreResult<()>;
 }
 

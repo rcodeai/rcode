@@ -724,6 +724,8 @@ mod tests {
             observation,
             projection: None,
             owner: Some(OwnerBinding { session_id: lease.session_id.0.clone(), agent_id: agent.to_owned() }),
+            target_policy: None,
+            measurement: Default::default(),
         };
         let blob = AgentBlob { version: 1, revision: blob_revision, payload: serde_json::to_vec(&state).unwrap() };
         lease.blobs.lock().unwrap().insert((agent.to_owned(), "context_management".into()), blob);

@@ -70,8 +70,8 @@ const TRIGGERS_GUIDE: &str = r#"# Automatic context triggers
 
 `triggers` is a non-empty, unique subset of `usage_threshold` and `context_overflow`; an empty list is rejected because it cannot disable both triggers. Omit the key to use both built-in triggers.
 
-- `usage_threshold` compares the latest accepted real root model observation for the current physical target against either `threshold_tokens` (when set and positive) or the ratio calculation using `threshold`, `output_reserve_ratio`, and a known window. Input and output counts must both be known; cached input is counted once. Missing usage disables this trigger, and an unknown window disables only the ratio form when `threshold_tokens` is absent.
-- `context_overflow` reacts to any provider-reported context-too-long outcome, including synchronous errors and mid-stream or progress failures, independently of measured usage and window. It runs before ordinary retry or failover and allows at most one compaction and one retry per logical call; later overflow is terminal.
+- `usage_threshold` compares the latest accepted real root model observation for the current physical target against either `threshold_tokens` (when set and positive) or the ratio calculation using `threshold`, `output_reserve_ratio`, and the current effective window. Input and output counts must both be known; cached input is counted once. Missing usage disables this trigger; an unknown current effective window disables only the ratio form when `threshold_tokens` is absent, never manual operations or `context_overflow`.
+- `context_overflow` reacts to any provider-reported context-too-long outcome, including synchronous errors and mid-stream or progress failures, independently of measured usage and window. It runs before ordinary retry or failover and allows at most one compaction and one retry per logical call; later overflow is terminal. Disabled or inapplicable overflow recovery returns `None` without committing and leaves ordinary bounded routing intact (`PROTO-API-05`).
 
 The triggers are independent: keeping only one disables the other. Manual `/compact` operations remain available regardless.
 
@@ -123,9 +123,9 @@ const THRESHOLD_GUIDE: &str = r#"# Context threshold ratio
 
 `threshold` is a finite ratio strictly between `0` and `1`. It applies only to the `usage_threshold` trigger and only when `threshold_tokens` is absent. Observed usage is input plus output tokens from the latest accepted real root model request (cached input counted once, not twice), and must match the current physical target with both counts known.
 
-For the ratio form, the available input budget is the known effective route window or observation window multiplied by `1 - output_reserve_ratio` and floored. `usage_threshold` fires when observed usage is at or above that input budget multiplied by `threshold`. If the window is unknown, the ratio form cannot fire; manual operations and `context_overflow` are unaffected.
+For the ratio form, only the current effective window is used: the available input budget is that current effective route window multiplied by `1 - output_reserve_ratio` and floored. `usage_threshold` fires when observed usage is at or above that input budget multiplied by `threshold`. If the current effective window is unknown, the ratio form cannot fire; manual operations and `context_overflow` are unaffected.
 
-A set `threshold_tokens` replaces this ratio comparison entirely (not an OR or minimum): it can fire earlier or later than the ratio and works even when the window is unknown, but still requires `usage_threshold` in `triggers` and measured matching usage. `recovery_target_ratio` must always be strictly below `threshold`, including when `threshold_tokens` is set.
+A set `threshold_tokens` replaces this ratio comparison entirely (not an OR or minimum): it can fire earlier or later than the ratio and works even when the current effective window is unknown, but still requires `usage_threshold` in `triggers` and measured matching usage. `recovery_target_ratio` must always be strictly below `threshold`, including when `threshold_tokens` is set.
 
 Source and timing: `NextUse`. Triggering uses only accepted provider measurements, never local estimates or a projected request size.
 
@@ -143,7 +143,7 @@ const THRESHOLD_TOKENS_GUIDE: &str = r#"# Fixed token threshold
 
 `threshold_tokens` is an optional positive token count. It accepts a positive JSON integer or a strict base-1000 count string: ASCII digits with at most one decimal point followed by a case-insensitive `k`, `m`, `g`, or `t` unit. The resolved value must be an exact positive integer; zero, negatives, bare numeric strings, fractions that do not resolve exactly, overflow, and unknown units are rejected. Omitting the key or setting `null` leaves no fixed threshold and uses `threshold`.
 
-When present, `threshold_tokens` replaces the ratio calculation completely for `usage_threshold`: it triggers when measured input plus output for the current matching physical target is at or above the fixed count. It takes precedence whether it is lower or higher than the ratio result and works even when the route window is unknown. It does not by itself enable the trigger: `usage_threshold` must remain in `triggers`, and measured matching usage is still required. It does not change `/context` or the registered context status key window display.
+When present, `threshold_tokens` replaces the ratio calculation completely for `usage_threshold`: it triggers when measured input plus output for the current matching physical target is at or above the fixed count. It takes precedence whether it is lower or higher than the ratio result and works even when the current effective route window is unknown. It does not by itself enable the trigger: `usage_threshold` must remain in `triggers`, and measured matching usage is still required. It does not change `/context` or the registered context status key window display.
 
 Source and timing: `NextUse`; the effective threshold is read for each policy evaluation. The absent state is distinct from a configured value and is reported as absent, not as a default number.
 
@@ -157,9 +157,9 @@ threshold_tokens = "120k"
 
 const OUTPUT_RESERVE_RATIO_GUIDE: &str = r#"# Output reserve ratio
 
-`output_reserve_ratio` is a finite ratio strictly between `0` and `1`. It reserves a fraction of the effective total context window for model output when computing the ratio-based usage trigger: the available input budget is the known window multiplied by `1 - output_reserve_ratio`, floored.
+`output_reserve_ratio` is a finite ratio strictly between `0` and `1`. It reserves a fraction of the current effective total context window for model output when computing the ratio-based usage trigger: the available input budget is the current effective window multiplied by `1 - output_reserve_ratio`, floored.
 
-It is not an output-token cap and does not by itself trigger compaction. It reduces the budget compared by `threshold`; when `threshold_tokens` is set, the fixed count replaces ratio triggering and the reserve does not affect that comparison, but the ratio remains validated. If both the effective route window and the observation window are unknown, ratio triggering cannot fire (manual operations and `context_overflow` still work).
+It is not an output-token cap and does not by itself trigger compaction. It reduces the budget compared by `threshold`; when `threshold_tokens` is set, the fixed count replaces ratio triggering and the reserve does not affect that comparison, but the ratio remains validated. If the current effective window is unknown, ratio triggering cannot fire (manual operations and `context_overflow` still work).
 
 Source and timing: `NextUse`; read from the effective configuration for each policy evaluation.
 
@@ -176,7 +176,9 @@ const RECOVERY_TARGET_RATIO_GUIDE: &str = r#"# Recovery target ratio
 
 `recovery_target_ratio` is a finite ratio strictly between `0` and `1` and must be strictly below `threshold`; candidate validation rejects values at or above `threshold` even when `threshold_tokens` is set.
 
-The target guides how much context should remain after a compaction or recovery: it governs subsequent observed usage rather than estimating the size of a projected request, and it does not promise that a summary will fit. It is not a trigger; triggering uses `triggers`, `threshold` or `threshold_tokens`, and usage or overflow observations.
+The target governs subsequent observed usage after a compaction or recovery, not an estimate of a projected request's size, and it does not promise that a summary will fit. It is not a trigger by itself; triggering uses `triggers`, `threshold` or `threshold_tokens`, and usage or overflow observations. Its known current input budget uses only the current effective window, never a prior observation's window.
+
+With `usage_threshold` enabled, a successful automatic compaction arms a single evaluation of the next accepted root observation. On the same physical target with a known current input budget, measured usage strictly above the recovery target (that input budget multiplied by `recovery_target_ratio`) and newly eligible confirmed history permit one additional compaction on the next dispatch. Coalesce overlapping triggers; do not rearm from this supplemental action, reuse a consumed measurement, or carry feedback across a target change, invalidated projection or fork. This never extends the logical-call overflow budget.
 
 Source and timing: `NextUse`; the effective target is read for each recovery policy evaluation and applies to later observations.
 

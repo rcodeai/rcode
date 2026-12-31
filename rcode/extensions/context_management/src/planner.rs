@@ -13,7 +13,7 @@ use rcode_protocol::{
 use crate::commands::ManualAction;
 use crate::config::{self, ContextConfig};
 use crate::files;
-use crate::state::{self, ProjectionState, Replacement, StoredState};
+use crate::state::{self, ProjectionState, Replacement, StoredState, TargetPhase, TargetPolicy};
 
 #[path = "projection.rs"]
 mod projection;
@@ -267,6 +267,17 @@ fn validate_loaded(
         native = None;
         dirty = true;
     }
+    if dirty {
+        // Invalidated derived state drops recovery-target feedback in the same commit while
+        // preserving the consumed-measurement marker.
+        if state.target_policy.as_ref().is_some_and(|policy| {
+            matches!(policy.phase, TargetPhase::Armed | TargetPhase::Consumed)
+        }) && !state::observation_consumed(&state)
+        {
+            state::consume_observation(&mut state);
+        }
+        state.target_policy = None;
+    }
     Ok(LoadedProjection {
         state,
         projection,
@@ -302,6 +313,23 @@ async fn publish_projection(
     state::save(execution, state).await
 }
 
+fn measured_used(observation: &ContextObservation, target: &ModelSpec) -> Option<u64> {
+    if &observation.model != target {
+        return None;
+    }
+    let (Some(input), Some(output)) = (observation.input_tokens, observation.output_tokens)
+    else {
+        return None;
+    };
+    input.checked_add(output)
+}
+
+fn input_budget(effective_window: Option<u64>, config: &ContextConfig) -> Option<u64> {
+    let window = effective_window.filter(|window| *window > 0)?;
+    let budget = ((window as f64) * (1.0 - config.output_reserve_ratio)).floor() as u64;
+    (budget > 0).then_some(budget)
+}
+
 fn should_trigger(
     observation: &Option<ContextObservation>,
     target: &ModelSpec,
@@ -311,31 +339,81 @@ fn should_trigger(
     let Some(observation) = observation else {
         return false;
     };
-    if &observation.model != target {
-        return false;
-    }
-    let (Some(input), Some(output)) = (observation.input_tokens, observation.output_tokens)
-    else {
-        return false;
-    };
-    let Some(used) = input.checked_add(output) else {
+    let Some(used) = measured_used(observation, target) else {
         return false;
     };
     // Spec: CTX-API-04
     if let Some(threshold_tokens) = config.threshold_tokens {
         return threshold_tokens > 0 && used >= threshold_tokens;
     }
-    let Some(window) = effective_window
-        .or(observation.context_window)
-        .filter(|window| *window > 0)
-    else {
+    let Some(input_budget) = input_budget(effective_window, config) else {
         return false;
     };
-    let input_budget = ((window as f64) * (1.0 - config.output_reserve_ratio)).floor() as u64;
-    if input_budget == 0 {
-        return false;
-    }
     (used as f64) >= (input_budget as f64) * config.threshold
+}
+
+fn policy_drifted(policy: &TargetPolicy, canonical: &[DialogMessage]) -> bool {
+    let Some(prefix) = canonical.get(..policy.boundary) else {
+        return true;
+    };
+    projection::source_generation(prefix)
+        .map(|generation| generation != policy.generation)
+        .unwrap_or(true)
+}
+
+fn armed_policy(
+    target: &ModelSpec,
+    canonical: &[DialogMessage],
+    session_id: &str,
+) -> CoreResult<TargetPolicy> {
+    let boundary = projection::eligible_prefix_boundary(canonical, session_id)?;
+    let generation = projection::source_generation(&canonical[..boundary])?;
+    Ok(TargetPolicy {
+        target: target.clone(),
+        boundary,
+        generation,
+        phase: TargetPhase::Armed,
+    })
+}
+
+/// Whether the next accepted observation permits one supplemental compaction at the target.
+///
+/// Requires the same physical target, a known current budget, measured usage strictly above the
+/// recovery target, an unchanged saved prefix and fresh eligible confirmed history beyond it.
+fn target_supplement_eligible(
+    policy: &TargetPolicy,
+    observation: &Option<ContextObservation>,
+    target: &ModelSpec,
+    effective_window: Option<u64>,
+    config: &ContextConfig,
+    canonical: &[DialogMessage],
+    session_id: &str,
+) -> CoreResult<bool> {
+    if &policy.target != target || policy.phase != TargetPhase::Observed {
+        return Ok(false);
+    }
+    let Some(observation) = observation else {
+        return Ok(false);
+    };
+    let Some(used) = measured_used(observation, target) else {
+        return Ok(false);
+    };
+    let Some(input_budget) = input_budget(effective_window, config) else {
+        return Ok(false);
+    };
+    if !((used as f64) > (input_budget as f64) * config.recovery_target_ratio) {
+        return Ok(false);
+    }
+    if policy_drifted(policy, canonical) {
+        return Ok(false);
+    }
+    Ok(projection::eligible_prefix_boundary(canonical, session_id)? > policy.boundary)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutomaticAction {
+    Primary,
+    Supplemental,
 }
 
 struct ChainInput<'a> {
@@ -444,6 +522,7 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(failure) if name.as_str() == NATIVE_STRATEGY => return Err(failure),
             Err(_) => {
                 public_reasons
                     .push(format!("{} failed while processing context", strategy_label(name)));
@@ -519,29 +598,20 @@ async fn run_chain(input: &ChainInput<'_>) -> CoreResult<ChainOutcome> {
                 }
                 let acceptance = accept_candidate(&mut candidate, input)?;
                 match acceptance {
-                    Acceptance::Rejected(_reason) => {
-                        public_reasons
-                            .push("the compacted context did not pass replay validation".to_string());
+                    Acceptance::Rejected(reason) => {
+                        return Err(error(format!(
+                            "compaction candidate was rejected: {reason}"
+                        )));
                     }
                     Acceptance::Accepted { effective, native } => {
                         let candidate_projection = ContextProjection {
                             messages: effective.messages.clone(),
                             native: native.clone(),
                         };
-                        match input
+                        input
                             .execution
                             .validate_projection(input.request, &candidate_projection)
-                            .await
-                        {
-                            Ok(()) => {}
-                            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-                            Err(_) => {
-                                public_reasons.push(
-                                    "the compacted context did not pass replay validation".to_string(),
-                                );
-                                continue;
-                            }
-                        }
+                            .await?;
                         return Ok(ChainOutcome {
                             applied: Some(name.clone()),
                             public_reasons,
@@ -654,36 +724,75 @@ pub(crate) async fn before_dispatch(
     let mut projection = loaded.projection.clone();
     let mut effective_messages = loaded.effective_messages.clone();
     let mut native = loaded.native.clone();
-    let mut dirty = loaded.dirty;
-    let trigger = config.trigger_enabled(config::TRIGGER_USAGE_THRESHOLD)
-        && should_trigger(&loaded.state.observation, target, effective_window, &config);
-    if trigger {
-        let names = config.strategy_order.clone();
-        let base_effective = request_with_messages(request, &loaded.effective_messages);
-        let input = ChainInput {
-            execution,
-            config: &config,
-            config_value: &config_value,
-            target,
-            canonical: &canonical,
-            request,
-            effective: &base_effective,
-            session_id: &session_id,
-            agent_id: &agent_id,
-            binding,
-            trigger: Trigger::Automatic,
-            projection: &loaded.projection,
-            names: &names,
-        };
-        let outcome = run_chain(&input).await?;
-        let outcome_validated = outcome.validated;
-        if outcome.applied.is_some() {
-            projection = outcome.projection;
-            effective_messages = outcome.effective.messages;
-            native = outcome.native;
-            dirty = true;
+    let mut projection_dirty = loaded.dirty;
+    let mut state_dirty = false;
+
+    // Feedback never crosses a target change, invalidated projection, drift or fork.
+    let policy_reset = loaded.state.target_policy.as_ref().is_some_and(|policy| {
+        &policy.target != target || policy_drifted(policy, &canonical)
+    }) || !config.trigger_enabled(config::TRIGGER_USAGE_THRESHOLD);
+    if policy_reset {
+        if loaded.state.target_policy.as_ref().is_some_and(|policy| {
+            matches!(policy.phase, TargetPhase::Armed | TargetPhase::Consumed)
+        }) && !state::observation_consumed(&loaded.state)
+        {
+            // Migrated armed/consumed feedback still consumed the current measurement.
+            state::consume_observation(&mut loaded.state);
         }
-        if dirty {
+        if loaded.state.target_policy.take().is_some() {
+            state_dirty = true;
+        }
+    }
+    let usage_enabled = config.trigger_enabled(config::TRIGGER_USAGE_THRESHOLD);
+
+    let mut action = None;
+    if usage_enabled {
+        let policy = loaded.state.target_policy.clone();
+        match policy.as_ref().map(|policy| policy.phase) {
+            Some(TargetPhase::Armed) | Some(TargetPhase::Consumed) => {}
+            Some(TargetPhase::Observed) => {
+                let policy = policy.expect("observed policy");
+                // Consume once before any retry so this observation is never reused, including
+                // when an overlapping threshold trigger is also met.
+                let already_consumed = state::observation_consumed(&loaded.state);
+                loaded.state.target_policy = Some(TargetPolicy {
+                    phase: TargetPhase::Consumed,
+                    ..policy.clone()
+                });
+                state_dirty = true;
+                if !already_consumed {
+                    state::consume_observation(&mut loaded.state);
+                    let supplemental = target_supplement_eligible(
+                        &policy,
+                        &loaded.state.observation,
+                        target,
+                        effective_window,
+                        &config,
+                        &canonical,
+                        &session_id,
+                    )?;
+                    // An armed evaluation never falls back to the primary threshold trigger
+                    // and never rearms; it either performs the one supplemental action or
+                    // consumes the observation.
+                    if supplemental {
+                        action = Some(AutomaticAction::Supplemental);
+                    }
+                }
+            }
+            None => {
+                if !state::observation_consumed(&loaded.state)
+                    && should_trigger(&loaded.state.observation, target, effective_window, &config)
+                {
+                    state::consume_observation(&mut loaded.state);
+                    state_dirty = true;
+                    action = Some(AutomaticAction::Primary);
+                }
+            }
+        }
+    }
+
+    let Some(action) = action else {
+        if projection_dirty {
             publish_projection(
                 execution,
                 &mut loaded.state,
@@ -691,13 +800,67 @@ pub(crate) async fn before_dispatch(
                 request,
                 &effective_messages,
                 &native,
-                !outcome_validated,
+                true,
+            )
+            .await?;
+        } else if state_dirty {
+            publish_projection(
+                execution,
+                &mut loaded.state,
+                &projection,
+                request,
+                &effective_messages,
+                &native,
+                false,
             )
             .await?;
         } else {
             check_cancel(execution)?;
         }
-    } else if dirty {
+        return Ok(ContextProjection {
+            messages: effective_messages,
+            native,
+        });
+    };
+
+    let names = config.strategy_order.clone();
+    let base_effective = request_with_messages(request, &loaded.effective_messages);
+    let input = ChainInput {
+        execution,
+        config: &config,
+        config_value: &config_value,
+        target,
+        canonical: &canonical,
+        request,
+        effective: &base_effective,
+        session_id: &session_id,
+        agent_id: &agent_id,
+        binding,
+        trigger: Trigger::Automatic,
+        projection: &loaded.projection,
+        names: &names,
+    };
+    let outcome = run_chain(&input).await?;
+    let outcome_validated = outcome.validated;
+    if outcome.applied.is_some() {
+        projection = outcome.projection;
+        effective_messages = outcome.effective.messages;
+        native = outcome.native;
+        projection_dirty = true;
+        match action {
+            AutomaticAction::Primary => {
+                state::consume_observation(&mut loaded.state);
+                loaded.state.target_policy =
+                    Some(armed_policy(target, &canonical, &session_id)?);
+                state_dirty = true;
+            }
+            AutomaticAction::Supplemental => {
+                // Supplemental action never rearms; the consumed phase stays in place.
+                state_dirty = true;
+            }
+        }
+    }
+    if projection_dirty {
         publish_projection(
             execution,
             &mut loaded.state,
@@ -705,7 +868,18 @@ pub(crate) async fn before_dispatch(
             request,
             &effective_messages,
             &native,
-            true,
+            !outcome_validated,
+        )
+        .await?;
+    } else if state_dirty {
+        publish_projection(
+            execution,
+            &mut loaded.state,
+            &projection,
+            request,
+            &effective_messages,
+            &native,
+            false,
         )
         .await?;
     } else {
@@ -751,6 +925,15 @@ pub(crate) async fn on_overflow(
         &binding,
         forked,
     )?;
+    if loaded.state.target_policy.as_ref().is_some_and(|policy| {
+        &policy.target != target || policy_drifted(policy, &canonical)
+    }) {
+        loaded.state.target_policy = None;
+    }
+    let usage_enabled = config.trigger_enabled(config::TRIGGER_USAGE_THRESHOLD);
+    if !usage_enabled {
+        loaded.state.target_policy = None;
+    }
     let names = config.strategy_order.clone();
     let base_effective = request_with_messages(request, &loaded.effective_messages);
     let input = ChainInput {
@@ -769,35 +952,31 @@ pub(crate) async fn on_overflow(
         names: &names,
     };
     let outcome = run_chain(&input).await?;
-    let mut projection = loaded.projection.clone();
-    let mut effective_messages = loaded.effective_messages.clone();
-    let mut native = loaded.native.clone();
-    let mut dirty = loaded.dirty;
-    let applied = outcome.applied.is_some();
-    let outcome_validated = outcome.validated;
-    if applied {
-        projection = outcome.projection;
-        effective_messages = outcome.effective.messages;
-        native = outcome.native;
-        dirty = true;
-    }
-    if dirty {
-        publish_projection(
-            execution,
-            &mut loaded.state,
-            &projection,
-            request,
-            &effective_messages,
-            &native,
-            !outcome_validated,
-        )
-        .await?;
-    } else {
+    if outcome.applied.is_none() {
+        // Inapplicable overflow removes nothing and performs no cleanup write.
         check_cancel(execution)?;
-    }
-    if !applied {
         return Ok(None);
     }
+    let projection = outcome.projection;
+    let effective_messages = outcome.effective.messages;
+    let native = outcome.native;
+    let outcome_validated = outcome.validated;
+    state::consume_observation(&mut loaded.state);
+    loaded.state.target_policy = if usage_enabled {
+        Some(armed_policy(target, &canonical, &session_id)?)
+    } else {
+        None
+    };
+    publish_projection(
+        execution,
+        &mut loaded.state,
+        &projection,
+        request,
+        &effective_messages,
+        &native,
+        !outcome_validated,
+    )
+    .await?;
     Ok(Some(ContextProjection {
         messages: effective_messages,
         native,
@@ -846,6 +1025,7 @@ async fn manual_chain(
     let projection = outcome.projection;
     let effective = outcome.effective;
     let native = outcome.native;
+    loaded.state.target_policy = None;
     publish_projection(
         execution,
         &mut loaded.state,
@@ -913,7 +1093,16 @@ async fn manual_restore(
     candidate
         .replacements
         .retain(|replacement| !removed.contains(&replacement.reference));
+    if matched.iter().any(|replacement| {
+        replacement.strategy == summary::HANDOFF
+            && replacement.start == 0
+            && replacement.end >= candidate.logical_start
+    }) {
+        // A rollover window and its covering handoff are indivisible.
+        candidate.logical_start = 0;
+    }
     candidate.native = None;
+    loaded.state.target_policy = None;
     projection::validate_candidate(&candidate, canonical, canonical, &binding)
         .map_err(manual_map("the restored context did not pass validation"))?;
     let effective = projection::apply(&candidate, canonical, &binding)
@@ -959,6 +1148,7 @@ async fn manual_prune(
         (left.start, left.end).cmp(&(right.start, right.end))
     });
     candidate.native = None;
+    loaded.state.target_policy = None;
     projection::validate_candidate(&candidate, canonical, canonical, &binding)
         .map_err(manual_map("the pruned context did not pass validation"))?;
     let effective = projection::apply(&candidate, canonical, &binding)
@@ -1015,6 +1205,7 @@ async fn manual_relevance(
         (left.start, left.end).cmp(&(right.start, right.end))
     });
     candidate.native = None;
+    loaded.state.target_policy = None;
     projection::validate_candidate(&candidate, canonical, canonical, &binding)
         .map_err(manual_map("the selected relevant context did not pass validation"))?;
     let effective = projection::apply(&candidate, canonical, &binding)
@@ -1087,6 +1278,7 @@ async fn manual_handoff(
         replacements: vec![replacement],
         native: None,
     };
+    loaded.state.target_policy = None;
     projection::validate_candidate(&candidate, canonical, canonical, &binding)
         .map_err(manual_map("the context handoff did not pass validation"))?;
     let effective = projection::apply(&candidate, canonical, &binding)
@@ -1154,6 +1346,7 @@ async fn manual_rollover(
         replacements: vec![replacement],
         native: None,
     };
+    loaded.state.target_policy = None;
     projection::validate_candidate(&candidate, canonical, canonical, &binding)
         .map_err(manual_map("the advanced context window did not pass validation"))?;
     let effective = projection::apply(&candidate, canonical, &binding)
@@ -1406,7 +1599,12 @@ mod tests {
         agent: AgentId,
         models: Vec<ModelSpec>,
         summary: Option<String>,
+        native: Option<NativeCompaction>,
+        native_error: Option<String>,
+        native_binding: Option<(String, rcode_protocol::NativeContinuationDialect)>,
         reject_projection: Option<String>,
+        summary_calls: AtomicUsize,
+        replay_calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1432,6 +1630,7 @@ mod tests {
             _target: &ModelSpec,
             _request: &LlmRequest,
         ) -> CoreResult<rcode_protocol::LlmResponse> {
+            self.summary_calls.fetch_add(1, Ordering::SeqCst);
             let Some(content) = self.summary.as_ref() else {
                 return Err(CoreError::Config("summarize is unsupported in test execution".into()));
             };
@@ -1449,14 +1648,30 @@ mod tests {
             _target: &ModelSpec,
             _request: &LlmRequest,
         ) -> CoreResult<Option<NativeCompaction>> {
-            Ok(None)
+            if let Some(message) = self.native_error.as_ref() {
+                return Err(CoreError::External {
+                    extension: "context_management".into(),
+                    message: message.clone(),
+                });
+            }
+            Ok(self.native.clone())
         }
 
         async fn validate_projection(
             &self,
             _request: &LlmRequest,
-            _projection: &ContextProjection,
+            projection: &ContextProjection,
         ) -> CoreResult<()> {
+            self.replay_calls.fetch_add(1, Ordering::SeqCst);
+            if let (Some(native), Some((scope, dialect))) =
+                (projection.native.as_ref(), self.native_binding.as_ref())
+            {
+                if &native.scope != scope || native.dialect != *dialect {
+                    return Err(CoreError::Config(
+                        "runtime replay rejected: native scope/dialect mismatch".into(),
+                    ));
+                }
+            }
             match &self.reject_projection {
                 Some(reason) => Err(CoreError::Config(format!("runtime replay rejected: {reason}"))),
                 None => Ok(()),
@@ -1485,7 +1700,12 @@ mod tests {
             agent: AgentId("session.one.agent-0".into()),
             models: vec![target()],
             summary: None,
+            native: None,
+            native_error: None,
+            native_binding: None,
             reject_projection: None,
+            summary_calls: AtomicUsize::new(0),
+            replay_calls: AtomicUsize::new(0),
         }
     }
 
@@ -1567,17 +1787,18 @@ mod tests {
     fn measured_trigger_requires_known_usage_window_and_matching_model() {
         let config = config();
         // Window 1000 -> input budget floor(1000 * 0.85) = 850; threshold 0.90 -> 765.
-        assert!(!should_trigger(&Some(observation(Some(764), Some(0), Some(1000))), &target(), None, &config));
-        assert!(should_trigger(&Some(observation(Some(765), Some(0), Some(1000))), &target(), None, &config));
-        assert!(should_trigger(&Some(observation(Some(700), Some(65), Some(1000))), &target(), None, &config));
-        // Unknown window/usage never triggers; zero is distinct from absent but still measured.
+        assert!(!should_trigger(&Some(observation(Some(764), Some(0), Some(1000))), &target(), Some(1000), &config));
+        assert!(should_trigger(&Some(observation(Some(765), Some(0), Some(1000))), &target(), Some(1000), &config));
+        assert!(should_trigger(&Some(observation(Some(700), Some(65), None)), &target(), Some(1000), &config));
+        // Unknown usage/window never triggers; zero is distinct from absent but still measured.
         assert!(!should_trigger(&Some(observation(Some(900), Some(0), None)), &target(), None, &config));
-        assert!(!should_trigger(&Some(observation(Some(900), None, Some(1000))), &target(), None, &config));
-        assert!(!should_trigger(&None, &target(), None, &config));
-        // Explicit effective route window wins over the prior observation window.
+        assert!(!should_trigger(&Some(observation(Some(900), None, Some(1000))), &target(), Some(1000), &config));
+        assert!(!should_trigger(&None, &target(), Some(1000), &config));
+        // Only the current effective window drives ratios; a prior observation window is never used.
+        assert!(!should_trigger(&Some(observation(Some(900), Some(0), Some(1000))), &target(), None, &config));
         assert!(should_trigger(&Some(observation(Some(900), Some(0), Some(1000))), &target(), Some(500), &config));
         let other = ModelSpec::parse("provider/other:default").unwrap();
-        assert!(!should_trigger(&Some(observation(Some(900), Some(0), Some(1000))), &other, None, &config));
+        assert!(!should_trigger(&Some(observation(Some(900), Some(0), Some(1000))), &other, Some(1000), &config));
     }
 
     #[test]
@@ -1611,7 +1832,7 @@ mod tests {
     #[test]
     fn cancelled_before_dispatch_publishes_nothing() {
         block_on(async {
-            let execution = execution(
+            let execution = self::execution(
                 vec![DialogMessage::system("sys", 0), DialogMessage::user("hi", 1)],
                 None,
             );
@@ -1630,12 +1851,14 @@ mod tests {
         block_on(async {
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 3, text: "keep notes".into() },
                 observation: Some(observation(Some(10), Some(2), Some(1000))),
                 projection: None,
             };
-            let execution = execution(
+            let execution = self::execution(
                 vec![DialogMessage::system("sys", 0), DialogMessage::user("hi", 1)],
                 Some(stored_blob(&state)),
             );
@@ -1660,12 +1883,14 @@ mod tests {
             let messages = vec![DialogMessage::system("sys", 0), DialogMessage::user("hi", 1)];
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 1, text: "notes".into() },
                 observation: Some(observation(Some(50), Some(5), Some(1000))),
                 projection: None,
             };
-            let execution = execution(messages.clone(), Some(stored_blob(&state)));
+            let execution = self::execution(messages.clone(), Some(stored_blob(&state)));
             let result = on_overflow(&execution, &request(messages), &target(), Some(1000))
                 .await
                 .unwrap();
@@ -1687,6 +1912,8 @@ mod tests {
             let reference = replacement.reference.clone();
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 4, text: "notes stay".into() },
                 observation: Some(observation(Some(11), Some(2), Some(1000))),
@@ -1696,7 +1923,7 @@ mod tests {
                     native: None,
                 }),
             };
-            let execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             let message = manual(&execution, &ManualAction::Restore(reference.clone()))
                 .await
                 .unwrap();
@@ -1724,6 +1951,8 @@ mod tests {
             let replacement = replacement("prune", &canonical, 1, 3, "[omitted]");
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes::default(),
                 observation: None,
@@ -1733,7 +1962,7 @@ mod tests {
                     native: None,
                 }),
             };
-            let execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             let projection = before_dispatch(&execution, &request(canonical), &target(), None)
                 .await
                 .unwrap();
@@ -1757,6 +1986,8 @@ mod tests {
             source[0].content = "changed upstream".into();
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 7, text: "independent".into() },
                 observation: Some(observation(Some(12), Some(3), Some(1000))),
@@ -1778,7 +2009,7 @@ mod tests {
                     native: None,
                 }),
             };
-            let execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             let projection = before_dispatch(&execution, &request(canonical.clone()), &target(), None)
                 .await
                 .unwrap();
@@ -1805,6 +2036,8 @@ mod tests {
             ]);
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 7, text: "independent".into() },
                 observation: Some(observation(Some(12), Some(3), Some(1000))),
@@ -1830,7 +2063,7 @@ mod tests {
                     native: None,
                 }),
             };
-            let mut execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             execution.reject_projection = Some("native replay unavailable".into());
             let failure = before_dispatch(&execution, &request(canonical), &target(), None)
                 .await
@@ -1853,6 +2086,8 @@ mod tests {
             ]);
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes::default(),
                 observation: Some(observation(Some(900), Some(50), Some(1000))),
@@ -1865,7 +2100,7 @@ mod tests {
                 "context_management".into(),
                 serde_json::json!({"triggers": ["usage_threshold"]}),
             );
-            let mut exec = execution(canonical.clone(), Some(stored_blob(&state)));
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
             exec.scope = Scope::new_root(overflow_document);
             exec.summary = Some("should not run".into());
             let result = on_overflow(&exec, &request(canonical.clone()), &target(), Some(1000))
@@ -1880,7 +2115,7 @@ mod tests {
                 "context_management".into(),
                 serde_json::json!({"triggers": ["context_overflow"]}),
             );
-            let mut exec = execution(canonical.clone(), Some(stored_blob(&state)));
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
             exec.scope = Scope::new_root(threshold_document);
             exec.summary = Some("should not run".into());
             let projection =
@@ -1896,7 +2131,7 @@ mod tests {
                 "context_management".into(),
                 serde_json::json!({"triggers": ["context_overflow"]}),
             );
-            let mut exec = execution(canonical.clone(), None);
+            let mut exec = self::execution(canonical.clone(), None);
             exec.scope = Scope::new_root(overflow_only);
             exec.summary = Some("overflow summary".into());
             let projection = on_overflow(&exec, &request(canonical.clone()), &target(), None)
@@ -1913,6 +2148,8 @@ mod tests {
             // threshold_tokens triggers without a known window when usage_threshold is enabled.
             let unknown_window_state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes::default(),
                 observation: Some(observation(Some(400), Some(100), None)),
@@ -1923,7 +2160,7 @@ mod tests {
                 "context_management".into(),
                 serde_json::json!({"threshold_tokens": 500}),
             );
-            let mut exec = execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
             exec.scope = Scope::new_root(fixed_enabled);
             exec.summary = Some("fixed token summary".into());
             let projection =
@@ -1943,7 +2180,7 @@ mod tests {
                 "context_management".into(),
                 serde_json::json!({"triggers": ["context_overflow"], "threshold_tokens": 500}),
             );
-            let mut exec = execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
             exec.scope = Scope::new_root(fixed_disabled);
             exec.summary = Some("should not run".into());
             let projection =
@@ -1959,7 +2196,7 @@ mod tests {
                 "context_management".into(),
                 serde_json::json!({"threshold_tokens": "0.5k"}),
             );
-            let mut exec = execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&unknown_window_state)));
             exec.scope = Scope::new_root(fixed_string);
             exec.summary = Some("decimal count summary".into());
             let projection =
@@ -1986,12 +2223,14 @@ mod tests {
             ]);
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 2, text: "keep".into() },
                 observation: Some(observation(Some(900), Some(50), Some(1000))),
                 projection: None,
             };
-            let mut execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             execution.summary = Some("summary of answer".into());
             let projection = before_dispatch(
                 &execution,
@@ -2032,12 +2271,14 @@ mod tests {
             ]);
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: None,
                 notes: crate::state::Notes { version: 1, text: "keep".into() },
                 observation: None,
                 projection: None,
             };
-            let exec = execution(canonical.clone(), Some(stored_blob(&state)));
+            let exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
             let failure = manual(&exec, &ManualAction::Strategy("native".into()))
                 .await
                 .unwrap_err();
@@ -2048,7 +2289,7 @@ mod tests {
             assert!(!failure.to_string().contains("context planner:"));
             assert_eq!(exec.lease.saves.load(Ordering::SeqCst), 0);
 
-            let mut exec = execution(canonical.clone(), Some(stored_blob(&state)));
+            let mut exec = self::execution(canonical.clone(), Some(stored_blob(&state)));
             exec.summary = Some("fallback summary".into());
             let message = manual(&exec, &ManualAction::Chain).await.unwrap();
             assert_eq!(message, "Compacted context using incremental summary");
@@ -2072,7 +2313,7 @@ mod tests {
                 DialogMessage::system("sys", 0),
                 DialogMessage::user("unanswered private prompt", 1),
             ]);
-            let exec = execution(canonical, None);
+            let exec = self::execution(canonical, None);
             let failure = manual(&exec, &ManualAction::Chain).await.unwrap_err();
             let text = failure.to_string();
             assert_eq!(
@@ -2101,7 +2342,7 @@ mod tests {
                 DialogMessage::system("sys", 0),
                 DialogMessage::user("hi", 1),
             ]);
-            let exec = execution(canonical, None);
+            let exec = self::execution(canonical, None);
             let strategy_failure = manual(
                 &exec,
                 &ManualAction::Strategy("custom_private_strategy".into()),
@@ -2155,6 +2396,8 @@ mod tests {
             ];
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
                 owner: Some(crate::state::OwnerBinding {
                     session_id: "session.other".into(),
                     agent_id: "session.other.agent-0".into(),
@@ -2163,7 +2406,7 @@ mod tests {
                 observation: Some(observation(Some(10), Some(2), Some(1000))),
                 projection: None,
             };
-            let execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             let failure = before_dispatch(&execution, &request(canonical), &target(), None)
                 .await
                 .unwrap_err();
@@ -2212,6 +2455,13 @@ mod tests {
             };
             let state = StoredState {
                 revision: Some(1),
+                measurement: Default::default(),
+                target_policy: Some(TargetPolicy {
+                    target: model.clone(),
+                    boundary: 3,
+                    generation: projection::source_generation(&canonical[..3]).unwrap(),
+                    phase: TargetPhase::Armed,
+                }),
                 owner: Some(crate::state::OwnerBinding {
                     session_id: "session.one".into(),
                     agent_id: "session.one.agent-0".into(),
@@ -2224,7 +2474,7 @@ mod tests {
                     native: Some(native),
                 }),
             };
-            let mut execution = execution(canonical.clone(), Some(stored_blob(&state)));
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
             execution.agent = AgentId("session.one.agent-1".into());
             let projection = before_dispatch(&execution, &request(canonical.clone()), &target(), None)
                 .await
@@ -2236,6 +2486,7 @@ mod tests {
             let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
             assert_eq!(persisted.notes.text, "keep notes");
             assert!(persisted.observation.is_none());
+            assert!(persisted.target_policy.is_none());
             assert_eq!(
                 persisted.owner.as_ref().unwrap(),
                 &crate::state::OwnerBinding {
@@ -2256,6 +2507,886 @@ mod tests {
             assert_eq!(
                 files::resolve_source_reference(&canonical, child_scope, &child_ref).unwrap(),
                 2
+            );
+        });
+    }
+
+    fn target_policy_for(
+        canonical: &[DialogMessage],
+        boundary: usize,
+        phase: TargetPhase,
+    ) -> TargetPolicy {
+        TargetPolicy {
+            target: target(),
+            boundary,
+            generation: projection::source_generation(&canonical[..boundary]).unwrap(),
+            phase,
+        }
+    }
+
+    fn policy_state(
+        canonical: &[DialogMessage],
+        boundary: usize,
+        phase: TargetPhase,
+        observation: Option<ContextObservation>,
+    ) -> StoredState {
+        StoredState {
+            revision: Some(1),
+            measurement: Default::default(),
+            target_policy: Some(target_policy_for(canonical, boundary, phase)),
+            owner: None,
+            notes: crate::state::Notes::default(),
+            observation,
+            projection: None,
+        }
+    }
+
+    fn accepted_response(input: u64, output: u64) -> rcode_protocol::LlmResponse {
+        rcode_protocol::LlmResponse {
+            message: DialogMessage::assistant("next reply", Vec::new(), 5),
+            finish_reason: rcode_protocol::FinishReason::Stop,
+            usage: rcode_protocol::TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                measured: rcode_protocol::TokenMeasurements {
+                    input_tokens: Some(input),
+                    output_tokens: Some(output),
+                    ..Default::default()
+                },
+            },
+            request_output_duration_ns: None,
+            extra: Default::default(),
+        }
+    }
+
+    async fn primary_recovery_fixture() -> (Vec<DialogMessage>, FakeExecution, StoredState) {
+        let canonical = identified(vec![
+            DialogMessage::system("sys", 0),
+            DialogMessage::user("first", 1),
+            DialogMessage::assistant("answer", vec![], 2),
+            DialogMessage::user("current", 3),
+        ]);
+        let state = StoredState {
+            revision: Some(1),
+            measurement: Default::default(),
+            target_policy: None,
+            owner: None,
+            notes: crate::state::Notes::default(),
+            observation: Some(observation(Some(950), Some(0), Some(1000))),
+            projection: None,
+        };
+        let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+        execution.summary = Some("first summary".into());
+        let projection = before_dispatch(
+            &execution,
+            &request(canonical.clone()),
+            &target(),
+            Some(1000),
+        )
+        .await
+        .unwrap();
+        assert!(projection
+            .messages
+            .iter()
+            .any(|message| message.content == "first summary"));
+        let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+        let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+        (canonical, execution, persisted)
+    }
+
+    #[test]
+    fn consumed_measurement_is_not_reused_after_target_change_manual_reset_or_drift() {
+        block_on(async {
+            // Route A -> B -> A without a fresh accepted response never reuses A's measurement.
+            let (canonical, execution, persisted) = primary_recovery_fixture().await;
+            assert_eq!(
+                persisted.measurement.consumed,
+                Some(persisted.measurement.epoch)
+            );
+            let other = ModelSpec::parse("provider/other:default").unwrap();
+            let _ = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &other,
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            let saves = execution.lease.saves.load(Ordering::SeqCst);
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), saves);
+
+            // Manual invalidation clears route feedback but never the consumed measurement.
+            let (canonical, execution, persisted) = primary_recovery_fixture().await;
+            let reference = persisted.projection.as_ref().unwrap().replacements[0]
+                .reference
+                .clone();
+            let message = manual(&execution, &ManualAction::Restore(reference))
+                .await
+                .unwrap();
+            assert_eq!(message, "Restored compacted context");
+            let saves = execution.lease.saves.load(Ordering::SeqCst);
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), saves);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert!(persisted.target_policy.is_none());
+            assert_eq!(
+                persisted.measurement.consumed,
+                Some(persisted.measurement.epoch)
+            );
+
+            // A fresh accepted observation advances the epoch and may trigger again.
+            let manager = crate::Manager;
+            <crate::Manager as rcode_protocol::ContextManager>::after_response(
+                &manager,
+                &execution,
+                &target(),
+                Some(1000),
+                &accepted_response(950, 0),
+            )
+            .await
+            .unwrap();
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert!(projection
+                .messages
+                .iter()
+                .any(|message| message.content == "first summary"));
+
+            // Drift clears route feedback but still suppresses the consumed measurement.
+            let (canonical, execution, _persisted) = primary_recovery_fixture().await;
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let mut drifted = canonical.clone();
+            drifted[2].content = "changed upstream".into();
+            let drifted_execution = self::execution(drifted.clone(), Some(blob));
+            let projection = before_dispatch(
+                &drifted_execution,
+                &request(drifted.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, drifted);
+            assert_eq!(drifted_execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = drifted_execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert!(persisted.target_policy.is_none());
+            assert_eq!(
+                persisted.measurement.consumed,
+                Some(persisted.measurement.epoch)
+            );
+        });
+    }
+
+    fn scope_with(configuration: serde_json::Value) -> Scope {
+        let mut document = rcode_core::ConfigDocument::new();
+        document.insert("context_management".into(), configuration);
+        Scope::new_root(document)
+    }
+
+    async fn observed_supplemental_run(
+        usage: u64,
+    ) -> (bool, TargetPhase, usize, usize, Vec<DialogMessage>, Vec<DialogMessage>) {
+        let canonical = identified(vec![
+            DialogMessage::system("sys", 0),
+            DialogMessage::user("first", 1),
+            DialogMessage::assistant("answer", vec![], 2),
+            DialogMessage::user("current", 3),
+        ]);
+        let state = StoredState {
+            revision: Some(1),
+            measurement: Default::default(),
+            target_policy: None,
+            owner: None,
+            notes: crate::state::Notes::default(),
+            observation: Some(observation(Some(950), Some(0), Some(1000))),
+            projection: None,
+        };
+        let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+        execution.summary = Some("summary of answer".into());
+        let projection = before_dispatch(&execution, &request(canonical.clone()), &target(), Some(1000))
+            .await
+            .unwrap();
+        assert!(projection
+            .messages
+            .iter()
+            .any(|message| message.role == rcode_protocol::Role::System
+                && message.content == "summary of answer"));
+        assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+        let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+        let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+        let armed = persisted.target_policy.as_ref().unwrap();
+        assert_eq!(armed.phase, TargetPhase::Armed);
+        let boundary = projection::eligible_prefix_boundary(&canonical, "session.one").unwrap();
+        assert_eq!(armed.boundary, boundary);
+        assert_eq!(
+            armed.generation,
+            projection::source_generation(&canonical[..boundary]).unwrap()
+        );
+
+        let extended = identified(vec![
+            DialogMessage::system("sys", 0),
+            DialogMessage::user("first", 1),
+            DialogMessage::assistant("answer", vec![], 2),
+            DialogMessage::user("current", 3),
+            DialogMessage::assistant("final", vec![], 4),
+        ]);
+        let mut extended_execution = self::execution(extended.clone(), Some(blob));
+        extended_execution.summary = Some("supplemental summary".into());
+        let manager = crate::Manager;
+        <crate::Manager as rcode_protocol::ContextManager>::after_response(
+            &manager,
+            &extended_execution,
+            &target(),
+            Some(1000),
+            &accepted_response(usage, 0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(extended_execution.lease.saves.load(Ordering::SeqCst), 1);
+        let blob = extended_execution.lease.blob.lock().unwrap().clone().unwrap();
+        let observed: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+        assert_eq!(
+            observed.target_policy.as_ref().unwrap().phase,
+            TargetPhase::Observed
+        );
+        assert_eq!(observed.observation.as_ref().unwrap().input_tokens, Some(usage));
+
+        let projection = before_dispatch(
+            &extended_execution,
+            &request(extended.clone()),
+            &target(),
+            Some(1000),
+        )
+        .await
+        .unwrap();
+        let applied = projection
+            .messages
+            .iter()
+            .any(|message| message.role == rcode_protocol::Role::System
+                && message.content == "supplemental summary");
+        let saves = extended_execution.lease.saves.load(Ordering::SeqCst);
+        let blob = extended_execution.lease.blob.lock().unwrap().clone().unwrap();
+        let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+        let phase = persisted.target_policy.as_ref().unwrap().phase;
+
+        let retry = before_dispatch(
+            &extended_execution,
+            &request(extended),
+            &target(),
+            Some(1000),
+        )
+        .await
+        .unwrap();
+        let retry_saves = extended_execution.lease.saves.load(Ordering::SeqCst);
+        (applied, phase, saves, retry_saves, projection.messages, retry.messages)
+    }
+
+    #[test]
+    fn restore_of_covering_handoff_clears_logical_start_and_policy_in_same_commit() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("second", 3),
+                DialogMessage::assistant("answer two", vec![], 4),
+                DialogMessage::user("current", 5),
+            ]);
+            let handoff = replacement("handoff", &canonical, 0, 3, "handoff marker");
+            let prune = replacement("prune", &canonical, 3, 5, "[pruned]");
+            let reference = handoff.reference.clone();
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: Some(target_policy_for(&canonical, 3, TargetPhase::Armed)),
+                owner: None,
+                notes: crate::state::Notes::default(),
+                observation: Some(observation(Some(40), Some(2), Some(1000))),
+                projection: Some(ProjectionState {
+                    logical_start: 3,
+                    replacements: vec![handoff, prune],
+                    native: None,
+                }),
+            };
+            let execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            let message = manual(&execution, &ManualAction::Restore(reference))
+                .await
+                .unwrap();
+            assert_eq!(message, "Restored compacted context");
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(blob.revision, 2);
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert!(persisted.target_policy.is_none());
+            let stored = persisted.projection.as_ref().unwrap();
+            assert_eq!(stored.logical_start, 0);
+            assert_eq!(stored.replacements.len(), 1);
+            assert_eq!(stored.replacements[0].strategy, "prune");
+        });
+    }
+
+    #[test]
+    fn target_supplemental_compaction_runs_once_and_never_rearms() {
+        block_on(async {
+            // 700 tokens is above the 0.65 ratio target (552) but below the 0.90 threshold.
+            let (applied, phase, saves, retry_saves, messages, retry_messages) =
+                observed_supplemental_run(700).await;
+            assert!(applied);
+            assert_eq!(phase, TargetPhase::Consumed);
+            assert_eq!(saves, 2);
+            assert_eq!(retry_saves, 2);
+            assert_eq!(retry_messages, messages);
+        });
+    }
+
+    #[test]
+    fn overlapping_threshold_and_target_coalesce_without_reusing_observation() {
+        block_on(async {
+            // 800 tokens overlaps both the 0.90 threshold and the 0.65 target.
+            let (applied, phase, saves, retry_saves, messages, retry_messages) =
+                observed_supplemental_run(800).await;
+            assert!(applied);
+            assert_eq!(phase, TargetPhase::Consumed);
+            assert_eq!(saves, 2);
+            assert_eq!(retry_saves, 2);
+            assert_eq!(retry_messages, messages);
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.content == "supplemental summary")
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn target_condition_requires_strictly_above_target_and_fresh_progress() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+                DialogMessage::assistant("final", vec![], 4),
+            ]);
+            // Window 1000 with 0.5 reserve => budget 500; target 0.5 => 250; threshold 0.75 => 375.
+            let mut execution = self::execution(
+                canonical.clone(),
+                Some(stored_blob(&policy_state(
+                    &canonical,
+                    3,
+                    TargetPhase::Observed,
+                    Some(observation(Some(250), Some(0), Some(1000))),
+                ))),
+            );
+            execution.scope = scope_with(serde_json::json!({
+                "output_reserve_ratio": 0.5,
+                "threshold": 0.75,
+                "recovery_target_ratio": 0.5,
+            }));
+            execution.summary = Some("must not run".into());
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(
+                persisted.target_policy.as_ref().unwrap().phase,
+                TargetPhase::Consumed
+            );
+
+            // No newly confirmed eligible history beyond the saved boundary blocks compaction.
+            let short = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let mut execution = self::execution(
+                short.clone(),
+                Some(stored_blob(&policy_state(
+                    &short,
+                    3,
+                    TargetPhase::Observed,
+                    Some(observation(Some(700), Some(0), Some(1000))),
+                ))),
+            );
+            execution.summary = Some("must not run".into());
+            let projection =
+                before_dispatch(&execution, &request(short.clone()), &target(), Some(1000))
+                    .await
+                    .unwrap();
+            assert_eq!(projection.messages, short);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(
+                persisted.target_policy.as_ref().unwrap().phase,
+                TargetPhase::Consumed
+            );
+        });
+    }
+
+    #[test]
+    fn target_evaluation_requires_current_window_and_consumes_without_strategy() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+                DialogMessage::assistant("final", vec![], 4),
+            ]);
+            // A prior observation window is never used as the current budget.
+            let mut execution = self::execution(
+                canonical.clone(),
+                Some(stored_blob(&policy_state(
+                    &canonical,
+                    3,
+                    TargetPhase::Observed,
+                    Some(observation(Some(800), Some(0), Some(1000))),
+                ))),
+            );
+            execution.summary = Some("must not run".into());
+            let projection =
+                before_dispatch(&execution, &request(canonical.clone()), &target(), None)
+                    .await
+                    .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(
+                persisted.target_policy.as_ref().unwrap().phase,
+                TargetPhase::Consumed
+            );
+
+            // Evaluation is consumed once even when no strategy applies; a retry saves nothing.
+            let execution = self::execution(
+                canonical.clone(),
+                Some(stored_blob(&policy_state(
+                    &canonical,
+                    3,
+                    TargetPhase::Observed,
+                    Some(observation(Some(700), Some(0), Some(1000))),
+                ))),
+            );
+            let projection =
+                before_dispatch(&execution, &request(canonical.clone()), &target(), Some(1000))
+                    .await
+                    .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let retry =
+                before_dispatch(&execution, &request(canonical.clone()), &target(), Some(1000))
+                    .await
+                    .unwrap();
+            assert_eq!(retry.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn target_feedback_clears_on_drift_and_target_change() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+                DialogMessage::assistant("final", vec![], 4),
+            ]);
+            let policy = policy_state(
+                &canonical,
+                3,
+                TargetPhase::Observed,
+                Some(observation(Some(700), Some(0), Some(1000))),
+            );
+            let mut drifted = canonical.clone();
+            drifted[2].content = "changed upstream".into();
+            let execution = self::execution(drifted.clone(), Some(stored_blob(&policy)));
+            let projection = before_dispatch(
+                &execution,
+                &request(drifted.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, drifted);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert!(persisted.target_policy.is_none());
+
+            let other = ModelSpec::parse("provider/other:default").unwrap();
+            let execution = self::execution(canonical.clone(), Some(stored_blob(&policy)));
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &other,
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert!(persisted.target_policy.is_none());
+        });
+    }
+
+    #[test]
+    fn observed_feedback_above_threshold_without_fresh_history_consumes_without_primary_or_rearm() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let state = policy_state(
+                &canonical,
+                3,
+                TargetPhase::Observed,
+                Some(observation(Some(800), Some(0), Some(1000))),
+            );
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            execution.summary = Some("must not run".into());
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(
+                persisted.target_policy.as_ref().unwrap().phase,
+                TargetPhase::Consumed
+            );
+            let retry = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert_eq!(retry.messages, canonical);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn overflow_replay_rejection_is_terminal_and_commits_nothing() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes { version: 2, text: "keep".into() },
+                observation: Some(observation(Some(900), Some(0), Some(1000))),
+                projection: None,
+            };
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            execution.summary = Some("unsafe summary".into());
+            execution.reject_projection = Some("unsafe replay".into());
+            let failure = on_overflow(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(failure.to_string().contains("runtime replay rejected"), "{failure}");
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(blob.revision, 1);
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(persisted.notes.text, "keep");
+            assert!(persisted.projection.is_none());
+            assert!(persisted.target_policy.is_none());
+        });
+    }
+
+    #[test]
+    fn overflow_native_unsafe_binding_is_terminal_without_summary_fallback() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes { version: 4, text: "keep".into() },
+                observation: None,
+                projection: None,
+            };
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            execution.summary = Some("must not run".into());
+            let model = target();
+            execution.native = Some(NativeCompaction {
+                version: 1,
+                provider: model.provider.clone(),
+                model: model.model.clone(),
+                dialect: rcode_protocol::NativeContinuationDialect::OpenaiResponses,
+                scope: "scope".into(),
+                source_prefix: "0".repeat(64),
+                payload: serde_json::json!({}),
+            });
+            let failure = on_overflow(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                failure
+                    .to_string()
+                    .contains("native compaction binding does not match"),
+                "{failure}"
+            );
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(blob.revision, 1);
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(persisted.notes.text, "keep");
+            assert!(persisted.projection.is_none());
+        });
+    }
+
+    #[test]
+    fn overflow_native_wrong_scope_or_dialect_is_terminal_at_replay_callback() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let overflow_request = request(canonical.clone());
+            let source_prefix = native::prefix_digest(&overflow_request, 3).unwrap();
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes { version: 5, text: "keep".into() },
+                observation: None,
+                projection: None,
+            };
+            let model = target();
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            execution.summary = Some("must not run".into());
+            execution.native = Some(NativeCompaction {
+                version: 1,
+                provider: model.provider.clone(),
+                model: model.model.clone(),
+                dialect: rcode_protocol::NativeContinuationDialect::AnthropicMessages,
+                scope: "wrong-scope".into(),
+                source_prefix,
+                payload: serde_json::json!({}),
+            });
+            execution.native_binding = Some((
+                "expected-scope".into(),
+                rcode_protocol::NativeContinuationDialect::OpenaiResponses,
+            ));
+            let failure = on_overflow(&execution, &overflow_request, &target(), None)
+                .await
+                .unwrap_err();
+            assert!(
+                failure.to_string().contains("native scope/dialect mismatch"),
+                "{failure}"
+            );
+            assert_eq!(execution.replay_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(execution.summary_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(blob.revision, 1);
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(persisted.notes.text, "keep");
+            assert!(persisted.projection.is_none());
+        });
+    }
+
+    #[test]
+    fn overflow_native_provider_failure_still_falls_back_to_summary() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: None,
+                owner: None,
+                notes: crate::state::Notes { version: 6, text: "keep".into() },
+                observation: None,
+                projection: None,
+            };
+            let mut execution = self::execution(canonical.clone(), Some(stored_blob(&state)));
+            execution.native_error = Some("provider temporarily unavailable".into());
+            execution.summary = Some("overflow fallback summary".into());
+            let projection = on_overflow(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("provider failure falls back to summary");
+            assert!(projection
+                .messages
+                .iter()
+                .any(|message| message.content == "overflow fallback summary"));
+            assert_eq!(execution.summary_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(persisted.notes.text, "keep");
+            assert!(persisted.projection.is_some());
+        });
+    }
+
+    #[test]
+    fn overflow_none_performs_no_cleanup_or_cas_write() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+            ]);
+            let state = StoredState {
+                revision: Some(1),
+                measurement: Default::default(),
+                target_policy: Some(TargetPolicy {
+                    target: target(),
+                    boundary: 99,
+                    generation: "drifted".into(),
+                    phase: TargetPhase::Observed,
+                }),
+                owner: None,
+                notes: crate::state::Notes { version: 3, text: "keep".into() },
+                observation: Some(observation(Some(900), Some(0), Some(1000))),
+                projection: Some(ProjectionState {
+                    logical_start: 99,
+                    replacements: Vec::new(),
+                    native: None,
+                }),
+            };
+            let original = stored_blob(&state);
+            let execution = self::execution(canonical.clone(), Some(original.clone()));
+            let result = on_overflow(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                Some(1000),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none());
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            assert_eq!(blob.revision, 1);
+            assert_eq!(blob.payload, original.payload);
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            assert_eq!(persisted.notes.text, "keep");
+            assert!(persisted.target_policy.is_some());
+            assert_eq!(persisted.projection.as_ref().unwrap().logical_start, 99);
+        });
+    }
+
+    #[test]
+    fn overflow_recovery_atomically_arms_target_policy() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", vec![], 2),
+                DialogMessage::user("current", 3),
+            ]);
+            let mut execution = self::execution(canonical.clone(), None);
+            execution.summary = Some("overflow summary".into());
+            let projection = on_overflow(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("overflow recovery");
+            assert!(projection
+                .messages
+                .iter()
+                .any(|message| message.content == "overflow summary"));
+            assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
+            let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
+            let armed = persisted.target_policy.as_ref().unwrap();
+            assert_eq!(armed.phase, TargetPhase::Armed);
+            let boundary = projection::eligible_prefix_boundary(&canonical, "session.one").unwrap();
+            assert_eq!(armed.boundary, boundary);
+            assert_eq!(
+                armed.generation,
+                projection::source_generation(&canonical[..boundary]).unwrap()
             );
         });
     }

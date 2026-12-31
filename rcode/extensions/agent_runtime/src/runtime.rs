@@ -890,6 +890,15 @@ impl ChildInspectionLease {
             (Ok(_), Err(error)) => Err(error),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test(
+        lease: Arc<dyn SessionLease>,
+        standalone: bool,
+        access_guard: Option<OwnedMutexGuard<()>>,
+    ) -> Self {
+        Self { lease, standalone, _access_guard: access_guard }
+    }
 }
 
 struct SessionGate {

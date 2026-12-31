@@ -182,10 +182,15 @@ impl ContextCommand {
         };
         let runtime = scope.require_service::<dyn ContextRuntime>()
             .map_err(|_| pre_execution_failure("context runtime is unavailable"))?;
-        let execution = runtime.open(scope, session, &agent).await
-            .map_err(|_| pre_execution_failure(
-                "context session state is busy or unavailable; retry after the active turn finishes",
-            ))?;
+        let execution = match runtime.open(scope, session, &agent).await {
+            Ok(execution) => execution,
+            Err(CoreError::Cancelled) => return Err(ManualError::Cancelled),
+            Err(_) => {
+                return Err(pre_execution_failure(
+                    "context session state is busy or unavailable; retry after the active turn finishes",
+                ));
+            }
+        };
         let result = crate::planner::manual(execution.as_ref(), action).await;
         if result.is_ok() {
             let event = rcode_protocol::StatusBarUpdatedEvent {
@@ -380,12 +385,16 @@ mod tests {
         open_error: bool,
         fail_close: bool,
         cancel_on_open: bool,
+        open_cancelled: bool,
     }
 
     #[async_trait::async_trait]
     impl ContextRuntime for TestRuntime {
         fn bind_frontend(&self, _: &Scope, _: &Scope) -> CoreResult<()> { Ok(()) }
         async fn open(&self, scope: &Scope, session_id: &SessionId, agent_id: &AgentId) -> CoreResult<Box<dyn ContextExecution>> {
+            if self.open_cancelled {
+                return Err(CoreError::Cancelled);
+            }
             if self.open_error {
                 return Err(CoreError::External {
                     extension: "test_store".into(),
@@ -477,6 +486,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: false,
+                open_cancelled: false,
             });
 
             let compact_prepared = registry.prepare("/compact").unwrap();
@@ -507,6 +517,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: false,
+                open_cancelled: false,
             });
             let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
             let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
@@ -535,6 +546,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: false,
+                open_cancelled: false,
             });
             let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
             let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
@@ -576,6 +588,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: false,
+                open_cancelled: false,
             });
             let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
             let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
@@ -615,6 +628,7 @@ mod tests {
                     open_error: mode == "open",
                     fail_close: mode == "close",
                     cancel_on_open: false,
+                    open_cancelled: false,
                 });
                 let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
                 let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
@@ -652,6 +666,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: false,
+                open_cancelled: false,
             });
             let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
             let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
@@ -689,6 +704,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: false,
+                open_cancelled: false,
             });
             scope.set_local(&keys::AGENT_CONTEXT, AgentContextState {
                 session_id: SessionId("other.session".into()),
@@ -735,6 +751,7 @@ mod tests {
                 open_error: false,
                 fail_close: false,
                 cancel_on_open: true,
+                open_cancelled: false,
             });
             let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
             let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
@@ -748,6 +765,44 @@ mod tests {
                 Err(CoreError::Cancelled) => {}
                 Err(other) => panic!("expected Cancelled, got {other}"),
                 Ok(_) => panic!("expected cancellation"),
+            }
+            assert_single_pair(
+                drain(&mut messages),
+                drain(&mut activities),
+                &operation_id,
+                source,
+                ActivityStatus::Cancelled,
+                "Context operation cancelled",
+                ctx.session_id.clone(),
+            );
+        });
+    }
+
+    #[test]
+    fn compact_cancellation_at_open_publishes_cancelled_not_busy() {
+        block_on(async {
+            let root = Scope::new_root(Default::default());
+            let scope = root.fork();
+            let registry = registry_with_runtime(&root, TestRuntime {
+                messages: settled_messages(&session_id()),
+                summary: Some("unused".into()),
+                open_error: false,
+                fail_close: false,
+                cancel_on_open: false,
+                open_cancelled: true,
+            });
+            let mut messages = scope.event_bus().subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All).unwrap();
+            let mut activities = scope.event_bus().subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All).unwrap();
+            let source = OperationSource::rpc();
+            let ctx = CommandContext { session_id: Some(session_id()), extra: Default::default() };
+            let operation_id = OperationIdIssuer::new().issue().unwrap();
+            let operation = OperationContext::new(operation_id.clone()).with_source(source);
+            let prepared = registry.prepare("/compact").unwrap();
+            let result = registry.execute(&scope, Some(operation), &ctx, prepared).await;
+            match result {
+                Err(CoreError::Cancelled) => {}
+                Err(other) => panic!("expected Cancelled from open, got {other}"),
+                Ok(_) => panic!("expected cancellation from open"),
             }
             assert_single_pair(
                 drain(&mut messages),

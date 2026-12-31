@@ -1,11 +1,15 @@
 //! Trusted execution bridge for context services (`PROTO-API-14`).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
-use rcode_protocol::{keys, AgentId, ContextExecution, ContextManager, ContextRuntime, ContextStatus, LlmRequest, LlmResponse, ModelSpec, NativeCompaction, ProviderRegistry, SessionId, SessionLease, SessionModelConfig, TurnId};
+use rcode_protocol::{keys, AgentBlob, AgentId, ContextExecution, ContextManager, ContextRuntime, ContextStatus, LlmRequest, LlmResponse, ModelSpec, NativeCompaction, ProviderRegistry, SessionId, SessionLease, SessionModelConfig, TurnId};
 use crate::runtime::{ChildInspectionLease, RuntimeCore, SessionHandle, live_session};
 use crate::injection::InjectionQueue;
+use crate::util::lock_or_recover;
 
 /// One live agent execution; its weak queue keeps registry entries from extending turn scope life.
 pub(crate) struct ActiveScope {
@@ -103,11 +107,153 @@ struct NativeAttempt {
 }
 
 
+#[derive(Clone)]
+struct SaveOutcome {
+    result: Result<bool, Arc<CoreError>>,
+}
+
+type SharedSave = futures_util::future::Shared<
+    Pin<Box<dyn Future<Output = SaveOutcome> + Send + 'static>>,
+>;
+
+/// Keeps the execution's access/inspection guard alive while any admitted save settles.
+///
+/// The execution owns the holder and takes the inspection lease only on close; admitted save
+/// futures hold a clone so dropping a caller future never releases the guard mid-write.
+struct InspectionHolder {
+    inspection: Mutex<Option<ChildInspectionLease>>,
+}
+
+impl InspectionHolder {
+    fn new(inspection: ChildInspectionLease) -> Arc<Self> {
+        Arc::new(Self { inspection: Mutex::new(Some(inspection)) })
+    }
+
+    fn take(&self) -> Option<ChildInspectionLease> {
+        lock_or_recover(&self.inspection).take()
+    }
+}
+
+struct SaveState {
+    lease: Arc<dyn SessionLease>,
+    agent: AgentId,
+    inspection: Option<Arc<InspectionHolder>>,
+    saves: Mutex<Vec<SharedSave>>,
+    /// One supervisor task per execution drives admitted saves independently of callers and of
+    /// execution lifetime; dropping this sender closes the queue after all admitted saves drain.
+    sender: Mutex<Option<tokio::sync::mpsc::UnboundedSender<SharedSave>>>,
+}
+
+impl SaveState {
+    fn new(lease: Arc<dyn SessionLease>, agent: AgentId, inspection: Option<Arc<InspectionHolder>>) -> Self {
+        Self {
+            lease,
+            agent,
+            inspection,
+            saves: Mutex::new(Vec::new()),
+            sender: Mutex::new(None),
+        }
+    }
+
+    /// Admits one save synchronously and chains it behind every previously admitted save.
+    fn admit(&self, namespace: &str, expected_revision: Option<u64>, blob: AgentBlob) -> SharedSave {
+        let mut saves = lock_or_recover(&self.saves);
+        let previous = saves.last().cloned();
+        let lease = Arc::clone(&self.lease);
+        let agent = self.agent.clone();
+        let inspection = self.inspection.clone();
+        let namespace = namespace.to_owned();
+        let future = async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let result = lease
+                .save_agent_blob(&agent, &namespace, expected_revision, &blob)
+                .await;
+            // Keep the access guard alive until the admitted lease write has settled.
+            drop(inspection);
+            SaveOutcome { result: result.map_err(Arc::new) }
+        };
+        let future: Pin<Box<dyn Future<Output = SaveOutcome> + Send + 'static>> = Box::pin(future);
+        let shared = future.shared();
+        saves.push(shared.clone());
+        let mut sender = lock_or_recover(&self.sender);
+        if sender.is_none() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SharedSave>();
+            tokio::spawn(async move {
+                while let Some(save) = rx.recv().await {
+                    let _ = save.await;
+                }
+            });
+            *sender = Some(tx);
+        }
+        if let Some(tx) = sender.as_ref() {
+            let _ = tx.send(shared.clone());
+        }
+        shared
+    }
+
+    /// Waits only the saves already admitted, preserving the first failure.
+    async fn settle(&self) -> CoreResult<()> {
+        let saves = lock_or_recover(&self.saves).clone();
+        let mut first_error = None;
+        for save in saves {
+            match save.await.result {
+                Ok(true) => {}
+                Ok(false) => {
+                    if first_error.is_none() {
+                        first_error = Some(save_not_applied_error());
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(clone_save_error(&error));
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+fn save_not_applied_error() -> CoreError {
+    CoreError::External {
+        extension: crate::SOURCE.to_string(),
+        message: "admitted context save was not applied by the session store".to_string(),
+    }
+}
+
+fn clone_save_error(error: &CoreError) -> CoreError {
+    match error {
+        CoreError::External { extension, message } => CoreError::External {
+            extension: extension.clone(),
+            message: message.clone(),
+        },
+        CoreError::Config(message) => CoreError::Config(message.clone()),
+        CoreError::Cancelled => CoreError::Cancelled,
+        CoreError::Timeout { operation, timeout_ms } => CoreError::Timeout {
+            operation: operation.clone(),
+            timeout_ms: *timeout_ms,
+        },
+        CoreError::ServiceMissing(name) => CoreError::ServiceMissing(*name),
+        CoreError::LimitExceeded { resource, limit } => CoreError::LimitExceeded {
+            resource: resource.clone(),
+            limit: *limit,
+        },
+        other => CoreError::External {
+            extension: crate::SOURCE.to_string(),
+            message: other.to_string(),
+        },
+    }
+}
+
 pub(crate) struct TurnContextExecution {
     scope: Scope,
     lease: Arc<dyn SessionLease>,
     agent: AgentId,
-    inspection: Option<ChildInspectionLease>,
+    inspection: Option<Arc<InspectionHolder>>,
+    owns_inspection: bool,
+    saves: Arc<SaveState>,
     native_attempt: Option<NativeAttempt>,
     replay_validator: Option<Arc<ReplayValidator>>,
     native_preparer: Option<Arc<NativeRequestPreparer>>,
@@ -116,7 +262,31 @@ pub(crate) struct TurnContextExecution {
 
 impl TurnContextExecution {
     pub(crate) fn new(scope: Scope, lease: Arc<dyn SessionLease>, agent: AgentId) -> Self {
-        Self { scope, lease, agent, inspection: None, native_attempt: None, replay_validator: None, native_preparer: None, _cancellation_link: None }
+        let saves = Arc::new(SaveState::new(Arc::clone(&lease), agent.clone(), None));
+        Self { scope, lease, agent, inspection: None, owns_inspection: false, saves, native_attempt: None, replay_validator: None, native_preparer: None, _cancellation_link: None }
+    }
+
+    fn from_inspection(
+        scope: Scope,
+        agent: AgentId,
+        inspection: ChildInspectionLease,
+        cancellation_link: Option<CancellationLink>,
+    ) -> Self {
+        let lease = Arc::clone(&inspection.lease);
+        let holder = InspectionHolder::new(inspection);
+        let saves = Arc::new(SaveState::new(Arc::clone(&lease), agent.clone(), Some(Arc::clone(&holder))));
+        Self {
+            scope,
+            lease,
+            agent,
+            inspection: Some(holder),
+            owns_inspection: true,
+            saves,
+            native_attempt: None,
+            replay_validator: None,
+            native_preparer: None,
+            _cancellation_link: cancellation_link,
+        }
     }
 
     pub(crate) fn with_native_attempt(
@@ -125,9 +295,25 @@ impl TurnContextExecution {
         provider: Arc<dyn rcode_protocol::LlmProvider>,
         admission: Arc<rcode_protocol::ProviderAdmission>,
     ) -> Self {
-        let mut execution = Self::new(self.scope.clone(), Arc::clone(&self.lease), self.agent.clone());
-        execution.native_attempt = Some(NativeAttempt { target, provider, admission });
-        execution
+        Self {
+            scope: self.scope.clone(),
+            lease: Arc::clone(&self.lease),
+            agent: self.agent.clone(),
+            inspection: self.inspection.clone(),
+            owns_inspection: false,
+            saves: Arc::clone(&self.saves),
+            native_attempt: Some(NativeAttempt { target, provider, admission }),
+            replay_validator: None,
+            native_preparer: None,
+            _cancellation_link: None,
+        }
+    }
+
+    /// Settles saves already admitted on this execution, surfacing the actual lease outcome.
+    ///
+    /// Idempotent: completed saves retain their outcome for repeated settlement.
+    pub(crate) async fn settle_save(&self) -> CoreResult<()> {
+        self.saves.settle().await
     }
 
     pub(crate) fn with_replay_callbacks(
@@ -153,6 +339,58 @@ impl TurnContextExecution {
             .ok_or_else(|| CoreError::Config("context side-call provider is unavailable".into()))?;
         registry.admit(&admission)
             .ok_or_else(|| CoreError::Config("context side-call provider is unavailable".into()))
+    }
+
+    /// Resolves the pinned request timeout for side calls, preferring the active execution's
+    /// recovery limits and otherwise the scope's pinned configuration snapshot.
+    async fn pinned_request_timeout_ms(&self) -> CoreResult<Option<u64>> {
+        if let Some(recovery) = self.scope.get_inherited(&crate::recovery::RECOVERY_EXECUTION)? {
+            let record = recovery.snapshot().await;
+            return Ok(Some(
+                crate::recovery::EffectiveExecutionLimits::from_settings(&record.settings)
+                    .request_timeout_ms,
+            ));
+        }
+        let Some(runtime) = self.scope.service::<RuntimeContext>()
+            .and_then(|bridge| bridge.0.upgrade())
+        else {
+            return Ok(None);
+        };
+        let config = runtime.read_config_snapshot(&self.scope.config())?;
+        Ok(Some(config.request_timeout_ms))
+    }
+}
+
+const SUMMARY_TIMEOUT_OPERATION: &str = "context.summarize";
+const NATIVE_COMPACTION_TIMEOUT_OPERATION: &str = "context.compact_native";
+
+async fn bounded_side_call<T>(
+    scope: &Scope,
+    operation: &'static str,
+    timeout_ms: Option<u64>,
+    call: impl Future<Output = CoreResult<T>>,
+) -> CoreResult<T> {
+    let bounded = async move {
+        match timeout_ms {
+            Some(timeout_ms) => match tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms),
+                call,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(CoreError::Timeout {
+                    operation: operation.to_string(),
+                    timeout_ms,
+                }),
+            },
+            None => call.await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+        result = bounded => result,
     }
 }
 
@@ -180,12 +418,25 @@ impl ContextExecution for TurnContextExecution {
         if !request.tools.is_empty() {
             return Err(CoreError::Config("context summary requests cannot include tools".into()));
         }
-        let provider = self.provider(target, request)?;
-        tokio::select! {
-            biased;
-            _ = self.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
-            result = provider.complete(&self.scope, request) => result,
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
         }
+        let timeout_ms = self.pinned_request_timeout_ms().await?;
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut request = request.clone();
+        if let Some(timeout_ms) = timeout_ms {
+            request.timeout_ms = Some(timeout_ms);
+        }
+        let provider = self.provider(target, &request)?;
+        bounded_side_call(
+            &self.scope,
+            SUMMARY_TIMEOUT_OPERATION,
+            timeout_ms,
+            provider.complete(&self.scope, &request),
+        )
+        .await
     }
 
     async fn compact_native(&self, target: &ModelSpec, request: &LlmRequest) -> CoreResult<Option<NativeCompaction>> {
@@ -197,12 +448,26 @@ impl ContextExecution for TurnContextExecution {
             return Err(CoreError::Config("native compaction target does not match the captured attempt".into()));
         }
         let provider = &attempt.provider;
-        let Some(capability) = provider.native_continuation() else {
+        if provider.native_continuation().is_none() {
             return Ok(None);
-        };
+        }
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let timeout_ms = self.pinned_request_timeout_ms().await?;
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut source_request = request.clone();
+        if let Some(timeout_ms) = timeout_ms {
+            source_request.timeout_ms = Some(timeout_ms);
+        }
         let preparer = self.native_preparer.as_ref()
             .ok_or_else(|| CoreError::Config("trusted native replay preparation is unavailable".into()))?;
-        let (invocation_scope, prepared_request) = preparer(&self.scope, request, target)?;
+        let (invocation_scope, mut prepared_request) = preparer(&self.scope, &source_request, target)?;
+        if let Some(timeout_ms) = timeout_ms {
+            prepared_request.timeout_ms = Some(timeout_ms);
+        }
         if !invocation_scope.lineage().contains(&self.scope.id()) {
             return Err(CoreError::Config("native replay scope does not descend from the execution scope".into()));
         }
@@ -222,23 +487,13 @@ impl ContextExecution for TurnContextExecution {
         if !Arc::ptr_eq(&admitted, provider) {
             return Err(CoreError::Config("native compaction provider does not match the captured attempt".into()));
         }
-        let compaction = tokio::select! {
-            biased;
-            _ = self.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
-            result = provider.compact_native(&invocation_scope, &prepared_request) => result,
-        }?;
-        if let Some(compaction) = compaction {
-            if compaction.version != 1
-                || compaction.provider != target.provider
-                || compaction.model != target.model
-                || compaction.dialect != capability.dialect
-                || compaction.scope != capability.scope
-            {
-                return Err(CoreError::Config("provider returned a mismatched native compaction binding".into()));
-            }
-            return Ok(Some(compaction));
-        }
-        Ok(None)
+        bounded_side_call(
+            &self.scope,
+            NATIVE_COMPACTION_TIMEOUT_OPERATION,
+            timeout_ms,
+            provider.compact_native(&invocation_scope, &prepared_request),
+        )
+        .await
     }
 
     async fn validate_projection(&self, request: &LlmRequest, projection: &rcode_protocol::ContextProjection) -> CoreResult<()> {
@@ -284,10 +539,31 @@ impl ContextExecution for TurnContextExecution {
         Ok(())
     }
 
+    async fn save_agent_blob(&self, namespace: &str, expected_revision: Option<u64>, blob: AgentBlob) -> CoreResult<bool> {
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        // Admission is synchronous and precedes the first yield; only the admitted shared future
+        // can complete the write even if this caller is dropped.
+        let outcome = self.saves.admit(namespace, expected_revision, blob).await;
+        match outcome.result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(clone_save_error(&error)),
+        }
+    }
+
     async fn close(self: Box<Self>) -> CoreResult<()> {
-        match self.inspection {
-            Some(inspection) => inspection.finish(Ok(())).await,
-            None => Ok(()),
+        let settled = self.settle_save().await;
+        if !self.owns_inspection {
+            return settled;
+        }
+        let Some(inspection) = self.inspection.as_ref().and_then(|holder| holder.take()) else {
+            return settled;
+        };
+        let finished = inspection.finish(Ok(())).await;
+        match (settled, finished) {
+            (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
         }
     }
 }
@@ -374,9 +650,9 @@ impl ContextRuntime for RuntimeContext {
                 return Err(CoreError::Config("context turn lease does not match the active execution".into()));
             }
             let inspection = runtime.borrow_context_lease(&handle, scope, &lease).await?;
-            return Ok(Box::new(TurnContextExecution {
-                scope: actual_scope, lease: inspection.lease.clone(), agent: agent_id.clone(), inspection: Some(inspection), native_attempt: None, replay_validator: None, native_preparer: None, _cancellation_link: None,
-            }));
+            return Ok(Box::new(TurnContextExecution::from_inspection(
+                actual_scope, agent_id.clone(), inspection, None,
+            )));
         }
         let inspection = tokio::select! {
             biased;
@@ -384,9 +660,9 @@ impl ContextRuntime for RuntimeContext {
             result = runtime.acquire_standalone_lease(&handle) => result?,
         };
         let (actual_scope, link) = link_cancellation(scope, &actual_scope);
-        Ok(Box::new(TurnContextExecution {
-            scope: actual_scope, lease: inspection.lease.clone(), agent: agent_id.clone(), inspection: Some(inspection), native_attempt: None, replay_validator: None, native_preparer: None, _cancellation_link: Some(link),
-        }))
+        Ok(Box::new(TurnContextExecution::from_inspection(
+            actual_scope, agent_id.clone(), inspection, Some(link),
+        )))
     }
 
     async fn status(&self, scope: &Scope, session_id: &SessionId, agent_id: &AgentId) -> CoreResult<ContextStatus> {
@@ -425,9 +701,9 @@ impl ContextRuntime for RuntimeContext {
                         continue;
                     }
                 };
-                let execution = TurnContextExecution {
-                    scope: actual_scope.clone(), lease: inspection.lease.clone(), agent: agent_id.clone(), inspection: Some(inspection), native_attempt: None, replay_validator: None, native_preparer: None, _cancellation_link: None,
-                };
+                let execution = TurnContextExecution::from_inspection(
+                    actual_scope.clone(), agent_id.clone(), inspection, None,
+                );
                 let result = tokio::select! {
                     biased;
                     _ = scope.cancellation().cancelled() => Err(CoreError::Cancelled),
@@ -486,6 +762,393 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(None)
         }
+    }
+
+    enum NativeCompactReply {
+        Candidate(NativeCompaction),
+        Error,
+    }
+
+    struct NativeReplyProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        capability: rcode_protocol::NativeContinuationCapability,
+        reply: NativeCompactReply,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::LlmProvider for NativeReplyProvider {
+        fn id(&self) -> &str { "p" }
+        fn native_continuation(&self) -> Option<rcode_protocol::NativeContinuationCapability> {
+            Some(self.capability.clone())
+        }
+        async fn complete(&self, _: &Scope, _: &LlmRequest) -> CoreResult<LlmResponse> {
+            Err(CoreError::Config("unexpected complete call".into()))
+        }
+        async fn stream(&self, _: &Scope, _: &LlmRequest) -> CoreResult<rcode_protocol::LlmEventStream> {
+            Err(CoreError::Config("unexpected stream call".into()))
+        }
+        async fn compact_native(&self, _: &Scope, _: &LlmRequest) -> CoreResult<Option<NativeCompaction>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.reply {
+                NativeCompactReply::Candidate(candidate) => Ok(Some(candidate.clone())),
+                NativeCompactReply::Error => Err(CoreError::External {
+                    extension: "provider-test".to_string(),
+                    message: "native compaction failed".to_string(),
+                }),
+            }
+        }
+    }
+
+    enum ControlledReply {
+        Hang,
+        Immediate(&'static str),
+    }
+
+    struct ControlledProvider {
+        id: &'static str,
+        requests: Arc<Mutex<Vec<LlmRequest>>>,
+        started: Arc<tokio::sync::Notify>,
+        reply: ControlledReply,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::LlmProvider for ControlledProvider {
+        fn id(&self) -> &str { self.id }
+        async fn complete(&self, _: &Scope, request: &LlmRequest) -> CoreResult<LlmResponse> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request.clone());
+            self.started.notify_one();
+            match &self.reply {
+                ControlledReply::Hang => {
+                    std::future::pending::<CoreResult<LlmResponse>>().await
+                }
+                ControlledReply::Immediate(text) => Ok(LlmResponse {
+                    message: rcode_protocol::DialogMessage::assistant(*text, Vec::new(), 0),
+                    finish_reason: rcode_protocol::FinishReason::Stop,
+                    usage: rcode_protocol::TokenUsage::default(),
+                    request_output_duration_ns: None,
+                    extra: Default::default(),
+                }),
+            }
+        }
+        async fn stream(&self, _: &Scope, _: &LlmRequest) -> CoreResult<rcode_protocol::LlmEventStream> {
+            Err(CoreError::Config("unexpected stream call".into()))
+        }
+    }
+
+    fn controlled_provider(
+        id: &'static str,
+        reply: ControlledReply,
+        started: Arc<tokio::sync::Notify>,
+    ) -> (Arc<dyn rcode_protocol::LlmProvider>, Arc<Mutex<Vec<LlmRequest>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn rcode_protocol::LlmProvider> = Arc::new(ControlledProvider {
+            id,
+            requests: requests.clone(),
+            started,
+            reply,
+        });
+        (provider, requests)
+    }
+
+    fn summary_request(target: &ModelSpec) -> LlmRequest {
+        LlmRequest {
+            provider: target.provider.clone(),
+            model: target.model.clone(),
+            system_prompt: None,
+            messages: vec![rcode_protocol::DialogMessage::user("summarize", 0)],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: target.thinking_level.clone(),
+            extra: Default::default(),
+        }
+    }
+
+    struct ContextFixture {
+        _extension: crate::AgentRuntimeExtension,
+        root: Scope,
+        bridge: Arc<RuntimeContext>,
+        runtime: Arc<RuntimeCore>,
+        session_id: SessionId,
+        agent: AgentId,
+        registry: Arc<ProviderRegistry>,
+        owner: rcode_protocol::ProviderOwner,
+    }
+
+    async fn context_fixture(request_timeout_ms: u64) -> ContextFixture {
+        use rcode_core::Extension;
+        use rcode_protocol::{OperationContext, OperationIdIssuer, SessionController};
+
+        let config = crate::config::AgentRuntimeConfig {
+            default_provider: "p".into(),
+            default_model: "m".into(),
+            request_timeout_ms,
+            ..crate::config::AgentRuntimeConfig::default()
+        };
+        let mut document = rcode_core::ConfigDocument::new();
+        document.insert(
+            "agent_runtime".into(),
+            serde_json::to_value(&config).unwrap(),
+        );
+        let root = Scope::new_root(document);
+        let registry = Arc::new(ProviderRegistry::new(&root));
+        root.register_service::<ProviderRegistry>(registry.clone()).unwrap();
+        let owner = registry
+            .claim_owner(
+                "test",
+                rcode_protocol::ProviderDeclaration::physical(|_| {
+                    Ok(vec![
+                        ("p".into(), "p".into()),
+                        ("q".into(), "q".into()),
+                    ])
+                }),
+            )
+            .unwrap();
+        let extension = crate::AgentRuntimeExtension::new();
+        extension.init(&root).await.unwrap();
+        root.config_store().freeze_startup().unwrap();
+        extension.post_init(&root).await.unwrap();
+        registry.publish_initial().unwrap();
+        let controller = root.require_service::<dyn SessionController>().unwrap();
+        let session = controller
+            .create_session(
+                OperationContext::new(OperationIdIssuer::new().issue().unwrap()),
+                None,
+                Vec::new(),
+                Default::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .outcome;
+        let session_id = session.session_id;
+        let agent = AgentId::new(format!("{}.agent-0", session_id.0));
+        let bridge = root.require_service::<RuntimeContext>().unwrap();
+        let runtime = bridge.0.upgrade().unwrap();
+        ContextFixture {
+            _extension: extension,
+            root,
+            bridge,
+            runtime,
+            session_id,
+            agent,
+            registry,
+            owner,
+        }
+    }
+
+    #[tokio::test]
+    async fn ctx_summary_timeout_manual_standalone_propagates_and_enforces_pinned_limit() {
+        let fixture = context_fixture(100).await;
+        let (provider, requests) = controlled_provider(
+            "p",
+            ControlledReply::Hang,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        fixture.owner.replace_all(fixture.registry.generation(), vec![provider]).unwrap();
+        let target = ModelSpec::parse("p/m:default").unwrap();
+        let request = summary_request(&target);
+        let execution = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture.bridge.open(&fixture.root, &fixture.session_id, &fixture.agent),
+        )
+        .await
+        .expect("standalone open must be bounded")
+        .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execution.summarize(&target, &request),
+        )
+        .await
+        .expect("summary timeout must be enforced independently of the provider");
+        assert!(
+            matches!(result, Err(CoreError::Timeout { timeout_ms: 100, .. })),
+            "unexpected summary result: {result:?}"
+        );
+        let requests = requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeout_ms, Some(100));
+        drop(requests);
+        execution.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctx_summary_timeout_preserves_cancellation() {
+        let fixture = context_fixture(2_000).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (provider, _) = controlled_provider("p", ControlledReply::Hang, started.clone());
+        fixture.owner.replace_all(fixture.registry.generation(), vec![provider]).unwrap();
+        let request_scope = fixture.root.fork();
+        fixture.bridge.bind_frontend(&fixture.root, &request_scope).unwrap();
+        let execution = fixture
+            .bridge
+            .open(&request_scope, &fixture.session_id, &fixture.agent)
+            .await
+            .unwrap();
+        let target = ModelSpec::parse("p/m:default").unwrap();
+        let task = tokio::spawn(async move {
+            let request = summary_request(&target);
+            let result = execution.summarize(&target, &request).await;
+            let _ = execution.close().await;
+            result
+        });
+        started.notified().await;
+        request_scope.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancellation must win before the 2s request timeout")
+            .unwrap();
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn ctx_summary_timeout_active_borrowed_uses_pinned_execution_limit() {
+        let fixture = context_fixture(5_000).await;
+        let (provider, requests) = controlled_provider(
+            "p",
+            ControlledReply::Hang,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        fixture.owner.replace_all(fixture.registry.generation(), vec![provider]).unwrap();
+        let handle = live_session(&fixture.runtime, &fixture.session_id).unwrap();
+        let turn_id = TurnId::new("context-summary-timeout");
+        fixture.runtime.prepare_worker_turn(&handle, &turn_id);
+        let lease = fixture
+            .runtime
+            .resolve_store()
+            .lease_session(&fixture.session_id)
+            .await
+            .unwrap();
+        fixture
+            .runtime
+            .set_worker_turn_lease(&handle, &turn_id, Some(lease.clone()));
+        let turn_scope = handle.agent_scope.fork_pinned();
+        turn_scope.set_local(
+            &keys::TURN_STATE,
+            rcode_protocol::TurnState {
+                session_id: fixture.session_id.clone(),
+                agent_id: fixture.agent.clone(),
+                turn_id: turn_id.clone(),
+                iteration: 0,
+                provider: "p".into(),
+                model: "m".into(),
+                started_at_ms: 0,
+            },
+        );
+        turn_scope.set_local(
+            &crate::runtime_state::RUNTIME_SESSION_LEASE,
+            lease.clone(),
+        );
+        let agent_context = handle
+            .agent_scope
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .unwrap()
+            .unwrap();
+        let target = ModelSpec::parse("p/m:default").unwrap();
+        crate::recovery::prepare_root_turn(
+            &lease,
+            &turn_scope,
+            &fixture.session_id,
+            &agent_context,
+            vec![target.clone()],
+            None,
+            None,
+            None,
+            100,
+            5_000,
+            2,
+            5_000,
+            4,
+            Arc::new(rcode_protocol::AgentMailbox::new(4)),
+        )
+        .await
+        .unwrap();
+        let (queue, guard) = handle.open_injections(&turn_scope, &fixture.agent);
+        let execution = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture.bridge.open(&turn_scope, &fixture.session_id, &fixture.agent),
+        )
+        .await
+        .expect("active borrowed open must not wait")
+        .unwrap();
+        let request = summary_request(&target);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execution.summarize(&target, &request),
+        )
+        .await
+        .expect("active borrowed summary must obey the pinned execution timeout");
+        assert!(
+            matches!(result, Err(CoreError::Timeout { timeout_ms: 100, .. })),
+            "unexpected summary result: {result:?}"
+        );
+        let requests = requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeout_ms, Some(100));
+        drop(requests);
+        execution.close().await.unwrap();
+        assert!(
+            lease.load_messages(&fixture.agent).await.is_ok(),
+            "closing a borrowed execution must not release the turn lease"
+        );
+        queue.close();
+        drop(guard);
+        fixture.runtime.set_worker_turn_lease(&handle, &turn_id, None);
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctx_summary_timeout_preserves_ordered_candidate_fallback() {
+        let fixture = context_fixture(100).await;
+        let (primary, primary_requests) = controlled_provider(
+            "p",
+            ControlledReply::Hang,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (fallback, fallback_requests) = controlled_provider(
+            "q",
+            ControlledReply::Immediate("fallback summary"),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        fixture
+            .owner
+            .replace_all(fixture.registry.generation(), vec![primary, fallback])
+            .unwrap();
+        let execution = fixture
+            .bridge
+            .open(&fixture.root, &fixture.session_id, &fixture.agent)
+            .await
+            .unwrap();
+        let primary_target = ModelSpec::parse("p/m:default").unwrap();
+        let fallback_target = ModelSpec::parse("q/m:default").unwrap();
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execution.summarize(&primary_target, &summary_request(&primary_target)),
+        )
+        .await
+        .expect("first candidate timeout must be bounded");
+        assert!(matches!(first, Err(CoreError::Timeout { timeout_ms: 100, .. })));
+        let second = execution
+            .summarize(&fallback_target, &summary_request(&fallback_target))
+            .await
+            .unwrap();
+        assert_eq!(second.message.content, "fallback summary");
+        assert_eq!(
+            primary_requests.lock().unwrap_or_else(|e| e.into_inner())[0].timeout_ms,
+            Some(100)
+        );
+        assert_eq!(
+            fallback_requests.lock().unwrap_or_else(|e| e.into_inner())[0].timeout_ms,
+            Some(100)
+        );
+        execution.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -552,6 +1215,122 @@ mod tests {
         let unsupported_execution = execution.with_native_attempt(target.clone(), unsupported, admission);
         assert!(unsupported_execution.compact_native(&target, &request).await.unwrap().is_none());
         assert_eq!(unsupported_calls.load(Ordering::SeqCst), 0);
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctx_acc_03_native_compaction_returns_candidate_for_runtime_validation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = Scope::new_root(Default::default());
+        let registry = Arc::new(ProviderRegistry::new(&root));
+        root.register_service::<ProviderRegistry>(registry.clone()).unwrap();
+        let owner = registry.claim_owner("native-validation-test", rcode_protocol::ProviderDeclaration::physical(
+            |_| Ok(vec![("p".into(), "p".into())]),
+        )).unwrap();
+        root.config_store().freeze_startup().unwrap();
+        registry.publish_initial().unwrap();
+        let store = InMemorySessionStore::new();
+        let session = SessionId::new("native-validation");
+        store.create_session(SessionMeta {
+            session_id: session.clone(), title: None, directory: None, created_at_ms: 1,
+            tags: Vec::new(), metadata: Default::default(), extra: Default::default(),
+        }).await.unwrap();
+        let lease = store.lease_session(&session).await.unwrap();
+        let target = ModelSpec::parse("p/model:default").unwrap();
+        let request = LlmRequest {
+            provider: "p".into(), model: "model".into(), system_prompt: None, messages: Vec::new(),
+            tools: Vec::new(), temperature: None, max_tokens: None, timeout_ms: None,
+            streaming_timeout_ms: None, max_retries: None, thinking_level: None, extra: Default::default(),
+        };
+        let capability = rcode_protocol::NativeContinuationCapability {
+            dialect: rcode_protocol::NativeContinuationDialect::OpenaiResponses,
+            scope: "native-test".into(),
+        };
+        let validator_capability = capability.clone();
+        let validator_target = target.clone();
+        let validator: Arc<ReplayValidator> = Arc::new(move |request, projection| {
+            let native = projection.native.as_ref()
+                .ok_or_else(|| CoreError::Config("native validation requires a candidate".into()))?;
+            if native.version != 1
+                || request.provider != validator_target.provider
+                || request.model != validator_target.model
+                || native.provider != validator_target.provider
+                || native.model != validator_target.model
+                || validator_capability.scope.is_empty()
+                || native.scope != validator_capability.scope
+                || native.dialect != validator_capability.dialect
+            {
+                return Err(CoreError::Config(
+                    "native compaction does not match the physical provider capability".into(),
+                ));
+            }
+            Ok(())
+        });
+        let preparer: Arc<NativeRequestPreparer> = Arc::new(
+            |scope: &Scope, request: &LlmRequest, _: &ModelSpec| Ok((scope.fork(), request.clone())),
+        );
+        for candidate in [
+            NativeCompaction {
+                version: 1, provider: "p".into(), model: "model".into(),
+                dialect: capability.dialect, scope: "wrong-scope".into(),
+                source_prefix: "0".repeat(64), payload: serde_json::json!([]),
+            },
+            NativeCompaction {
+                version: 1, provider: "p".into(), model: "model".into(),
+                dialect: rcode_protocol::NativeContinuationDialect::AnthropicMessages,
+                scope: "native-test".into(),
+                source_prefix: "0".repeat(64), payload: serde_json::json!([]),
+            },
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider: Arc<dyn rcode_protocol::LlmProvider> = Arc::new(NativeReplyProvider {
+                calls: calls.clone(),
+                capability: capability.clone(),
+                reply: NativeCompactReply::Candidate(candidate.clone()),
+            });
+            owner.replace_all(registry.generation(), vec![provider.clone()]).unwrap();
+            let admission = Arc::new(registry.capture_owners("p", "p").unwrap());
+            let mut execution = TurnContextExecution::new(
+                root.clone(), lease.clone(), AgentId::new("native-validation.agent-0"),
+            ).with_native_attempt(target.clone(), provider, admission);
+            execution.with_replay_callbacks(validator.clone(), preparer.clone());
+            let returned = execution.compact_native(&target, &request).await
+                .expect("provider candidate must not be pre-rejected as a provider error")
+                .expect("mismatched candidate must be returned as a typed candidate");
+            assert_eq!(returned, candidate);
+            let projection = rcode_protocol::ContextProjection {
+                messages: request.messages.clone(),
+                native: Some(returned),
+            };
+            assert!(
+                execution.validate_projection(&request, &projection).await.is_err(),
+                "runtime validation must terminal-reject the mismatched candidate"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn rcode_protocol::LlmProvider> = Arc::new(NativeReplyProvider {
+            calls: calls.clone(),
+            capability,
+            reply: NativeCompactReply::Error,
+        });
+        owner.replace_all(registry.generation(), vec![provider.clone()]).unwrap();
+        let admission = Arc::new(registry.capture_owners("p", "p").unwrap());
+        let mut execution = TurnContextExecution::new(
+            root, lease.clone(), AgentId::new("native-validation.agent-0"),
+        ).with_native_attempt(target.clone(), provider, admission);
+        execution.with_replay_callbacks(validator, preparer);
+        let error = execution.compact_native(&target, &request).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                CoreError::External { extension, message }
+                    if extension.as_str() == "provider-test"
+                        && message.as_str() == "native compaction failed"
+            ),
+            "ordinary provider failure must stay an error: {error:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         lease.release().await.unwrap();
     }
 
@@ -850,5 +1629,496 @@ mod tests {
             assert!(execution.validate_projection(&request, &projection).await.is_err());
         }
         lease.release().await.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum SaveReply {
+        Applied,
+        Unsupported,
+        Conflict,
+    }
+
+    struct ControlledSaveLease {
+        session: SessionId,
+        reply: SaveReply,
+        block: std::sync::atomic::AtomicBool,
+        started: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+        calls: Mutex<Vec<(String, Option<u64>, AgentBlob)>>,
+        active: std::sync::atomic::AtomicBool,
+        releases: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ControlledSaveLease {
+        fn new(session: &str, reply: SaveReply) -> Arc<Self> {
+            Arc::new(Self {
+                session: SessionId::new(session),
+                reply,
+                block: std::sync::atomic::AtomicBool::new(false),
+                started: tokio::sync::Notify::new(),
+                gate: tokio::sync::Notify::new(),
+                calls: Mutex::new(Vec::new()),
+                active: std::sync::atomic::AtomicBool::new(true),
+                releases: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn block(&self) {
+            self.block.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn unblock(&self) {
+            self.block.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn release_gate(&self) {
+            self.gate.notify_one();
+        }
+
+        fn calls(&self) -> Vec<(String, Option<u64>, AgentBlob)> {
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn release_count(&self) -> usize {
+            self.releases.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for ControlledSaveLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session
+        }
+
+        async fn save_agent_blob(
+            &self,
+            _agent_id: &AgentId,
+            namespace: &str,
+            expected_revision: Option<u64>,
+            blob: &AgentBlob,
+        ) -> CoreResult<bool> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((namespace.to_owned(), expected_revision, blob.clone()));
+            self.started.notify_one();
+            if self.block.load(std::sync::atomic::Ordering::SeqCst) {
+                self.gate.notified().await;
+            }
+            if !self.active.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(CoreError::External {
+                    extension: "session_store".to_string(),
+                    message: "session lease was released".to_string(),
+                });
+            }
+            match self.reply {
+                SaveReply::Applied => Ok(true),
+                SaveReply::Unsupported => Ok(false),
+                SaveReply::Conflict => Err(CoreError::External {
+                    extension: "session_store".to_string(),
+                    message: "agent blob revision conflict".to_string(),
+                }),
+            }
+        }
+
+        async fn append_message(&self, _: &AgentId, _: rcode_protocol::DialogMessage) -> CoreResult<()> {
+            Err(CoreError::Config("append is unsupported in test lease".into()))
+        }
+
+        async fn load_messages(&self, _: &AgentId) -> CoreResult<Vec<rcode_protocol::DialogMessage>> {
+            if self.active.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Vec::new())
+            } else {
+                Err(CoreError::External {
+                    extension: "session_store".to_string(),
+                    message: "session lease was released".to_string(),
+                })
+            }
+        }
+
+        async fn fork_messages(&self, _: &AgentId, _: &AgentId) -> CoreResult<()> {
+            Err(CoreError::Config("fork is unsupported in test lease".into()))
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            self.releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.active.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn save_blob(revision: u64) -> AgentBlob {
+        AgentBlob { version: 1, revision, payload: vec![revision as u8] }
+    }
+
+    struct DropProbeState {
+        started: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+        completed: tokio::sync::Notify,
+        lease_dropped: std::sync::atomic::AtomicBool,
+        explicit_releases: std::sync::atomic::AtomicUsize,
+    }
+
+    struct DropProbeLease {
+        session: SessionId,
+        state: Arc<DropProbeState>,
+    }
+
+    impl Drop for DropProbeLease {
+        fn drop(&mut self) {
+            self.state
+                .lease_dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for DropProbeLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session
+        }
+
+        async fn save_agent_blob(
+            &self,
+            _: &AgentId,
+            _: &str,
+            _: Option<u64>,
+            _: &AgentBlob,
+        ) -> CoreResult<bool> {
+            self.state.started.notify_one();
+            self.state.gate.notified().await;
+            self.state.completed.notify_one();
+            Ok(true)
+        }
+
+        async fn append_message(&self, _: &AgentId, _: rcode_protocol::DialogMessage) -> CoreResult<()> {
+            Err(CoreError::Config("append is unsupported in test lease".into()))
+        }
+
+        async fn load_messages(&self, _: &AgentId) -> CoreResult<Vec<rcode_protocol::DialogMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn fork_messages(&self, _: &AgentId, _: &AgentId) -> CoreResult<()> {
+            Err(CoreError::Config("fork is unsupported in test lease".into()))
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            self.state
+                .explicit_releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn admit_and_drop_save(
+        execution: &TurnContextExecution,
+        lease: &ControlledSaveLease,
+        expected_revision: Option<u64>,
+        revision: u64,
+    ) {
+        let mut save = Box::pin(execution.save_agent_blob(
+            "context_management",
+            expected_revision,
+            save_blob(revision),
+        ));
+        tokio::select! {
+            biased;
+            result = &mut save => panic!("save unexpectedly completed while blocked: {result:?}"),
+            _ = lease.started.notified() => {}
+        }
+    }
+
+    async fn inspection_execution(
+        lease: Arc<ControlledSaveLease>,
+        standalone: bool,
+    ) -> (TurnContextExecution, Arc<tokio::sync::Mutex<()>>) {
+        let access = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = access.clone().lock_owned().await;
+        let agent = AgentId::new(format!("{}.agent-0", lease.session.0));
+        let inspection = ChildInspectionLease::test(lease, standalone, Some(guard));
+        let execution = TurnContextExecution::from_inspection(
+            Scope::new_root(Default::default()),
+            agent,
+            inspection,
+            None,
+        );
+        (execution, access)
+    }
+
+    #[tokio::test]
+    async fn ctx_api_14_save_cancellation_settles_admitted_cas_success_without_manager_wait() {
+        let scope = Scope::new_root(Default::default());
+        let lease = ControlledSaveLease::new("save-success", SaveReply::Applied);
+        lease.block();
+        let execution = TurnContextExecution::new(
+            scope.clone(),
+            lease.clone(),
+            AgentId::new("save-success.agent-0"),
+        );
+        {
+            let manager = async {
+                let mut save = Box::pin(execution.save_agent_blob(
+                    "context_management",
+                    None,
+                    save_blob(1),
+                ));
+                tokio::select! {
+                    biased;
+                    result = &mut save => panic!("save unexpectedly completed while blocked: {result:?}"),
+                    _ = lease.started.notified() => {}
+                }
+                drop(save);
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(manager);
+            tokio::select! {
+                biased;
+                result = &mut manager => panic!("manager unexpectedly completed: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        scope.cancel();
+        let mut settle = Box::pin(execution.settle_save());
+        tokio::select! {
+            biased;
+            result = &mut settle => panic!("settle finished before the admitted save: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(lease.calls().len(), 1);
+        lease.release_gate();
+        tokio::time::timeout(std::time::Duration::from_secs(1), settle)
+            .await
+            .expect("settle must finish once the admitted save completes")
+            .expect("admitted save settlement must succeed");
+        execution.settle_save().await.unwrap();
+        assert_eq!(lease.calls().len(), 1, "settling must not repeat the write");
+    }
+
+    #[tokio::test]
+    async fn ctx_api_14_save_cancellation_surfaces_error_and_false_outcomes() {
+        for (reply, expected_message) in [
+            (SaveReply::Conflict, Some("agent blob revision conflict")),
+            (SaveReply::Unsupported, None),
+        ] {
+            let scope = Scope::new_root(Default::default());
+            let lease = ControlledSaveLease::new("save-outcome", reply);
+            lease.block();
+            let execution = TurnContextExecution::new(
+                scope.clone(),
+                lease.clone(),
+                AgentId::new("save-outcome.agent-0"),
+            );
+            admit_and_drop_save(&execution, &lease, None, 1).await;
+            scope.cancel();
+            lease.unblock();
+            lease.release_gate();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(1), execution.settle_save())
+                .await
+                .expect("settle must be bounded by the admitted save")
+                .unwrap_err();
+            match expected_message {
+                Some(message) => assert!(
+                    matches!(&error, CoreError::External { message: actual, .. } if actual.as_str() == message),
+                    "unexpected lease error: {error:?}"
+                ),
+                None => assert!(
+                    matches!(&error, CoreError::External { message, .. } if message.contains("not applied")),
+                    "unexpected unsupported-save error: {error:?}"
+                ),
+            }
+            assert!(
+                execution.settle_save().await.is_err(),
+                "repeated settlement must preserve the failure"
+            );
+        }
+
+        let lease = ControlledSaveLease::new("save-false-direct", SaveReply::Unsupported);
+        let execution = TurnContextExecution::new(
+            Scope::new_root(Default::default()),
+            lease,
+            AgentId::new("save-false-direct.agent-0"),
+        );
+        assert!(!execution
+            .save_agent_blob("context_management", None, save_blob(1))
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn ctx_api_14_save_pre_cancel_rejects_without_admission() {
+        let scope = Scope::new_root(Default::default());
+        let lease = ControlledSaveLease::new("save-pre-cancel", SaveReply::Applied);
+        let execution = TurnContextExecution::new(
+            scope.clone(),
+            lease.clone(),
+            AgentId::new("save-pre-cancel.agent-0"),
+        );
+        let pending = execution.save_agent_blob("context_management", None, save_blob(1));
+        scope.cancel();
+        assert!(matches!(pending.await, Err(CoreError::Cancelled)));
+        assert!(lease.calls().is_empty());
+        assert!(execution.settle_save().await.is_ok());
+        assert!(matches!(
+            execution.save_agent_blob("context_management", None, save_blob(1)).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(lease.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ctx_api_14_sequential_saves_chain_behind_admitted_save() {
+        let scope = Scope::new_root(Default::default());
+        let lease = ControlledSaveLease::new("save-sequential", SaveReply::Applied);
+        lease.block();
+        let execution = TurnContextExecution::new(
+            scope.clone(),
+            lease.clone(),
+            AgentId::new("save-sequential.agent-0"),
+        );
+        admit_and_drop_save(&execution, &lease, None, 1).await;
+        {
+            let mut second = Box::pin(execution.save_agent_blob(
+                "context_management",
+                Some(1),
+                save_blob(2),
+            ));
+            tokio::select! {
+                biased;
+                result = &mut second => panic!("second save bypassed the admitted first save: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(lease.calls().len(), 1, "second save must wait for the first admitted save");
+        lease.unblock();
+        lease.release_gate();
+        tokio::time::timeout(std::time::Duration::from_secs(1), execution.settle_save())
+            .await
+            .expect("both admitted saves must settle")
+            .unwrap();
+        let calls = lease.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, None);
+        assert_eq!(calls[1].1, Some(1));
+        assert_eq!(calls[0].0, "context_management");
+        assert_eq!(calls[1].0, "context_management");
+    }
+
+    #[tokio::test]
+    async fn ctx_api_14_admitted_save_completes_after_last_execution_drops() {
+        let state = Arc::new(DropProbeState {
+            started: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+            completed: tokio::sync::Notify::new(),
+            lease_dropped: std::sync::atomic::AtomicBool::new(false),
+            explicit_releases: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let lease: Arc<dyn SessionLease> = Arc::new(DropProbeLease {
+            session: SessionId::new("save-drop"),
+            state: Arc::clone(&state),
+        });
+        let access = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = access.clone().lock_owned().await;
+        let inspection = ChildInspectionLease::test(lease, true, Some(guard));
+        let execution = TurnContextExecution::from_inspection(
+            Scope::new_root(Default::default()),
+            AgentId::new("save-drop.agent-0"),
+            inspection,
+            None,
+        );
+        {
+            let manager = async {
+                let mut save = Box::pin(execution.save_agent_blob(
+                    "context_management",
+                    None,
+                    save_blob(1),
+                ));
+                tokio::select! {
+                    biased;
+                    result = &mut save => panic!("save unexpectedly completed while blocked: {result:?}"),
+                    _ = state.started.notified() => {}
+                }
+                drop(save);
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(manager);
+            tokio::select! {
+                biased;
+                result = &mut manager => panic!("manager unexpectedly completed: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        drop(execution);
+        assert!(
+            access.try_lock().is_err(),
+            "an admitted save must retain the access guard after the last execution drops"
+        );
+        assert!(
+            !state.lease_dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "an admitted save must retain the lease after the last execution drops"
+        );
+        state.gate.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), state.completed.notified())
+            .await
+            .expect("an admitted save must complete independently of the dropped execution");
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if access.try_lock().is_ok()
+                    && state.lease_dropped.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a completed admitted save must drop its retained guard and last lease handle");
+        assert_eq!(
+            state.explicit_releases.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dropping the last handle must release without a second explicit release"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctx_api_14_close_settles_admitted_save_before_releasing_standalone_lease() {
+        for standalone in [false, true] {
+            let lease = ControlledSaveLease::new(
+                if standalone { "save-close-standalone" } else { "save-close-borrowed" },
+                SaveReply::Applied,
+            );
+            lease.block();
+            let agent = AgentId::new(format!("{}.agent-0", lease.session.0));
+            let (execution, access) = inspection_execution(lease.clone(), standalone).await;
+            admit_and_drop_save(&execution, &lease, None, 1).await;
+            lease.unblock();
+            let mut close = Box::pin(Box::new(execution).close());
+            tokio::select! {
+                biased;
+                result = &mut close => panic!("close finished before the admitted save settled: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(
+                access.try_lock().is_err(),
+                "the access guard must stay held while the admitted save is blocked"
+            );
+            assert_eq!(lease.release_count(), 0);
+            lease.release_gate();
+            tokio::time::timeout(std::time::Duration::from_secs(1), close)
+                .await
+                .expect("close must be bounded by the admitted save")
+                .unwrap();
+            assert_eq!(lease.calls().len(), 1);
+            assert_eq!(lease.release_count(), if standalone { 1 } else { 0 });
+            assert!(
+                access.try_lock().is_ok(),
+                "close must release the access guard after settlement"
+            );
+            assert_eq!(
+                lease.load_messages(&agent).await.is_ok(),
+                !standalone,
+                "a borrowed lease must remain active after close"
+            );
+        }
     }
 }

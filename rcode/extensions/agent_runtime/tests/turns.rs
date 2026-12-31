@@ -7776,10 +7776,13 @@ impl LlmProvider for OverflowStreamProvider {
 enum OverflowProjectionBehavior {
     Compacted,
     DuplicateMessageId,
+    Unavailable,
+    UnavailableOnce,
+    Error,
+    Cancelled,
 }
 
 struct OverflowRecoveryManager {
-    enabled: bool,
     behavior: OverflowProjectionBehavior,
     before_calls: AtomicUsize,
     overflow_calls: AtomicUsize,
@@ -7834,11 +7837,20 @@ impl rcode_protocol::ContextManager for OverflowRecoveryManager {
         _target: &rcode_protocol::ModelSpec,
         _effective_window: Option<u64>,
     ) -> CoreResult<Option<rcode_protocol::ContextProjection>> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        self.overflow_calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.overflow_calls.fetch_add(1, Ordering::SeqCst);
         self.overflow_requests.lock().unwrap().push(request.clone());
+        match self.behavior {
+            OverflowProjectionBehavior::Unavailable => return Ok(None),
+            OverflowProjectionBehavior::UnavailableOnce if call == 0 => return Ok(None),
+            OverflowProjectionBehavior::Error => {
+                return Err(CoreError::External {
+                    extension: "overflow-tests".to_string(),
+                    message: "simulated overflow manager error".to_string(),
+                })
+            }
+            OverflowProjectionBehavior::Cancelled => return Err(CoreError::Cancelled),
+            _ => {}
+        }
         let canonical = execution
             .lease()
             .load_messages(execution.agent_id())
@@ -7848,7 +7860,7 @@ impl rcode_protocol::ContextManager for OverflowRecoveryManager {
             .unwrap()
             .push(canonical.len());
         let messages = match self.behavior {
-            OverflowProjectionBehavior::Compacted => {
+            OverflowProjectionBehavior::Compacted | OverflowProjectionBehavior::UnavailableOnce => {
                 vec![DialogMessage::user("compacted overflow context", 1)]
             }
             OverflowProjectionBehavior::DuplicateMessageId => {
@@ -7858,6 +7870,9 @@ impl rcode_protocol::ContextManager for OverflowRecoveryManager {
                 messages.push(duplicate);
                 messages
             }
+            OverflowProjectionBehavior::Unavailable
+            | OverflowProjectionBehavior::Error
+            | OverflowProjectionBehavior::Cancelled => unreachable!(),
         };
         Ok(Some(rcode_protocol::ContextProjection {
             messages,
@@ -7873,29 +7888,13 @@ struct OverflowRecoveryFixture {
     executor: Arc<FakeExecutor>,
 }
 
-fn overflow_fixture(
+fn overflow_fixture_with_script(
     behavior: OverflowProjectionBehavior,
-    second_attempt_overflows: bool,
-    progress: OverflowProgress,
+    script: Arc<dyn Fn(usize) -> OverflowProviderCall + Send + Sync>,
 ) -> OverflowRecoveryFixture {
-    let provider = OverflowStreamProvider::new(
-        "overflow-primary",
-        Arc::new(move |index| match index {
-            0 => OverflowProviderCall::Respond(common::tool_response(
-                "checking before overflow",
-                vec![common::tool_call("overflow-tool-call", "lookup", &[])],
-            )),
-            1 => OverflowProviderCall::Overflow(progress),
-            2 if second_attempt_overflows => {
-                OverflowProviderCall::Overflow(OverflowProgress::Text)
-            }
-            2 => OverflowProviderCall::Respond(common::text_response("recovered answer")),
-            _ => OverflowProviderCall::Respond(common::text_response("unexpected extra call")),
-        }),
-    );
+    let provider = OverflowStreamProvider::new("overflow-primary", script);
     let fallback = FakeProvider::new("overflow-fallback", text_responder("fallback:"));
     let manager = Arc::new(OverflowRecoveryManager {
-        enabled: true,
         behavior,
         before_calls: AtomicUsize::new(0),
         overflow_calls: AtomicUsize::new(0),
@@ -7918,14 +7917,38 @@ fn overflow_fixture(
     }
 }
 
-async fn start_overflow_recovery_harness(
+fn overflow_fixture(
+    behavior: OverflowProjectionBehavior,
+    second_attempt_overflows: bool,
+    progress: OverflowProgress,
+) -> OverflowRecoveryFixture {
+    overflow_fixture_with_script(
+        behavior,
+        Arc::new(move |index| match index {
+            0 => OverflowProviderCall::Respond(common::tool_response(
+                "checking before overflow",
+                vec![common::tool_call("overflow-tool-call", "lookup", &[])],
+            )),
+            1 => OverflowProviderCall::Overflow(progress),
+            2 if second_attempt_overflows => {
+                OverflowProviderCall::Overflow(OverflowProgress::Text)
+            }
+            2 => OverflowProviderCall::Respond(common::text_response("recovered answer")),
+            _ => OverflowProviderCall::Respond(common::text_response("unexpected extra call")),
+        }),
+    )
+}
+
+async fn start_overflow_recovery_harness_with(
     fixture: &OverflowRecoveryFixture,
+    max_retries: u32,
+    register_manager: bool,
 ) -> Harness {
     let config = AgentRuntimeConfig {
         default_provider: "overflow-primary".to_string(),
         default_model: "model".to_string(),
         fallback_models: vec!["overflow-fallback/model:default".to_string()],
-        max_retries: 0,
+        max_retries,
         stream_responses: true,
         ..AgentRuntimeConfig::default()
     };
@@ -7936,12 +7959,18 @@ async fn start_overflow_recovery_harness(
     Harness::start(&config, move |root, providers, _tools| {
         providers.declare_provider(provider);
         providers.declare_provider(as_provider(fallback));
-        root.register_service::<dyn rcode_protocol::ContextManager>(manager)
-            .unwrap();
+        if register_manager {
+            root.register_service::<dyn rcode_protocol::ContextManager>(manager)
+                .unwrap();
+        }
         root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
             .unwrap();
     })
     .await
+}
+
+async fn start_overflow_recovery_harness(fixture: &OverflowRecoveryFixture) -> Harness {
+    start_overflow_recovery_harness_with(fixture, 0, true).await
 }
 
 async fn assert_overflow_recovers_once(progress: OverflowProgress) {
@@ -8140,6 +8169,1138 @@ async fn context_overflow_invalid_projection_is_rejected_before_retry() {
         assert_eq!(fixture.provider.call_count(), 2);
         assert_eq!(fixture.fallback.call_count(), 0);
         assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_without_context_manager_preserves_bounded_fallback() {
+    within(async {
+        let fixture = overflow_fixture(
+            OverflowProjectionBehavior::Compacted,
+            false,
+            OverflowProgress::PartialToolFragment,
+        );
+        let harness = start_overflow_recovery_harness_with(&fixture, 0, false).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-absent-manager"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            result.outcome.final_content.as_deref(),
+            Some("fallback:run the lookup then answer")
+        );
+        assert_eq!(fixture.provider.call_count(), 2);
+        assert_eq!(fixture.fallback.call_count(), 1);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_with_unavailable_projection_uses_bounded_retry_and_fallback() {
+    within(async {
+        let script: Arc<dyn Fn(usize) -> OverflowProviderCall + Send + Sync> =
+            Arc::new(|index| match index {
+                0 => OverflowProviderCall::Respond(common::tool_response(
+                    "checking before overflow",
+                    vec![common::tool_call("overflow-tool-call", "lookup", &[])],
+                )),
+                1 | 2 => OverflowProviderCall::Overflow(OverflowProgress::PartialToolFragment),
+                _ => OverflowProviderCall::Respond(common::text_response("unexpected extra call")),
+            });
+        let fixture =
+            overflow_fixture_with_script(OverflowProjectionBehavior::Unavailable, script);
+        let harness = start_overflow_recovery_harness_with(&fixture, 1, true).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-unavailable-projection"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            result.outcome.final_content.as_deref(),
+            Some("fallback:run the lookup then answer")
+        );
+        // Initial attempt plus max_retries=1 on the primary, then one bounded fallback candidate.
+        assert_eq!(fixture.provider.call_count(), 3);
+        assert_eq!(fixture.fallback.call_count(), 1);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_with_unavailable_projection_preserves_progress_without_retry() {
+    within(async {
+        let fixture = overflow_fixture(
+            OverflowProjectionBehavior::Unavailable,
+            false,
+            OverflowProgress::Text,
+        );
+        let harness = start_overflow_recovery_harness_with(&fixture, 1, true).await;
+        let mut text_chunks = harness.subscribe(&topics::LLM_RESPONSE_CHUNK);
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-unavailable-progress"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert!(
+            result
+                .outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("simulated context overflow"),
+            "unexpected error: {:?}",
+            result.outcome.error
+        );
+        let mut observed = None;
+        for _ in 0..4 {
+            let chunk = text_chunks.recv().await.expect("streamed text chunk");
+            if chunk.payload.delta == "partial visible answer" {
+                observed = Some(chunk.payload.delta.clone());
+                break;
+            }
+        }
+        assert_eq!(observed.as_deref(), Some("partial visible answer"));
+        assert_eq!(fixture.provider.call_count(), 2);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.manager.before_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_ok_none_does_not_consume_recovery_budget() {
+    within(async {
+        let script: Arc<dyn Fn(usize) -> OverflowProviderCall + Send + Sync> =
+            Arc::new(|index| match index {
+                0 => OverflowProviderCall::Respond(common::tool_response(
+                    "checking before overflow",
+                    vec![common::tool_call("overflow-tool-call", "lookup", &[])],
+                )),
+                1 | 2 => OverflowProviderCall::Overflow(OverflowProgress::PartialToolFragment),
+                3 => OverflowProviderCall::Respond(common::text_response("recovered answer")),
+                _ => OverflowProviderCall::Respond(common::text_response("unexpected extra call")),
+            });
+        let fixture = overflow_fixture_with_script(
+            OverflowProjectionBehavior::UnavailableOnce,
+            script,
+        );
+        let harness = start_overflow_recovery_harness_with(&fixture, 1, true).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-none-budget"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            result.outcome.final_content.as_deref(),
+            Some("recovered answer")
+        );
+        assert_eq!(fixture.provider.call_count(), 4);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(&*fixture.manager.overflow_history_lens.lock().unwrap(), &[3]);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_manager_error_is_terminal() {
+    within(async {
+        let fixture = overflow_fixture(
+            OverflowProjectionBehavior::Error,
+            false,
+            OverflowProgress::PartialToolFragment,
+        );
+        let harness = start_overflow_recovery_harness_with(&fixture, 1, true).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-manager-error"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Failed);
+        assert!(
+            result
+                .outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("simulated overflow manager error"),
+            "unexpected error: {:?}",
+            result.outcome.error
+        );
+        assert_eq!(fixture.provider.call_count(), 2);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_overflow_manager_cancellation_is_terminal() {
+    within(async {
+        let fixture = overflow_fixture(
+            OverflowProjectionBehavior::Cancelled,
+            false,
+            OverflowProgress::PartialToolFragment,
+        );
+        let harness = start_overflow_recovery_harness_with(&fixture, 1, true).await;
+        let session = harness.create_session().await;
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("overflow-manager-cancelled"),
+                "run the lookup then answer".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result");
+
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(fixture.provider.call_count(), 2);
+        assert_eq!(fixture.fallback.call_count(), 0);
+        assert_eq!(fixture.manager.overflow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.executor.batches().len(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+// Spec: PROTO-API-14, AGT-API-04: cancellation drops a stalled manager callback, awaits only
+// its admitted save, preserves settlement failures, and never continues dispatch.
+
+const SAVE_SETTLEMENT_NAMESPACE: &str = "settlement/test";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveCancelStage {
+    BeforeDispatch,
+    BeforeDispatchReturnCancelled,
+    BeforeDispatchReject,
+    BeforeDispatchInvalidProjection,
+    AfterResponse,
+    AfterResponseStatus,
+    OnOverflow,
+}
+
+struct CallbackDropSignal(Gate);
+
+impl Drop for CallbackDropSignal {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+struct SaveCancelManager {
+    stage: SaveCancelStage,
+    save_once: bool,
+    blob: rcode_protocol::AgentBlob,
+    dropped: Gate,
+    before_calls: AtomicUsize,
+    after_calls: AtomicUsize,
+    overflow_calls: AtomicUsize,
+    status_calls: AtomicUsize,
+}
+
+impl SaveCancelManager {
+    fn new(stage: SaveCancelStage) -> Self {
+        Self {
+            stage,
+            save_once: false,
+            blob: rcode_protocol::AgentBlob {
+                version: 1,
+                revision: 1,
+                payload: b"save-settlement-state".to_vec(),
+            },
+            dropped: Gate::new(),
+            before_calls: AtomicUsize::new(0),
+            after_calls: AtomicUsize::new(0),
+            overflow_calls: AtomicUsize::new(0),
+            status_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn save_once(mut self) -> Self {
+        self.save_once = true;
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::ContextManager for SaveCancelManager {
+    fn normalize_images(
+        &self,
+        _images: &[rcode_protocol::ImageInput],
+    ) -> CoreResult<Vec<rcode_protocol::ImageAttachment>> {
+        Ok(Vec::new())
+    }
+
+    async fn status(
+        &self,
+        execution: &dyn rcode_protocol::ContextExecution,
+    ) -> CoreResult<rcode_protocol::ContextStatus> {
+        self.status_calls.fetch_add(1, Ordering::SeqCst);
+        if self.stage == SaveCancelStage::AfterResponseStatus {
+            let _drop = CallbackDropSignal(self.dropped.clone());
+            execution
+                .save_agent_blob(SAVE_SETTLEMENT_NAMESPACE, None, self.blob.clone())
+                .await?;
+        }
+        Ok(rcode_protocol::ContextStatus::default())
+    }
+
+    async fn before_dispatch(
+        &self,
+        execution: &dyn rcode_protocol::ContextExecution,
+        request: &LlmRequest,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<rcode_protocol::ContextProjection> {
+        let call = self.before_calls.fetch_add(1, Ordering::SeqCst);
+        let projection = rcode_protocol::ContextProjection {
+            messages: request.messages.clone(),
+            native: None,
+        };
+        match self.stage {
+            SaveCancelStage::BeforeDispatch if !self.save_once || call == 0 => {
+                let _drop = CallbackDropSignal(self.dropped.clone());
+                execution
+                    .save_agent_blob(SAVE_SETTLEMENT_NAMESPACE, None, self.blob.clone())
+                    .await?;
+                Ok(projection)
+            }
+            SaveCancelStage::BeforeDispatchReturnCancelled => {
+                let _drop = CallbackDropSignal(self.dropped.clone());
+                tokio::select! {
+                    biased;
+                    _ = execution.save_agent_blob(SAVE_SETTLEMENT_NAMESPACE, None, self.blob.clone()) => {}
+                    _ = tokio::task::yield_now() => {}
+                }
+                Err(CoreError::Cancelled)
+            }
+            SaveCancelStage::BeforeDispatchReject => Err(CoreError::Config(
+                "simulated before_dispatch replay rejection".to_string(),
+            )),
+            SaveCancelStage::BeforeDispatchInvalidProjection => {
+                let mut messages = request.messages.clone();
+                let mut duplicate = DialogMessage::user("duplicate before-dispatch projection entry", 2);
+                duplicate.id = messages.first().and_then(|message| message.id.clone());
+                messages.push(duplicate);
+                Ok(rcode_protocol::ContextProjection {
+                    messages,
+                    native: None,
+                })
+            }
+            _ => Ok(projection),
+        }
+    }
+
+    async fn after_response(
+        &self,
+        execution: &dyn rcode_protocol::ContextExecution,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+        _response: &LlmResponse,
+    ) -> CoreResult<()> {
+        self.after_calls.fetch_add(1, Ordering::SeqCst);
+        if self.stage == SaveCancelStage::AfterResponse {
+            let _drop = CallbackDropSignal(self.dropped.clone());
+            execution
+                .save_agent_blob(SAVE_SETTLEMENT_NAMESPACE, None, self.blob.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn on_overflow(
+        &self,
+        execution: &dyn rcode_protocol::ContextExecution,
+        request: &LlmRequest,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<Option<rcode_protocol::ContextProjection>> {
+        self.overflow_calls.fetch_add(1, Ordering::SeqCst);
+        if self.stage == SaveCancelStage::OnOverflow {
+            let _drop = CallbackDropSignal(self.dropped.clone());
+            execution
+                .save_agent_blob(SAVE_SETTLEMENT_NAMESPACE, None, self.blob.clone())
+                .await?;
+            return Ok(Some(rcode_protocol::ContextProjection {
+                messages: request.messages.clone(),
+                native: None,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+struct GatedBlobState {
+    blobs: Mutex<std::collections::HashMap<(AgentId, String), rcode_protocol::AgentBlob>>,
+    save_entered: Gate,
+    save_release: Gate,
+    save_error: Mutex<Option<String>>,
+    save_calls: AtomicUsize,
+}
+
+struct GatedBlobStore {
+    inner: Arc<MemoryStore>,
+    state: Arc<GatedBlobState>,
+}
+
+impl GatedBlobStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryStore::new(),
+            state: Arc::new(GatedBlobState {
+                blobs: Mutex::new(std::collections::HashMap::new()),
+                save_entered: Gate::new(),
+                save_release: Gate::new(),
+                save_error: Mutex::new(None),
+                save_calls: AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    fn save_entered(&self) -> Gate {
+        self.state.save_entered.clone()
+    }
+
+    fn release_saves(&self) {
+        self.state.save_release.open();
+    }
+
+    fn fail_saves(&self, message: &str) {
+        *self.state.save_error.lock().unwrap() = Some(message.to_string());
+    }
+
+    fn blob(&self, agent_id: &AgentId, namespace: &str) -> Option<rcode_protocol::AgentBlob> {
+        self.state
+            .blobs
+            .lock()
+            .unwrap()
+            .get(&(agent_id.clone(), namespace.to_string()))
+            .cloned()
+    }
+
+    fn save_calls(&self) -> usize {
+        self.state.save_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for GatedBlobStore {
+    async fn create_session(&self, meta: rcode_protocol::SessionMeta) -> CoreResult<()> {
+        self.inner.create_session(meta).await
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<rcode_protocol::SessionMeta>> {
+        self.inner.list_sessions().await
+    }
+
+    async fn load_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<rcode_protocol::SessionMeta> {
+        self.inner.load_session(session_id).await
+    }
+
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: std::collections::BTreeMap<String, Option<String>>,
+    ) -> CoreResult<rcode_protocol::SessionMeta> {
+        self.inner.update_session_metadata(session_id, metadata).await
+    }
+
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: rcode_protocol::SessionModelPatch,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        self.inner.patch_session_model(session_id, patch).await
+    }
+
+    async fn initialize_session_settings(
+        &self,
+        session_id: &SessionId,
+        initializer: &dyn rcode_protocol::SessionSettingsInitializer,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        self.inner
+            .initialize_session_settings(session_id, initializer)
+            .await
+    }
+
+    async fn delete_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<rcode_protocol::StoreDeleteOutcome> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn lease_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn rcode_protocol::SessionLease>> {
+        let inner = self.inner.lease_session(session_id).await?;
+        Ok(Arc::new(GatedBlobLease {
+            inner,
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+struct GatedBlobLease {
+    inner: Arc<dyn rcode_protocol::SessionLease>,
+    state: Arc<GatedBlobState>,
+}
+
+fn blob_store_error(message: String) -> CoreError {
+    CoreError::External {
+        extension: "blob-settlement-test".to_string(),
+        message,
+    }
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::SessionLease for GatedBlobLease {
+    fn session_id(&self) -> &SessionId {
+        self.inner.session_id()
+    }
+
+    async fn load_agent_blob(
+        &self,
+        agent_id: &AgentId,
+        namespace: &str,
+    ) -> CoreResult<Option<rcode_protocol::AgentBlob>> {
+        Ok(self
+            .state
+            .blobs
+            .lock()
+            .unwrap()
+            .get(&(agent_id.clone(), namespace.to_string()))
+            .cloned())
+    }
+
+    async fn save_agent_blob(
+        &self,
+        agent_id: &AgentId,
+        namespace: &str,
+        expected_revision: Option<u64>,
+        blob: &rcode_protocol::AgentBlob,
+    ) -> CoreResult<bool> {
+        self.state.save_calls.fetch_add(1, Ordering::SeqCst);
+        self.state.save_entered.open();
+        self.state.save_release.wait().await;
+        if let Some(message) = self.state.save_error.lock().unwrap().clone() {
+            return Err(blob_store_error(message));
+        }
+        let mut blobs = self.state.blobs.lock().unwrap();
+        let key = (agent_id.clone(), namespace.to_string());
+        let current = blobs.get(&key);
+        if current.map(|value| value.revision) != expected_revision {
+            return Err(blob_store_error("agent blob revision conflict".to_string()));
+        }
+        let next = match expected_revision {
+            None => 1,
+            Some(revision) => revision
+                .checked_add(1)
+                .ok_or_else(|| blob_store_error("agent blob revision overflow".to_string()))?,
+        };
+        if blob.revision != next {
+            return Err(blob_store_error("invalid agent blob revision".to_string()));
+        }
+        blobs.insert(key, blob.clone());
+        Ok(true)
+    }
+
+    async fn data_get(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<Option<rcode_protocol::DataEntry>> {
+        self.inner.data_get(owner, namespace, key).await
+    }
+
+    async fn data_contains(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+    ) -> CoreResult<bool> {
+        self.inner.data_contains(owner, namespace, key).await
+    }
+
+    async fn data_keys(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<Vec<String>> {
+        self.inner.data_keys(owner, namespace).await
+    }
+
+    async fn data_set(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+        value: serde_json::Value,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner
+            .data_set(owner, namespace, key, expectation, value)
+            .await
+    }
+
+    async fn data_remove(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+        key: &str,
+        expectation: rcode_protocol::DataExpectation,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner
+            .data_remove(owner, namespace, key, expectation)
+            .await
+    }
+
+    async fn data_clear(
+        &self,
+        owner: &rcode_protocol::SessionDataOwner,
+        namespace: &rcode_protocol::DataNamespace,
+    ) -> CoreResult<rcode_protocol::DataMutationOutcome> {
+        self.inner.data_clear(owner, namespace).await
+    }
+
+    async fn route_metadata(&self) -> CoreResult<rcode_protocol::SessionMeta> {
+        self.inner.route_metadata().await
+    }
+
+    async fn append_message(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()> {
+        self.inner.append_message(agent_id, message).await
+    }
+
+    async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        self.inner.load_messages(agent_id).await
+    }
+
+    async fn fork_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        self.inner.fork_messages(source_agent, target_agent).await
+    }
+
+    async fn load_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<rcode_protocol::SessionPromptCache>> {
+        self.inner.load_prompt_cache(agent_id).await
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[rcode_protocol::SessionPromptCache],
+    ) -> CoreResult<bool> {
+        self.inner.store_prompt_cache(agent_id, records).await
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        self.inner.release().await
+    }
+}
+
+async fn run_save_settlement_cancellation(stage: SaveCancelStage, settlement_fails: bool) {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "settle-primary".to_string(),
+            default_model: "model".to_string(),
+            fallback_models: vec!["settle-fallback/model:default".to_string()],
+            max_retries: 1,
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = OverflowStreamProvider::new(
+            "settle-primary",
+            Arc::new(move |index| match (stage, index) {
+                (SaveCancelStage::OnOverflow, 0) => OverflowProviderCall::Overflow(
+                    OverflowProgress::PartialToolFragment,
+                ),
+                (SaveCancelStage::AfterResponse | SaveCancelStage::AfterResponseStatus, 0) => {
+                    OverflowProviderCall::Respond(common::tool_response(
+                        "calling tool before callback",
+                        vec![common::tool_call("settle-call", "lookup", &[])],
+                    ))
+                }
+                _ => OverflowProviderCall::Respond(common::text_response(
+                    "unexpected continued dispatch",
+                )),
+            }),
+        );
+        let fallback = FakeProvider::new("settle-fallback", text_responder("fallback:"));
+        let manager = Arc::new(SaveCancelManager::new(stage));
+        let store = GatedBlobStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move { Ok(common::ok_results(&calls)) })
+            },
+        ));
+        let provider_service: Arc<dyn LlmProvider> = provider.clone();
+        let fallback_service = as_provider(fallback.clone());
+        let manager_service: Arc<dyn rcode_protocol::ContextManager> = manager.clone();
+        let store_service: Arc<dyn SessionStore> = store.clone();
+        let executor_service = as_executor(executor.clone());
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(provider_service);
+            providers.declare_provider(fallback_service);
+            root.register_service::<dyn rcode_protocol::ContextManager>(manager_service)
+                .unwrap();
+            root.register_service::<dyn SessionStore>(store_service).unwrap();
+            root.register_service::<dyn ToolExecutor>(executor_service).unwrap();
+        })
+        .await;
+        let session = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let turn_id = TurnId::new(format!("save-cancel-{stage:?}"));
+        let spawned_turn_id = turn_id.clone();
+        let controller = Arc::clone(&harness.controller);
+        let session_id = session.session_id.clone();
+        let turn_task = tokio::spawn(async move {
+            controller
+                .submit_turn_and_wait(
+                    common::operation_context(),
+                    &session_id,
+                    spawned_turn_id,
+                    "settle admitted save on cancellation".to_string(),
+                    Vec::new(),
+                    "test".to_string(),
+                    None,
+                )
+                .await
+        });
+
+        store.save_entered().wait().await;
+        let scope_cancelled = stage != SaveCancelStage::BeforeDispatchReturnCancelled;
+        if scope_cancelled {
+            let accepted = harness
+                .controller
+                .cancel_turn(
+                    common::operation_context(),
+                    &session.session_id,
+                    Some(&turn_id),
+                )
+                .await
+                .expect("cancel turn")
+                .outcome
+                .accepted;
+            assert!(accepted, "active turn cancellation must be accepted");
+        }
+        manager.dropped.wait().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !turn_task.is_finished(),
+            "turn completed before the admitted save settled"
+        );
+        assert!(store.blob(&agent_id, SAVE_SETTLEMENT_NAMESPACE).is_none());
+        assert_eq!(store.save_calls(), 1);
+
+        if settlement_fails {
+            store.fail_saves("simulated admitted save failure");
+        }
+        store.release_saves();
+        let outcome = turn_task
+            .await
+            .expect("turn task")
+            .expect("turn result")
+            .outcome;
+        if settlement_fails {
+            assert_eq!(
+                outcome.status,
+                TurnCompletionStatus::Failed,
+                "settlement failure must be terminal: {:?}",
+                outcome
+            );
+            assert!(
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("simulated admitted save failure"),
+                "settlement error was not preserved: {:?}",
+                outcome.error
+            );
+            assert!(store.blob(&agent_id, SAVE_SETTLEMENT_NAMESPACE).is_none());
+        } else {
+            assert_eq!(outcome.status, TurnCompletionStatus::Cancelled);
+            assert_eq!(
+                store.blob(&agent_id, SAVE_SETTLEMENT_NAMESPACE),
+                Some(manager.blob.clone())
+            );
+        }
+
+        let expected_provider_calls = match stage {
+            SaveCancelStage::BeforeDispatch | SaveCancelStage::BeforeDispatchReturnCancelled => 0,
+            _ => 1,
+        };
+        assert_eq!(provider.call_count(), expected_provider_calls);
+        assert_eq!(fallback.call_count(), 0);
+        assert!(executor.batches().is_empty());
+        match stage {
+            SaveCancelStage::BeforeDispatch
+            | SaveCancelStage::BeforeDispatchReturnCancelled
+            | SaveCancelStage::BeforeDispatchReject
+            | SaveCancelStage::BeforeDispatchInvalidProjection => {
+                assert_eq!(manager.before_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.after_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(manager.overflow_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(manager.status_calls.load(Ordering::SeqCst), 0);
+            }
+            SaveCancelStage::OnOverflow => {
+                assert_eq!(manager.before_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.after_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(manager.overflow_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.status_calls.load(Ordering::SeqCst), 0);
+            }
+            SaveCancelStage::AfterResponse => {
+                assert_eq!(manager.before_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.after_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.overflow_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(manager.status_calls.load(Ordering::SeqCst), 0);
+            }
+            SaveCancelStage::AfterResponseStatus => {
+                assert_eq!(manager.before_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.after_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(manager.overflow_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(manager.status_calls.load(Ordering::SeqCst), 1);
+            }
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_manager_before_dispatch_cancellation_settles_admitted_save() {
+    run_save_settlement_cancellation(SaveCancelStage::BeforeDispatch, false).await;
+}
+
+#[tokio::test]
+async fn context_manager_before_dispatch_settlement_failure_is_terminal() {
+    run_save_settlement_cancellation(SaveCancelStage::BeforeDispatch, true).await;
+}
+
+#[tokio::test]
+async fn context_manager_on_overflow_cancellation_settles_admitted_save() {
+    run_save_settlement_cancellation(SaveCancelStage::OnOverflow, false).await;
+}
+
+#[tokio::test]
+async fn context_manager_on_overflow_settlement_failure_is_terminal() {
+    run_save_settlement_cancellation(SaveCancelStage::OnOverflow, true).await;
+}
+
+#[tokio::test]
+async fn context_manager_after_response_cancellation_settles_admitted_save() {
+    run_save_settlement_cancellation(SaveCancelStage::AfterResponse, false).await;
+}
+
+#[tokio::test]
+async fn context_manager_after_response_settlement_failure_is_terminal() {
+    run_save_settlement_cancellation(SaveCancelStage::AfterResponse, true).await;
+}
+
+#[tokio::test]
+async fn context_manager_status_cancellation_settles_admitted_save() {
+    run_save_settlement_cancellation(SaveCancelStage::AfterResponseStatus, false).await;
+}
+
+#[tokio::test]
+async fn context_manager_returned_cancellation_settles_admitted_save() {
+    run_save_settlement_cancellation(SaveCancelStage::BeforeDispatchReturnCancelled, false).await;
+}
+
+async fn run_before_dispatch_rejection(stage: SaveCancelStage, expected_error: &str) {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "settle-primary".to_string(),
+            default_model: "model".to_string(),
+            fallback_models: vec!["settle-fallback/model:default".to_string()],
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope,
+             _request: LlmRequest,
+             _index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async move { Ok(common::text_response("unexpected primary dispatch")) })
+            },
+        );
+        let provider = FakeProvider::new("settle-primary", responder);
+        let fallback = FakeProvider::new("settle-fallback", text_responder("fallback:"));
+        let manager = Arc::new(SaveCancelManager::new(stage));
+        let provider_service = as_provider(provider.clone());
+        let fallback_service = as_provider(fallback.clone());
+        let manager_service: Arc<dyn rcode_protocol::ContextManager> = manager.clone();
+        let store_service = as_store(MemoryStore::new());
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(provider_service);
+            providers.declare_provider(fallback_service);
+            root.register_service::<dyn rcode_protocol::ContextManager>(manager_service)
+                .unwrap();
+            root.register_service::<dyn SessionStore>(store_service).unwrap();
+        })
+        .await;
+        let session = harness.create_session().await;
+        let outcome = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new(format!("before-dispatch-reject-{stage:?}")),
+                "run rejected projection".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("turn result")
+            .outcome;
+        assert_eq!(outcome.status, TurnCompletionStatus::Failed);
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected_error),
+            "unexpected error: {:?}",
+            outcome.error
+        );
+        assert_eq!(provider.call_count(), 0);
+        assert_eq!(fallback.call_count(), 0);
+        assert_eq!(manager.before_calls.load(Ordering::SeqCst), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_manager_before_dispatch_rejection_fails_terminal_without_fallback() {
+    run_before_dispatch_rejection(
+        SaveCancelStage::BeforeDispatchReject,
+        "simulated before_dispatch replay rejection",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn context_manager_before_dispatch_invalid_projection_fails_terminal_without_fallback() {
+    run_before_dispatch_rejection(
+        SaveCancelStage::BeforeDispatchInvalidProjection,
+        "duplicate message ID",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn context_manager_before_dispatch_injection_timeout_settles_admitted_save_before_continuing() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "settle-primary".to_string(),
+            default_model: "model".to_string(),
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = OverflowStreamProvider::new(
+            "settle-primary",
+            Arc::new(|_index| {
+                OverflowProviderCall::Respond(common::text_response("continued after settlement"))
+            }),
+        );
+        let manager = Arc::new(
+            SaveCancelManager::new(SaveCancelStage::BeforeDispatch).save_once(),
+        );
+        let store = GatedBlobStore::new();
+        let provider_service: Arc<dyn LlmProvider> = provider.clone();
+        let manager_service: Arc<dyn rcode_protocol::ContextManager> = manager.clone();
+        let store_service: Arc<dyn SessionStore> = store.clone();
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(provider_service);
+            root.register_service::<dyn rcode_protocol::ContextManager>(manager_service)
+                .unwrap();
+            root.register_service::<dyn SessionStore>(store_service).unwrap();
+        })
+        .await;
+        let session = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let turn_id = TurnId::new("save-injection-timeout");
+        let spawned_turn_id = turn_id.clone();
+        let controller = Arc::clone(&harness.controller);
+        let session_id = session.session_id.clone();
+        let turn_task = tokio::spawn(async move {
+            controller
+                .submit_turn_and_wait(
+                    common::operation_context(),
+                    &session_id,
+                    spawned_turn_id,
+                    "hold admitted save across injection timeout".to_string(),
+                    Vec::new(),
+                    "test".to_string(),
+                    None,
+                )
+                .await
+        });
+
+        store.save_entered().wait().await;
+        let target = loop {
+            let targets = harness
+                .controller
+                .list_injection_targets(&session.session_id)
+                .await
+                .expect("list injection targets");
+            if let Some(target) = targets
+                .into_iter()
+                .find(|target| target.agent_id == agent_id)
+            {
+                break target;
+            }
+            tokio::task::yield_now().await;
+        };
+        harness
+            .controller
+            .enqueue_injection(
+                common::operation_context(),
+                &target,
+                rcode_protocol::InjectionRequest {
+                    role: rcode_protocol::InjectionRole::User,
+                    content: "injected-after-settlement".to_string(),
+                    timeout_ms: Some(0),
+                },
+            )
+            .await
+            .expect("enqueue immediate injection")
+            .outcome;
+        manager.dropped.wait().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !turn_task.is_finished(),
+            "turn continued before the admitted save settled after injection timeout"
+        );
+        assert_eq!(provider.call_count(), 0);
+        assert_eq!(store.save_calls(), 1);
+        assert!(store.blob(&agent_id, SAVE_SETTLEMENT_NAMESPACE).is_none());
+
+        store.release_saves();
+        let outcome = turn_task
+            .await
+            .expect("turn task")
+            .expect("turn result")
+            .outcome;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            outcome.final_content.as_deref(),
+            Some("continued after settlement")
+        );
+        assert_eq!(provider.call_count(), 1);
+        assert!(provider.request(0).messages.iter().any(|message| {
+            message.content == "injected-after-settlement"
+        }));
+        assert_eq!(
+            store.blob(&agent_id, SAVE_SETTLEMENT_NAMESPACE),
+            Some(manager.blob.clone())
+        );
+        assert_eq!(manager.before_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.save_calls(), 1);
         harness.stop().await;
     })
     .await;

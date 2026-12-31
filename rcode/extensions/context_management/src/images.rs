@@ -87,6 +87,21 @@ impl Seek for BoundedWriter {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.inner.seek(pos) }
 }
 
+fn decode_image(bytes: &[u8], format: ImageFormat) -> CoreResult<DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    reader.limits(limits);
+    reader.decode().map_err(|_| invalid("invalid or unsupported image data"))
+}
+
+fn scaled_dims(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    (
+        (f64::from(width) * scale).round().max(1.0) as u32,
+        (f64::from(height) * scale).round().max(1.0) as u32,
+    )
+}
+
 fn normalize_one(bytes: &[u8], claimed: Option<&str>, budget: usize) -> CoreResult<(String, Option<Vec<u8>>)> {
     if bytes.len() > MAX_INPUT { return Err(limit("image input bytes", MAX_INPUT)); }
     let format = image::guess_format(bytes).map_err(|_| invalid("unsupported or unrecognized image format"))?;
@@ -103,55 +118,86 @@ fn normalize_one(bytes: &[u8], claimed: Option<&str>, budget: usize) -> CoreResu
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(limit("image pixels", MAX_PIXELS as usize));
     }
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS * 8);
-    reader.limits(limits);
-    let mut image = reader.decode().map_err(|_| invalid("invalid or unsupported image data"))?;
+    let mut image = decode_image(bytes, format)?;
     if bytes.len() <= budget { return Ok((mime.to_owned(), None)); }
+    let original_width = image.width();
+    let original_height = image.height();
+    let mut scale = 1.0f64;
+    let mut dims = (original_width, original_height);
     loop {
         let mut output = BoundedWriter { inner: Cursor::new(Vec::new()), max: budget };
         if image.write_to(&mut output, format).is_ok() {
             return Ok((mime.to_owned(), Some(output.inner.into_inner())));
         }
-        let w = image.width();
-        let h = image.height();
-        if w == 1 && h == 1 { return Err(invalid("image cannot be encoded within output limits")); }
-        let next_w = ((u64::from(w) * 3 / 4) as u32).max(1);
-        let next_h = ((u64::from(h) * 3 / 4) as u32).max(1);
-        image = DynamicImage::resize_exact(&image, next_w, next_h, FilterType::Triangle);
+        if dims == (1, 1) { return Err(invalid("image cannot be encoded within output limits")); }
+        let previous = dims;
+        loop {
+            scale *= 0.75;
+            dims = scaled_dims(original_width, original_height, scale);
+            if dims != previous || dims == (1, 1) { break; }
+        }
+        drop(image);
+        image = decode_image(bytes, format)?.resize_exact(dims.0, dims.1, FilterType::Triangle);
+    }
+}
+
+fn decode_input(input: &ImageInput) -> CoreResult<(std::borrow::Cow<'_, [u8]>, Option<&str>)> {
+    match input {
+        ImageInput::Bytes { mime_type, bytes } => Ok((std::borrow::Cow::Borrowed(bytes.as_ref()), mime_type.as_deref())),
+        ImageInput::Inline(image) => {
+            if image.data_base64.len() > ((MAX_INPUT + 2) / 3) * 4 {
+                return Err(limit("image input bytes", MAX_INPUT));
+            }
+            let bytes = STANDARD.decode(&image.data_base64).map_err(|_| invalid("invalid padded base64 image data"))?;
+            Ok((std::borrow::Cow::Owned(bytes), Some(image.mime_type.as_str())))
+        }
     }
 }
 
 pub(crate) fn normalize_images(images: &[ImageInput]) -> CoreResult<Vec<ImageAttachment>> {
+    normalize_images_bounded(images, MAX_IMAGE, MAX_TOTAL, |_| {})
+}
+
+// Retained encoded outputs never exceed max_total; only the image currently worked on is transiently larger.
+fn normalize_images_bounded<'a>(
+    images: &'a [ImageInput],
+    max_image: usize,
+    max_total: usize,
+    mut observe: impl FnMut(usize),
+) -> CoreResult<Vec<ImageAttachment>> {
     if images.len() > MAX_IMAGES { return Err(limit("images per message", MAX_IMAGES)); }
-    let mut encoded = Vec::with_capacity(images.len());
+    let share = max_total / images.len().max(1);
+    let mut encoded: Vec<(String, std::borrow::Cow<'a, [u8]>)> = Vec::with_capacity(images.len());
     let mut total = 0usize;
+    let mut overflow = false;
     for input in images {
-        let (bytes, mime) = match input {
-            ImageInput::Bytes { mime_type, bytes } => (std::borrow::Cow::Borrowed(bytes.as_ref()), mime_type.as_deref()),
-            ImageInput::Inline(image) => {
-                if image.data_base64.len() > ((MAX_INPUT + 2) / 3) * 4 {
-                    return Err(limit("image input bytes", MAX_INPUT));
+        let (original, claimed) = decode_input(input)?;
+        let (mime, mut normalized) = normalize_one(&original, claimed, max_image)?;
+        let single_len = normalized.as_ref().map_or(original.len(), Vec::len);
+        if overflow || total + single_len > max_total {
+            overflow = true;
+            for (retained_index, (retained_mime, retained)) in encoded.iter_mut().enumerate() {
+                if retained.len() <= share { continue; }
+                let (original, _) = decode_input(&images[retained_index])?;
+                if let Some(resized) = normalize_one(&original, Some(retained_mime.as_str()), share)?.1 {
+                    let old_len = retained.len();
+                    *retained = std::borrow::Cow::Owned(resized);
+                    total = total - old_len + retained.len();
                 }
-                let bytes = STANDARD.decode(&image.data_base64).map_err(|_| invalid("invalid padded base64 image data"))?;
-                (std::borrow::Cow::Owned(bytes), Some(image.mime_type.as_str()))
             }
-        };
-        let (mime, normalized) = normalize_one(&bytes, mime, MAX_IMAGE)?;
-        let bytes = normalized.map_or(bytes, std::borrow::Cow::Owned);
-        total += bytes.len();
-        encoded.push((mime, bytes));
-    }
-    if total > MAX_TOTAL {
-        let budget = MAX_TOTAL / encoded.len();
-        for (mime, bytes) in &mut encoded {
-            if bytes.len() > budget {
-                if let Some(normalized) = normalize_one(bytes, Some(mime), budget)?.1 {
-                    *bytes = std::borrow::Cow::Owned(normalized);
+            if normalized.as_ref().map_or(original.len(), Vec::len) > share {
+                if let Some(resized) = normalize_one(&original, Some(mime.as_str()), share)?.1 {
+                    normalized = Some(resized);
                 }
             }
         }
+        let bytes = match normalized {
+            Some(encoded) => std::borrow::Cow::Owned(encoded),
+            None => original,
+        };
+        total += bytes.len();
+        encoded.push((mime, bytes));
+        observe(total);
     }
     Ok(encoded.into_iter().map(|(mime_type, bytes)| ImageAttachment {
         mime_type, data_base64: STANDARD.encode(bytes.as_ref()),
@@ -218,19 +264,53 @@ mod tests {
     }
 
     #[test]
-    fn oversized_images_are_complete_and_aggregate_bounded() {
-        let bytes = fixture(ImageFormat::Png, 1600, 1200);
-        assert!(bytes.len() > MAX_IMAGE);
-        let input = ImageInput::Bytes { mime_type: None, bytes: bytes.into() };
-        let result = normalize_images(&[input.clone(), input.clone(), input]).unwrap();
+    fn narrow_and_transposed_images_preserve_aspect_on_downsize() {
+        for (width, height) in [(800u32, 80u32), (80, 800)] {
+            let bytes = fixture(ImageFormat::Png, width, height);
+            let (_, normalized) = normalize_one(&bytes, None, 1500).unwrap();
+            let output = normalized.expect("narrow fixture must shrink");
+            assert!(output.len() <= 1500);
+            let image = image::load_from_memory(&output).unwrap();
+            assert!(image.width() < width && image.height() < height);
+            let cross = (f64::from(image.width()) * f64::from(height)
+                - f64::from(width) * f64::from(image.height())).abs();
+            assert!(cross <= 0.5 * f64::from(width + height), "{width}x{height} drifted to {}x{}", image.width(), image.height());
+        }
+    }
+
+    #[test]
+    fn aggregate_overflow_keeps_aspect_caps_and_bounded_retention() {
+        let wide = fixture(ImageFormat::Png, 800, 80);
+        let tall = fixture(ImageFormat::Png, 80, 800);
+        let small = fixture(ImageFormat::Png, 4, 3);
+        let (max_image, max_total) = (40_000usize, 60_000usize);
+        assert!(wide.len() > max_image && tall.len() > max_image);
+        let inputs = [
+            ImageInput::Bytes { mime_type: None, bytes: wide.into() },
+            ImageInput::Bytes { mime_type: None, bytes: tall.into() },
+            ImageInput::Bytes { mime_type: None, bytes: small.clone().into() },
+        ];
+        let mut peak = 0usize;
+        let result = normalize_images_bounded(&inputs, max_image, max_total, |retained| peak = peak.max(retained)).unwrap();
+        assert!(peak <= max_total);
+        let share = max_total / inputs.len();
         let mut total = 0;
-        for output in result {
+        for (index, output) in result.into_iter().enumerate() {
             let bytes = STANDARD.decode(output.data_base64).unwrap();
             total += bytes.len();
-            assert!(bytes.len() <= MAX_IMAGE);
+            assert!(bytes.len() <= max_image);
+            if index == 2 {
+                assert_eq!(bytes, small);
+                continue;
+            }
+            assert!(bytes.len() <= share);
             let image = image::load_from_memory(&bytes).unwrap();
-            assert!(image.width() <= 1600 && image.height() <= 1200);
+            let (width, height) = if index == 0 { (800u32, 80u32) } else { (80, 800) };
+            assert!(image.width() < width && image.height() < height);
+            let cross = (f64::from(image.width()) * f64::from(height)
+                - f64::from(width) * f64::from(image.height())).abs();
+            assert!(cross <= 0.5 * f64::from(width + height), "{width}x{height} drifted to {}x{}", image.width(), image.height());
         }
-        assert!(total <= MAX_TOTAL);
+        assert!(total <= max_total);
     }
 }

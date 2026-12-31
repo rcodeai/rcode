@@ -42,6 +42,7 @@ impl ContextManager for Manager {
             output_tokens: response.usage.measured.output_tokens,
             context_window: effective_window,
         });
+        state::record_observation(&mut state)?;
         state::save(execution, &mut state).await
     }
 

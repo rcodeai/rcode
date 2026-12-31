@@ -673,6 +673,27 @@ pub(crate) fn replacement_valid(
     replacement_base_valid(replacement, canonical, request_messages, binding, true)
 }
 
+/// Strategy name of the handoff snapshot that covers a rolled-over window (`CTX-API-05`).
+const HANDOFF_STRATEGY: &str = "handoff";
+
+/// Whether one replacement is the handoff snapshot covering the omitted prefix.
+///
+/// A rollover window and its covering handoff are indivisible: the snapshot must start at the
+/// first canonical message and cover through at least `logical_start`.
+fn covers_rollover_boundary(replacement: &Replacement, logical_start: usize) -> bool {
+    replacement.strategy == HANDOFF_STRATEGY
+        && replacement.start == 0
+        && replacement.end >= logical_start
+}
+
+/// Whether `logical_start` is either zero or covered by a handoff snapshot.
+fn rollover_boundary_covered(replacements: &[Replacement], logical_start: usize) -> bool {
+    logical_start == 0
+        || replacements
+            .iter()
+            .any(|replacement| covers_rollover_boundary(replacement, logical_start))
+}
+
 const HISTORY_REFERENCE_PREFIX: &str = "context://history/";
 
 fn remap_reference_tokens(text: &str, old_scope: u64, new_scope: u64) -> CoreResult<String> {
@@ -777,6 +798,9 @@ pub(crate) fn effective_prefix_origins(
             return Err(error("replacement is not validated against canonical confirmed source"));
         }
         previous_end = Some(replacement.end);
+    }
+    if !rollover_boundary_covered(&state.replacements, state.logical_start) {
+        return Err(error("logical window is not covered by a handoff snapshot"));
     }
     let mut canonical_indexes: HashMap<&str, usize> =
         HashMap::with_capacity(canonical.len());
@@ -979,6 +1003,12 @@ pub(crate) fn validate_state_with_fork(
         }
         accepted.push(replacement);
     }
+    if !rollover_boundary_covered(&accepted, logical_start) {
+        report.discarded.push(format!(
+            "logical window {logical_start} is not covered by a handoff snapshot"
+        ));
+        logical_start = 0;
+    }
 
     let mut native = state.native.clone();
     let native_reason = match native.as_ref() {
@@ -1032,6 +1062,9 @@ pub(crate) fn validate_candidate(
             )));
         }
         previous_end = Some(replacement.end);
+    }
+    if !rollover_boundary_covered(&state.replacements, state.logical_start) {
+        return Err(error("logical window is not covered by a handoff snapshot"));
     }
     if let Some(native) = state.native.as_ref() {
         if !native_valid(native, binding.target) {
@@ -1109,10 +1142,10 @@ fn validate_apply_replacement(
 /// Applies a validated projection to the final post-hook messages.
 ///
 /// Replacements substitute exact canonical ranges in order after stable message identities are
-/// verified. Uncovered messages below `logical_start` are omitted while a replacement spanning
-/// the rolled-over prefix remains at the front. The result must still satisfy role order, complete
-/// tool-call/result groups and unique stable identities. Canonical and derived message IDs are
-/// preserved verbatim.
+/// verified. A non-zero `logical_start` must be covered by a validated handoff snapshot starting
+/// at the first message; an orphan boundary fails closed instead of omitting canonical history.
+/// The result must still satisfy role order, complete tool-call/result groups and unique stable
+/// identities. Canonical and derived message IDs are preserved verbatim.
 pub(crate) fn apply(
     state: &ProjectionState,
     request_messages: &[DialogMessage],
@@ -1121,6 +1154,9 @@ pub(crate) fn apply(
     validate_request(request_messages)?;
     if state.logical_start > request_messages.len() {
         return Err(error("logical window exceeds the request"));
+    }
+    if !rollover_boundary_covered(&state.replacements, state.logical_start) {
+        return Err(error("logical window is not covered by a handoff snapshot"));
     }
     let mut output = Vec::new();
     let mut index = 0usize;
@@ -1655,9 +1691,8 @@ mod tests {
             replacements: Vec::new(),
             native: None,
         };
-        assert!(validate_candidate(&uncovered, &canonical, &canonical, &binding).is_ok());
-        let output = apply(&uncovered, &canonical, &binding).unwrap();
-        assert_eq!(output.as_slice(), &canonical[4..]);
+        assert!(validate_candidate(&uncovered, &canonical, &canonical, &binding).is_err());
+        assert!(apply(&uncovered, &canonical, &binding).is_err());
 
         let mut drifted = canonical.clone();
         drifted[0].content = "hook changed prefix".into();
@@ -1666,6 +1701,170 @@ mod tests {
         assert!(report.changed());
         assert_eq!(forgiving.logical_start, 0);
         assert!(forgiving.replacements.is_empty());
+    }
+
+    #[test]
+    fn ctx_acc_03_rollover_handoff_and_boundary_are_atomic_across_drift_fork_and_malformed() {
+        let canonical = history();
+        let target = model();
+        let config = json!({"threshold": 0.9});
+        let binding = BindingParams {
+            session_id: "session-1",
+            agent_id: "agent-1",
+            target: &target,
+            config: &config,
+        };
+        let handoff = replacement(
+            &canonical,
+            0,
+            4,
+            vec![DialogMessage::system("handoff snapshot", 9)],
+            &binding,
+            "handoff",
+        );
+        let rollover = ProjectionState {
+            logical_start: 4,
+            replacements: vec![handoff.clone()],
+            native: None,
+        };
+        assert!(validate_candidate(&rollover, &canonical, &canonical, &binding).is_ok());
+
+        // A handoff covering beyond the boundary preserves both.
+        let longer_handoff = replacement(
+            &canonical,
+            0,
+            5,
+            vec![DialogMessage::system("longer handoff snapshot", 9)],
+            &binding,
+            "handoff",
+        );
+        let later = ProjectionState {
+            logical_start: 4,
+            replacements: vec![longer_handoff],
+            native: None,
+        };
+        assert!(validate_candidate(&later, &canonical, &canonical, &binding).is_ok());
+        assert_eq!(apply(&later, &canonical, &binding).unwrap().len(), 2);
+
+        // Model drift invalidates the snapshot and clears the omission boundary together.
+        let other_target = ModelSpec::parse("provider/other:default").unwrap();
+        let model_binding = BindingParams {
+            target: &other_target,
+            ..binding
+        };
+        assert!(validate_candidate(&rollover, &canonical, &canonical, &model_binding).is_err());
+        let mut model_drift = rollover.clone();
+        let report =
+            validate_state(&mut model_drift, &canonical, &canonical, &model_binding).unwrap();
+        assert!(report.changed());
+        assert_eq!(model_drift.logical_start, 0);
+        assert!(model_drift.replacements.is_empty());
+        assert_eq!(apply(&model_drift, &canonical, &model_binding).unwrap(), canonical);
+
+        // Config drift does the same.
+        let other_config = json!({"threshold": 0.5});
+        let config_binding = BindingParams {
+            config: &other_config,
+            ..binding
+        };
+        assert!(validate_candidate(&rollover, &canonical, &canonical, &config_binding).is_err());
+        let mut config_drift = rollover.clone();
+        let report =
+            validate_state(&mut config_drift, &canonical, &canonical, &config_binding).unwrap();
+        assert!(report.changed());
+        assert_eq!(config_drift.logical_start, 0);
+        assert!(config_drift.replacements.is_empty());
+
+        // An orphan boundary is rejected strictly and cleared on reload without omitting.
+        let orphan = ProjectionState {
+            logical_start: 4,
+            replacements: Vec::new(),
+            native: None,
+        };
+        assert!(validate_candidate(&orphan, &canonical, &canonical, &binding).is_err());
+        assert!(apply(&orphan, &canonical, &binding).is_err());
+        let mut reloaded_orphan = orphan;
+        let report =
+            validate_state(&mut reloaded_orphan, &canonical, &canonical, &binding).unwrap();
+        assert!(report.changed());
+        assert_eq!(reloaded_orphan.logical_start, 0);
+        assert_eq!(
+            apply(&reloaded_orphan, &canonical, &binding).unwrap(),
+            canonical
+        );
+
+        // A mismatched non-covering handoff and its boundary drop together.
+        let short_handoff = replacement(
+            &canonical,
+            0,
+            2,
+            vec![DialogMessage::system("partial handoff", 9)],
+            &binding,
+            "handoff",
+        );
+        let mismatched = ProjectionState {
+            logical_start: 4,
+            replacements: vec![short_handoff],
+            native: None,
+        };
+        assert!(validate_candidate(&mismatched, &canonical, &canonical, &binding).is_err());
+        assert!(apply(&mismatched, &canonical, &binding).is_err());
+        let mut mismatched_state = mismatched;
+        let report =
+            validate_state(&mut mismatched_state, &canonical, &canonical, &binding).unwrap();
+        assert!(report.changed());
+        assert_eq!(mismatched_state.logical_start, 0);
+        assert!(mismatched_state.replacements.is_empty());
+
+        // Malformed boundaries clear the boundary but preserve a valid snapshot.
+        for broken_start in [3usize, 6usize] {
+            let broken = ProjectionState {
+                logical_start: broken_start,
+                replacements: vec![handoff.clone()],
+                native: None,
+            };
+            assert!(validate_candidate(&broken, &canonical, &canonical, &binding).is_err());
+            let mut reloaded = broken;
+            let report =
+                validate_state(&mut reloaded, &canonical, &canonical, &binding).unwrap();
+            assert!(report.changed());
+            assert_eq!(reloaded.logical_start, 0);
+            assert_eq!(reloaded.replacements.len(), 1);
+            assert_eq!(reloaded.replacements[0].strategy, "handoff");
+            let output = apply(&reloaded, &canonical, &binding).unwrap();
+            assert_eq!(output[0], reloaded.replacements[0].replacement[0]);
+            assert_eq!(&output[1..], &canonical[4..]);
+        }
+
+        // Same-session fork rebinds a valid snapshot and preserves the boundary.
+        let child = BindingParams {
+            agent_id: "child-agent",
+            ..binding
+        };
+        let mut forked = rollover.clone();
+        let report =
+            validate_state_with_fork(&mut forked, &canonical, &canonical, &child, true).unwrap();
+        assert!(report.rebound);
+        assert_eq!(forked.logical_start, 4);
+        assert_eq!(forked.replacements.len(), 1);
+        assert_eq!(forked.replacements[0].strategy, "handoff");
+        assert_eq!(forked.replacements[0].agent_id, "child-agent");
+        assert!(validate_candidate(&forked, &canonical, &canonical, &child).is_ok());
+
+        // A stale snapshot on fork drops snapshot and boundary together.
+        let mut stale_handoff = handoff;
+        stale_handoff.model = ModelSpec::parse("provider/other:default").unwrap();
+        let mut stale_fork = ProjectionState {
+            logical_start: 4,
+            replacements: vec![stale_handoff],
+            native: None,
+        };
+        let report =
+            validate_state_with_fork(&mut stale_fork, &canonical, &canonical, &child, true)
+                .unwrap();
+        assert!(report.changed());
+        assert_eq!(stale_fork.logical_start, 0);
+        assert!(stale_fork.replacements.is_empty());
     }
 
     #[test]

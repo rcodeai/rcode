@@ -167,7 +167,9 @@ fn origin_source_range(
 
 /// Returns the largest contiguous prefix of the effective messages whose stable-ID provenance
 /// maps wholly into the confirmed canonical eligible source and whose effective units are whole
-/// and unprotected. Derived replacements must be complete replacement blocks.
+/// and unprotected. Derived replacements must be complete replacement blocks. A validated derived
+/// replacement whose confirmed source contains an assistant reply counts as progress even when
+/// rendered as a system message.
 fn origins_eligible_prefix_len(
     canonical: &[DialogMessage],
     eligible_end: usize,
@@ -185,6 +187,7 @@ fn origins_eligible_prefix_len(
     let mut last_valid = None;
     let mut advanced = false;
     for (position, origin) in origins.iter().enumerate() {
+        let mut derived_assistant_progress = false;
         match origin {
             projection::EffectiveOrigin::Canonical { id, canonical_index } => {
                 if open_derived.is_some()
@@ -226,6 +229,11 @@ fn origins_eligible_prefix_len(
                 if end > eligible_end {
                     break;
                 }
+                let Some(source) = canonical.get(start..end) else {
+                    break;
+                };
+                derived_assistant_progress =
+                    source.iter().any(|message| message.role == Role::Assistant);
                 match open_derived {
                     Some((open_index, open_position, open_total, open_start, open_end)) => {
                         if open_index != replacement_index
@@ -265,7 +273,9 @@ fn origins_eligible_prefix_len(
                 }
             }
         }
-        if !matches!(effective[position].role, Role::System | Role::User) {
+        if !matches!(effective[position].role, Role::System | Role::User)
+            || derived_assistant_progress
+        {
             advanced = true;
         }
         if open_derived.is_none() && validate_tool_history(&effective[..=position]).is_ok() {
@@ -395,8 +405,9 @@ pub(crate) fn validate_stored(
 ///
 /// Returns `Inapplicable` when a valid native layer is already present or no confirmed eligible
 /// effective boundary exists, `Unavailable` for unsupported/manual templates without an admitted
-/// physical dispatch, and `Failed` for provider errors or invalid returned bindings so the
-/// strategy chain advances without partial publication.
+/// physical dispatch, `Failed` for provider errors so the strategy chain advances without partial
+/// publication, and a terminal `Err` when the provider returns a binding that does not match the
+/// confirmed effective prefix.
 pub(crate) async fn compact(context: &StrategyContext<'_>) -> CoreResult<StrategyOutcome> {
     validate_context_binding(context)?;
     let binding = BindingParams {
@@ -478,8 +489,8 @@ pub(crate) async fn compact(context: &StrategyContext<'_>) -> CoreResult<Strateg
         &binding,
     )? {
         true => Ok(StrategyOutcome::Applied(StrategyChange::Native(native))),
-        false => Ok(StrategyOutcome::Failed(
-            "native compaction binding does not match the confirmed effective prefix".into(),
+        false => Err(error(
+            "native compaction binding does not match the confirmed effective prefix",
         )),
     }
 }
@@ -521,6 +532,12 @@ mod tests {
         timestamp_ms: u64,
     ) -> DialogMessage {
         let mut message = DialogMessage::assistant(content, tool_calls, timestamp_ms);
+        message.id = Some(MessageId::new(id));
+        message
+    }
+
+    fn system(id: &str, content: impl Into<String>, timestamp_ms: u64) -> DialogMessage {
+        let mut message = DialogMessage::system(content, timestamp_ms);
         message.id = Some(MessageId::new(id));
         message
     }
@@ -598,6 +615,50 @@ mod tests {
             native: None,
         };
         let effective = vec![canonical[0].clone(), summary, canonical[end].clone()];
+        (state, effective)
+    }
+
+    fn summary_replacement_fixture(
+        canonical: &[DialogMessage],
+        start: usize,
+        end: usize,
+        target: &ModelSpec,
+        config: &serde_json::Value,
+    ) -> (ProjectionState, Vec<DialogMessage>) {
+        let source = canonical[start..end].to_vec();
+        let scope = crate::files::scope_fingerprint(TEST_SESSION, TEST_AGENT);
+        let derived_id = crate::files::derived_message_id(
+            crate::planner::SUMMARY_STRATEGY,
+            scope,
+            &source,
+        )
+        .unwrap();
+        let mut summary = DialogMessage::system("summary", source[0].timestamp_ms);
+        summary.id = Some(derived_id.clone());
+        let reference = crate::files::replacement_reference(scope, &derived_id, &source).unwrap();
+        let source_generation =
+            crate::planner::projection::source_generation(&canonical[..end]).unwrap();
+        let replacement = crate::state::Replacement {
+            reference,
+            start,
+            end,
+            source,
+            replacement: vec![summary],
+            strategy: crate::planner::SUMMARY_STRATEGY.into(),
+            model: target.clone(),
+            config: config.clone(),
+            session_id: TEST_SESSION.into(),
+            agent_id: TEST_AGENT.into(),
+            source_generation,
+        };
+        let state = ProjectionState {
+            logical_start: 0,
+            replacements: vec![replacement],
+            native: None,
+        };
+        let mut effective = canonical[..start].to_vec();
+        effective.extend(state.replacements[0].replacement.iter().cloned());
+        effective.extend_from_slice(&canonical[end..]);
         (state, effective)
     }
 
@@ -1043,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_rejects_mismatched_bindings_as_failed() {
+    fn compact_rejects_mismatched_bindings_terminally() {
         let session = SessionId::new("session-1");
         let agent = AgentId::new("session-1.agent-0");
         let messages = vec![
@@ -1076,8 +1137,29 @@ mod tests {
                 &execution, &target, &messages, &request, &effective, &state,
                 &config, &config_value, &session.0, &agent.0,
             );
-            assert_eq!(outcome_label(&block_on(compact(&context)).unwrap()), "Failed");
+            let failure = block_on(compact(&context))
+                .err()
+                .expect("native binding mismatch must be a terminal error");
+            let diagnostic = failure.diagnostic().to_string();
+            assert!(
+                diagnostic
+                    .contains("native compaction binding does not match the confirmed effective prefix"),
+                "unexpected failure: {diagnostic}"
+            );
         }
+
+        // Ordinary provider failures remain an ordinary Failed outcome for fallback.
+        let failing = FakeExecution::new(
+            agent_context(&session, &agent),
+            session.clone(),
+            agent.clone(),
+            |_, _| Err(error("provider down")),
+        );
+        let context = empty_fixture(
+            &failing, &target, &messages, &request, &effective, &state,
+            &config, &config_value, &session.0, &agent.0,
+        );
+        assert_eq!(outcome_label(&block_on(compact(&context)).unwrap()), "Failed");
 
         let execution = FakeExecution::new(agent_context(&session, &agent), session.clone(), agent.clone(), |_, _| Ok(None));
         let context = empty_fixture(
@@ -1311,5 +1393,149 @@ mod tests {
         // Canonical history with no accepted reply cannot validate an effective match.
         let canonical_only = vec![user("u-task", "task", 1)];
         assert!(!validate_stored(&settled, &canonical_only, &effective, &target, &state, &binding).unwrap());
+    }
+
+    #[test]
+    fn validate_stored_accepts_confirmed_system_summary_and_preserves_suffix() {
+        let canonical = vec![
+            user("u-one", "one", 1),
+            proven(assistant("a-reply", "reply", Vec::new(), 2), "u-one"),
+            user("u-current", "current", 3),
+        ];
+        let target = target();
+        let config_value = serde_json::json!({});
+        let binding = binding_for(&target, &config_value);
+        let (state, effective_messages) =
+            summary_replacement_fixture(&canonical, 0, 2, &target, &config_value);
+        assert_eq!(effective_messages[0].role, Role::System);
+        let effective = make_request(effective_messages);
+        let summary_native = NativeCompaction {
+            version: 1,
+            provider: target.provider.clone(),
+            model: target.model.clone(),
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "adapter-scope".into(),
+            source_prefix: prefix_digest(&effective, 1).unwrap(),
+            payload: serde_json::json!([]),
+        };
+        assert!(validate_stored(&summary_native, &canonical, &effective, &target, &state, &binding).unwrap());
+
+        // The unanswered suffix stays outside the confirmed summary prefix.
+        let including_suffix = NativeCompaction {
+            source_prefix: prefix_digest(&effective, 2).unwrap(),
+            ..summary_native.clone()
+        };
+        assert!(!validate_stored(&including_suffix, &canonical, &effective, &target, &state, &binding).unwrap());
+
+        // Provider and model compatibility checks still apply.
+        let wrong_provider = ModelSpec::parse("other/m:default").unwrap();
+        assert!(!validate_stored(&summary_native, &canonical, &effective, &wrong_provider, &state, &binding).unwrap());
+        let wrong_model = ModelSpec::parse("p/other:default").unwrap();
+        assert!(!validate_stored(&summary_native, &canonical, &effective, &wrong_model, &state, &binding).unwrap());
+    }
+
+    #[test]
+    fn validate_stored_rejects_ordinary_system_only_prefixes() {
+        let target = target();
+        let config_value = serde_json::json!({});
+        let binding = binding_for(&target, &config_value);
+        let canonical = vec![
+            system("s-one", "system instructions", 1),
+            user("u-one", "one", 2),
+            proven(assistant("a-reply", "reply", Vec::new(), 3), "u-one"),
+            user("u-current", "current", 4),
+        ];
+        let effective = make_request(canonical.clone());
+        let state = ProjectionState::default();
+        let native = NativeCompaction {
+            version: 1,
+            provider: target.provider.clone(),
+            model: target.model.clone(),
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "adapter-scope".into(),
+            source_prefix: prefix_digest(&effective, 1).unwrap(),
+            payload: serde_json::json!([]),
+        };
+        assert!(!validate_stored(&native, &canonical, &effective, &target, &state, &binding).unwrap());
+        let without_assistant = NativeCompaction {
+            source_prefix: prefix_digest(&effective, 2).unwrap(),
+            ..native.clone()
+        };
+        assert!(!validate_stored(&without_assistant, &canonical, &effective, &target, &state, &binding).unwrap());
+        let progressed = NativeCompaction {
+            source_prefix: prefix_digest(&effective, 3).unwrap(),
+            ..native.clone()
+        };
+        assert!(validate_stored(&progressed, &canonical, &effective, &target, &state, &binding).unwrap());
+
+        // A validated system-role summary whose source has no confirmed assistant is not progress.
+        let canonical = vec![
+            user("u-one", "one", 1),
+            proven(assistant("a-reply", "reply", Vec::new(), 2), "u-one"),
+            user("u-current", "current", 3),
+        ];
+        let (state, effective_messages) =
+            summary_replacement_fixture(&canonical, 0, 1, &target, &config_value);
+        assert_eq!(effective_messages[0].role, Role::System);
+        let effective = make_request(effective_messages);
+        let summary_native = NativeCompaction {
+            source_prefix: prefix_digest(&effective, 1).unwrap(),
+            ..native
+        };
+        assert!(!validate_stored(&summary_native, &canonical, &effective, &target, &state, &binding).unwrap());
+    }
+
+    #[test]
+    fn compact_accepts_confirmed_system_summary_prefix_and_keeps_suffix() {
+        let session = SessionId::new(TEST_SESSION);
+        let agent = AgentId::new(TEST_AGENT);
+        let canonical = vec![
+            user("u-one", "one", 1),
+            proven(assistant("a-reply", "reply", Vec::new(), 2), "u-one"),
+            user("u-current", "current", 3),
+        ];
+        let target = target();
+        let config = ContextConfig::default();
+        let config_value = serde_json::json!({});
+        let (state, effective_messages) =
+            summary_replacement_fixture(&canonical, 0, 2, &target, &config_value);
+        assert_eq!(effective_messages[0].role, Role::System);
+        let effective = make_request(effective_messages);
+        let request = make_request(canonical.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let execution = FakeExecution::new(
+            agent_context(&session, &agent),
+            session.clone(),
+            agent.clone(),
+            move |target, req| {
+                captured.lock().unwrap().push(req.clone());
+                Ok(Some(compaction_for(req, target, serde_json::json!([]))))
+            },
+        );
+        let context = empty_fixture(
+            &execution,
+            &target,
+            &canonical,
+            &request,
+            &effective,
+            &state,
+            &config,
+            &config_value,
+            &session.0,
+            &agent.0,
+        );
+        let outcome = block_on(compact(&context)).unwrap();
+        match outcome {
+            StrategyOutcome::Applied(StrategyChange::Native(native)) => {
+                assert_eq!(native.source_prefix, prefix_digest(&effective, 1).unwrap());
+            }
+            other => panic!("expected applied native change, got {}", outcome_label(&other)),
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].messages.len(), 1);
+        assert_eq!(seen[0].messages[0].role, Role::System);
+        assert_eq!(seen[0].messages[0].content, "summary");
     }
 }

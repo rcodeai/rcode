@@ -199,6 +199,7 @@ enum LlmFailure {
     Unavailable(CoreError),
     Overflow(CoreError),
     PreDispatch(CoreError),
+    Terminal(CoreError),
     Error {
         error: CoreError,
         emitted_progress: bool,
@@ -3174,12 +3175,16 @@ impl RuntimeCore {
                 let mut model_guard = recovery
                     .as_ref()
                     .map(|recovery| recovery.model_dispatch_guard());
+                let context_execution = crate::context::TurnContextExecution::new(
+                    iteration_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
+                );
                 let raced = queue
                     .race_iteration(
                         &iteration_scope,
                         self.invoke_llm(
                             turn_scope,
                             &iteration_scope,
+                            &context_execution,
                             session,
                             agent,
                             turn_id,
@@ -3200,10 +3205,14 @@ impl RuntimeCore {
                         ),
                     )
                     .await;
+                let save_settlement = context_execution.settle_save().await;
                 let llm_result = match raced {
                     IterationRace::Completed(result) => {
                         if let Some(guard) = model_guard.as_mut() {
                             guard.disarm();
+                        }
+                        if let Err(error) = save_settlement {
+                            return TurnOutcome::failed(error);
                         }
                         result
                     }
@@ -3212,6 +3221,9 @@ impl RuntimeCore {
                             guard.disarm();
                         }
                         drop(model_guard.take());
+                        if let Err(error) = save_settlement {
+                            return TurnOutcome::failed(error);
+                        }
                         if let Err(error) = self
                             .settle_interrupted_iteration(
                                 turn_scope,
@@ -3253,6 +3265,9 @@ impl RuntimeCore {
                     }
                     IterationRace::Cancelled => {
                         drop(model_guard.take());
+                        if let Err(error) = save_settlement {
+                            return TurnOutcome::failed(error);
+                        }
                         if let Some(recovery) = recovery.as_ref() {
                             recovery.note_retryable_interruption().await;
                         }
@@ -3270,6 +3285,9 @@ impl RuntimeCore {
                     }
                     IterationRace::Closed => {
                         drop(model_guard.take());
+                        if let Err(error) = save_settlement {
+                            return TurnOutcome::failed(error);
+                        }
                         if let Some(recovery) = recovery.as_ref() {
                             if let Err(barrier) = recovery
                                 .mark_block_reason(AgentRetryBlockReason::UnsafePhase)
@@ -3331,7 +3349,10 @@ impl RuntimeCore {
                                 return TurnOutcome::failed(barrier);
                             }
                         }
-                        if pinned_provider.is_some() || native_history.iter().any(|entry| entry.index >= active_history_start) {
+                        if turn_scope.cancellation().is_cancelled()
+                            || pinned_provider.is_some()
+                            || native_history.iter().any(|entry| entry.index >= active_history_start)
+                        {
                             self.report_llm_error(turn_scope, session, agent, turn_id, &request.provider, error.to_string(), false).await;
                             return TurnOutcome::failed(error);
                         }
@@ -3346,6 +3367,15 @@ impl RuntimeCore {
                             );
                         }
                         continue;
+                    }
+                    Err(LlmFailure::Terminal(error)) => {
+                        if let Some(recovery) = recovery.as_ref() {
+                            if let Err(barrier) = recovery.abandon_model_dispatch().await {
+                                return TurnOutcome::failed(barrier);
+                            }
+                        }
+                        self.report_llm_error(turn_scope, session, agent, turn_id, &request.provider, error.to_string(), false).await;
+                        return TurnOutcome::failed(error);
                     }
                     Err(LlmFailure::Unavailable(error)) => {
                         if let Some(recovery) = recovery.as_ref() {
@@ -3846,12 +3876,49 @@ impl RuntimeCore {
                         model: attempt.request.model.clone(),
                         thinking_level: attempt.request.thinking_level.clone(),
                     };
-                    if let Err(error) = manager.after_response(&execution, &target, attempt.effective_window, observed).await {
-                        return TurnOutcome::failed(error);
+                    let after_result = {
+                        let callback = manager.after_response(
+                            &execution, &target, attempt.effective_window, observed,
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = turn_scope.cancellation().cancelled() => None,
+                            result = callback => Some(result),
+                        }
+                    };
+                    match after_result {
+                        Some(Ok(())) => {}
+                        Some(Err(CoreError::Cancelled)) | None => {
+                            if let Err(error) = execution.settle_save().await {
+                                return TurnOutcome::failed(error);
+                            }
+                            if let Some(recovery) = recovery.as_ref() {
+                                recovery.note_retryable_interruption().await;
+                            }
+                            return TurnOutcome::cancelled(total_usage);
+                        }
+                        Some(Err(error)) => return TurnOutcome::failed(error),
                     }
-                    let status = match manager.status(&execution).await {
-                        Ok(status) => status,
-                        Err(error) => return TurnOutcome::failed(error),
+                    let status_result = {
+                        let callback = manager.status(&execution);
+                        tokio::select! {
+                            biased;
+                            _ = turn_scope.cancellation().cancelled() => None,
+                            result = callback => Some(result),
+                        }
+                    };
+                    let status = match status_result {
+                        Some(Ok(status)) => status,
+                        Some(Err(CoreError::Cancelled)) | None => {
+                            if let Err(error) = execution.settle_save().await {
+                                return TurnOutcome::failed(error);
+                            }
+                            if let Some(recovery) = recovery.as_ref() {
+                                recovery.note_retryable_interruption().await;
+                            }
+                            return TurnOutcome::cancelled(total_usage);
+                        }
+                        Some(Err(error)) => return TurnOutcome::failed(error),
                     };
                     crate::context::publish_status(turn_scope, &agent.agent_id, status);
                     self.publish_logged(
@@ -4466,6 +4533,7 @@ impl RuntimeCore {
         &self,
         turn_scope: &Scope,
         dispatch_scope: &Scope,
+        execution: &crate::context::TurnContextExecution,
         session: &Arc<SessionHandle>,
         agent: &AgentContextState,
         turn_id: &TurnId,
@@ -4501,9 +4569,6 @@ impl RuntimeCore {
         };
         let direct_window = context_route_window(&registry.model_catalog_snapshot(), &logical);
         let manager = turn_scope.service::<dyn rcode_protocol::ContextManager>();
-        let execution = crate::context::TurnContextExecution::new(
-            dispatch_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
-        );
         let mut recovered_projection = None;
         let mut pending_epoch_tools: Option<Vec<rcode_protocol::ToolDefinition>> = None;
         loop {
@@ -4669,21 +4734,30 @@ impl RuntimeCore {
                 let projection = if let Some(projection) = recovered_projection.take() {
                     projection
                 } else {
-                    tokio::select! {
-                        biased;
-                        _ = dispatch_scope.cancellation().cancelled() => return Err(LlmFailure::Cancelled),
-                        result = manager.before_dispatch(&attempt_execution, &attempt_request, &target, effective_window) => {
-                            match result {
-                                Ok(projection) => projection,
-                                Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
-                                Err(error) => return Err(LlmFailure::PreDispatch(error)),
-                            }
+                    let result = {
+                        let callback = manager.before_dispatch(
+                            &attempt_execution, &attempt_request, &target, effective_window,
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = dispatch_scope.cancellation().cancelled() => None,
+                            result = callback => Some(result),
                         }
+                    };
+                    match result {
+                        Some(Ok(projection)) => projection,
+                        Some(Err(CoreError::Cancelled)) | None => {
+                            if let Err(error) = attempt_execution.settle_save().await {
+                                return Err(LlmFailure::Terminal(error));
+                            }
+                            return Err(LlmFailure::Cancelled);
+                        }
+                        Some(Err(error)) => return Err(LlmFailure::Terminal(error)),
                     }
                 };
                 let transition = prompt_state
                     .observe_projection(&projection)
-                    .map_err(LlmFailure::PreDispatch)?;
+                    .map_err(LlmFailure::Terminal)?;
                 if transition && reused_bound_epoch && !cold_boundary {
                     cold_boundary = true;
                     prompt_epoch_cache.clear();
@@ -4729,7 +4803,13 @@ impl RuntimeCore {
                     overflow_request.tools = pre_manager_tools;
                 }
                 if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
-                    return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) });
+                    if matches!(error, CoreError::Cancelled) {
+                        if let Err(settle_error) = attempt_execution.settle_save().await {
+                            return Err(LlmFailure::Terminal(settle_error));
+                        }
+                        return Err(LlmFailure::Cancelled);
+                    }
+                    return Err(LlmFailure::Terminal(error));
                 }
                 let rcode_protocol::ContextProjection { messages, native } = projection;
                 attempt_request.messages = messages;
@@ -4737,7 +4817,7 @@ impl RuntimeCore {
                 if let Some(native) = native {
                     let native_for_binding = native.clone();
                     attach_compaction(&mut attempt_request, &native, provider.as_ref(), capability.as_ref())
-                        .map_err(|error| if recovering { LlmFailure::Overflow(error) } else { LlmFailure::PreDispatch(error) })?;
+                        .map_err(LlmFailure::Terminal)?;
                     native_binding = Some(native_for_binding);
                 }
             }
@@ -4927,6 +5007,7 @@ impl RuntimeCore {
                     return Ok(success);
                 }
                 Err(LlmFailure::Cancelled) => return Err(LlmFailure::Cancelled),
+                Err(LlmFailure::Terminal(error)) => return Err(LlmFailure::Terminal(error)),
                 Err(LlmFailure::Unavailable(error)) => {
                     return Err(if recovering { LlmFailure::Overflow(error) } else { LlmFailure::Unavailable(error) });
                 }
@@ -4947,18 +5028,26 @@ impl RuntimeCore {
                         if *context_recovery_used {
                             return Err(LlmFailure::Overflow(error));
                         }
-                        *context_recovery_used = true;
                         if let Some(manager) = manager.as_ref() {
-                            let projection = tokio::select! {
-                                biased;
-                                _ = dispatch_scope.cancellation().cancelled() => return Err(LlmFailure::Cancelled),
-                                result = manager.on_overflow(&attempt_execution, &overflow_request, &target, effective_window) => {
-                                    match result {
-                                        Ok(projection) => projection,
-                                        Err(CoreError::Cancelled) => return Err(LlmFailure::Cancelled),
-                                        Err(error) => return Err(LlmFailure::Overflow(error)),
-                                    }
+                            let result = {
+                                let callback = manager.on_overflow(
+                                    &attempt_execution, &overflow_request, &target, effective_window,
+                                );
+                                tokio::select! {
+                                    biased;
+                                    _ = dispatch_scope.cancellation().cancelled() => None,
+                                    result = callback => Some(result),
                                 }
+                            };
+                            let projection = match result {
+                                Some(Ok(projection)) => projection,
+                                Some(Err(CoreError::Cancelled)) | None => {
+                                    if let Err(error) = attempt_execution.settle_save().await {
+                                        return Err(LlmFailure::Overflow(error));
+                                    }
+                                    return Err(LlmFailure::Cancelled);
+                                }
+                                Some(Err(error)) => return Err(LlmFailure::Overflow(error)),
                             };
                             if let Some(projection) = projection {
                                 prompt_state
@@ -4970,18 +5059,26 @@ impl RuntimeCore {
                                     None
                                 };
                                 if let Err(error) = attempt_execution.validate_projection(&overflow_request, &projection).await {
+                                    if matches!(error, CoreError::Cancelled) {
+                                        if let Err(settle_error) = attempt_execution.settle_save().await {
+                                            return Err(LlmFailure::Overflow(settle_error));
+                                        }
+                                        return Err(LlmFailure::Cancelled);
+                                    }
                                     return Err(LlmFailure::Overflow(error));
                                 }
                                 if !cold_boundary {
                                     cold_boundary = true;
                                     prompt_epoch_cache.clear();
                                 }
+                                *context_recovery_used = true;
                                 resumed_provider = Some(recovery_route);
                                 recovered_projection = Some(projection);
                                 continue;
                             }
                         }
-                        return Err(LlmFailure::Overflow(error));
+                        // No recovery candidate (`Ok(None)`): keep the original overflow error
+                        // eligible for ordinary bounded retry/fallback without consuming recovery.
                     }
                     if matches!(failure.as_ref(), Some(ProviderFailure::Cancelled)) {
                         return Err(LlmFailure::Cancelled);

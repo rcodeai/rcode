@@ -19,8 +19,8 @@ The optional `context_management` section supports partial fields. Its seven set
 | `strategy_order` | `["native", "incremental_summary"]` | Ordered compaction strategy names. |
 | `threshold` | `0.90` | Usage-threshold trigger as a fraction of input budget. |
 | `threshold_tokens` | omitted | Positive token count or base-1000 decimal string (`k`/`m`/`g`/`t`) for `usage_threshold`; overrides `threshold`. |
-| `output_reserve_ratio` | `0.15` | Fraction of the route window reserved for output. |
-| `recovery_target_ratio` | `0.65` | Target fraction of input budget after recovery. |
+| `output_reserve_ratio` | `0.15` | Fraction of the current effective route window reserved for output. |
+| `recovery_target_ratio` | `0.65` | Target fraction of input budget for subsequent observed usage after compaction or recovery. |
 | `summary_target` | omitted | Complete physical target or `@preset` for summary calls. |
 
 Ratios must be finite and strictly between zero and one, with `recovery_target_ratio` below `threshold`. `triggers` must be a nonempty unique array containing only `"usage_threshold"` and `"context_overflow"`; both are enabled by default in that order.
@@ -41,9 +41,11 @@ Derived projections and notes persist in the session's opaque per-agent `context
 
 Automatic triggering is controlled by `triggers`, which defaults to both `usage_threshold` and `context_overflow` in that order. `usage_threshold` uses only the latest accepted real root request's provider-reported input and output usage. Cached input is counted once. Unknown usage disables this trigger, not manual operations or `context_overflow`.
 
-When `threshold_tokens` is set, `usage_threshold` triggers at or above that fixed token count, taking precedence over the ratio calculation even when the route window is unknown. It accepts a positive integer or a base-1000 decimal string using `k`, `m`, `g`, or `t` (case-insensitive, e.g., `"120k"`, `"1.5m"`). `/context` and the context status keys continue displaying the real route window. When omitted, triggering uses `threshold` of input budget; an unknown window then disables only this trigger.
+When `threshold_tokens` is set, `usage_threshold` triggers at or above that fixed token count, taking precedence over the ratio calculation even when the current effective route window is unknown. It accepts a positive integer or a base-1000 decimal string using `k`, `m`, `g`, or `t` (case-insensitive, e.g., `"120k"`, `"1.5m"`). `/context` and the context status keys continue displaying the real route window. When omitted, triggering uses `threshold` of the current effective route window's input budget; a prior observation's window is never used for ratios, and an unknown current effective window then disables only this trigger.
 
-`context_overflow` is enabled by default alongside `usage_threshold`. It handles any provider-reported context-too-long response, including HTTP failures and structured mid-stream or progress errors, regardless of meter data, known window, or streaming progress. It runs before ordinary retry or failover and shares the at-most-one compaction and retry budget per logical request.
+`context_overflow` is enabled by default alongside `usage_threshold`. It handles any provider-reported context-too-long response, including HTTP failures and structured mid-stream or progress errors, regardless of meter data, known window, or streaming progress. It runs before ordinary retry or failover and shares the at-most-one compaction and retry budget per logical request. When overflow recovery is disabled or inapplicable, it returns `None` without committing and leaves ordinary bounded routing intact (`PROTO-API-05`).
+
+With `usage_threshold` enabled, a successful automatic compaction arms a single evaluation of the next accepted root observation. On the same physical target with a known current input budget, measured usage strictly above `recovery_target_ratio` of that input budget and newly eligible confirmed history permit one additional compaction on the next dispatch. Overlapping triggers are coalesced; this supplemental action does not rearm itself, reuse a consumed measurement, or carry feedback across a target change, invalidated projection, or fork, and it never extends the logical-call overflow budget. The target governs subsequent observed usage, not a projected request's size, and does not promise that a summary fits.
 
 The default chain tries compatible provider-native compaction first, then incremental summary. An unavailable, inapplicable, or failed strategy is skipped without partial publication.
 
