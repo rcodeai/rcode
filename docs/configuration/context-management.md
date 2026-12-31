@@ -80,7 +80,7 @@ In rcode CLI, the frontend prepends its own local label when displaying those me
 
 Failure `<public reason>` values are closed human explanations, never internal enum names, `context planner:` prefixes, or `strategy: unavailable (...)` debug strings. Short settled history means incremental summary needs more completed conversation history, and manual native-only requests explain that native compaction is unavailable for manual requests; stale references fail without naming raw reference values (`CTX-API-05`, `PROTO-API-12`). For `/new --dir`, existing-directory failures name the resolved path (`AGT-API-03`).
 
-References are opaque, scoped to the caller's session and agent, and never positional. Source references bind stable message identities with content-validation digests; replacement references bind stable derived IDs. Legacy references and messages without stable IDs are unavailable, with no positional compatibility. A stale, foreign, or unavailable reference fails without mutation. Completion offers static actions and registered strategy names only; references and query text are never completed.
+References are opaque, scoped to the caller's session and addressed agent, and never positional. Source references bind stable message identities with content-validation digests; replacement references bind stable derived IDs. Legacy references and messages without stable IDs are unavailable, with no positional compatibility. A stale, foreign, or unavailable reference fails without mutation. Completion offers static actions and registered strategy names only; references and query text are never completed.
 
 The extension registers five independent `[frontend]` bar keys: `context_used_tokens`, `context_window_tokens`, `context_input_tokens`, `context_output_tokens`, and `context_input_budget_tokens`. Each exposes a raw measured or effective value from `ContextStatus`; unknown stays unavailable, never zero. Active turns read the live observation and idle reads use the last committed observation.
 
@@ -92,17 +92,23 @@ The extension registers the `context://` virtual-file provider. Standard [virtua
 
 - `context://history` is a bounded index page of canonical history with stable message-ID source references and a `next` reference.
 - `context://history/<ref>` resolves a stable message identity to its exact bounded source unit, including history omitted or replaced by a projection; follow `next` to continue paging.
-- `context://usage` is read-only JSON status for the caller's context.
-- `context://trace` is a read-only JSON diagnostic of the caller's most recent actual provider dispatch; `context://trace/<cursor>` continues through bounded pages using opaque scoped cursors.
+- `context://usage` is read-only JSON status for the caller's context, or the addressed context under `context://agent/<id>/usage`.
+- `context://trace` is a read-only JSON diagnostic of the selected context's most recent actual provider dispatch; `context://trace/<cursor>` continues through bounded pages using opaque scoped cursors.
 - `context://notes` is scoped user-editable text with independent versioning, up to 64 KiB.
 
-History, usage, and trace are read-only. Notes accept normal virtual-file writes and edits with version checks; an oversized or stale write fails atomically. Notes survive projection invalidation.
+`context://agent/<id>/{history,usage,notes,trace}` selects the session root or a registered child of the caller's session; any session agent may read it using the same suffixes, paging, and target-bound references or cursors. Open the caller's execution, validate the target on that session, and keep policy checks on the requested path. Reject invalid or unknown targets. Unqualified paths retain their normal behavior.
+
+The selected namespace is read-only, including explicit self: history, usage, notes, and trace refuse writes and edits. Each operation uses only the caller's existing lease, never acquires a second lease, and never consumes the target agent's messages. For example: `context://agent/agent-amber-river-stone/history`, `context://agent/<root-id>/usage`, `context://agent/<id>/notes`, and `context://agent/<id>/trace/<cursor>`.
+
+Unqualified history, usage, and trace are read-only. Notes accept normal virtual-file writes and edits with version checks; an oversized or stale write fails atomically. Notes survive projection invalidation.
 
 ## Trace diagnostics
 
 `context://trace` and `context://trace/<cursor>` expose the most recent actual dispatch for the caller's scoped session and agent under the same admission and default read policy as history. Each page is a bounded 2048-byte compact JSON snapshot carrying an opaque `next` cursor (or `null`). Each snapshot identifies the physical target, effective route window, opaque snapshot generation and runtime call identity, and reports counts and byte lengths measured on the submitted Protocol request: messages, tools, images, UTF-8 text including system instructions, compact JSON tool definitions, and encoded image attachment data. Separate nullable token fields `text_tokens`, `schema_tokens`, `media_tokens`, and `output_reserve_tokens` carry a value only with direct attribution or a computed policy value and are `null` when unknown; they are never estimated. Accepted measurements appear only for a real accepted response, and missing values stay `unknown`, never zero. Cache measurements belong to the accepted trace measurements, not the request counts. Ordered projection decisions report scoped source references, action (`included`, `omitted`, `replaced`, or lowercase `unknown` for ambiguous legacy attribution), reason, and token deltas only when directly attributable; unattributable token costs remain unknown.
 
 Large decision reference groups are split across pages. Every segment carries `decision_index`, `ref_offset`, and `ref_total`; only the first segment (`ref_offset` 0) carries `action`, `reason`, and `token_delta`, and later segments continue the same decision's references.
+
+`context://agent/<id>/trace` and `context://agent/<id>/trace/<cursor>` expose a registered same-session peer's most recent dispatch with the same pages and target-bound cursors, read-only and non-consuming. Invalid or unknown targets and foreign cursors are rejected.
 
 Trace never includes message text, prompts, tool arguments, schemas, native data, provider secrets, or internal error strings. Stale, invalid, and foreign cursors are rejected, and unavailable snapshots are reported explicitly. A trace is memory-only and diagnostic: it is not persisted, forked, or carried into a new live session, and it never alters requests, hooks, events, stored messages, or policy.
 

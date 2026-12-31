@@ -1385,6 +1385,67 @@ pub trait BgTaskOwner: Send + Sync {
         caller_scope: &Scope,
         request: BgTaskWaitRequest,
     ) -> CoreResult<BgTaskWaitOutcome>;
+
+    /// Lists one selected agent context's task summaries in deterministic order.
+    ///
+    /// An absent selector delegates to [`Self::list`] with the caller's own context. The default
+    /// adapter rejects explicit targets because it cannot resolve another agent's task namespace.
+    ///
+    /// Spec: PROTO-API-06
+    async fn list_for(
+        &self,
+        caller_scope: &Scope,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<Vec<BgTaskSummary>> {
+        match agent_id {
+            None => self.list(caller_scope).await,
+            Some(_) => Err(bgtask_targeting_unsupported()),
+        }
+    }
+
+    /// Returns one caller-selected agent context's task status and available true result.
+    ///
+    /// An absent selector delegates to [`Self::get`] with the caller's own context. The default
+    /// adapter rejects explicit targets because it cannot resolve another agent's task namespace.
+    ///
+    /// Spec: PROTO-API-06
+    async fn get_for(
+        &self,
+        caller_scope: &Scope,
+        task_id: &BgTaskId,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<Option<BgTaskSnapshot>> {
+        match agent_id {
+            None => self.get(caller_scope, task_id).await,
+            Some(_) => Err(bgtask_targeting_unsupported()),
+        }
+    }
+
+    /// Waits for completion of selected tasks in one caller-selected agent context.
+    ///
+    /// An absent selector delegates to [`Self::wait`] with the caller's own context. The default
+    /// adapter rejects explicit targets because it cannot resolve another agent's task namespace.
+    ///
+    /// Spec: PROTO-API-06
+    async fn wait_for(
+        &self,
+        caller_scope: &Scope,
+        request: BgTaskWaitRequest,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<BgTaskWaitOutcome> {
+        match agent_id {
+            None => self.wait(caller_scope, request).await,
+            Some(_) => Err(bgtask_targeting_unsupported()),
+        }
+    }
+}
+
+fn bgtask_targeting_unsupported() -> CoreError {
+    CoreError::External {
+        extension: "rcode-protocol".to_string(),
+        message: "explicit background task agent targeting is unsupported by this owner"
+            .to_string(),
+    }
 }
 
 struct PendingAdmissionGuard {
@@ -2841,6 +2902,148 @@ mod tests {
         assert_eq!(
             accepted_bgtask_wait_report_execution_ids(&worker, "exec-1"),
             None
+        );
+    }
+
+    struct AdapterOwner {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl AdapterOwner {
+        fn summary() -> BgTaskSummary {
+            BgTaskSummary {
+                task_id: BgTaskId::new("task-1"),
+                description: "background work".to_string(),
+                policy: BgTaskPolicy::Always,
+                status: BgTaskStatus::Running,
+                origin: origin(),
+                started_at_ms: 1,
+                finished_at_ms: None,
+            }
+        }
+
+        fn snapshot() -> BgTaskSnapshot {
+            BgTaskSnapshot {
+                task_id: BgTaskId::new("task-1"),
+                description: "background work".to_string(),
+                policy: BgTaskPolicy::Always,
+                status: BgTaskStatus::Running,
+                origin: origin(),
+                started_at_ms: 1,
+                finished_at_ms: None,
+                result: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BgTaskOwner for AdapterOwner {
+        fn delay(&self, _duration: Duration) -> BgTaskDelay {
+            Box::pin(std::future::pending::<()>())
+        }
+
+        fn admit(
+            &self,
+            _caller_scope: &Scope,
+            _invocation: &BgTaskInvocation,
+        ) -> CoreResult<BgTaskAdmission> {
+            Err(bgtask_error("unused"))
+        }
+
+        fn abandon_pending(&self, _admission: &BgTaskAdmission) {}
+
+        fn transfer(
+            &self,
+            _admission: BgTaskAdmission,
+            _invocation: BgTaskInvocation,
+            _work: BgTaskWork,
+        ) -> CoreResult<BgTaskAck> {
+            Err(bgtask_error("unused"))
+        }
+
+        async fn state(
+            &self,
+            _caller_scope: &Scope,
+            _task_id: &BgTaskId,
+        ) -> CoreResult<Option<BgTaskStatus>> {
+            Err(bgtask_error("unused"))
+        }
+
+        async fn list(&self, _caller_scope: &Scope) -> CoreResult<Vec<BgTaskSummary>> {
+            self.calls.lock().unwrap().push("list");
+            Ok(vec![Self::summary()])
+        }
+
+        async fn get(
+            &self,
+            _caller_scope: &Scope,
+            _task_id: &BgTaskId,
+        ) -> CoreResult<Option<BgTaskSnapshot>> {
+            self.calls.lock().unwrap().push("get");
+            Ok(Some(Self::snapshot()))
+        }
+
+        async fn stop(
+            &self,
+            _caller_scope: &Scope,
+            _task_id: &BgTaskId,
+        ) -> CoreResult<Option<BgTaskStopOutcome>> {
+            Err(bgtask_error("unused"))
+        }
+
+        async fn wait(
+            &self,
+            _caller_scope: &Scope,
+            _request: BgTaskWaitRequest,
+        ) -> CoreResult<BgTaskWaitOutcome> {
+            self.calls.lock().unwrap().push("wait");
+            Ok(BgTaskWaitOutcome {
+                matched: true,
+                timed_out: false,
+                tasks: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn bgtask_owner_target_adapters_delegate_absent_and_reject_explicit() {
+        let scope = scope();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let owner: Arc<dyn BgTaskOwner> = Arc::new(AdapterOwner {
+            calls: Arc::clone(&calls),
+        });
+        let task_id = BgTaskId::new("task-1");
+
+        let summaries = block_on(owner.list_for(&scope, None)).expect("absent selector delegates");
+        assert_eq!(summaries, vec![AdapterOwner::summary()]);
+        let snapshot = block_on(owner.get_for(&scope, &task_id, None))
+            .expect("absent selector delegates")
+            .expect("mock snapshot");
+        assert_eq!(snapshot, AdapterOwner::snapshot());
+        let outcome = block_on(owner.wait_for(&scope, BgTaskWaitRequest::default(), None))
+            .expect("absent selector delegates");
+        assert!(outcome.matched);
+        assert!(!outcome.timed_out);
+        assert!(outcome.tasks.is_empty());
+        assert_eq!(*calls.lock().unwrap(), vec!["list", "get", "wait"]);
+
+        let peer = AgentId::new("peer");
+        for error in [
+            block_on(owner.list_for(&scope, Some(&peer))).expect_err("explicit list target rejected"),
+            block_on(owner.get_for(&scope, &task_id, Some(&peer)))
+                .expect_err("explicit get target rejected"),
+            block_on(owner.wait_for(&scope, BgTaskWaitRequest::default(), Some(&peer)))
+                .expect_err("explicit wait target rejected"),
+        ] {
+            assert!(matches!(
+                error,
+                CoreError::External { extension, .. } if extension == "rcode-protocol"
+            ));
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["list", "get", "wait"],
+            "rejected explicit targets never delegate"
         );
     }
 }

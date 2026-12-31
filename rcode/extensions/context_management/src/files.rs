@@ -2,7 +2,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::{ContextDecision, ContextDispatchTrace, DialogMessage, MessageId};
+use rcode_protocol::{AgentId, ContextDecision, ContextDispatchTrace, DialogMessage, MessageId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
@@ -15,6 +15,41 @@ const NOTES_MAX_BYTES: usize = 64 * 1024;
 
 fn error(message: &str) -> CoreError {
     CoreError::External { extension: "context_management".into(), message: message.into() }
+}
+
+fn qualified_agent_path(path: &str) -> CoreResult<Option<(&str, &str)>> {
+    if path != "agent" && !path.starts_with("agent/") {
+        return Ok(None);
+    }
+    let (id, suffix) = path.strip_prefix("agent/")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| error("invalid context agent path"))?;
+    if id.is_empty() || suffix.is_empty() {
+        return Err(error("invalid context agent path"));
+    }
+    Ok(Some((id, suffix)))
+}
+
+/// Validates a selected qualified target on the caller's session using only the caller's execution.
+async fn resolve_agent_target(
+    execution: &dyn rcode_protocol::ContextExecution,
+    raw: &str,
+) -> CoreResult<AgentId> {
+    if raw.is_empty() {
+        return Err(error("invalid context agent path"));
+    }
+    let target = AgentId::new(raw);
+    if &target == execution.agent_id() {
+        return Ok(target);
+    }
+    if execution.root_agent_id().as_ref() == Some(&target) {
+        return Ok(target);
+    }
+    match execution.lease().load_child_conversation(&target).await? {
+        Some(child) if child.child_agent_id == target => Ok(target),
+        Some(_) => Err(error("invalid context agent target")),
+        None => Err(error("unknown context agent target")),
+    }
 }
 
 // References bind stable message/derived IDs; digest validates content only and offset is a
@@ -532,6 +567,7 @@ fn render_trace_page(
 
 fn trace_page(
     execution: &dyn rcode_protocol::ContextExecution,
+    target: Option<&AgentId>,
     scope: u64,
     encoded: Option<&str>,
 ) -> CoreResult<String> {
@@ -539,7 +575,11 @@ fn trace_page(
         Some(encoded) => Some(decode_trace_cursor(encoded, scope)?),
         None => None,
     };
-    let Some(trace) = execution.dispatch_trace() else {
+    let trace = match target {
+        Some(agent) => execution.agent_dispatch_trace(agent),
+        None => execution.dispatch_trace(),
+    };
+    let Some(trace) = trace else {
         return Err(error("context dispatch trace is unavailable"));
     };
     let header = render_trace_header(trace.as_ref())?;
@@ -611,22 +651,39 @@ async fn read_execution(
         return Err(error("context caller identity is inconsistent"));
     }
     if execution.scope().cancellation().is_cancelled() { return Err(CoreError::Cancelled); }
-    let scope_id = scope_fingerprint(&request.agent.session_id.0, &request.agent.agent_id.0);
-    match request.path.as_str() {
+    let (target, subpath) = match qualified_agent_path(&request.path)? {
+        Some((raw, suffix)) => {
+            let target = resolve_agent_target(execution, raw).await?;
+            if request.intent != FileOperation::Read {
+                return Err(error("context agent namespace is read-only"));
+            }
+            (Some(target), suffix)
+        }
+        None => (None, request.path.as_str()),
+    };
+    let agent = match target.as_ref() {
+        Some(agent) => agent,
+        None => execution.agent_id(),
+    };
+    let scope_id = scope_fingerprint(&request.agent.session_id.0, &agent.0);
+    match subpath {
         "notes" => {
-            let state = crate::state::load(execution).await?;
+            let state = crate::state::load_for(execution, agent).await?;
             Ok(snapshot(state.notes.text, format!("notes-{}-{scope_id:x}", state.notes.version)))
         }
         "usage" if request.intent == FileOperation::Read => {
             let manager = execution.scope().require_service::<dyn ContextManager>()?;
-            let status = manager.status(execution).await?;
+            let status = match target.as_ref() {
+                Some(agent) => crate::manager::status_for(execution, agent).await?,
+                None => manager.status(execution).await?,
+            };
             let text = serde_json::to_string(&status).map_err(|_| error("cannot serialize context usage"))?;
             let version = format!("usage-{:x}", fingerprint(&text));
             Ok(snapshot(text, version))
         }
         path if path == "history" || path.starts_with("history/") => {
             if request.intent != FileOperation::Read { return Err(error("context history is read-only")); }
-            let messages = execution.lease().load_messages(execution.agent_id()).await?;
+            let messages = execution.lease().load_messages(agent).await?;
             let text = if path == "history" {
                 index_page(&messages, scope_id, 0)?
             } else {
@@ -638,7 +695,7 @@ async fn read_execution(
         path if path == "trace" || path.starts_with("trace/") => {
             if request.intent != FileOperation::Read { return Err(error("context trace is read-only")); }
             let cursor = if path == "trace" { None } else { Some(&path["trace/".len()..]) };
-            let text = trace_page(execution, scope_id, cursor)?;
+            let text = trace_page(execution, target.as_ref(), scope_id, cursor)?;
             let version = format!("trace-{:x}", fingerprint(&text));
             Ok(snapshot(text, version))
         }
@@ -656,6 +713,10 @@ async fn commit_execution(
     if request.agent.session_id != request.turn.session_id || request.agent.agent_id != request.turn.agent_id
         || execution.lease().session_id() != &request.agent.session_id || execution.agent_id() != &request.agent.agent_id {
         return Err(error("context caller identity is inconsistent"));
+    }
+    if let Some((raw, _)) = qualified_agent_path(&request.path)? {
+        let _ = resolve_agent_target(execution, raw).await?;
+        return Err(error("context agent namespace is read-only"));
     }
     if request.path != "notes" { return Err(error("context virtual file is read-only or unknown")); }
     if !matches!(request.intent, FileOperation::Write | FileOperation::Edit) {
@@ -810,13 +871,13 @@ mod tests {
 
     use crate::state::{Notes, OwnerBinding, StoredState};
     use rcode_protocol::{
-        keys, AgentBlob, AgentContextState, AgentId, ContextDecision, ContextDecisionAction,
-        ContextDecisionReason, ContextDispatchTrace, ContextExecution, ContextManager, ContextMode,
-        ContextObservation, ContextRequestCounts, ContextRuntime, ContextStatus, FileAction,
-        FileOperation, LlmRequest, LlmResponse, ModelSpec, NativeCompaction, SessionId, SessionLease,
-        TokenMeasurements, TurnId, TurnState, VirtualFileChange, VirtualFileCommit,
-        VirtualFileExpected, VirtualFilePolicy, VirtualFileProvider, VirtualFileRequest,
-        VirtualFileRule, VirtualFileVersion,
+        keys, AgentBlob, AgentContextState, AgentId, ChildConversation, ContextDecision,
+        ContextDecisionAction, ContextDecisionReason, ContextDispatchTrace, ContextExecution,
+        ContextManager, ContextMode, ContextObservation, ContextRequestCounts, ContextRuntime,
+        ContextStatus, FileAction, FileOperation, LlmRequest, LlmResponse, ModelSpec,
+        NativeCompaction, SessionId, SessionLease, TokenMeasurements, TurnId, TurnState,
+        VirtualFileChange, VirtualFileCommit, VirtualFileExpected, VirtualFilePolicy,
+        VirtualFileProvider, VirtualFileRequest, VirtualFileRule, VirtualFileVersion,
     };
     use std::collections::HashMap;
     use std::future::Future;
@@ -840,7 +901,9 @@ mod tests {
         session_id: SessionId,
         histories: Mutex<HashMap<String, Vec<DialogMessage>>>,
         blobs: Mutex<HashMap<(String, String), AgentBlob>>,
+        children: Mutex<HashMap<String, ChildConversation>>,
         appends: AtomicUsize,
+        messages_loaded: AtomicUsize,
         releases: AtomicUsize,
     }
 
@@ -880,7 +943,12 @@ mod tests {
         }
 
         async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            self.messages_loaded.fetch_add(1, Ordering::SeqCst);
             Ok(self.histories.lock().unwrap().get(&agent_id.0).cloned().unwrap_or_default())
+        }
+
+        async fn load_child_conversation(&self, child_agent_id: &AgentId) -> CoreResult<Option<ChildConversation>> {
+            Ok(self.children.lock().unwrap().get(&child_agent_id.0).cloned())
         }
 
         async fn fork_messages(&self, _: &AgentId, _: &AgentId) -> CoreResult<()> {
@@ -903,8 +971,10 @@ mod tests {
         scope: Scope,
         lease: Arc<FakeLease>,
         agent: AgentId,
+        root_agent: Option<AgentId>,
         calls: Arc<BridgeCalls>,
         trace: Arc<Mutex<Option<Arc<ContextDispatchTrace>>>>,
+        agent_traces: Arc<Mutex<HashMap<String, Arc<ContextDispatchTrace>>>>,
     }
 
     #[async_trait::async_trait]
@@ -912,6 +982,7 @@ mod tests {
         fn scope(&self) -> &Scope { &self.scope }
         fn lease(&self) -> &dyn SessionLease { self.lease.as_ref() }
         fn agent_id(&self) -> &AgentId { &self.agent }
+        fn root_agent_id(&self) -> Option<AgentId> { self.root_agent.clone() }
         fn resolve_models(&self, _: Option<&str>) -> CoreResult<Vec<ModelSpec>> { Ok(Vec::new()) }
         async fn summarize(&self, _: &ModelSpec, _: &LlmRequest) -> CoreResult<LlmResponse> {
             Err(error("summarize is unused by context VFS tests"))
@@ -921,6 +992,12 @@ mod tests {
         }
         fn dispatch_trace(&self) -> Option<Arc<ContextDispatchTrace>> {
             self.trace.lock().unwrap().clone()
+        }
+        fn agent_dispatch_trace(&self, agent: &AgentId) -> Option<Arc<ContextDispatchTrace>> {
+            if agent == &self.agent {
+                return self.trace.lock().unwrap().clone();
+            }
+            self.agent_traces.lock().unwrap().get(&agent.0).cloned()
         }
         async fn close(self: Box<Self>) -> CoreResult<()> {
             self.calls.closes.fetch_add(1, Ordering::SeqCst);
@@ -934,6 +1011,8 @@ mod tests {
         deny_open: AtomicBool,
         execution_override: Mutex<Option<(String, String)>>,
         trace: Arc<Mutex<Option<Arc<ContextDispatchTrace>>>>,
+        roots: Mutex<HashMap<String, AgentId>>,
+        agent_traces: Arc<Mutex<HashMap<String, Arc<ContextDispatchTrace>>>>,
     }
 
     #[async_trait::async_trait]
@@ -959,13 +1038,16 @@ mod tests {
                 }
                 None => (lease, agent_id.clone()),
             };
+            let root_agent = self.roots.lock().unwrap().get(&session_id.0).cloned();
             self.calls.opens.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeExecution {
                 scope: scope.clone(),
                 lease,
                 agent,
+                root_agent,
                 calls: Arc::clone(&self.calls),
                 trace: Arc::clone(&self.trace),
+                agent_traces: Arc::clone(&self.agent_traces),
             }))
         }
 
@@ -984,18 +1066,22 @@ mod tests {
         messages_a2: Vec<DialogMessage>,
         messages_b1: Vec<DialogMessage>,
         trace: Arc<Mutex<Option<Arc<ContextDispatchTrace>>>>,
+        agent_traces: Arc<Mutex<HashMap<String, Arc<ContextDispatchTrace>>>>,
     }
 
     fn fixture() -> Fixture {
         let root = Scope::new_root(Default::default());
         let calls = Arc::new(BridgeCalls::default());
         let trace = Arc::new(Mutex::new(None));
+        let agent_traces = Arc::new(Mutex::new(HashMap::new()));
         let runtime = Arc::new(FakeContextRuntime {
             leases: Mutex::new(HashMap::new()),
             calls: Arc::clone(&calls),
             deny_open: AtomicBool::new(false),
             execution_override: Mutex::new(None),
             trace: Arc::clone(&trace),
+            roots: Mutex::new(HashMap::new()),
+            agent_traces: Arc::clone(&agent_traces),
         });
         root.register_service::<dyn ContextRuntime>(runtime.clone()).unwrap();
         root.register_service::<dyn ContextManager>(Arc::new(crate::Manager)).unwrap();
@@ -1015,14 +1101,18 @@ mod tests {
                 ("agent-2".to_owned(), messages_a2.clone()),
             ])),
             blobs: Mutex::new(HashMap::new()),
+            children: Mutex::new(HashMap::new()),
             appends: AtomicUsize::new(0),
+            messages_loaded: AtomicUsize::new(0),
             releases: AtomicUsize::new(0),
         });
         let lease_b = Arc::new(FakeLease {
             session_id: SessionId::new("session-b"),
             histories: Mutex::new(HashMap::from([("agent-1".to_owned(), messages_b1.clone())])),
             blobs: Mutex::new(HashMap::new()),
+            children: Mutex::new(HashMap::new()),
             appends: AtomicUsize::new(0),
+            messages_loaded: AtomicUsize::new(0),
             releases: AtomicUsize::new(0),
         });
         runtime.leases.lock().unwrap().insert("session-a".into(), Arc::clone(&lease_a));
@@ -1038,6 +1128,7 @@ mod tests {
             messages_a2,
             messages_b1,
             trace,
+            agent_traces,
         }
     }
 
@@ -1147,6 +1238,18 @@ mod tests {
         let blob = lease.blob(agent).expect("seeded context blob exists");
         let state: StoredState = serde_json::from_slice(&blob.payload).unwrap();
         (blob.revision, state.notes.version, state.notes.text)
+    }
+
+    fn register_child(lease: &FakeLease, child: &str) {
+        lease.children.lock().unwrap().insert(child.to_owned(), ChildConversation {
+            child_agent_id: AgentId::new(child),
+            parent_agent_id: AgentId::new("agent-1"),
+            role: None,
+            title: None,
+            context_mode: ContextMode::Isolated,
+            created_at: None,
+            resumed_at: None,
+        });
     }
 
     fn assert_canonical_unchanged(f: &Fixture) {
@@ -1490,12 +1593,13 @@ mod tests {
         assert_canonical_unchanged(&f);
     }
 
-    async fn read_trace_pages(
+    async fn read_trace_pages_at(
         scope: &Scope,
         agent: &AgentContextState,
         turn: &TurnState,
+        base: &str,
     ) -> (Vec<(serde_json::Value, usize)>, Vec<String>) {
-        let mut path = "trace".to_owned();
+        let mut path = base.to_owned();
         let mut pages = Vec::new();
         let mut cursors = Vec::new();
         loop {
@@ -1508,12 +1612,20 @@ mod tests {
             match next {
                 Some(cursor) => {
                     cursors.push(cursor.clone());
-                    path = format!("trace/{cursor}");
+                    path = format!("{base}/{cursor}");
                 }
                 None => break,
             }
         }
         (pages, cursors)
+    }
+
+    async fn read_trace_pages(
+        scope: &Scope,
+        agent: &AgentContextState,
+        turn: &TurnState,
+    ) -> (Vec<(serde_json::Value, usize)>, Vec<String>) {
+        read_trace_pages_at(scope, agent, turn, "trace").await
     }
 
     #[test]
@@ -1897,6 +2009,275 @@ mod tests {
             ).await.unwrap_err();
             assert!(cursor_unavailable.to_string().contains("context dispatch trace is unavailable"));
         });
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_01_agent_namespace_reads_qualified_root_and_child_resources() {
+        let f = fixture();
+        *f.runtime.roots.lock().unwrap() = HashMap::from([("session-a".to_owned(), AgentId::new("root-a"))]);
+        register_child(&f.lease_a, "agent-2");
+        register_child(&f.lease_a, "agent-page");
+
+        let observation_self = ContextObservation {
+            model: ModelSpec::parse("provider/model:default").unwrap(),
+            input_tokens: Some(60),
+            output_tokens: Some(15),
+            context_window: Some(600),
+        };
+        let observation_two = ContextObservation {
+            model: ModelSpec::parse("provider/model:default").unwrap(),
+            input_tokens: Some(200),
+            output_tokens: Some(40),
+            context_window: Some(1000),
+        };
+        let observation_root = ContextObservation {
+            model: ModelSpec::parse("provider/model:default").unwrap(),
+            input_tokens: Some(5),
+            output_tokens: None,
+            context_window: None,
+        };
+        seed_state(&f.lease_a, "agent-1", 4, "self notes", Some(observation_self.clone()), 20);
+        seed_state(&f.lease_a, "agent-2", 7, "agent two notes", Some(observation_two.clone()), 10);
+        seed_state(&f.lease_a, "root-a", 1, "root notes", Some(observation_root.clone()), 5);
+        let root_messages = identify(vec![DialogMessage::user("root task", 11)]);
+        f.lease_a.histories.lock().unwrap().insert("root-a".to_owned(), root_messages.clone());
+        let mut page_messages = vec![DialogMessage::system("😀".repeat(1200), 20)];
+        page_messages.extend((1..33).map(|i| DialogMessage::system(format!("page message {i}"), 20 + i as u64)));
+        let page_messages = identify(page_messages);
+        f.lease_a.histories.lock().unwrap().insert("agent-page".to_owned(), page_messages.clone());
+
+        *f.trace.lock().unwrap() = Some(Arc::new(trace_sample(23, None)));
+        f.agent_traces.lock().unwrap().insert("agent-2".to_owned(), Arc::new(trace_sample(21, None)));
+        f.agent_traces.lock().unwrap().insert("root-a".to_owned(), Arc::new(trace_sample(22, None)));
+
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+
+            // Explicit self equals unqualified self for all four resources.
+            let self_notes = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "notes")).await.unwrap().unwrap();
+            let explicit_notes = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-1/notes")).await.unwrap().unwrap();
+            assert_eq!(explicit_notes, self_notes);
+            assert_eq!(self_notes.version, notes_version("session-a", "agent-1", 4));
+
+            let usage = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "usage")).await.unwrap().unwrap();
+            let explicit_usage = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-1/usage")).await.unwrap().unwrap();
+            assert_eq!(explicit_usage, usage);
+            let parsed: ContextStatus = serde_json::from_str(&usage.text).unwrap();
+            assert_eq!(parsed.observation, Some(observation_self.clone()));
+            assert_eq!(parsed.used_tokens, Some(75));
+
+            let history = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "history")).await.unwrap().unwrap();
+            let explicit_history = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-1/history")).await.unwrap().unwrap();
+            assert_eq!(explicit_history, history);
+
+            let trace = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.unwrap().unwrap();
+            let explicit_trace = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-1/trace")).await.unwrap().unwrap();
+            assert_eq!(explicit_trace, trace);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&trace.text).unwrap()["generation"], 23);
+
+            // Registered child: notes and usage use the target blob/state through the same lease,
+            // never loading canonical history or acquiring another lease.
+            let history_loads_before = f.lease_a.messages_loaded.load(Ordering::SeqCst);
+            let opens_before = f.calls.opens.load(Ordering::SeqCst);
+            let peer_notes = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-2/notes")).await.unwrap().unwrap();
+            assert_eq!(peer_notes.text, "agent two notes");
+            assert_eq!(peer_notes.version, notes_version("session-a", "agent-2", 7));
+            assert_eq!(f.lease_a.messages_loaded.load(Ordering::SeqCst), history_loads_before);
+            assert_eq!(f.calls.opens.load(Ordering::SeqCst), opens_before + 1);
+            assert_eq!(f.lease_a.releases.load(Ordering::SeqCst), 0);
+
+            let peer_usage = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-2/usage")).await.unwrap().unwrap();
+            let peer_status: ContextStatus = serde_json::from_str(&peer_usage.text).unwrap();
+            assert_eq!(peer_status.observation, Some(observation_two.clone()));
+            assert_eq!(peer_status.used_tokens, Some(240));
+            assert_eq!(peer_status.input_budget, Some(850));
+            assert_eq!(peer_usage.version.0, format!("usage-{:x}", fingerprint(&peer_usage.text)));
+
+            let peer_history = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-2/history")).await.unwrap().unwrap();
+            let peer_index: serde_json::Value = serde_json::from_str(&peer_history.text).unwrap();
+            let entries = peer_index["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            let peer_ref = entries[0]["ref"].as_str().unwrap().to_owned();
+            let peer_source = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-2/history/{peer_ref}"))).await.unwrap().unwrap();
+            let peer_source_page: serde_json::Value = serde_json::from_str(&peer_source.text).unwrap();
+            assert_eq!(peer_source_page["content"].as_str().unwrap(), message_json(&f.messages_a2[0]).unwrap());
+
+            // Target-bound refs/cursors never cross callers or targets.
+            let self_index: serde_json::Value = serde_json::from_str(&history.text).unwrap();
+            let self_ref = self_index["entries"][0]["ref"].as_str().unwrap().to_owned();
+            for path in [
+                format!("history/{peer_ref}"),
+                format!("agent/agent-1/history/{peer_ref}"),
+            ] {
+                assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &path)).await.is_err(), "{path}");
+            }
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-2/history/{self_ref}"))).await.is_err());
+
+            let (peer_pages, peer_cursors) = read_trace_pages_at(&scope, &agent, &turn, "agent/agent-2/trace").await;
+            assert!(peer_pages.len() > 1, "target trace must paginate");
+            assert_eq!(peer_cursors.len(), peer_pages.len() - 1);
+            assert!(peer_pages.iter().all(|(page, _)| page["generation"] == 21));
+            let peer_cursor = &peer_cursors[0];
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{peer_cursor}"))).await.is_err());
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-1/trace/{peer_cursor}"))).await.is_err());
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-2/trace/{peer_cursor}"))).await.is_ok());
+
+            // Child history pagination covers both index continuation and source-part cursors.
+            let first_page = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-page/history")).await.unwrap().unwrap();
+            let first_index: serde_json::Value = serde_json::from_str(&first_page.text).unwrap();
+            assert_eq!(first_index["entries"].as_array().unwrap().len(), 32);
+            let next_index = first_index["next"].as_str().unwrap().to_owned();
+            let second_page = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-page/history/{next_index}"))).await.unwrap().unwrap();
+            let second_index: serde_json::Value = serde_json::from_str(&second_page.text).unwrap();
+            assert_eq!(second_index["entries"].as_array().unwrap().len(), 1);
+            assert!(second_index["next"].is_null());
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("history/{next_index}"))).await.is_err());
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-2/history/{next_index}"))).await.is_err());
+
+            let mut reference = first_index["entries"][0]["ref"].as_str().unwrap().to_owned();
+            let mut content = String::new();
+            let mut parts = 0usize;
+            loop {
+                let part = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/agent-page/history/{reference}"))).await.unwrap().unwrap();
+                let part: serde_json::Value = serde_json::from_str(&part.text).unwrap();
+                content.push_str(part["content"].as_str().unwrap());
+                parts += 1;
+                match part["next"].as_str() {
+                    Some(next) => reference = next.to_owned(),
+                    None => break,
+                }
+            }
+            assert!(parts > 1, "long source must paginate");
+            assert_eq!(content, message_json(&page_messages[0]).unwrap());
+
+            // Session root selected through execution.root_agent_id is readable even when it is
+            // neither the caller nor registered in the child map.
+            let root_notes = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/root-a/notes")).await.unwrap().unwrap();
+            assert_eq!(root_notes.text, "root notes");
+            assert_eq!(root_notes.version, notes_version("session-a", "root-a", 1));
+            let root_usage = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/root-a/usage")).await.unwrap().unwrap();
+            let root_status: ContextStatus = serde_json::from_str(&root_usage.text).unwrap();
+            assert_eq!(root_status.observation, Some(observation_root.clone()));
+            assert_eq!(root_status.used_tokens, None);
+            assert_eq!(root_status.input_budget, None);
+            let root_history = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/root-a/history")).await.unwrap().unwrap();
+            let root_index: serde_json::Value = serde_json::from_str(&root_history.text).unwrap();
+            assert_eq!(root_index["entries"].as_array().unwrap().len(), 1);
+            let root_ref = root_index["entries"][0]["ref"].as_str().unwrap().to_owned();
+            let root_source = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("agent/root-a/history/{root_ref}"))).await.unwrap().unwrap();
+            let root_source_page: serde_json::Value = serde_json::from_str(&root_source.text).unwrap();
+            assert_eq!(root_source_page["content"].as_str().unwrap(), message_json(&root_messages[0]).unwrap());
+            let root_trace = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/root-a/trace")).await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&root_trace.text).unwrap()["generation"], 22);
+        });
+
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_01_agent_namespace_rejects_invalid_and_unknown_targets() {
+        let f = fixture();
+        register_child(&f.lease_a, "agent-2");
+        register_child(&f.lease_b, "agent-b");
+        *f.runtime.roots.lock().unwrap() = HashMap::from([("session-a".to_owned(), AgentId::new("root-a"))]);
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+            for (path, expected) in [
+                ("agent", "invalid context agent path"),
+                ("agent/", "invalid context agent path"),
+                ("agent//notes", "invalid context agent path"),
+                ("agent/agent-2", "invalid context agent path"),
+                ("agent/agent-2/", "invalid context agent path"),
+                ("agent/agent-2/missing", "unknown context virtual file"),
+                ("agent/agent-2/usage/extra", "unknown context virtual file"),
+                ("agent/ghost/notes", "unknown context agent target"),
+                ("agent/agent-b/history", "unknown context agent target"),
+                ("agent/root-b/notes", "unknown context agent target"),
+            ] {
+                let error = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.unwrap_err();
+                assert!(error.to_string().contains(expected), "{path}: {error}");
+            }
+
+            // A child registered in another session is unknown to this caller.
+            let (scope_b, agent_b, turn_b) = in_turn(&f.root, "session-b", "agent-1", "turn-b1");
+            let error = ContextFiles.read(&scope_b, &vreq(&agent_b, &turn_b, FileOperation::Read, "agent/agent-2/notes")).await.unwrap_err();
+            assert!(error.to_string().contains("unknown context agent target"), "{error}");
+        });
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_01_agent_namespace_is_read_only_preserving_unqualified_self_writes() {
+        let f = fixture();
+        register_child(&f.lease_a, "agent-2");
+        *f.runtime.roots.lock().unwrap() = HashMap::from([("session-a".to_owned(), AgentId::new("agent-1"))]);
+        seed_state(&f.lease_a, "agent-1", 3, "seeded", None, 11);
+        seed_state(&f.lease_a, "agent-2", 7, "peer notes", None, 8);
+        let blob_peer_before = f.lease_a.blob("agent-2");
+        *f.trace.lock().unwrap() = Some(Arc::new(trace_sample(30, None)));
+        f.agent_traces.lock().unwrap().insert("agent-2".to_owned(), Arc::new(trace_sample(31, None)));
+
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+
+            // Unqualified notes preimages and writes still work as before.
+            for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
+                let snapshot = ContextFiles.read(&scope, &vreq(&agent, &turn, intent, "notes")).await.unwrap().unwrap();
+                assert_eq!(snapshot.text, "seeded");
+                assert_eq!(snapshot.version, notes_version("session-a", "agent-1", 3));
+            }
+            let v4 = notes_version("session-a", "agent-1", 4);
+            let commit = ContextFiles.commit(&scope, &vreq(&agent, &turn, FileOperation::Edit, "notes"), put(&notes_version("session-a", "agent-1", 3), "updated")).await.unwrap();
+            assert_eq!(commit.version, Some(v4.clone()));
+            assert_eq!(stored_notes(&f.lease_a, "agent-1"), (12, 4, "updated".into()));
+
+            // Qualified namespace is read-only even for explicit self: no mutating pre-read.
+            let qualified = [
+                "agent/agent-1/notes", "agent/agent-1/history", "agent/agent-1/usage", "agent/agent-1/trace",
+                "agent/agent-2/notes", "agent/agent-2/history", "agent/agent-2/usage", "agent/agent-2/trace",
+            ];
+            for path in qualified {
+                for intent in [FileOperation::Write, FileOperation::Edit] {
+                    let error = ContextFiles.read(&scope, &vreq(&agent, &turn, intent, path)).await.unwrap_err();
+                    assert!(error.to_string().contains("context agent namespace is read-only"), "{path} {intent:?}: {error}");
+                }
+            }
+
+            // Qualified reads expose current target state but commits are rejected with no mutation.
+            let self_notes = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-1/notes")).await.unwrap().unwrap();
+            assert_eq!(self_notes.text, "updated");
+            assert_eq!(self_notes.version, v4);
+            let peer_notes = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "agent/agent-2/notes")).await.unwrap().unwrap();
+            assert_eq!(peer_notes.text, "peer notes");
+            assert_eq!(peer_notes.version, notes_version("session-a", "agent-2", 7));
+
+            for (path, version) in [
+                ("agent/agent-1/notes", v4.clone()),
+                ("agent/agent-2/notes", notes_version("session-a", "agent-2", 7)),
+            ] {
+                for intent in [FileOperation::Write, FileOperation::Edit] {
+                    let error = ContextFiles.commit(&scope, &vreq(&agent, &turn, intent, path), put(&version, "overwrite")).await.unwrap_err();
+                    assert!(error.to_string().contains("context agent namespace is read-only"), "{path}: {error}");
+                }
+            }
+            for path in ["agent/agent-1/history", "agent/agent-2/usage", "agent/agent-2/trace"] {
+                assert!(ContextFiles.commit(&scope, &vreq(&agent, &turn, FileOperation::Edit, path), put(&v4, "overwrite")).await.is_err());
+            }
+            assert_eq!(stored_notes(&f.lease_a, "agent-1"), (12, 4, "updated".into()));
+            assert_eq!(stored_notes(&f.lease_a, "agent-2"), (8, 7, "peer notes".into()));
+            assert_eq!(f.lease_a.blob("agent-2"), blob_peer_before);
+
+            // Commit target validation still rejects malformed and unknown targets.
+            let invalid = ContextFiles.commit(&scope, &vreq(&agent, &turn, FileOperation::Edit, "agent/agent-1"), put(&v4, "x")).await.unwrap_err();
+            assert!(invalid.to_string().contains("invalid context agent path"), "{invalid}");
+            let unknown = ContextFiles.commit(&scope, &vreq(&agent, &turn, FileOperation::Edit, "agent/ghost/notes"), put(&notes_version("session-a", "ghost", 0), "x")).await.unwrap_err();
+            assert!(unknown.to_string().contains("unknown context agent target"), "{unknown}");
+        });
+
         assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
         assert_canonical_unchanged(&f);
     }

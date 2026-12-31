@@ -445,6 +445,16 @@ impl ContextExecution for TurnContextExecution {
         handle.dispatch_traces.get(&self.agent)
     }
 
+    fn root_agent_id(&self) -> Option<AgentId> {
+        let handle = self.trace_handle.as_ref()?.upgrade()?;
+        Some(handle.agent_id.clone())
+    }
+
+    fn agent_dispatch_trace(&self, agent: &AgentId) -> Option<Arc<ContextDispatchTrace>> {
+        let handle = self.trace_handle.as_ref()?.upgrade()?;
+        handle.dispatch_traces.get(agent)
+    }
+
     fn resolve_models(&self, selection: Option<&str>) -> CoreResult<Vec<ModelSpec>> {
         let meta = self.scope.get_inherited(&keys::SESSION_META)?
             .ok_or_else(|| CoreError::Config("context session scope is missing".into()))?;
@@ -2289,5 +2299,209 @@ mod tests {
         assert_eq!(updated.measurements, Some(measured));
         assert!(updated.generation > trace.generation);
         execution.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_selectors_expose_root_and_peer_traces_for_live_child_reads() {
+        use rcode_protocol::{AgentContextState, ChildConversation, ContextMode};
+
+        let fixture = context_fixture(1_000).await;
+        let handle = live_session(&fixture.runtime, &fixture.session_id).unwrap();
+        let root = fixture.agent.clone();
+        let child = AgentId::new(format!("{}.agent-1", fixture.session_id.0));
+        let target = ModelSpec::parse("p/m:default").unwrap();
+        let counts = rcode_protocol::ContextRequestCounts {
+            messages: 3,
+            tools: 1,
+            ..rcode_protocol::ContextRequestCounts::default()
+        };
+
+        let seeded = fixture
+            .runtime
+            .resolve_store()
+            .lease_session(&fixture.session_id)
+            .await
+            .unwrap();
+        assert!(seeded
+            .register_child_conversation(&ChildConversation {
+                child_agent_id: child.clone(),
+                parent_agent_id: root.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: Some(1),
+                resumed_at: None,
+            })
+            .await
+            .unwrap());
+        seeded
+            .append_message(&root, rcode_protocol::DialogMessage::user("root input", 1))
+            .await
+            .unwrap();
+        seeded
+            .append_message(&child, rcode_protocol::DialogMessage::user("child input", 2))
+            .await
+            .unwrap();
+        seeded.release().await.unwrap();
+
+        let root_execution = fixture
+            .bridge
+            .open(&fixture.root, &fixture.session_id, &root)
+            .await
+            .unwrap();
+        assert_eq!(root_execution.root_agent_id(), Some(root.clone()));
+        assert!(root_execution.dispatch_trace().is_none());
+        assert!(root_execution.agent_dispatch_trace(&root).is_none());
+        assert!(root_execution.agent_dispatch_trace(&child).is_none());
+        let root_trace = handle.dispatch_traces.publish(
+            root.clone(),
+            TurnId::new("root-trace-turn"),
+            4,
+            target.clone(),
+            Some(64),
+            counts.clone(),
+            Vec::new(),
+        );
+        let child_trace = handle.dispatch_traces.publish(
+            child.clone(),
+            TurnId::new("child-trace-turn"),
+            5,
+            target.clone(),
+            Some(96),
+            counts.clone(),
+            Vec::new(),
+        );
+        assert_eq!(
+            root_execution.agent_dispatch_trace(&root).unwrap().generation,
+            root_trace.generation
+        );
+        assert_eq!(
+            root_execution.agent_dispatch_trace(&child).unwrap().generation,
+            child_trace.generation
+        );
+        assert!(root_execution
+            .agent_dispatch_trace(&AgentId::new("unknown-peer"))
+            .is_none());
+        root_execution.close().await.unwrap();
+
+        let lease = fixture
+            .runtime
+            .resolve_store()
+            .lease_session(&fixture.session_id)
+            .await
+            .unwrap();
+        let root_context = handle
+            .agent_scope
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .unwrap()
+            .unwrap();
+        let child_scope = handle.agent_scope.fork();
+        child_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: fixture.session_id.clone(),
+                agent_id: child.clone(),
+                parent_agent_id: Some(root.clone()),
+                depth: root_context.depth + 1,
+                context_mode: ContextMode::Isolated,
+                role: None,
+                allowed_tools: None,
+            },
+        );
+        child_scope.set_local(
+            &crate::runtime_state::RUNTIME_SESSION_LEASE,
+            lease.clone(),
+        );
+        let child_turn = TurnId::new("child-live-turn");
+        let child_turn_scope = child_scope.fork_pinned();
+        child_turn_scope.set_local(
+            &keys::TURN_STATE,
+            rcode_protocol::TurnState {
+                session_id: fixture.session_id.clone(),
+                agent_id: child.clone(),
+                turn_id: child_turn.clone(),
+                iteration: 0,
+                provider: "p".into(),
+                model: "m".into(),
+                started_at_ms: 0,
+            },
+        );
+
+        let forged_scope = child_scope.fork_pinned();
+        forged_scope.set_local(
+            &keys::TURN_STATE,
+            rcode_protocol::TurnState {
+                session_id: fixture.session_id.clone(),
+                agent_id: child.clone(),
+                turn_id: child_turn.clone(),
+                iteration: 0,
+                provider: "p".into(),
+                model: "m".into(),
+                started_at_ms: 0,
+            },
+        );
+        let root_turn = TurnId::new("root-live-turn");
+        fixture.runtime.prepare_worker_turn(&handle, &root_turn);
+        fixture
+            .runtime
+            .set_worker_turn_lease(&handle, &root_turn, Some(lease.clone()));
+        let (child_queue, child_guard) = handle.open_injections(&child_turn_scope, &child);
+        assert!(matches!(
+            fixture
+                .bridge
+                .open(&forged_scope, &fixture.session_id, &child)
+                .await,
+            Err(CoreError::Config(_))
+        ));
+
+        let live_child_scope = child_turn_scope.fork_pinned();
+        let execution = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture
+                .bridge
+                .open(&live_child_scope, &fixture.session_id, &child),
+        )
+        .await
+        .expect("live child peer open must not wait for the turn lease")
+        .unwrap();
+        assert_eq!(execution.agent_id(), &child);
+        assert_eq!(execution.root_agent_id(), Some(root.clone()));
+        assert_eq!(
+            execution.agent_dispatch_trace(&child).unwrap().generation,
+            child_trace.generation
+        );
+        assert_eq!(
+            execution.agent_dispatch_trace(&root).unwrap().generation,
+            root_trace.generation
+        );
+        assert_eq!(
+            execution.dispatch_trace().unwrap().generation,
+            child_trace.generation
+        );
+        assert_eq!(
+            execution.lease().load_messages(&root).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            execution.lease().load_messages(&child).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            execution
+                .lease()
+                .load_child_conversation(&child)
+                .await
+                .unwrap()
+                .unwrap()
+                .child_agent_id,
+            child
+        );
+        execution.close().await.unwrap();
+        child_queue.close();
+        drop(child_guard);
+        fixture
+            .runtime
+            .set_worker_turn_lease(&handle, &root_turn, None);
+        lease.release().await.unwrap();
     }
 }

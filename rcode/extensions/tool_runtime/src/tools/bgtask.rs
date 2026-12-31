@@ -11,10 +11,11 @@ use crate::tools::{
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    BgTaskId, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
-    BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest,
-    ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
-    ToolResultDisplay, WorkspacePolicy, register_bgtask_wait_receipt, take_bgtask_wait_receipt,
+    keys, AgentContextState, AgentId, BgTaskId, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot,
+    BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome,
+    BgTaskWaitReceipt, BgTaskWaitRequest, ParamType, Tool, ToolCallRequest, ToolCallResult,
+    ToolDefinition, ToolPresentationHandle, ToolResultDisplay, WorkspacePolicy,
+    register_bgtask_wait_receipt, take_bgtask_wait_receipt,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -27,6 +28,7 @@ const BGTASK_LIST_DISPLAY_ID: &str = "rcode.bgtask_list";
 const BGTASK_GET_DISPLAY_ID: &str = "rcode.bgtask_get";
 
 const ID_ARGUMENT: &str = "id";
+const AGENT_ID_ARGUMENT: &str = "agent_id";
 const IDS_ARGUMENT: &str = "ids";
 const GROUPS_ARGUMENT: &str = "groups";
 const MODE_ARGUMENT: &str = "mode";
@@ -46,6 +48,40 @@ fn task_owner(scope: &Scope) -> CoreResult<Arc<dyn BgTaskOwner>> {
 
 fn id_parameter(description: &str) -> rcode_protocol::ParameterSpec {
     parameter(ID_ARGUMENT, description, ParamType::String, true, None)
+}
+
+fn agent_id_parameter(description: &str) -> rcode_protocol::ParameterSpec {
+    parameter(AGENT_ID_ARGUMENT, description, ParamType::String, false, None)
+}
+
+fn optional_agent_id(arguments: &Map<String, Value>) -> CoreResult<Option<AgentId>> {
+    match optional_string_argument(arguments, AGENT_ID_ARGUMENT)? {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Err(policy::tool_error(format!(
+            "parameter '{AGENT_ID_ARGUMENT}' must be a nonblank agent ID"
+        ))),
+        Some(raw) => Ok(Some(AgentId::new(raw.to_string()))),
+    }
+}
+
+fn rejects_stop_agent_selector(arguments: &Map<String, Value>) -> CoreResult<()> {
+    if arguments.contains_key(AGENT_ID_ARGUMENT) {
+        return Err(policy::tool_error(format!(
+            "parameter '{AGENT_ID_ARGUMENT}' is not supported by bgtask_stop; only caller-owned tasks can be stopped"
+        )));
+    }
+    Ok(())
+}
+
+fn targets_own_agent(scope: &Scope, agent_id: Option<&AgentId>) -> bool {
+    match agent_id {
+        None => true,
+        Some(target) => scope
+            .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+            .ok()
+            .flatten()
+            .is_some_and(|context| &context.agent_id == target),
+    }
 }
 
 fn nonblank_task_id(arguments: &Map<String, Value>, name: &str) -> CoreResult<BgTaskId> {
@@ -142,7 +178,7 @@ fn format_wait_outcome(outcome: &BgTaskWaitOutcome) -> String {
     out
 }
 
-/// Lists the caller's background tasks without result bodies.
+/// Lists the selected agent's background tasks without result bodies.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-01
 pub(crate) struct BgtaskListTool;
@@ -150,11 +186,17 @@ pub(crate) struct BgtaskListTool;
 #[async_trait]
 impl Tool for BgtaskListTool {
     fn definition(&self) -> ToolDefinition {
+        let parameters = vec![agent_id_parameter(
+            "Optional nonblank agent ID in the same session to observe; omit to select this caller. Peer results are observational only and issue no acknowledgement or receipt",
+        )];
+        let mut raw_json_schema = raw_schema_from_parameters(&parameters);
+        raw_json_schema["properties"][AGENT_ID_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
         ToolDefinition {
             name: BGTASK_LIST_TOOL_NAME.to_string(),
-            description: "List this agent's background tasks with their task ID, description, policy, status, and timestamps. Results are not included; use bgtask_get or bgtask_wait to obtain a task's result.".to_string(),
-            parameters: Vec::new(),
-            raw_json_schema: None,
+            description: "List the selected agent's background tasks with their task ID, description, policy, status, and timestamps. Omit agent_id to select this caller; an explicit peer agent_id in the same session is observational only and issues no acknowledgement or receipt. Results are not included; use bgtask_get or bgtask_wait to obtain a task's result.".to_string(),
+            parameters,
+            raw_json_schema: Some(raw_json_schema),
         }
     }
 
@@ -162,10 +204,11 @@ impl Tool for BgtaskListTool {
         &self,
         scope: &Scope,
         _workspace_policy: &WorkspacePolicy,
-        _arguments: Map<String, Value>,
+        arguments: Map<String, Value>,
     ) -> CoreResult<String> {
+        let agent_id = optional_agent_id(&arguments)?;
         let owner = task_owner(scope)?;
-        let summaries = owner.list(scope).await?;
+        let summaries = owner.list_for(scope, agent_id.as_ref()).await?;
         if summaries.is_empty() {
             return Ok("No background tasks.".to_string());
         }
@@ -200,7 +243,7 @@ impl Tool for BgtaskListTool {
     }
 }
 
-/// Returns one caller-owned background task's status and available true result.
+/// Returns one selected agent's background task status and available true result.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-01
 pub(crate) struct BgtaskGetTool;
@@ -208,13 +251,20 @@ pub(crate) struct BgtaskGetTool;
 #[async_trait]
 impl Tool for BgtaskGetTool {
     fn definition(&self) -> ToolDefinition {
-        let parameters = vec![id_parameter("Exact background task ID shown by bgtask_list")];
+        let parameters = vec![
+            id_parameter("Exact background task ID shown by bgtask_list"),
+            agent_id_parameter(
+                "Optional nonblank agent ID in the same session to observe; omit to select this caller. Peer results are observational only and issue no acknowledgement or receipt",
+            ),
+        ];
         let mut raw_json_schema = raw_schema_from_parameters(&parameters);
         raw_json_schema["properties"][ID_ARGUMENT]["pattern"] =
             Value::String(NONBLANK_PATTERN.to_string());
+        raw_json_schema["properties"][AGENT_ID_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
         ToolDefinition {
             name: BGTASK_GET_TOOL_NAME.to_string(),
-            description: "Show the current status and, when available, the result of one background task by exact task ID. Use bgtask_wait to wait for a running task instead of polling.".to_string(),
+            description: "Show the current status and, when available, the result of one background task by exact task ID for the selected agent. Omit agent_id to select this caller; an explicit peer agent_id in the same session is observational only and issues no acknowledgement or receipt. Use bgtask_wait to wait for a running task instead of polling.".to_string(),
             parameters,
             raw_json_schema: Some(raw_json_schema),
         }
@@ -227,13 +277,17 @@ impl Tool for BgtaskGetTool {
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
         let task_id = nonblank_task_id(&arguments, ID_ARGUMENT)?;
+        let agent_id = optional_agent_id(&arguments)?;
         let owner = task_owner(scope)?;
-        let snapshot = owner.get(scope, &task_id).await?.ok_or_else(|| {
-            policy::tool_error(format!(
-                "no background task with id '{}' is owned by this agent context",
-                task_id.as_str()
-            ))
-        })?;
+        let snapshot = owner
+            .get_for(scope, &task_id, agent_id.as_ref())
+            .await?
+            .ok_or_else(|| {
+                policy::tool_error(format!(
+                    "no background task with id '{}' exists in the selected agent context",
+                    task_id.as_str()
+                ))
+            })?;
         Ok(format_snapshot(&snapshot))
     }
 
@@ -274,7 +328,7 @@ impl Tool for BgtaskStopTool {
             Value::String(NONBLANK_PATTERN.to_string());
         ToolDefinition {
             name: BGTASK_STOP_TOOL_NAME.to_string(),
-            description: "Request cancellation of one running background task by exact task ID. Returns immediately with the observed status; tasks that already finished are unchanged.".to_string(),
+            description: "Request cancellation of one running background task owned by the caller by exact task ID. Returns immediately with the observed status; tasks that already finished are unchanged. This tool has no agent_id target selector and never targets another agent's tasks.".to_string(),
             parameters,
             raw_json_schema: Some(raw_json_schema),
         }
@@ -286,6 +340,7 @@ impl Tool for BgtaskStopTool {
         _workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
+        rejects_stop_agent_selector(&arguments)?;
         let task_id = nonblank_task_id(&arguments, ID_ARGUMENT)?;
         let owner = task_owner(scope)?;
         let outcome = owner.stop(scope, &task_id).await?.ok_or_else(|| {
@@ -298,7 +353,7 @@ impl Tool for BgtaskStopTool {
     }
 }
 
-/// Waits for selected caller-owned background tasks or a snapshot of all of them.
+/// Waits for selected background tasks of the selected agent or a snapshot of all of them.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-01
 pub(crate) struct BgtaskWaitTool;
@@ -349,16 +404,24 @@ impl BgtaskWaitTool {
                 ))
             })?),
         };
+        let agent_id = optional_agent_id(&arguments)?;
         let request = BgTaskWaitRequest { ids, groups, mode, timeout_ms };
         request
             .validate()
             .map_err(|error| policy::tool_error(error.to_string()))?;
         let owner = task_owner(scope)?;
         // The wait receipt is private to this invocation's forked scope until handed to the
-        // invocation-keyed registry for deferred hook/settlement acceptance.
+        // invocation-keyed registry for deferred hook/settlement acceptance. Peer observations
+        // never consume, suppress wake, or carry a receipt.
         let wait_scope = scope.fork();
-        let outcome = owner.wait(&wait_scope, request).await?;
-        let receipt = take_bgtask_wait_receipt(&wait_scope);
+        let outcome = owner
+            .wait_for(&wait_scope, request, agent_id.as_ref())
+            .await?;
+        let receipt = if targets_own_agent(scope, agent_id.as_ref()) {
+            take_bgtask_wait_receipt(&wait_scope)
+        } else {
+            None
+        };
         Ok((format_wait_outcome(&outcome), receipt))
     }
 }
@@ -402,6 +465,9 @@ impl Tool for BgtaskWaitTool {
                 false,
                 None,
             ),
+            agent_id_parameter(
+                "Optional nonblank agent ID in the same session to wait on; omit to select this caller. Peer waits are observational only and issue no receipt",
+            ),
         ];
         let mut raw_json_schema = raw_schema_from_parameters(&parameters);
         let properties = raw_json_schema["properties"]
@@ -421,9 +487,11 @@ impl Tool for BgtaskWaitTool {
         properties[MODE_ARGUMENT]["enum"] =
             Value::Array(vec![Value::String(MODE_ANY.to_string()), Value::String(MODE_ALL.to_string())]);
         properties[TIMEOUT_MS_ARGUMENT]["minimum"] = Value::from(0u64);
+        properties[AGENT_ID_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
         ToolDefinition {
             name: BGTASK_WAIT_TOOL_NAME.to_string(),
-            description: "Wait for one or more background tasks using at most one of id, ids, or groups; omit all selectors for current tasks except the caller. For flat selections, any waits for one terminal task and all waits for every task. For groups, any waits for one complete group and all waits for every group; a group is complete when all its tasks are terminal, including failed, cancelled, or unknown outcomes. Returns all selected task snapshots, deduplicated in first-appearance order. A timeout only stops waiting and never cancels tasks.".to_string(),
+            description: "Wait for one or more background tasks of the selected agent using at most one of id, ids, or groups; omit all selectors for current tasks except the caller. Omit agent_id to select this caller; an explicit peer agent_id in the same session is observational only and issues no receipt. For flat selections, any waits for one terminal task and all waits for every task. For groups, any waits for one complete group and all waits for every group; a group is complete when all its tasks are terminal, including failed, cancelled, or unknown outcomes. Returns all selected task snapshots, deduplicated in first-appearance order. A timeout only stops waiting and never cancels tasks.".to_string(),
             parameters,
             raw_json_schema: Some(raw_json_schema),
         }

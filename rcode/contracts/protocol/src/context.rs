@@ -152,6 +152,22 @@ pub trait ContextExecution: Send + Sync {
     fn dispatch_trace(&self) -> Option<Arc<ContextDispatchTrace>> {
         None
     }
+    /// Returns the live session's root agent identity when this execution can expose it
+    /// (`PROTO-API-14`). Unavailable by default.
+    fn root_agent_id(&self) -> Option<AgentId> {
+        None
+    }
+    /// Returns the latest actual dispatch trace for the selected session agent (`PROTO-API-14`).
+    ///
+    /// The default exposes the existing trace for this execution's own agent only and grants no
+    /// other execution or write authority.
+    fn agent_dispatch_trace(&self, agent: &AgentId) -> Option<Arc<ContextDispatchTrace>> {
+        if agent == self.agent_id() {
+            self.dispatch_trace()
+        } else {
+            None
+        }
+    }
     async fn close(self: Box<Self>) -> CoreResult<()>;
 }
 
@@ -302,5 +318,134 @@ mod tests {
             serde_json::to_value(TokenMeasurements::default()).unwrap(),
             json!({"input_tokens": null, "output_tokens": null, "cache_read_input_tokens": null, "cache_write_input_tokens": null})
         );
+    }
+
+    struct StubLease {
+        session_id: SessionId,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for StubLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            _message: DialogMessage,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct TraceExecution {
+        scope: Scope,
+        lease: StubLease,
+        agent_id: AgentId,
+        trace: Option<Arc<ContextDispatchTrace>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ContextExecution for TraceExecution {
+        fn scope(&self) -> &Scope {
+            &self.scope
+        }
+
+        fn lease(&self) -> &dyn SessionLease {
+            &self.lease
+        }
+
+        fn agent_id(&self) -> &AgentId {
+            &self.agent_id
+        }
+
+        fn resolve_models(&self, _selection: Option<&str>) -> CoreResult<Vec<ModelSpec>> {
+            Ok(Vec::new())
+        }
+
+        async fn summarize(
+            &self,
+            _target: &ModelSpec,
+            _request: &LlmRequest,
+        ) -> CoreResult<LlmResponse> {
+            Err(rcode_core::CoreError::Config("unused".to_string()))
+        }
+
+        async fn compact_native(
+            &self,
+            _target: &ModelSpec,
+            _request: &LlmRequest,
+        ) -> CoreResult<Option<NativeCompaction>> {
+            Ok(None)
+        }
+
+        fn dispatch_trace(&self) -> Option<Arc<ContextDispatchTrace>> {
+            self.trace.clone()
+        }
+
+        async fn close(self: Box<Self>) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    fn sample_trace() -> ContextDispatchTrace {
+        ContextDispatchTrace {
+            generation: 1,
+            call_id: 2,
+            target: ModelSpec::parse("p/m:default").unwrap(),
+            window: None,
+            counts: ContextRequestCounts::default(),
+            measurements: None,
+            decisions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn execution_diagnostics_default_to_self_trace_and_no_root_identity() {
+        let agent = AgentId::new("agent-self");
+        let peer = AgentId::new("agent-peer");
+        let trace = Arc::new(sample_trace());
+        let execution: Box<dyn ContextExecution> = Box::new(TraceExecution {
+            scope: Scope::new_root(Default::default()),
+            lease: StubLease {
+                session_id: SessionId::new("session"),
+            },
+            agent_id: agent.clone(),
+            trace: Some(Arc::clone(&trace)),
+        });
+
+        assert_eq!(execution.root_agent_id(), None);
+        let self_trace = execution
+            .agent_dispatch_trace(&agent)
+            .expect("default exposes the execution's own trace");
+        assert!(Arc::ptr_eq(&self_trace, &trace));
+        assert!(execution.agent_dispatch_trace(&peer).is_none());
+
+        let without_trace: Box<dyn ContextExecution> = Box::new(TraceExecution {
+            scope: Scope::new_root(Default::default()),
+            lease: StubLease {
+                session_id: SessionId::new("session"),
+            },
+            agent_id: agent.clone(),
+            trace: None,
+        });
+        assert!(without_trace.agent_dispatch_trace(&agent).is_none());
     }
 }

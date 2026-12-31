@@ -18,7 +18,8 @@ use rcode_protocol::{
     BgTaskDelay, BgTaskDelivery, BgTaskId,
     BgTaskInvocation, BgTaskOrigin, BgTaskOwner, BgTaskPolicy, BgTaskReport, BgTaskSnapshot,
     BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome,
-    BgTaskWaitReceipt, BgTaskWaitRequest, BgTaskWork, DialogMessage, Tool, ToolCallRequest,
+    BgTaskWaitReceipt, BgTaskWaitRequest, BgTaskWork, DialogMessage,
+    SessionLease, Tool, ToolCallRequest,
     ToolCallResult, ToolPresentation, ToolPresentationHandle, ToolPresentationOwner,
     ToolPresentationStatus, BGTASK_RECORD_VERSION, publish_bgtask_wait_receipt,
 };
@@ -32,6 +33,17 @@ fn task_error(message: impl Into<String>) -> CoreError {
     CoreError::External {
         extension: crate::SOURCE.to_string(),
         message: message.into(),
+    }
+}
+
+async fn validate_registered_target(
+    lease: &Arc<dyn SessionLease>,
+    target: &AgentId,
+) -> CoreResult<()> {
+    match lease.load_child_conversation(target).await? {
+        Some(child) if child.child_agent_id == *target => Ok(()),
+        Some(_) => Err(task_error("invalid background task agent target")),
+        None => Err(task_error("unknown background task agent target")),
     }
 }
 
@@ -848,6 +860,40 @@ impl BgSupervisor {
         Ok(context)
     }
 
+    /// Validates an explicit target selector against the trusted live session membership.
+    ///
+    /// The validated caller itself and the session root are accepted directly. Other targets
+    /// must resolve through the exact registered child identity, mirroring CTX target selection
+    /// even on stores that cannot enumerate children. Registration is read through the live
+    /// shared session lease inherited by the caller scope or joined as a temporary active
+    /// worker-lease participant, never by re-acquiring the exclusive store lease.
+    async fn validate_peer_target(
+        &self,
+        caller_scope: &Scope,
+        target: &AgentId,
+    ) -> CoreResult<()> {
+        if target == &self.agent_id || target == &self.handle.agent_id {
+            return Ok(());
+        }
+        if let Some(lease) =
+            caller_scope.get_inherited(&crate::runtime_state::RUNTIME_SESSION_LEASE)?
+        {
+            if lease.session_id() != &self.handle.session_id {
+                return Err(task_error(
+                    "background task scope lease belongs to a different session",
+                ));
+            }
+            return validate_registered_target(&lease, target).await;
+        }
+        let participant = self.runtime.acquire_worker_lease_participant(&self.handle)?;
+        let outcome = validate_registered_target(participant.lease(), target).await;
+        let release = participant.release().await;
+        match outcome {
+            Err(error) => Err(error),
+            Ok(()) => release,
+        }
+    }
+
     fn exact_presentation(
         &self,
         origin: &BgTaskOrigin,
@@ -921,6 +967,7 @@ impl BgSupervisor {
 
     fn collect_wait(
         &self,
+        agent_id: &AgentId,
         targets: &[BgTaskId],
         groups: Option<&[Vec<usize>]>,
         mode: BgTaskWaitMode,
@@ -929,7 +976,7 @@ impl BgSupervisor {
         let mut terminal = Vec::with_capacity(targets.len());
         let mut snapshots = Vec::with_capacity(targets.len());
         for task_id in targets {
-            let entry = state.tasks.get(&(self.agent_id.clone(), task_id.clone()));
+            let entry = state.tasks.get(&(agent_id.clone(), task_id.clone()));
             terminal.push(entry.is_some_and(|entry| entry.status.is_terminal()));
             if let Some(entry) = entry {
                 snapshots.push(entry.snapshot());
@@ -948,6 +995,288 @@ impl BgSupervisor {
             }
         };
         (matched, snapshots)
+    }
+
+    async fn list_tasks(
+        &self,
+        caller_scope: &Scope,
+        agent_id: &AgentId,
+        explicit: bool,
+    ) -> CoreResult<Vec<BgTaskSummary>> {
+        self.authorize_caller(caller_scope)?;
+        if explicit {
+            self.validate_peer_target(caller_scope, agent_id).await?;
+        }
+        let mut summaries = {
+            let state = lock_or_recover(&self.book.state);
+            state
+                .tasks
+                .iter()
+                .filter(|((owner, _), _)| owner == agent_id)
+                .map(|(_, entry)| entry.summary())
+                .collect::<Vec<_>>()
+        };
+        summaries.sort_by(|left, right| {
+            left.started_at_ms
+                .cmp(&right.started_at_ms)
+                .then_with(|| left.task_id.as_str().cmp(right.task_id.as_str()))
+        });
+        Ok(summaries)
+    }
+
+    async fn get_task(
+        &self,
+        caller_scope: &Scope,
+        task_id: &BgTaskId,
+        agent_id: &AgentId,
+        consume: bool,
+        explicit: bool,
+    ) -> CoreResult<Option<BgTaskSnapshot>> {
+        self.authorize_caller(caller_scope)?;
+        task_id.validate()?;
+        if explicit {
+            self.validate_peer_target(caller_scope, agent_id).await?;
+        }
+        let snapshot = {
+            let state = lock_or_recover(&self.book.state);
+            state
+                .tasks
+                .get(&(agent_id.clone(), task_id.clone()))
+                .map(TaskEntry::snapshot)
+        };
+        if consume {
+            if let Some(snapshot) = &snapshot {
+                self.consume_snapshots(std::slice::from_ref(snapshot));
+            }
+        }
+        Ok(snapshot)
+    }
+
+    async fn wait_tasks(
+        &self,
+        caller_scope: &Scope,
+        request: BgTaskWaitRequest,
+        agent_id: &AgentId,
+        explicit: bool,
+    ) -> CoreResult<BgTaskWaitOutcome> {
+        self.authorize_caller(caller_scope)?;
+        let observing_self = agent_id == &self.agent_id;
+        if explicit {
+            self.validate_peer_target(caller_scope, agent_id).await?;
+        }
+        request.validate()?;
+        let current_task = if observing_self {
+            self.current_task_for_scope(caller_scope)?
+        } else {
+            None
+        };
+        // Self-waits compare the complete (agent, task) identity. A peer task sharing the
+        // caller's current control ID is an unrelated task, never the caller's own wait target.
+        if observing_self
+            && current_task
+                .as_ref()
+                .is_some_and(|current| request.targets(current))
+        {
+            return Err(task_error(
+                "background task wait cannot target the caller's own current task",
+            ));
+        }
+        let (targets, groups) = {
+            let state = lock_or_recover(&self.book.state);
+            if let Some(groups) = &request.groups {
+                let mut targets = Vec::new();
+                let mut indices = HashMap::new();
+                let mut membership = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let mut members = Vec::with_capacity(group.len());
+                    for task_id in group {
+                        if !state
+                            .tasks
+                            .contains_key(&(agent_id.clone(), task_id.clone()))
+                        {
+                            return Err(task_error(
+                                "background task wait target is not owned by the caller",
+                            ));
+                        }
+                        let index = *indices.entry(task_id).or_insert_with(|| {
+                            let index = targets.len();
+                            targets.push(task_id.clone());
+                            index
+                        });
+                        members.push(index);
+                    }
+                    membership.push(members);
+                }
+                (targets, Some(membership))
+            } else {
+                let targets = match &request.ids {
+                    Some(ids) if observing_self => ids
+                        .iter()
+                        .filter(|task_id| {
+                            state
+                                .tasks
+                                .contains_key(&(agent_id.clone(), (*task_id).clone()))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    Some(ids) => {
+                        for task_id in ids {
+                            if !state
+                                .tasks
+                                .contains_key(&(agent_id.clone(), task_id.clone()))
+                            {
+                                return Err(task_error(
+                                    "background task wait target is not owned by the caller",
+                                ));
+                            }
+                        }
+                        ids.clone()
+                    }
+                    None => {
+                        let mut owned = state
+                            .tasks
+                            .iter()
+                            .filter(|((owner, _), entry)| {
+                                owner == agent_id
+                                    && !(observing_self
+                                        && current_task.as_ref() == Some(&entry.task_id))
+                            })
+                            .map(|(_, entry)| entry.summary())
+                            .collect::<Vec<_>>();
+                        owned.sort_by(|left, right| {
+                            left.started_at_ms
+                                .cmp(&right.started_at_ms)
+                                .then_with(|| left.task_id.as_str().cmp(right.task_id.as_str()))
+                        });
+                        owned
+                            .into_iter()
+                            .map(|summary| summary.task_id)
+                            .collect()
+                    }
+                };
+                (targets, None)
+            }
+        };
+        if targets.is_empty() {
+            return Ok(BgTaskWaitOutcome {
+                matched: false,
+                timed_out: false,
+                tasks: Vec::new(),
+            });
+        }
+        // Own waits defer durable consumption until the authoritative result is accepted
+        // unmodified after hooks and durably persisted. The wait guard stays alive inside the
+        // invocation-private receipt, so pending reports are neither dispatched nor pruned
+        // while delivery is unresolved; settlement commits or releases the receipt. Peer waits
+        // are observational only: they never consume, suppress wake, or publish a receipt.
+        let wait_guard = if observing_self {
+            Some(crate::injection_wake::begin_owner_wait(
+                &self.runtime,
+                &self.handle,
+                &self.agent_id,
+            ))
+        } else {
+            None
+        };
+        let outcome = async {
+            let mut receiver = self.book.changed.subscribe();
+            let wait_started = tokio::time::Instant::now();
+            let timeout = request.timeout_ms.map(Duration::from_millis);
+            loop {
+                if caller_scope.cancellation().is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                let (matched, snapshots) = self.collect_wait(
+                    agent_id,
+                    &targets,
+                    groups.as_deref(),
+                    request.mode,
+                );
+                if matched {
+                    return Ok(BgTaskWaitOutcome {
+                        matched: true,
+                        timed_out: false,
+                        tasks: snapshots,
+                    });
+                }
+                if let Some(timeout) = timeout {
+                    if wait_started.elapsed() >= timeout {
+                        return Ok(BgTaskWaitOutcome {
+                            matched: false,
+                            timed_out: true,
+                            tasks: snapshots,
+                        });
+                    }
+                }
+                let remaining =
+                    timeout.map(|timeout| timeout.saturating_sub(wait_started.elapsed()));
+                tokio::select! {
+                    biased;
+                    _ = caller_scope.cancellation().cancelled() => {
+                        return Err(CoreError::Cancelled);
+                    }
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            return Err(task_error("background task notification channel closed"));
+                        }
+                    }
+                    _ = async move {
+                        match remaining {
+                            Some(remaining) => tokio::time::sleep(remaining).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+            }
+        }
+        .await;
+        if !observing_self {
+            return outcome;
+        }
+        match outcome {
+            Ok(outcome) => {
+                let consumable: Vec<BgTaskId> = outcome
+                    .tasks
+                    .iter()
+                    .filter(|snapshot| snapshot.status.is_terminal() && snapshot.result.is_some())
+                    .map(|snapshot| snapshot.task_id.clone())
+                    .collect();
+                if consumable.is_empty() {
+                    drop(wait_guard);
+                    crate::injection_wake::owner_settled(
+                        &self.runtime,
+                        &self.handle,
+                        &self.agent_id,
+                    )
+                    .await;
+                } else {
+                    let book = Arc::clone(&self.book);
+                    let agent_id = self.agent_id.clone();
+                    let receipt = BgTaskWaitReceipt::for_snapshots(&outcome.tasks, move |committed| {
+                        if committed {
+                            for task_id in &consumable {
+                                book.mark_consumed(&agent_id, task_id);
+                            }
+                        }
+                        // Dropping the guard triggers the existing post-wait owner settlement:
+                        // committed consumption prunes pending reports; a release re-arms them.
+                        drop(wait_guard);
+                    });
+                    publish_bgtask_wait_receipt(caller_scope, receipt);
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
+                drop(wait_guard);
+                crate::injection_wake::owner_settled(
+                    &self.runtime,
+                    &self.handle,
+                    &self.agent_id,
+                )
+                .await;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1260,22 +1589,18 @@ impl BgTaskOwner for BgSupervisor {
     }
 
     async fn list(&self, caller_scope: &Scope) -> CoreResult<Vec<BgTaskSummary>> {
-        self.authorize_caller(caller_scope)?;
-        let mut summaries = {
-            let state = lock_or_recover(&self.book.state);
-            state
-                .tasks
-                .iter()
-                .filter(|((agent_id, _), _)| agent_id == &self.agent_id)
-                .map(|(_, entry)| entry.summary())
-                .collect::<Vec<_>>()
-        };
-        summaries.sort_by(|left, right| {
-            left.started_at_ms
-                .cmp(&right.started_at_ms)
-                .then_with(|| left.task_id.as_str().cmp(right.task_id.as_str()))
-        });
-        Ok(summaries)
+        self.list_tasks(caller_scope, &self.agent_id, false)
+            .await
+    }
+
+    async fn list_for(
+        &self,
+        caller_scope: &Scope,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<Vec<BgTaskSummary>> {
+        let target = agent_id.unwrap_or(&self.agent_id);
+        self.list_tasks(caller_scope, target, agent_id.is_some())
+            .await
     }
 
     async fn get(
@@ -1283,19 +1608,25 @@ impl BgTaskOwner for BgSupervisor {
         caller_scope: &Scope,
         task_id: &BgTaskId,
     ) -> CoreResult<Option<BgTaskSnapshot>> {
-        self.authorize_caller(caller_scope)?;
-        task_id.validate()?;
-        let snapshot = {
-            let state = lock_or_recover(&self.book.state);
-            state
-                .tasks
-                .get(&(self.agent_id.clone(), task_id.clone()))
-                .map(TaskEntry::snapshot)
-        };
-        if let Some(snapshot) = &snapshot {
-            self.consume_snapshots(std::slice::from_ref(snapshot));
-        }
-        Ok(snapshot)
+        self.get_task(caller_scope, task_id, &self.agent_id, true, false)
+            .await
+    }
+
+    async fn get_for(
+        &self,
+        caller_scope: &Scope,
+        task_id: &BgTaskId,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<Option<BgTaskSnapshot>> {
+        let target = agent_id.unwrap_or(&self.agent_id);
+        self.get_task(
+            caller_scope,
+            task_id,
+            target,
+            target == &self.agent_id,
+            agent_id.is_some(),
+        )
+        .await
     }
 
     async fn stop(
@@ -1338,184 +1669,19 @@ impl BgTaskOwner for BgSupervisor {
         caller_scope: &Scope,
         request: BgTaskWaitRequest,
     ) -> CoreResult<BgTaskWaitOutcome> {
-        self.authorize_caller(caller_scope)?;
-        request.validate()?;
-        let current_task = self.current_task_for_scope(caller_scope)?;
-        if let (Some(ids), Some(current)) = (&request.ids, &current_task) {
-            if ids.iter().any(|id| id == current) {
-                return Err(task_error(
-                    "background task wait cannot target the caller's own current task",
-                ));
-            }
-        }
-        if let (Some(groups), Some(current)) = (&request.groups, &current_task) {
-            if groups.iter().flatten().any(|id| id == current) {
-                return Err(task_error(
-                    "background task wait cannot target the caller's own current task",
-                ));
-            }
-        }
-        let (targets, groups) = {
-            let state = lock_or_recover(&self.book.state);
-            if let Some(groups) = &request.groups {
-                let mut targets = Vec::new();
-                let mut indices = HashMap::new();
-                let mut membership = Vec::with_capacity(groups.len());
-                for group in groups {
-                    let mut members = Vec::with_capacity(group.len());
-                    for task_id in group {
-                        if !state.tasks.contains_key(&(self.agent_id.clone(), task_id.clone())) {
-                            return Err(task_error("background task wait target is not owned by the caller"));
-                        }
-                        let index = *indices.entry(task_id).or_insert_with(|| {
-                            let index = targets.len();
-                            targets.push(task_id.clone());
-                            index
-                        });
-                        members.push(index);
-                    }
-                    membership.push(members);
-                }
-                (targets, Some(membership))
-            } else {
-            let targets = match &request.ids {
-                Some(ids) => ids
-                    .iter()
-                    .filter(|task_id| {
-                        state
-                            .tasks
-                            .contains_key(&(self.agent_id.clone(), (*task_id).clone()))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                None => {
-                    let mut owned = state
-                        .tasks
-                        .iter()
-                        .filter(|((agent_id, _), entry)| {
-                            agent_id == &self.agent_id
-                                && current_task.as_ref() != Some(&entry.task_id)
-                        })
-                        .map(|(_, entry)| entry.summary())
-                        .collect::<Vec<_>>();
-                    owned.sort_by(|left, right| {
-                        left.started_at_ms
-                            .cmp(&right.started_at_ms)
-                            .then_with(|| left.task_id.as_str().cmp(right.task_id.as_str()))
-                    });
-                    owned
-                        .into_iter()
-                        .map(|summary| summary.task_id)
-                        .collect()
-                }
-            };
-            (targets, None)
-            }
-        };
-        if targets.is_empty() {
-            return Ok(BgTaskWaitOutcome {
-                matched: false,
-                timed_out: false,
-                tasks: Vec::new(),
-            });
-        }
-        // A wait defers durable consumption until the authoritative result is accepted
-        // unmodified after hooks and durably persisted. The wait guard stays alive inside the
-        // invocation-private receipt, so pending reports are neither dispatched nor pruned
-        // while delivery is unresolved; settlement commits or releases the receipt.
-        let wait_guard =
-            crate::injection_wake::begin_owner_wait(&self.runtime, &self.handle, &self.agent_id);
-        let outcome = async {
-            let mut receiver = self.book.changed.subscribe();
-            let wait_started = tokio::time::Instant::now();
-            let timeout = request.timeout_ms.map(Duration::from_millis);
-            loop {
-                if caller_scope.cancellation().is_cancelled() {
-                    return Err(CoreError::Cancelled);
-                }
-                let (matched, snapshots) = self.collect_wait(&targets, groups.as_deref(), request.mode);
-                if matched {
-                    return Ok(BgTaskWaitOutcome {
-                        matched: true,
-                        timed_out: false,
-                        tasks: snapshots,
-                    });
-                }
-                if let Some(timeout) = timeout {
-                    if wait_started.elapsed() >= timeout {
-                        return Ok(BgTaskWaitOutcome {
-                            matched: false,
-                            timed_out: true,
-                            tasks: snapshots,
-                        });
-                    }
-                }
-                let remaining =
-                    timeout.map(|timeout| timeout.saturating_sub(wait_started.elapsed()));
-                tokio::select! {
-                    biased;
-                    _ = caller_scope.cancellation().cancelled() => {
-                        return Err(CoreError::Cancelled);
-                    }
-                    changed = receiver.changed() => {
-                        if changed.is_err() {
-                            return Err(task_error("background task notification channel closed"));
-                        }
-                    }
-                    _ = async move {
-                        match remaining {
-                            Some(remaining) => tokio::time::sleep(remaining).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {}
-                }
-            }
-        }
-        .await;
-        match outcome {
-            Ok(outcome) => {
-                let consumable: Vec<BgTaskId> = outcome
-                    .tasks
-                    .iter()
-                    .filter(|snapshot| snapshot.status.is_terminal() && snapshot.result.is_some())
-                    .map(|snapshot| snapshot.task_id.clone())
-                    .collect();
-                if consumable.is_empty() {
-                    drop(wait_guard);
-                    crate::injection_wake::owner_settled(
-                        &self.runtime,
-                        &self.handle,
-                        &self.agent_id,
-                    )
-                    .await;
-                } else {
-                    let book = Arc::clone(&self.book);
-                    let agent_id = self.agent_id.clone();
-                    let receipt = BgTaskWaitReceipt::for_snapshots(&outcome.tasks, move |committed| {
-                        if committed {
-                            for task_id in &consumable {
-                                book.mark_consumed(&agent_id, task_id);
-                            }
-                        }
-                        // Dropping the guard triggers the existing post-wait owner settlement:
-                        // committed consumption prunes pending reports; a release re-arms them.
-                        drop(wait_guard);
-                    });
-                    publish_bgtask_wait_receipt(caller_scope, receipt);
-                }
-                Ok(outcome)
-            }
-            Err(error) => {
-                drop(wait_guard);
-                crate::injection_wake::owner_settled(
-                    &self.runtime,
-                    &self.handle,
-                    &self.agent_id,
-                )
-                .await;
-                Err(error)
-            }
-        }
+        self.wait_tasks(caller_scope, request, &self.agent_id, false)
+            .await
+    }
+
+    async fn wait_for(
+        &self,
+        caller_scope: &Scope,
+        request: BgTaskWaitRequest,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<BgTaskWaitOutcome> {
+        let target = agent_id.unwrap_or(&self.agent_id);
+        self.wait_tasks(caller_scope, request, target, agent_id.is_some())
+            .await
     }
 }
 
@@ -1526,7 +1692,7 @@ mod tests {
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
         take_bgtask_wait_receipt, AgentContextState, AgentMailbox, BgTaskDelays, BgTaskMode,
-        BgTaskOptions, ContextMode, SessionId, SessionLease, SessionMeta, SessionStore,
+        BgTaskOptions, ChildConversation, ContextMode, SessionId, SessionMeta, SessionStore,
         ToolDefinition, ToolPresentation, TurnId,
     };
     use std::collections::HashSet;
@@ -1676,8 +1842,43 @@ mod tests {
         env.handle.agent_scope.fork_pinned()
     }
 
-    fn make_invocation(
+    fn peer_scope_for(env: &TestEnv, peer_agent: &AgentId) -> Scope {
+        let scope = env.handle.agent_scope.fork();
+        scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: env.session_id.clone(),
+                agent_id: peer_agent.clone(),
+                parent_agent_id: Some(env.agent_id.clone()),
+                depth: 1,
+                context_mode: ContextMode::Isolated,
+                role: None,
+                allowed_tools: None,
+            },
+        );
+        scope
+    }
+
+    async fn register_child_agent(env: &TestEnv, child: &AgentId) {
+        let registered = env
+            .lease
+            .register_child_conversation(&ChildConversation {
+                child_agent_id: child.clone(),
+                parent_agent_id: env.agent_id.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: Some(0),
+                resumed_at: None,
+            })
+            .await
+            .expect("register child conversation");
+        assert!(registered, "child registration must be supported by the test store");
+    }
+
+    fn make_invocation_for(
         env: &TestEnv,
+        agent_id: &AgentId,
         execution_id: &str,
         call_id: &str,
         task_id: Option<&str>,
@@ -1689,7 +1890,7 @@ mod tests {
         };
         let mut presentation = ToolPresentation::running(
             env.session_id.clone(),
-            env.agent_id.clone(),
+            agent_id.clone(),
             env.turn_id.clone(),
             execution_id.to_string(),
             None,
@@ -1711,6 +1912,39 @@ mod tests {
             Arc::new(StubTool),
         );
         (invocation, presentation_owner)
+    }
+
+    fn make_invocation(
+        env: &TestEnv,
+        execution_id: &str,
+        call_id: &str,
+        task_id: Option<&str>,
+    ) -> (BgTaskInvocation, ToolPresentationOwner) {
+        make_invocation_for(
+            env,
+            &env.agent_id,
+            execution_id,
+            call_id,
+            task_id,
+        )
+    }
+
+    async fn await_status(
+        owner: &Arc<dyn BgTaskOwner>,
+        scope: &Scope,
+        task_id: &BgTaskId,
+        status: BgTaskStatus,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if owner.state(scope, task_id).await.expect("task state") == Some(status) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("task reaches expected status");
     }
 
     fn result_for(call_id: &str, name: &str, output: &str) -> ToolCallResult {
@@ -4013,5 +4247,521 @@ mod tests {
         .expect("async panic report appended");
         assert_eq!(report.status, BgTaskStatus::OutcomeUnknown);
         assert_eq!(report.result, None);
+    }
+
+    #[tokio::test]
+    async fn peer_queries_isolate_overlapping_ids_and_remain_read_only() {
+        let env = test_env("background-peer-queries").await;
+        let caller_scope = query_scope(&env);
+        let shared = BgTaskId::new("shared");
+        let peer_agent = AgentId::new("peer-agent");
+        register_child_agent(&env, &peer_agent).await;
+        let idle_agent = AgentId::new("idle-child");
+        register_child_agent(&env, &idle_agent).await;
+        let peer_scope = peer_scope_for(&env, &peer_agent);
+
+        let (own_inv, own_pres) =
+            make_invocation(&env, "exec-own", "call-own", Some("shared"));
+        let (peer_inv, peer_pres) = make_invocation_for(
+            &env,
+            &peer_agent,
+            "exec-peer",
+            "call-peer",
+            Some("shared"),
+        );
+        let own_owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![own_pres],
+        );
+        let peer_owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            peer_agent.clone(),
+            vec![peer_pres],
+        );
+        let own_admission = own_owner
+            .admit(&caller_scope, &own_inv)
+            .expect("admit own");
+        let own_task_scope = own_admission.scope.clone();
+        let peer_admission = peer_owner
+            .admit(&peer_scope, &peer_inv)
+            .expect("admit peer");
+        let (own_tx, own_rx) = oneshot::channel();
+        let own_ack = own_owner
+            .transfer(
+                own_admission,
+                own_inv,
+                BgTaskWork::Future(Box::pin(async move {
+                    let _ = own_rx.await;
+                    result_for("call-own", "mock", "own result")
+                })),
+            )
+            .expect("transfer own");
+        let (peer_tx, peer_rx) = oneshot::channel();
+        let peer_ack = peer_owner
+            .transfer(
+                peer_admission,
+                peer_inv,
+                BgTaskWork::Future(Box::pin(async move {
+                    let _ = peer_rx.await;
+                    result_for("call-peer", "mock", "peer result")
+                })),
+            )
+            .expect("transfer peer");
+
+        let peer_summaries = own_owner
+            .list_for(&caller_scope, Some(&peer_agent))
+            .await
+            .expect("peer list");
+        assert_eq!(peer_summaries.len(), 1);
+        assert_eq!(peer_summaries[0].task_id, shared);
+        assert_eq!(peer_summaries[0].origin.agent_id, peer_agent);
+        assert_eq!(peer_summaries[0].description, "task call-peer");
+        let root_from_peer = peer_owner
+            .list_for(&peer_scope, Some(&env.agent_id))
+            .await
+            .expect("peer sees session root");
+        assert_eq!(root_from_peer.len(), 1);
+        assert_eq!(root_from_peer[0].origin.agent_id, env.agent_id);
+        assert_eq!(root_from_peer[0].description, "task call-own");
+        let own_summaries = own_owner.list(&caller_scope).await.expect("own list");
+        assert_eq!(own_summaries.len(), 1);
+        assert_eq!(own_summaries[0].task_id, shared);
+        assert_eq!(own_summaries[0].origin.agent_id, env.agent_id);
+        assert_eq!(own_summaries[0].description, "task call-own");
+        assert_eq!(
+            own_owner
+                .list_for(&caller_scope, None)
+                .await
+                .expect("default list")
+                .len(),
+            1
+        );
+
+        let idle_summaries = own_owner
+            .list_for(&caller_scope, Some(&idle_agent))
+            .await
+            .expect("registered idle child list");
+        assert!(idle_summaries.is_empty());
+        assert!(own_owner
+            .get_for(&caller_scope, &shared, Some(&idle_agent))
+            .await
+            .expect("registered idle child get")
+            .is_none());
+        let idle_wait = own_owner
+            .wait_for(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: None,
+                    groups: None,
+                    mode: BgTaskWaitMode::All,
+                    timeout_ms: Some(0),
+                },
+                Some(&idle_agent),
+            )
+            .await
+            .expect("registered idle child snapshot");
+        assert!(!idle_wait.matched);
+        assert!(!idle_wait.timed_out);
+        assert!(idle_wait.tasks.is_empty());
+        assert!(take_bgtask_wait_receipt(&caller_scope).is_none());
+
+        for invalid_target in [AgentId::new("missing-agent"), AgentId::new("foreign.agent-0")] {
+            assert!(own_owner
+                .list_for(&caller_scope, Some(&invalid_target))
+                .await
+                .is_err());
+            assert!(own_owner
+                .get_for(&caller_scope, &shared, Some(&invalid_target))
+                .await
+                .is_err());
+            assert!(own_owner
+                .wait_for(
+                    &caller_scope,
+                    BgTaskWaitRequest {
+                        ids: Some(vec![shared.clone()]),
+                        groups: None,
+                        mode: BgTaskWaitMode::Any,
+                        timeout_ms: Some(0),
+                    },
+                    Some(&invalid_target),
+                )
+                .await
+                .is_err());
+            assert!(own_owner
+                .wait_for(
+                    &caller_scope,
+                    BgTaskWaitRequest {
+                        ids: None,
+                        groups: None,
+                        mode: BgTaskWaitMode::All,
+                        timeout_ms: Some(0),
+                    },
+                    Some(&invalid_target),
+                )
+                .await
+                .is_err());
+        }
+
+        let missing_flat = BgTaskId::new("missing-flat");
+        let own_missing_flat = own_owner
+            .wait(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![missing_flat.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(0),
+                },
+            )
+            .await
+            .expect("unqualified wait keeps filtered flat IDs");
+        assert!(!own_missing_flat.matched);
+        assert!(!own_missing_flat.timed_out);
+        assert!(own_missing_flat.tasks.is_empty());
+        let self_missing_flat = own_owner
+            .wait_for(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![missing_flat]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(0),
+                },
+                Some(&env.agent_id),
+            )
+            .await
+            .expect("explicit self wait keeps filtered flat IDs");
+        assert!(!self_missing_flat.matched);
+        assert!(!self_missing_flat.timed_out);
+        assert!(self_missing_flat.tasks.is_empty());
+        assert!(take_bgtask_wait_receipt(&caller_scope).is_none());
+
+        let peer_snapshot = own_owner
+            .get_for(&caller_scope, &shared, Some(&peer_agent))
+            .await
+            .expect("peer get")
+            .expect("peer task exists");
+        assert_eq!(peer_snapshot.status, BgTaskStatus::Running);
+        assert_eq!(peer_snapshot.origin.agent_id, peer_agent);
+        assert_eq!(peer_snapshot.description, "task call-peer");
+
+        let peer_via_current = own_owner
+            .wait_for(
+                &own_task_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![shared.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(0),
+                },
+                Some(&peer_agent),
+            )
+            .await
+            .expect("peer wait with overlapping caller current task id");
+        assert!(!peer_via_current.matched);
+        assert!(peer_via_current.timed_out);
+        assert_eq!(peer_via_current.tasks.len(), 1);
+        assert_eq!(peer_via_current.tasks[0].origin.agent_id, peer_agent);
+        assert!(take_bgtask_wait_receipt(&own_task_scope).is_none());
+        let self_wait = own_owner
+            .wait_for(
+                &own_task_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![shared.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(0),
+                },
+                Some(&env.agent_id),
+            )
+            .await
+            .expect_err("own current task self wait still rejects");
+        assert!(self_wait.to_string().contains("current task"));
+
+        let group_timeout = own_owner
+            .wait_for(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: None,
+                    groups: Some(vec![vec![shared.clone()]]),
+                    mode: BgTaskWaitMode::All,
+                    timeout_ms: Some(0),
+                },
+                Some(&peer_agent),
+            )
+            .await
+            .expect("peer grouped timeout");
+        assert!(!group_timeout.matched);
+        assert!(group_timeout.timed_out);
+        assert_eq!(group_timeout.tasks.len(), 1);
+        assert_eq!(group_timeout.tasks[0].origin.agent_id, peer_agent);
+        assert!(take_bgtask_wait_receipt(&caller_scope).is_none());
+
+        let _ = peer_tx.send(());
+        await_status(
+            &peer_owner,
+            &peer_scope,
+            &shared,
+            BgTaskStatus::Succeeded,
+        )
+        .await;
+        let peer_done = own_owner
+            .get_for(&caller_scope, &shared, Some(&peer_agent))
+            .await
+            .expect("peer get done")
+            .expect("peer task");
+        assert_eq!(peer_done.status, BgTaskStatus::Succeeded);
+        assert_eq!(
+            peer_done.result.as_ref().map(|result| result.output.as_str()),
+            Some("peer result")
+        );
+        assert!(!env
+            .handle
+            .background
+            .result_consumed(&peer_agent, &shared));
+        assert!(!env
+            .handle
+            .background
+            .persistence
+            .wake_suppressed(&peer_agent, &shared));
+        let peer_done_wait = own_owner
+            .wait_for(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![shared.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+                Some(&peer_agent),
+            )
+            .await
+            .expect("peer wait done");
+        assert!(peer_done_wait.matched);
+        assert_eq!(
+            peer_done_wait.tasks[0]
+                .result
+                .as_ref()
+                .map(|result| result.output.as_str()),
+            Some("peer result")
+        );
+        assert!(take_bgtask_wait_receipt(&caller_scope).is_none());
+        assert!(!env
+            .handle
+            .background
+            .result_consumed(&peer_agent, &shared));
+        assert!(!env
+            .handle
+            .background
+            .persistence
+            .wake_suppressed(&peer_agent, &shared));
+
+        let _ = own_tx.send(());
+        await_status(
+            &own_owner,
+            &caller_scope,
+            &shared,
+            BgTaskStatus::Succeeded,
+        )
+        .await;
+        let own_get = own_owner
+            .get_for(&caller_scope, &shared, Some(&env.agent_id))
+            .await
+            .expect("explicit self get")
+            .expect("own task");
+        assert_eq!(own_get.origin.agent_id, env.agent_id);
+        assert_eq!(
+            own_get.result.as_ref().map(|result| result.output.as_str()),
+            Some("own result")
+        );
+        assert!(env
+            .handle
+            .background
+            .result_consumed(&env.agent_id, &shared));
+        assert!(env
+            .handle
+            .background
+            .persistence
+            .wake_suppressed(&env.agent_id, &shared));
+        assert!(!env
+            .handle
+            .background
+            .result_consumed(&peer_agent, &shared));
+        assert!(!env
+            .handle
+            .background
+            .persistence
+            .wake_suppressed(&peer_agent, &shared));
+
+        let own_wait = own_owner
+            .wait_for(
+                &caller_scope,
+                BgTaskWaitRequest {
+                    ids: Some(vec![shared.clone()]),
+                    groups: None,
+                    mode: BgTaskWaitMode::Any,
+                    timeout_ms: Some(2_000),
+                },
+                Some(&env.agent_id),
+            )
+            .await
+            .expect("explicit self wait");
+        assert!(own_wait.matched);
+        let own_receipt =
+            take_bgtask_wait_receipt(&caller_scope).expect("explicit self wait receipt");
+        own_receipt.accept();
+        own_receipt.commit();
+        assert!(env
+            .handle
+            .background
+            .result_consumed(&env.agent_id, &shared));
+        assert!(!env
+            .handle
+            .background
+            .result_consumed(&peer_agent, &shared));
+        assert!(!env
+            .handle
+            .background
+            .persistence
+            .wake_suppressed(&peer_agent, &shared));
+
+        env.handle.background.persistence.ack_abandoned(&own_ack);
+        env.handle.background.persistence.ack_abandoned(&peer_ack);
+    }
+
+    #[tokio::test]
+    async fn stop_remains_caller_only_across_overlapping_task_ids() {
+        let env = test_env("background-peer-stop").await;
+        let caller_scope = query_scope(&env);
+        let shared = BgTaskId::new("shared-stop");
+        let peer_agent = AgentId::new("peer-agent");
+        register_child_agent(&env, &peer_agent).await;
+        let peer_scope = peer_scope_for(&env, &peer_agent);
+
+        let (own_inv, own_pres) =
+            make_invocation(&env, "exec-own-stop", "call-own-stop", Some("shared-stop"));
+        let (peer_inv, peer_pres) = make_invocation_for(
+            &env,
+            &peer_agent,
+            "exec-peer-stop",
+            "call-peer-stop",
+            Some("shared-stop"),
+        );
+        let own_owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            env.agent_id.clone(),
+            vec![own_pres],
+        );
+        let peer_owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            peer_agent.clone(),
+            vec![peer_pres],
+        );
+        let own_admission = own_owner
+            .admit(&caller_scope, &own_inv)
+            .expect("admit own stop task");
+        let peer_admission = peer_owner
+            .admit(&peer_scope, &peer_inv)
+            .expect("admit peer stop task");
+        let own_ack = own_owner
+            .transfer(
+                own_admission,
+                own_inv,
+                BgTaskWork::Future(Box::pin(std::future::pending::<ToolCallResult>())),
+            )
+            .expect("transfer own stop task");
+        let peer_ack = peer_owner
+            .transfer(
+                peer_admission,
+                peer_inv,
+                BgTaskWork::Future(Box::pin(std::future::pending::<ToolCallResult>())),
+            )
+            .expect("transfer peer stop task");
+
+        let stopped = own_owner
+            .stop(&caller_scope, &shared)
+            .await
+            .expect("stop own task")
+            .expect("own task exists");
+        assert!(stopped.cancellation_requested);
+        assert_eq!(stopped.snapshot.origin.agent_id, env.agent_id);
+        await_status(
+            &own_owner,
+            &caller_scope,
+            &shared,
+            BgTaskStatus::Cancelled,
+        )
+        .await;
+        assert_eq!(
+            peer_owner
+                .state(&peer_scope, &shared)
+                .await
+                .expect("peer state"),
+            Some(BgTaskStatus::Running)
+        );
+        let peer_view = own_owner
+            .get_for(&caller_scope, &shared, Some(&peer_agent))
+            .await
+            .expect("peer view")
+            .expect("peer task exists");
+        assert_eq!(peer_view.origin.agent_id, peer_agent);
+        assert_eq!(peer_view.status, BgTaskStatus::Running);
+
+        let peer_only = BgTaskId::new("peer-only");
+        let (peer_only_inv, peer_only_pres) = make_invocation_for(
+            &env,
+            &peer_agent,
+            "exec-peer-only",
+            "call-peer-only",
+            Some("peer-only"),
+        );
+        let peer_only_owner = owner(
+            Arc::clone(&env.runtime),
+            Arc::clone(&env.handle),
+            peer_agent.clone(),
+            vec![peer_only_pres],
+        );
+        let peer_only_admission = peer_only_owner
+            .admit(&peer_scope, &peer_only_inv)
+            .expect("admit peer-only task");
+        let peer_only_ack = peer_only_owner
+            .transfer(
+                peer_only_admission,
+                peer_only_inv,
+                BgTaskWork::Future(Box::pin(std::future::pending::<ToolCallResult>())),
+            )
+            .expect("transfer peer-only task");
+        assert!(own_owner
+            .stop(&caller_scope, &peer_only)
+            .await
+            .expect("caller stop peer-only")
+            .is_none());
+        assert_eq!(
+            peer_only_owner
+                .state(&peer_scope, &peer_only)
+                .await
+                .expect("peer-only state"),
+            Some(BgTaskStatus::Running)
+        );
+
+        peer_owner
+            .stop(&peer_scope, &shared)
+            .await
+            .expect("stop peer cleanup");
+        peer_only_owner
+            .stop(&peer_scope, &peer_only)
+            .await
+            .expect("stop peer-only cleanup");
+        env.handle.background.persistence.ack_abandoned(&own_ack);
+        env.handle.background.persistence.ack_abandoned(&peer_ack);
+        env.handle
+            .background
+            .persistence
+            .ack_abandoned(&peer_only_ack);
     }
 }

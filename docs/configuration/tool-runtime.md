@@ -157,16 +157,20 @@ Shell background jobs started with `&` and `coproc` are distinct from `bgtask`: 
 
 Policy gates only automatic continuation wakes; the terminal report is persisted under every policy, including when the owner is idle or the policy is `never`. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback, while the true result is saved once as a separate model-visible `Role::System` report. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for wake debounce, presentation, and recovery behavior.
 
-`bgtask_list`, `bgtask_get`, `bgtask_stop`, and `bgtask_wait` are ordinary policy-filtered built-ins backed by the session task service and scoped to the calling agent context.
+`bgtask_list`, `bgtask_get`, `bgtask_stop`, and `bgtask_wait` are ordinary policy-filtered built-ins backed by the session task service. Reads are session-wide through an optional target selector; `bgtask_stop` stays caller-only.
 
 | Tool | Required parameters | Optional parameters | What it does |
 | --- | --- | --- | --- |
-| `bgtask_list` | — | — | Lists caller-owned background tasks in deterministic order, without result bodies. |
-| `bgtask_get` | `id: string` | — | Returns one task's status and available confirmed result by exact control ID. |
-| `bgtask_stop` | `id: string` | — | Requests termination of one task by exact control ID and reports its status. |
-| `bgtask_wait` | — | `ids: array of strings`, `id: string`, or `groups: array of arrays of strings`; `mode: "any" or "all"` (default `"any"`); `timeout_ms: unsigned integer` | Waits for selected tasks or groups to reach a terminal state. Omit all three selection fields to snapshot all current caller tasks except the caller's own task. |
+| `bgtask_list` | — | `agent_id: string` | Lists background tasks in the selected namespace in deterministic order, without result bodies. |
+| `bgtask_get` | `id: string` | `agent_id: string` | Returns one task's status and available confirmed result by exact control ID in the selected namespace. |
+| `bgtask_stop` | `id: string` | — | Requests termination of one caller task by exact control ID and reports its status. |
+| `bgtask_wait` | — | `ids: array of strings`, `id: string`, or `groups: array of arrays of strings`; `mode: "any" or "all"` (default `"any"`); `timeout_ms: unsigned integer`; `agent_id: string` | Waits for selected tasks or groups to reach a terminal state. Omit all three selection fields to snapshot all current tasks in the selected namespace except the caller's own task. |
 
-Supply at most one of `id`, `ids`, and `groups`. IDs must be nonempty and refer to caller-owned tasks; explicit self-waits are rejected. Flat `ids` must be unique. A grouped selection must contain at least one nonempty group; IDs cannot repeat within a group but may appear in multiple groups (`PROTO-API-06`, `TOOL-API-04`).
+Supply at most one of `id`, `ids`, and `groups`. IDs must be nonempty and refer to tasks in the selected namespace; explicit self-waits are rejected. Flat `ids` must be unique. A grouped selection must contain at least one nonempty group; IDs cannot repeat within a group but may appear in multiple groups (`PROTO-API-06`, `TOOL-API-04`).
+
+`bgtask_list`, `bgtask_get`, and `bgtask_wait` accept optional nonblank `agent_id`; `bgtask_stop` accepts no target selector. Omitting it selects the caller's namespace; an explicit value selects one same-session agent's namespace for the entire query, including grouped waits, with the same task ID syntax: `{"id": "shell-1", "agent_id": "agent-amber-river-stone"}`. A miss never falls back to another namespace; invalid, unknown, or foreign targets are rejected.
+
+Peer observations never consume the target's result, suppress its automatic wake, issue a wait receipt, stop work, or steal a notification; explicit self keeps ordinary semantics. Stop remains caller-only, and peer waits observe completion without acquiring a competing lease.
 
 For flat selections, `any` waits for one terminal task and `all` waits for every selected task. For groups, a group is complete when all its members are terminal; `any` waits for one complete group and `all` waits for every group. Terminal includes failure, cancellation, and unknown outcome, not just success.
 
@@ -174,9 +178,9 @@ For example, `{"groups":[["a","b"],["b","c"]],"mode":"any","timeout_ms":5000}` r
 
 Omitting `timeout_ms` waits until the condition is met; a timeout bounds only the wait, never cancels targets, and returns current task states. Waiting observes completion, not report persistence or delivery, and never acquires a competing session lease. The tool call remains subject to the executor's separate call-wide timeout.
 
-A terminal result consumed from any returned snapshot by `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, including on a timed-out wait, but never its durable report. Management reads omit other contexts and private report display provenance. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for report and continuation rules.
+For own tasks, a terminal result consumed from any returned snapshot by `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, including on a timed-out wait, but never its durable report; peer observations never do. Management reads omit unselected contexts and private report display provenance. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for report and continuation rules.
 
-A wait receipt links only returned terminal snapshots with results, in returned order, by original task and invocation identity. Links attach on durable acceptance; rewritten, abandoned, and failed waits attach none. Both flat and grouped waits use these same consumption, wake, and presentation-link rules.
+For own tasks, a wait receipt links only returned terminal snapshots with results, in returned order, by original task and invocation identity. Links attach on durable acceptance; rewritten, abandoned, and failed waits attach none. Both flat and grouped waits use these same consumption, wake, and presentation-link rules; peer waits issue no receipt.
 
 The consuming wait's presentation carries these links in ordered `consumed_report_execution_ids`. Clients render matching reports immediately after that wait and before the batch footer, in live, replay, and child views.
 
@@ -224,7 +228,11 @@ Only an unmatched endpoint calls the pinned provider's `default_action` (default
 
 For the built-in `config://` provider, when no rule matches, a metadata `read` of valid `groups` or `definitions` routes returns `allow`; every other unmatched request returns `ask` (`CFG-API-11`). See [configuration loader](/configuration/config-loader#configuration-virtual-files).
 
-`rcode-context-management` registers the built-in `context://` provider for scoped history with stable message-ID references, usage, trace diagnostics, and notes. Readable paths are `context://history`, `context://history/<ref>`, `context://usage`, `context://trace`, and `context://trace/<cursor>`; `context://notes` supports reads and version-checked writes. Trace exposes only bounded 2048-byte decision pages with nullable count/byte metrics and token fields, accepted measurements and cache only from a real accepted response, ordered decisions including lowercase `unknown` legacy attribution, and no message content; see [trace diagnostics](/configuration/context-management#trace-diagnostics). References bind stable message identities, not positional ordinals. Unmatched access uses the provider default under the same virtual-file policy. Without the extension, no `context://` provider exists. See [context virtual files](/configuration/context-management#virtual-files).
+`rcode-context-management` registers the built-in `context://` provider for scoped history with stable message-ID references, usage, trace diagnostics, and notes. Unqualified readable paths are `context://history`, `context://history/<ref>`, `context://usage`, `context://trace`, and `context://trace/<cursor>`; `context://notes` supports reads and version-checked writes.
+
+`context://agent/<id>/{history,usage,notes,trace}` selects the registered root or same-session child with the same suffixes and target-bound references or cursors. The selected namespace is read-only, including explicit self, never writes notes, holds only the caller's existing lease, and never consumes the target's messages; invalid or unknown targets are rejected. Unqualified paths retain their normal behavior. For example, `context://agent/agent-amber-river-stone/history` is readable under the same policy.
+
+Trace exposes only bounded 2048-byte decision pages with nullable count/byte metrics and token fields, accepted measurements and cache only from a real accepted response, ordered decisions including lowercase `unknown` legacy attribution, and no message content; see [trace diagnostics](/configuration/context-management#trace-diagnostics). References bind stable message identities, not positional ordinals. Unmatched access uses the provider default under the same virtual-file policy. Without the extension, no `context://` provider exists. See [context virtual files](/configuration/context-management#virtual-files).
 
 `rcode-tool-runtime` registers the built-in `artifact://ID` read-only provider for private tool results (`PROTO-API-16`). Unmatched reads default to `allow`; explicit rules still override it, and every recall observes current VFS policy and mandatory owner checks. See [Private tool results](#private-tool-results).
 

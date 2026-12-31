@@ -1,6 +1,6 @@
 //! Context service and measured usage (CTX-API-02, PROTO-API-14).
 use rcode_core::CoreResult;
-use rcode_protocol::{ContextExecution, ContextManager, ContextObservation, ContextProjection, ContextStatus, ImageAttachment, ImageInput, LlmRequest, LlmResponse, ModelSpec};
+use rcode_protocol::{AgentId, ContextExecution, ContextManager, ContextObservation, ContextProjection, ContextStatus, ImageAttachment, ImageInput, LlmRequest, LlmResponse, ModelSpec};
 
 use crate::{config, images, planner, state, Manager};
 
@@ -13,6 +13,17 @@ fn status(observation: Option<ContextObservation>, reserve: f64) -> ContextStatu
     ContextStatus { observation, used_tokens, input_budget }
 }
 
+/// Computes measured usage for one selected same-session agent through the caller's execution.
+pub(crate) async fn status_for(execution: &dyn ContextExecution, agent: &AgentId) -> CoreResult<ContextStatus> {
+    let config = config::parse(&execution.scope().config())?;
+    let state = state::load_for(execution, agent).await?;
+    let observation = match state::check_owner_for(execution, agent, &state)? {
+        state::OwnerState::Fork => None,
+        state::OwnerState::Current | state::OwnerState::Missing => state.observation,
+    };
+    Ok(status(observation, config.output_reserve_ratio))
+}
+
 #[async_trait::async_trait]
 impl ContextManager for Manager {
     fn normalize_images(&self, images: &[ImageInput]) -> CoreResult<Vec<ImageAttachment>> {
@@ -20,13 +31,7 @@ impl ContextManager for Manager {
     }
 
     async fn status(&self, execution: &dyn ContextExecution) -> CoreResult<ContextStatus> {
-        let config = config::parse(&execution.scope().config())?;
-        let state = state::load(execution).await?;
-        let observation = match state::check_owner(execution, &state)? {
-            state::OwnerState::Fork => None,
-            state::OwnerState::Current | state::OwnerState::Missing => state.observation,
-        };
-        Ok(status(observation, config.output_reserve_ratio))
+        status_for(execution, execution.agent_id()).await
     }
 
     async fn before_dispatch(&self, execution: &dyn ContextExecution, request: &LlmRequest, target: &ModelSpec, effective_window: Option<u64>) -> CoreResult<ContextProjection> {

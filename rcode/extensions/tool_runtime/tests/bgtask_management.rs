@@ -9,13 +9,14 @@ mod common;
 use async_trait::async_trait;
 use common::{
     call, caller, caller_with_allowed, config_document, execute, init, init_only, post_init,
-    section, section_with, EchoTool,
+    section, section_with, workspace_policy, EchoTool,
 };
 use rcode_core::{
     BoxFuture, CoreError, CoreResult, EngineBuilder, EventReceiver, HookOutcome, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    accepted_bgtask_wait_report_execution_ids, hooks, topics, AgentId, BgTaskAdmission, BgTaskAck,
+    accepted_bgtask_wait_report_execution_ids, hooks, keys, topics, AgentContextState, AgentId,
+    BgTaskAdmission, BgTaskAck,
     BgTaskDelay, BgTaskId, BgTaskInvocation, BgTaskOrigin, BgTaskOwner, BgTaskPolicy,
     BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary, BgTaskWaitMode,
     BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest, BgTaskWork, DialogMessage,
@@ -55,6 +56,15 @@ fn origin_for(task_id: &str) -> BgTaskOrigin {
         is_root: true,
         parent_execution_id: None,
     }
+}
+
+fn caller_agent_id(scope: &Scope) -> String {
+    scope
+        .get_inherited::<AgentContextState>(&keys::AGENT_CONTEXT)
+        .expect("agent context state")
+        .expect("agent context")
+        .agent_id
+        .0
 }
 
 fn summary(
@@ -115,11 +125,18 @@ struct MockState {
     summaries: Vec<BgTaskSummary>,
     snapshots: HashMap<String, BgTaskSnapshot>,
     wait_outcome: Option<BgTaskWaitOutcome>,
+    peer_summaries: Vec<BgTaskSummary>,
+    peer_snapshots: HashMap<String, BgTaskSnapshot>,
+    peer_wait_outcome: Option<BgTaskWaitOutcome>,
+    publish_receipts_for_peers: bool,
     wait_receipt_observations: Option<Arc<WaitReceiptObservations>>,
     list_calls: usize,
+    list_targets: Vec<Option<String>>,
     get_ids: Vec<String>,
+    get_targets: Vec<Option<String>>,
     stop_ids: Vec<String>,
     wait_requests: Vec<BgTaskWaitRequest>,
+    wait_targets: Vec<Option<String>>,
     admitted: Vec<BgTaskId>,
     abandoned: Vec<BgTaskId>,
     next_pending: u64,
@@ -152,6 +169,26 @@ impl ManagementOwner {
         self.state.lock().unwrap().wait_outcome = Some(outcome);
     }
 
+    fn set_peer_summaries(&self, summaries: Vec<BgTaskSummary>) {
+        self.state.lock().unwrap().peer_summaries = summaries;
+    }
+
+    fn insert_peer_snapshot(&self, snapshot: BgTaskSnapshot) {
+        self.state
+            .lock()
+            .unwrap()
+            .peer_snapshots
+            .insert(snapshot.task_id.as_str().to_string(), snapshot);
+    }
+
+    fn set_peer_wait_outcome(&self, outcome: BgTaskWaitOutcome) {
+        self.state.lock().unwrap().peer_wait_outcome = Some(outcome);
+    }
+
+    fn publish_receipts_for_peers(&self) {
+        self.state.lock().unwrap().publish_receipts_for_peers = true;
+    }
+
     fn enable_wait_receipts(&self) -> Arc<WaitReceiptObservations> {
         let observations = Arc::new(WaitReceiptObservations::default());
         self.state.lock().unwrap().wait_receipt_observations = Some(Arc::clone(&observations));
@@ -162,8 +199,16 @@ impl ManagementOwner {
         self.state.lock().unwrap().list_calls
     }
 
+    fn list_targets(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().list_targets.clone()
+    }
+
     fn get_ids(&self) -> Vec<String> {
         self.state.lock().unwrap().get_ids.clone()
+    }
+
+    fn get_targets(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().get_targets.clone()
     }
 
     fn stop_ids(&self) -> Vec<String> {
@@ -172,6 +217,10 @@ impl ManagementOwner {
 
     fn wait_requests(&self) -> Vec<BgTaskWaitRequest> {
         self.state.lock().unwrap().wait_requests.clone()
+    }
+
+    fn wait_targets(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().wait_targets.clone()
     }
 
     fn admitted_count(&self) -> usize {
@@ -237,20 +286,53 @@ impl BgTaskOwner for ManagementOwner {
             .map(|snapshot| snapshot.status))
     }
 
-    async fn list(&self, _caller_scope: &Scope) -> CoreResult<Vec<BgTaskSummary>> {
+    async fn list(&self, caller_scope: &Scope) -> CoreResult<Vec<BgTaskSummary>> {
+        self.list_for(caller_scope, None).await
+    }
+
+    async fn list_for(
+        &self,
+        caller_scope: &Scope,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<Vec<BgTaskSummary>> {
+        let target = agent_id.map(|id| id.0.clone());
+        let own = caller_agent_id(caller_scope);
+        let peer = target.as_deref().is_some_and(|id| id != own.as_str());
         let mut state = self.state.lock().unwrap();
         state.list_calls += 1;
-        Ok(state.summaries.clone())
+        state.list_targets.push(target);
+        if peer {
+            Ok(state.peer_summaries.clone())
+        } else {
+            Ok(state.summaries.clone())
+        }
     }
 
     async fn get(
         &self,
-        _caller_scope: &Scope,
+        caller_scope: &Scope,
         task_id: &BgTaskId,
     ) -> CoreResult<Option<BgTaskSnapshot>> {
+        self.get_for(caller_scope, task_id, None).await
+    }
+
+    async fn get_for(
+        &self,
+        caller_scope: &Scope,
+        task_id: &BgTaskId,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<Option<BgTaskSnapshot>> {
+        let target = agent_id.map(|id| id.0.clone());
+        let own = caller_agent_id(caller_scope);
+        let peer = target.as_deref().is_some_and(|id| id != own.as_str());
         let mut state = self.state.lock().unwrap();
         state.get_ids.push(task_id.as_str().to_string());
-        Ok(state.snapshots.get(task_id.as_str()).cloned())
+        state.get_targets.push(target);
+        if peer {
+            Ok(state.peer_snapshots.get(task_id.as_str()).cloned())
+        } else {
+            Ok(state.snapshots.get(task_id.as_str()).cloned())
+        }
     }
 
     async fn stop(
@@ -275,17 +357,39 @@ impl BgTaskOwner for ManagementOwner {
         caller_scope: &Scope,
         request: BgTaskWaitRequest,
     ) -> CoreResult<BgTaskWaitOutcome> {
+        self.wait_for(caller_scope, request, None).await
+    }
+
+    async fn wait_for(
+        &self,
+        caller_scope: &Scope,
+        request: BgTaskWaitRequest,
+        agent_id: Option<&AgentId>,
+    ) -> CoreResult<BgTaskWaitOutcome> {
+        let target = agent_id.map(|id| id.0.clone());
+        let own = caller_agent_id(caller_scope);
+        let peer = target.as_deref().is_some_and(|id| id != own.as_str());
         let (outcome, observations) = {
             let mut state = self.state.lock().unwrap();
             state.wait_requests.push(request);
-            (
-                state.wait_outcome.clone().unwrap_or(BgTaskWaitOutcome {
-                    matched: false,
-                    timed_out: false,
-                    tasks: Vec::new(),
-                }),
-                state.wait_receipt_observations.clone(),
-            )
+            state.wait_targets.push(target);
+            let outcome = if peer {
+                state.peer_wait_outcome.clone()
+            } else {
+                state.wait_outcome.clone()
+            }
+            .unwrap_or(BgTaskWaitOutcome {
+                matched: false,
+                timed_out: false,
+                tasks: Vec::new(),
+            });
+            let publish = !peer || state.publish_receipts_for_peers;
+            let observations = if publish {
+                state.wait_receipt_observations.clone()
+            } else {
+                None
+            };
+            (outcome, observations)
         };
         if let Some(observations) = observations {
             let receipt = BgTaskWaitReceipt::for_snapshots(&outcome.tasks, move |committed| {
@@ -381,12 +485,27 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
         assert!(registry.get(name).is_some(), "{name} must be visible");
     }
     let list = registry.get("bgtask_list").expect("bgtask_list").definition();
-    assert!(list.parameters.is_empty());
     assert!(list.description.contains("background tasks"));
     assert!(list.description.contains("task ID"));
+    assert!(list.description.contains("selected agent"));
+    assert!(list.description.contains("observational only"));
+    let list_agent = list
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "agent_id")
+        .expect("list agent_id selector");
+    assert!(!list_agent.required);
+    assert!(list_agent.description.contains("nonblank agent ID"));
+    assert!(list_agent.description.contains("observational only"));
+    let list_schema = list.raw_json_schema.as_ref().expect("list raw schema");
+    assert_eq!(list_schema["properties"]["agent_id"]["type"], json!("string"));
+    assert_eq!(list_schema["properties"]["agent_id"]["pattern"], json!("\\S"));
+    assert_eq!(list_schema["required"], json!([]));
     let get = registry.get("bgtask_get").expect("bgtask_get").definition();
     assert!(get.description.contains("status"));
     assert!(get.description.contains("result"));
+    assert!(get.description.contains("selected agent"));
+    assert!(get.description.contains("observational only"));
     let id_parameter = get
         .parameters
         .iter()
@@ -394,8 +513,23 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
         .expect("get id parameter");
     assert!(id_parameter.required);
     assert!(id_parameter.description.contains("Exact background task ID"));
+    let get_agent = get
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "agent_id")
+        .expect("get agent_id selector");
+    assert!(!get_agent.required);
+    assert!(get_agent.description.contains("observational only"));
+    let get_schema = get.raw_json_schema.as_ref().expect("get raw schema");
+    assert_eq!(get_schema["properties"]["agent_id"]["type"], json!("string"));
+    assert_eq!(get_schema["properties"]["agent_id"]["pattern"], json!("\\S"));
     let stop = registry.get("bgtask_stop").expect("bgtask_stop").definition();
     assert!(stop.description.contains("cancellation"));
+    assert!(stop.description.contains("no agent_id target selector"));
+    assert!(stop.parameters.iter().all(|parameter| parameter.name != "agent_id"));
+    let stop_schema = stop.raw_json_schema.as_ref().expect("stop raw schema");
+    assert!(stop_schema["properties"].get("agent_id").is_none());
+    assert_eq!(stop_schema["additionalProperties"], json!(false));
     let wait = registry.get("bgtask_wait").expect("bgtask_wait").definition();
     assert!(wait.description.contains("Wait for one or more background tasks"));
     let wait_schema = wait.raw_json_schema.as_ref().expect("wait raw schema");
@@ -409,8 +543,21 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
     assert_eq!(wait_schema["properties"]["groups"]["items"]["minItems"], json!(1));
     assert_eq!(wait_schema["properties"]["groups"]["items"]["uniqueItems"], json!(true));
     assert_eq!(wait_schema["properties"]["groups"]["items"]["items"]["pattern"], json!("\\S"));
+    assert_eq!(wait_schema["properties"]["agent_id"]["type"], json!("string"));
+    assert_eq!(wait_schema["properties"]["agent_id"]["pattern"], json!("\\S"));
+    assert!(wait.description.contains("selected agent"));
+    assert!(wait.description.contains("explicit peer agent_id"));
+    let wait_agent = wait
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "agent_id")
+        .expect("wait agent_id selector");
+    assert!(!wait_agent.required);
+    assert!(wait_agent.description.contains("nonblank agent ID"));
+    assert!(wait_agent.description.contains("observational only"));
     let projected = tool_json_schema(&wait);
     assert_eq!(projected["properties"]["groups"], wait_schema["properties"]["groups"]);
+    assert_eq!(projected["properties"]["agent_id"], wait_schema["properties"]["agent_id"]);
     assert!(projected["properties"]["bgtask"].is_object());
     assert_eq!(projected["properties"]["description"]["type"], json!("string"));
     assert_eq!(projected["properties"]["description"]["minLength"], json!(1));
@@ -762,6 +909,8 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
             call("group-id", "bgtask_wait", json!({"id": "one", "groups": [["two"]]})),
             call("group-ids", "bgtask_wait", json!({"ids": ["one"], "groups": [["two"]]})),
             call("blank", "bgtask_wait", json!({"id": "   "})),
+            call("blank-agent", "bgtask_wait", json!({"agent_id": "   "})),
+            call("empty-agent", "bgtask_wait", json!({"agent_id": ""})),
         ],
     )
     .await;
@@ -770,6 +919,240 @@ async fn management_wait_builds_requests_and_formats_outcomes() {
     }
     assert!(rejected[0].output.contains("not both"));
     assert_eq!(mock.wait_requests().len(), before);
+    assert!(mock.wait_targets().iter().all(|target| target.is_none()));
+}
+
+#[tokio::test]
+async fn management_tools_target_same_session_peer_agent_observationally() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    let mock = Arc::new(ManagementOwner::new());
+    let observations = mock.enable_wait_receipts();
+    mock.publish_receipts_for_peers();
+    mock.set_summaries(vec![summary(
+        "own-task",
+        "caller task",
+        BgTaskPolicy::Always,
+        BgTaskStatus::Running,
+        10,
+        None,
+    )]);
+    mock.set_peer_summaries(vec![summary(
+        "peer-task",
+        "peer task",
+        BgTaskPolicy::Always,
+        BgTaskStatus::Succeeded,
+        20,
+        Some(30),
+    )]);
+    let own_snapshot = snapshot(
+        "own-task",
+        "caller task",
+        BgTaskPolicy::Always,
+        BgTaskStatus::Succeeded,
+        10,
+        Some(15),
+        Some(("own result", false, false)),
+    );
+    let peer_snapshot = snapshot(
+        "peer-task",
+        "peer task",
+        BgTaskPolicy::Always,
+        BgTaskStatus::Succeeded,
+        20,
+        Some(30),
+        Some(("peer result", false, false)),
+    );
+    mock.insert_snapshot(own_snapshot.clone());
+    mock.insert_peer_snapshot(peer_snapshot.clone());
+    mock.set_wait_outcome(BgTaskWaitOutcome {
+        matched: true,
+        timed_out: false,
+        tasks: vec![own_snapshot],
+    });
+    mock.set_peer_wait_outcome(BgTaskWaitOutcome {
+        matched: true,
+        timed_out: false,
+        tasks: vec![peer_snapshot],
+    });
+    install_owner(&root, &mock);
+    let caller = caller(&root);
+    let fixture_agent = caller_agent_id(&caller);
+    assert_eq!(fixture_agent, "agent-1", "fixture caller identity");
+    let peer_agent = "agent-2";
+    let registry = common::registry(&root);
+    let policy = workspace_policy(&caller);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let peer_results = execute(
+        &caller,
+        vec![
+            call(
+                "peer-list",
+                "bgtask_list",
+                json!({"agent_id": peer_agent}),
+            ),
+            call(
+                "peer-get",
+                "bgtask_get",
+                json!({"id": "peer-task", "agent_id": peer_agent}),
+            ),
+            call(
+                "peer-wait",
+                "bgtask_wait",
+                json!({"id": "peer-task", "agent_id": peer_agent}),
+            ),
+        ],
+    )
+    .await;
+    assert!(!peer_results[0].is_error, "{}", peer_results[0].output);
+    assert!(peer_results[0].output.contains("peer-task"));
+    assert!(!peer_results[0].output.contains("own-task"));
+    assert!(!peer_results[1].is_error, "{}", peer_results[1].output);
+    assert!(peer_results[1].output.contains("peer result"));
+    assert!(!peer_results[2].is_error, "{}", peer_results[2].output);
+    assert!(peer_results[2].output.contains("peer result"));
+    let peer_presentations = drain(&mut completed);
+    let peer_wait_presentation = peer_presentations
+        .iter()
+        .find(|presentation| presentation.call_id == "peer-wait")
+        .expect("peer wait presentation completion");
+    assert_eq!(
+        accepted_bgtask_wait_report_execution_ids(
+            &caller,
+            &peer_wait_presentation.execution_id,
+        ),
+        None,
+        "peer observation must not register a wait receipt"
+    );
+    assert_eq!(
+        observations.committed.load(Ordering::SeqCst),
+        0,
+        "peer observation must never commit a wait receipt"
+    );
+    assert_eq!(
+        observations.released.load(Ordering::SeqCst),
+        1,
+        "a peer-published receipt is released rather than consumed"
+    );
+
+    let self_results = execute(
+        &caller,
+        vec![
+            call(
+                "self-list",
+                "bgtask_list",
+                json!({"agent_id": fixture_agent.as_str()}),
+            ),
+            call(
+                "self-get",
+                "bgtask_get",
+                json!({"id": "own-task", "agent_id": fixture_agent.as_str()}),
+            ),
+        ],
+    )
+    .await;
+    assert!(!self_results[0].is_error, "{}", self_results[0].output);
+    assert!(self_results[0].output.contains("own-task"));
+    assert!(!self_results[0].output.contains("peer-task"));
+    assert!(!self_results[1].is_error, "{}", self_results[1].output);
+    assert!(self_results[1].output.contains("own result"));
+    let wait_tool = registry.get("bgtask_wait").expect("bgtask_wait tool");
+    let self_wait_arguments = json!({
+        "id": "own-task",
+        "agent_id": fixture_agent.as_str()
+    })
+    .as_object()
+    .cloned()
+    .expect("self wait arguments");
+    let self_wait = wait_tool
+        .execute(&caller, &policy, self_wait_arguments)
+        .await
+        .expect("direct self wait result");
+    assert!(self_wait.contains("own result"));
+    assert_eq!(
+        observations.committed.load(Ordering::SeqCst),
+        1,
+        "explicit self preserves ordinary wait receipt semantics"
+    );
+    assert_eq!(observations.released.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock.list_targets(),
+        vec![Some(peer_agent.to_string()), Some(fixture_agent.clone())]
+    );
+    assert_eq!(
+        mock.get_targets(),
+        vec![Some(peer_agent.to_string()), Some(fixture_agent.clone())]
+    );
+    assert_eq!(
+        mock.wait_targets(),
+        vec![Some(peer_agent.to_string()), Some(fixture_agent.clone())]
+    );
+
+    let before_list = mock.list_calls();
+    let before_get = mock.get_ids().len();
+    let before_wait = mock.wait_requests().len();
+    let before_stop = mock.stop_ids().len();
+    let rejected = execute(
+        &caller,
+        vec![
+            call("blank-list", "bgtask_list", json!({"agent_id": "   "})),
+            call("empty-list", "bgtask_list", json!({"agent_id": ""})),
+            call(
+                "blank-get",
+                "bgtask_get",
+                json!({"id": "peer-task", "agent_id": "\t"}),
+            ),
+            call(
+                "blank-wait",
+                "bgtask_wait",
+                json!({"id": "peer-task", "agent_id": "  "}),
+            ),
+            call(
+                "peer-stop",
+                "bgtask_stop",
+                json!({"id": "own-task", "agent_id": peer_agent}),
+            ),
+        ],
+    )
+    .await;
+    for result in &rejected {
+        assert!(result.is_error, "{}", result.output);
+    }
+    assert_eq!(mock.list_calls(), before_list);
+    assert_eq!(mock.get_ids().len(), before_get);
+    assert_eq!(mock.wait_requests().len(), before_wait);
+    assert_eq!(mock.stop_ids().len(), before_stop);
+
+    // Direct execution still rejects a blank list selector and an unsupported stop selector
+    // even though provider schema projection already rejects them.
+    let list_tool = registry.get("bgtask_list").expect("bgtask_list tool");
+    let blank_target = json!({"agent_id": "   "})
+        .as_object()
+        .cloned()
+        .expect("blank target object");
+    let error = list_tool
+        .execute(&caller, &policy, blank_target)
+        .await
+        .expect_err("blank list target must be rejected");
+    assert!(error.to_string().contains("nonblank agent ID"));
+    let stop_tool = registry.get("bgtask_stop").expect("bgtask_stop tool");
+    let stop_selector = json!({"id": "own-task", "agent_id": peer_agent})
+        .as_object()
+        .cloned()
+        .expect("stop selector object");
+    let error = stop_tool
+        .execute(&caller, &policy, stop_selector)
+        .await
+        .expect_err("bgtask_stop must reject agent_id");
+    assert!(error.to_string().contains("not supported by bgtask_stop"));
+    assert_eq!(mock.list_calls(), before_list);
+    assert_eq!(mock.stop_ids().len(), before_stop);
 }
 
 #[derive(Clone, Copy)]

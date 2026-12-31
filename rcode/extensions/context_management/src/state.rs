@@ -1,6 +1,6 @@
 //! Lease-bound private context state (CTX-API-02, CTX-API-03).
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::{AgentBlob, ContextExecution, ContextObservation, DialogMessage, ModelSpec, NativeCompaction};
+use rcode_protocol::{AgentBlob, AgentId, ContextExecution, ContextObservation, DialogMessage, ModelSpec, NativeCompaction};
 use serde::{Deserialize, Serialize};
 
 const NAMESPACE: &str = "context_management";
@@ -127,6 +127,18 @@ pub(crate) fn check_owner(
     execution: &dyn ContextExecution,
     state: &StoredState,
 ) -> CoreResult<OwnerState> {
+    check_owner_for(execution, execution.agent_id(), state)
+}
+
+/// Validates the persisted owner against the trusted session and selected agent identity.
+///
+/// Reads of a same-session target reuse the caller's lease and validate ownership against that
+/// target. A foreign session is rejected; a same-session different-agent state is a fork copy.
+pub(crate) fn check_owner_for(
+    execution: &dyn ContextExecution,
+    agent_id: &AgentId,
+    state: &StoredState,
+) -> CoreResult<OwnerState> {
     let Some(owner) = state.owner.as_ref() else {
         return Ok(OwnerState::Missing);
     };
@@ -134,7 +146,7 @@ pub(crate) fn check_owner(
     if owner.session_id.as_str() != session_id {
         return Err(invalid("owner session does not match the execution session"));
     }
-    if owner.agent_id.as_str() != execution.agent_id().0.as_str() {
+    if owner.agent_id.as_str() != agent_id.0.as_str() {
         return Ok(OwnerState::Fork);
     }
     Ok(OwnerState::Current)
@@ -212,13 +224,24 @@ pub(crate) fn accept_observation(state: &mut StoredState) {
 }
 
 pub(crate) async fn load(execution: &dyn ContextExecution) -> CoreResult<StoredState> {
-    let Some(blob) = execution.lease().load_agent_blob(execution.agent_id(), NAMESPACE).await? else {
+    load_for(execution, execution.agent_id()).await
+}
+
+/// Loads one selected same-session agent's private state through the caller's lease.
+///
+/// Target validation is the caller's responsibility; this performs a single blob read and never
+/// loads canonical history.
+pub(crate) async fn load_for(
+    execution: &dyn ContextExecution,
+    agent_id: &AgentId,
+) -> CoreResult<StoredState> {
+    let Some(blob) = execution.lease().load_agent_blob(agent_id, NAMESPACE).await? else {
         return Ok(StoredState::default());
     };
     if blob.version != VERSION { return Err(invalid("unsupported version")); }
     let mut state: StoredState = serde_json::from_slice(&blob.payload)
         .map_err(|_| invalid("invalid payload"))?;
-    check_owner(execution, &state)?;
+    check_owner_for(execution, agent_id, &state)?;
     state.revision = Some(blob.revision);
     Ok(state)
 }
