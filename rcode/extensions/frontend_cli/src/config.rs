@@ -739,7 +739,7 @@ impl ToolResultMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CliConfig {
-    /// Literal single-line Plain prompt, TUI fallback and command echo prefix.
+    /// Single-line style-formatted prompt for Plain, TUI command echoes, and editor fallback.
     pub prompt: String,
     /// Independently hot-reloadable TUI layout templates (`CLI-API-07`).
     #[cfg(feature = "tui")]

@@ -1464,14 +1464,11 @@ fn retained_replay_record_ids(
 }
 
 fn parse_prompt(prompt: &str, prompt_explicit: bool) -> StyledText {
-    let mut style = Style::default().add_modifier(Modifier::BOLD);
+    let mut base = Style::default().add_modifier(Modifier::BOLD);
     if !prompt_explicit && prompt == DEFAULT_PROMPT {
-        style = style.fg(ratatui_color(TuiColor::Rust));
+        base = base.fg(ratatui_color(TuiColor::Rust));
     }
-    let mut rendered = StyledText::default();
-    rendered.push(prompt, style);
-    rendered.width = str_display_width(prompt);
-    rendered
+    parse_prompt_part(prompt, base).0
 }
 
 /// Parses one prompt style-tagged segment using the shared protocol scanner (`CLI-API-07`).
@@ -20841,9 +20838,10 @@ mod tests {
     }
 
     #[test]
-    fn prompt_literal_fallback_keeps_tags_and_braces_verbatim() {
+    fn prompt_parses_style_tags_and_doubled_braces_but_keeps_non_style_expressions() {
         let mut config = CliConfig::default();
-        config.prompt = "raw {bold}{{x}} > ".to_string();
+        config.prompt =
+            "{#ff0000}raw {{x}} {session} {ts:1798435941000|HH:mm} > ".to_string();
         let status_items = BTreeMap::new();
         let status_kinds = BTreeMap::new();
         let mut model = TuiModel::new(&config);
@@ -20858,22 +20856,22 @@ mod tests {
         );
 
         let buffer = render_buffer_at(&mut model, 80, 8);
-        let visible_prompt = "raw {bold}{{x}} > ";
+        let visible_prompt = "raw {x} {session} {ts:1798435941000|HH:mm} > ";
         let prompt_row = (0..buffer.area.height)
             .find(|&y| buffer_row_text(&buffer, y).contains(visible_prompt))
-            .expect("literal prompt keeps style tags and doubled braces verbatim");
+            .expect("prompt renders decoded braces and literal non-style expressions");
         assert_eq!(model.prompt_text.text, visible_prompt);
         assert_eq!(
             model.prompt_text.display_width(),
             str_display_width(visible_prompt)
         );
         let first = buffer.cell((1, prompt_row)).unwrap();
-        assert!(first.modifier.contains(Modifier::BOLD));
-        assert_ne!(
+        assert_eq!(
             first.fg,
-            Color::Rgb(206, 65, 43),
-            "an explicitly configured prompt has no implicit rust color"
+            Color::Rgb(255, 0, 0),
+            "style tags apply to the rendered prompt"
         );
+        assert!(first.modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -21525,7 +21523,13 @@ mod tests {
         );
 
         let prompt = parse_prompt(crate::bindings::PROMPT_GUIDE_EXAMPLE, false);
-        assert_eq!(prompt.text, crate::bindings::PROMPT_GUIDE_EXAMPLE);
+        assert_eq!(prompt.text, "λ {x} {session} {x|compact} ");
+        assert_eq!(
+            prompt.display_width(),
+            str_display_width("λ {x} {session} {x|compact} ")
+        );
+        assert_eq!(prompt.spans[0].style.fg, Some(Color::Rgb(206, 65, 43)));
+        assert!(prompt.spans[0].style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

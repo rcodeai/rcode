@@ -67,7 +67,7 @@ pub(crate) const TURN_FOOTER_GUIDE_EXAMPLE: [&str; 3] = [
     "took {turn_duration_ms|seconds.2} s at {turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|UTC}",
 ];
 pub(crate) const PROMPT_GUIDE_EXAMPLE: &str =
-    "{bold}{rust}λ{reset} {{x}} {session} ";
+    "{bold}{rust}λ{reset} {{x}} {session} {x|compact} ";
 
 const TEMPLATE_STYLES_GUIDE: &str = "Styles are `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (`#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{`/`}}` render literal braces, while an unmatched brace or empty `{}` stays literal. Substitution is single-pass and inert: inserted text is never reparsed, and control characters become spaces. Formats apply only to registered keys according to their declared kinds (Count, Duration, Ratio, Timestamp, Text); unknown expressions stay unavailable, and Text values ignore format directives, so do not append `|format` to text keys. Invalid or unsupported directives fall back to the raw value. The TUI formats client-side; stored templates and raw projections stay unchanged.";
 
@@ -75,12 +75,15 @@ fn build_prompt_guide() -> String {
     let mut guide = String::new();
     guide.push_str(
         r##"### Purpose and scope
-`frontend.cli.prompt` is the literal single-line prompt used by Plain and TUI command echoes and as the TUI editor fallback. It is a plain string; changes are hot-reloadable and require no restart. Plain mode and command echoes write the configured text literally without interpreting style tags. CR and LF are rejected.
+`frontend.cli.prompt` is the single-line prompt used by Plain, TUI command echoes, and the TUI editor fallback. Changes are hot-reloadable and require no restart. It uses the shared style tags and doubled brace escapes without status substitutions; CR and LF are rejected.
+
+### Rendering
+TUI builds render style tags for the command echo prefix and editor fallback; the unconfigured default retains bold and an implicit `{rust}` foreground, while an explicitly configured prompt never receives that implicit tag. Plain strips style tags and decodes escaped braces, emitting the resulting text without styling. No status registry or interpolation applies: `{model}`, `{session}`, `{x|compact}`, `{ts:...}`, `{input}`, `{fill}`, and unknown expressions remain literal with braces.
 
 ### TUI prompt templates
-In TUI builds, configure the independent `frontend.cli.tui_prompt` leaves (`header`, `footer`, `line`, `single`, `first`, `middle`, `last`) to render fixed rows and editor rows. When no editor template applies, the editor uses `prompt` as its fallback, retaining bold and the implicit `{rust}` foreground only for the unconfigured default; an explicitly configured prompt never receives that implicit tag.
+In TUI builds, configure the independent `frontend.cli.tui_prompt` leaves (`header`, `footer`, `line`, `single`, `first`, `middle`, `last`) to render fixed rows and editor rows. When no editor template applies, the editor uses the formatted `prompt` as its fallback.
 
-Only TUI prompt templates interpret the shared status style tags and doubled brace escapes, without status substitutions: `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{` and `}}` render one literal brace; an unmatched brace or empty `{}` stays literal. The prompt has no variable environment: any other complete braced expression, such as `{session}`, remains literal text with its braces, unlike status-bar substitution. Row templates forbid `{input}` and allow at most one `{fill}`/`{fill:c}`; editor templates require exactly one `{input}` and forbid fill. Follow `config://guides/frontend.cli.tui_prompt.header` and `config://guides/frontend.cli.tui_prompt.line` for the full grammar and resolution order.
+Both `prompt` and TUI prompt layout templates interpret the shared style tags and doubled brace escapes without status substitutions: `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{reset}`, and RGB tags written inside braces as `#RRGGBB` foreground or `bg:#RRGGBB` background with six ASCII hex digits (for example `{#CE412B}` or `{bg:#202020}`); `{{` and `}}` render one literal brace; an unmatched brace or empty `{}` stays literal. Row templates forbid `{input}` and allow at most one `{fill}`/`{fill:c}`; editor templates require exactly one `{input}` and forbid fill. Follow `config://guides/frontend.cli.tui_prompt.header` and `config://guides/frontend.cli.tui_prompt.line` for the full grammar and resolution order.
 
 Styles start independently on every row; style does not bleed into typed input or command text, and wrapped continuation lines align to the input column.
 
@@ -199,7 +202,7 @@ const TUI_PROMPT_EDITOR_GUIDE: &str = r##"### Editor templates
 `frontend.cli.tui_prompt.line`, `single`, `first`, `middle`, and `last` are independent optional single-line editor templates; an omitted or `null` leaf is absent. Each template requires exactly one unescaped `{input}` slot and forbids `{fill}` or `{fill:c}`. Text before `{input}` is the prefix; text after it is a right-aligned suffix. The slot expands to the editable input area, and each row starts with a fresh style that never bleeds into input or command text.
 
 ### Resolution and reload
-Resolution by visual row, including soft wraps, is `single` then `first` then `line` then the literal `frontend.cli.prompt` fallback for one row; `first`, `line`, then fallback for the first row; `middle`, `line`, then indent for middle rows; and `last`, `middle`, `line`, then indent for the last row. Indentation aligns to the first input column. Malformed layout tags, missing or duplicate `{input}` slots, fill slots, and embedded CR or LF reject startup and reload. Changes are hot-reloadable, and reload reflows without changing the draft or cursor.
+Resolution by visual row, including soft wraps, is `single` then `first` then `line` then the formatted `frontend.cli.prompt` fallback for one row; `first`, `line`, then fallback for the first row; `middle`, `line`, then indent for middle rows; and `last`, `middle`, `line`, then indent for the last row. Indentation aligns to the first input column. Malformed layout tags, missing or duplicate `{input}` slots, fill slots, and embedded CR or LF reject startup and reload. Changes are hot-reloadable, and reload reflows without changing the draft or cursor.
 
 Synthetic example (illustrative, not a default): `single = "{bold}{rust}> {reset}{input}"` and `first = "{bold}{rust}> {reset}{input}"`.
 "##;
@@ -3133,7 +3136,9 @@ mod tests {
         }
 
         let prompt = find("frontend.cli.prompt").guide().expect("prompt guide");
-        assert!(prompt.contains("remains literal"));
+        assert!(prompt.contains("remain literal"));
+        assert!(prompt.contains("Plain strips"));
+        assert!(prompt.contains("registry"));
         assert!(prompt.contains("{rust}"));
         assert!(prompt.contains("tui_prompt"));
         assert!(!std::ptr::eq(prompt.as_ptr(), top.as_ptr()));

@@ -365,9 +365,9 @@ Without the extension, these commands are absent and the five registered `contex
 
 ## TUI prompt formatting
 
-Plain and TUI command echoes always use the literal `prompt` value, never TUI decorations. In TUI builds, the editor uses that literal as fallback; the unconfigured default retains bold and an implicit `{rust}` foreground, while an explicitly configured prompt never receives that implicit tag.
+`prompt` uses the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax). TUI builds render that styling for the editor fallback and command echo prefix, never TUI layout decorations. Plain strips style tags and emits the resulting text. The unconfigured default retains bold and an implicit `{rust}` foreground, while an explicitly configured prompt never receives that implicit tag.
 
-TUI prompt layout templates interpret the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax). They do not interpolate placeholders, so an unknown `{name}` remains literal.
+Prompt expressions have no variable registry or interpolation: `{model}`, `{session}`, `{x|compact}`, `{ts:...}`, `{input}`, `{fill}`, and unknown expressions remain literal with their braces. TUI prompt layout templates interpret the same style tags and brace escapes; their layout slots are described below.
 
 The formatted prompt applies only to prompt rows, never to message text; continuation lines align with the input column.
 
@@ -383,7 +383,7 @@ Each row template starts with a fresh style. `header` and `footer` forbid `{inpu
 
 Editor templates require exactly one unescaped `{input}` and forbid fill. Text before `{input}` is the prefix, text after it is a right-aligned suffix, and input occupies remaining columns. Malformed layout tags and embedded CR or LF reject startup and reload candidates.
 
-Editor rows resolve by visual row of the full draft, including soft wraps: `single` → `first` → `line` → fallback for one row; `first` → `line` → fallback for the first row; `middle` → `line` → indent for middle rows; and `last` → `middle` → `line` → indent for the last row. The fallback is the literal `prompt`, and indent aligns to the first input column.
+Editor rows resolve by visual row of the full draft, including soft wraps: `single` → `first` → `line` → fallback for one row; `first` → `line` → fallback for the first row; `middle` → `line` → indent for middle rows; and `last` → `middle` → `line` → indent for the last row. The fallback is the formatted `prompt`, and indent aligns to the first input column.
 
 Reload reflows the editor without changing the draft or cursor. Slots preserve the raw draft, completion offsets, history, and submission.
 

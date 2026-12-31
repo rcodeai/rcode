@@ -256,7 +256,28 @@ impl Surface for PlainSurface {
     }
 
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()> {
-        self.write_text(prompt).await
+        let output = &mut *self.output;
+        for token in rcode_protocol::scan_status_template(prompt) {
+            match token {
+                rcode_protocol::StatusTemplateToken::Literal(literal) => {
+                    output.write_all(literal.as_bytes()).await?;
+                }
+                rcode_protocol::StatusTemplateToken::EscapedBrace(brace) => {
+                    let mut encoded = [0; 4];
+                    output
+                        .write_all(brace.encode_utf8(&mut encoded).as_bytes())
+                        .await?;
+                }
+                rcode_protocol::StatusTemplateToken::Placeholder(expression) => {
+                    output.write_all(b"{").await?;
+                    output.write_all(expression.as_bytes()).await?;
+                    output.write_all(b"}").await?;
+                }
+                rcode_protocol::StatusTemplateToken::Style(_) => {}
+            }
+        }
+        output.flush().await?;
+        Ok(())
     }
 
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
@@ -1045,6 +1066,46 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    async fn shown_prompt_text(prompt: &str) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let (input, _input_writer) = tokio::io::duplex(64);
+        let (output, mut output_reader) = tokio::io::duplex(4096);
+        let mut surface = PlainSurface::new(
+            Box::new(tokio::io::BufReader::new(input)),
+            Box::new(output),
+        );
+        surface.show_prompt(prompt).await.unwrap();
+        drop(surface);
+        let mut rendered = String::new();
+        output_reader.read_to_string(&mut rendered).await.unwrap();
+        rendered
+    }
+
+    #[tokio::test]
+    async fn show_prompt_strips_style_tags_and_decodes_doubled_braces() {
+        assert_eq!(shown_prompt_text("rcode> ").await, "rcode> ");
+        assert_eq!(
+            shown_prompt_text("{bold}{#CE412B}{bg:#112233}rcode{{x}}{reset}> ").await,
+            "rcode{x}> "
+        );
+        assert_eq!(
+            shown_prompt_text("{italic}{dim}{underline}{rust}{{a}}{{λ}}{reset}").await,
+            "{a}{λ}"
+        );
+    }
+
+    #[tokio::test]
+    async fn show_prompt_preserves_non_style_expressions_literally() {
+        let prompt = "{{bold}} {model} {session} {x|compact} \
+                      {ts:1700000000000|yyyy-MM-dd} {input} {fill} \
+                      {#12xz00} {bg:#11223} {} {bare } {";
+        let expected = "{bold} {model} {session} {x|compact} \
+                        {ts:1700000000000|yyyy-MM-dd} {input} {fill} \
+                        {#12xz00} {bg:#11223} {} {bare } {";
+        assert_eq!(shown_prompt_text(prompt).await, expected);
     }
 
 }

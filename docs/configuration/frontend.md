@@ -52,7 +52,7 @@ Recognized style tags are:
 | `{bg:#RRGGBB}` | Background RGB color, with the same six-digit requirement. |
 | `{reset}` | Reset to the default style. |
 
-A tag that looks like a style but is invalid (for example, `{#12}`) is treated as a placeholder. An unresolved placeholder disappears in a status bar or footer; in the prompt it remains literal.
+A tag that looks like a style but is invalid (for example, `{#12}`) is treated as a placeholder. An unresolved placeholder disappears in a status bar or footer; in the prompt, non-style expressions remain literal and are never resolved through the status registry.
 
 There is no percent or dollar interpolation or escape syntax: `%`, `$`, backslashes, and shell-looking characters are ordinary template text. A colon does not introduce a precision directive: `{value:.2}` is the placeholder named `value:.2`, not a request to format to two decimal places; formats and zones use the pipe syntax above. There is no configurable item-separator grammar.
 
@@ -341,8 +341,8 @@ The daemon's bar methods return selected registered providers' raw values, inclu
 
 The runtime `role` key returns the frozen selected main role name or an empty string without a role or applicable session. See the [daemon JSON-RPC reference](/presets/daemon#methods).
 
-The CLI prompt is separate: configure it as `frontend.cli.prompt` in [CLI frontend configuration](/configuration/frontend-cli). Plain output and TUI command echoes use that text literally. TUI-only layout templates under `[frontend.cli.tui_prompt]` interpret style tags and literal-brace escapes without placeholders; see [TUI prompt formatting](/configuration/frontend-cli#tui-prompt-formatting).
+The CLI prompt is separate: configure it as `frontend.cli.prompt` in [CLI frontend configuration](/configuration/frontend-cli). It uses the shared style tags and brace escapes without status substitutions or registry lookup. TUI builds render that styling for the editor fallback and command echo prefix; Plain strips styling and emits the resulting text, while non-style expressions stay literal. TUI-only layout templates under `[frontend.cli.tui_prompt]` interpret style tags and escapes; see [TUI prompt formatting](/configuration/frontend-cli#tui-prompt-formatting).
 
-The unconfigured default `rcode> ` is the TUI editor fallback with bold and implicit rust foreground; an explicitly configured prompt never receives that implicit color. Editor templates replace that fallback; plain output and command echoes always write the literal prompt, and ordinary user messages render without a prompt or styling.
+The unconfigured default `rcode> ` is the TUI editor fallback with bold and implicit rust foreground; an explicitly configured prompt never receives that implicit color. Editor templates replace that fallback and command echoes never use layout decorations; Plain strips prompt styling, and ordinary user messages render without a prompt or styling.
 
 TUI content is inset by one cell on each side while tool result frames (`CLI-API-10`), dividers, and prompt-attached menus span the full surface width; ordinary user messages use a promptless full-width dark block with one extra background row above and below. See [TUI layout](/configuration/frontend-cli#tui-layout).

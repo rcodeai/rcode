@@ -321,7 +321,7 @@ fn tui_prompt_escaped_braces_stay_literal() {
 }
 
 #[test]
-fn tui_prompt_fallback_and_command_echo_use_literal_prompt() {
+fn tui_prompt_fallback_and_command_echo_use_shared_prompt_parser() {
     let shared = quiet_shared_templates();
     let mut config = CliConfig::default();
     config.prompt = "raw>{{x}}> ".to_string();
@@ -329,20 +329,12 @@ fn tui_prompt_fallback_and_command_echo_use_literal_prompt() {
     type_input(&mut model, "abc");
     model.cursor = 0;
     let fallback = render_prompt(&mut model, 40, 10);
-    let fallback_y = find_row(&fallback, "raw>{{x}}> abc");
+    let fallback_y = find_row(&fallback, "raw>{x}> abc");
     assert_eq!(
         content_row_text(&fallback, fallback_y).trim_end(),
-        "raw>{{x}}> abc",
-        "the literal fallback prompt is not parsed as a template"
+        "raw>{x}> abc",
+        "doubled braces decode while non-style text stays literal"
     );
-
-    let default_config = CliConfig::default();
-    let mut default_model = TuiModel::new_with_templates(&default_config, &shared);
-    let default_buffer = render_prompt(&mut default_model, 40, 10);
-    let default_prompt_y = find_row(&default_buffer, "rcode> ");
-    let default_prompt_cell = cell(&default_buffer, 1, default_prompt_y);
-    assert_eq!(default_prompt_cell.fg, Color::Rgb(206, 65, 43));
-    assert!(default_prompt_cell.modifier.contains(Modifier::BOLD));
 
     let mut echo_config = CliConfig::default();
     echo_config.prompt = "raw>{{x}}> ".to_string();
@@ -356,11 +348,114 @@ fn tui_prompt_fallback_and_command_echo_use_literal_prompt() {
     let echo_y = find_row(&echo_buffer, "/help");
     let echo_row = row_text(&echo_buffer, echo_y);
     assert!(
-        echo_row.contains("raw>{{x}}> /help"),
-        "command echo uses the literal prompt, row: {echo_row:?}"
+        echo_row.contains("raw>{x}> /help"),
+        "command echo uses the parsed prompt, row: {echo_row:?}"
     );
     assert!(!echo_row.contains("T>"), "command echo never uses TUI decorations");
     assert!(contains_text(&echo_buffer, "HDR"), "editor still uses TUI decorations");
+}
+
+#[test]
+fn tui_prompt_default_explicit_bases_reset_width_and_input_isolation() {
+    let shared = quiet_shared_templates();
+
+    let default_config = CliConfig::default();
+    let mut default_model = TuiModel::new_with_templates(&default_config, &shared);
+    let default_buffer = render_prompt(&mut default_model, 40, 8);
+    let default_y = find_row(&default_buffer, "rcode> ");
+    let default_cell = cell(&default_buffer, 1, default_y);
+    assert_eq!(default_cell.fg, Color::Rgb(206, 65, 43));
+    assert!(default_cell.modifier.contains(Modifier::BOLD));
+
+    let mut explicit_model = TuiModel::new_with_templates(&default_config, &shared);
+    explicit_model.set_prompt(crate::config::DEFAULT_PROMPT, true);
+    let explicit_buffer = render_prompt(&mut explicit_model, 40, 8);
+    let explicit_y = find_row(&explicit_buffer, "rcode> ");
+    let explicit_cell = cell(&explicit_buffer, 1, explicit_y);
+    assert_ne!(explicit_cell.fg, Color::Rgb(206, 65, 43));
+    assert!(explicit_cell.modifier.contains(Modifier::BOLD));
+
+    let mut reset_config = CliConfig::default();
+    reset_config.prompt = "{#ff0000}{bold}A{reset}B> ".to_string();
+    let mut reset_model = TuiModel::new_with_templates(&reset_config, &shared);
+    type_input(&mut reset_model, "xy");
+    let reset_buffer = render_prompt(&mut reset_model, 40, 10);
+    let reset_y = find_row(&reset_buffer, "AB> xy");
+    assert_eq!(reset_model.prompt_text.text, "AB> ");
+    assert_eq!(reset_model.prompt_text.display_width(), 4);
+    let styled = cell(&reset_buffer, 1, reset_y);
+    assert_eq!(styled.fg, Color::Rgb(255, 0, 0));
+    assert!(styled.modifier.contains(Modifier::BOLD));
+    let after_reset = cell(&reset_buffer, 2, reset_y);
+    assert_ne!(after_reset.fg, Color::Rgb(255, 0, 0));
+    assert!(!after_reset.modifier.contains(Modifier::BOLD));
+    let input = cell(&reset_buffer, 5, reset_y);
+    assert_eq!(input.symbol(), "x");
+    assert_ne!(input.fg, Color::Rgb(255, 0, 0));
+    assert!(!input.modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn tui_prompt_placeholder_literals_and_cursor_follow_rendered_width() {
+    let shared = quiet_shared_templates();
+    let mut config = CliConfig::default();
+    config.prompt =
+        "{#ff0000}{{P}}{model} {ts:1798435941000|HH:mm} {x|compact} {reset}> ".to_string();
+    let mut model = TuiModel::new_with_templates(&config, &shared);
+    type_input(&mut model, "abc");
+    model.cursor = 2;
+
+    let rendered_prompt = "{P}{model} {ts:1798435941000|HH:mm} {x|compact} > ";
+    let prompt_width = str_display_width(rendered_prompt);
+    assert_eq!(model.prompt_text.text, rendered_prompt);
+    assert_eq!(model.prompt_text.display_width(), prompt_width);
+
+    let buffer = render_prompt(&mut model, 80, 10);
+    let y = find_row(&buffer, &format!("{rendered_prompt}abc"));
+    assert_eq!(
+        content_row_text(&buffer, y).trim_end(),
+        format!("{rendered_prompt}abc")
+    );
+    let input_x = 1 + prompt_width;
+    assert_eq!(cell(&buffer, input_x as u16, y).symbol(), "a");
+    let cursor = cursor_position(&buffer).expect("cursor stays visible");
+    assert_eq!(
+        cursor,
+        ((input_x + 2) as u16, y, "c".to_string()),
+        "cursor aligns to the rendered prompt width, not markup"
+    );
+    let placeholder = cell(&buffer, 1, y);
+    assert_eq!(placeholder.symbol(), "{");
+    assert_eq!(placeholder.fg, Color::Rgb(255, 0, 0));
+    assert!(placeholder.modifier.contains(Modifier::BOLD));
+    for offset in 0..3 {
+        let input = cell(&buffer, (input_x + offset) as u16, y);
+        assert_ne!(input.fg, Color::Rgb(255, 0, 0));
+        assert!(
+            !input.modifier.contains(Modifier::BOLD),
+            "prompt style does not bleed into input at offset {offset}"
+        );
+    }
+
+    let mut echo_config = CliConfig::default();
+    echo_config.prompt = "{#ff0000}{{P}}{session}{reset}> ".to_string();
+    set_tui_prompt(&mut echo_config, |prompt| {
+        prompt.single = Some("T>{input}<T".to_string());
+    });
+    let mut echo_model = TuiModel::new_with_templates(&echo_config, &shared);
+    echo_model.echo_submitted("/help");
+    let echo_buffer = render_prompt(&mut echo_model, 60, 12);
+    let echo_y = find_row(&echo_buffer, "{P}{session}> /help");
+    let echo_row = row_text(&echo_buffer, echo_y);
+    assert!(!echo_row.contains("T>"), "command echo never uses editor decorations");
+    let echo_prompt = cell(&echo_buffer, 1, echo_y);
+    assert_eq!(echo_prompt.symbol(), "{");
+    assert_eq!(echo_prompt.fg, Color::Rgb(255, 0, 0));
+    let command_x = (1 + str_display_width("{P}{session}> ")) as u16;
+    let command = cell(&echo_buffer, command_x, echo_y);
+    assert_eq!(command.symbol(), "/");
+    assert_ne!(command.fg, Color::Rgb(255, 0, 0));
+    assert!(!command.modifier.contains(Modifier::BOLD));
 }
 
 #[test]
