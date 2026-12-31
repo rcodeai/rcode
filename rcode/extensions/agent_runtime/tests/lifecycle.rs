@@ -1601,7 +1601,7 @@ async fn live_status_paths_capture_live_session_directory_and_inherited_policy()
             base_directory: Some(std::path::PathBuf::from("/captured/base")),
             workspace_root: std::path::PathBuf::from("/captured/root"),
             default_timeout_ms: 0,
-            max_output_bytes: 0,
+            max_output_chars: 0,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
             virtual_files: Default::default(),

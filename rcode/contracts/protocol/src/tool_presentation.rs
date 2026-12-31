@@ -28,22 +28,22 @@ pub const TOOL_PRESENTATION_KEY: &str = "tool_presentation";
 pub const TOOL_PRESENTATION_PAGE_DEFAULT_LIMIT: usize = 50;
 /// Maximum number of items returned by a tool-presentation page.
 pub const TOOL_PRESENTATION_PAGE_MAX_LIMIT: usize = 100;
-/// Default byte limit for a tool-presentation detail read.
+/// Default character limit for a tool-presentation detail read.
 pub const TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT: usize = 16_384;
-/// Maximum byte limit for a tool-presentation detail read.
+/// Maximum character limit for a tool-presentation detail read.
 pub const TOOL_PRESENTATION_DETAIL_MAX_LIMIT: usize = 16_384;
-/// Maximum UTF-8 byte length retained by a live rolling preview.
-pub const TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES: usize = 4_096;
+/// Maximum Unicode scalar count retained by a live rolling preview.
+pub const TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS: usize = 4_096;
 /// Maximum compact JSON byte length of one accepted provider display object.
 pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 16 * 1024;
-/// Maximum UTF-8 byte length of one rendered result Markdown frame including its marker.
-pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES: usize = 64 * 1024;
-/// Maximum UTF-8 byte length of one terminal-safe single-line result header suffix.
-pub const TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES: usize = 256;
-/// Maximum UTF-8 byte length of one terminal-safe single-line compact presentation target.
+/// Maximum Unicode scalar count of one rendered result Markdown frame including its marker.
+pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS: usize = 64 * 1024;
+/// Maximum Unicode scalar count of one terminal-safe single-line result header suffix.
+pub const TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS: usize = 256;
+/// Maximum Unicode scalar count of one terminal-safe single-line compact presentation target.
 ///
 /// Targets are bounded independently from the intent title under the same title budget.
-pub const TOOL_PRESENTATION_TARGET_MAX_BYTES: usize = 256;
+pub const TOOL_PRESENTATION_TARGET_MAX_CHARS: usize = 256;
 const TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
 const TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_SCALARS: usize = 240;
 
@@ -126,7 +126,7 @@ pub enum ToolPreviewKind {
 /// Bounded transient live preview pushed by a tool provider for one invocation.
 ///
 /// `max_lines` is normalized to `1..=32` visual rows and the combined `title` prefix plus
-/// `message` tail is kept within [`TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES`] UTF-8 bytes.
+/// `message` tail is kept within [`TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS`] Unicode scalars.
 ///
 /// Spec: PROTO-API-13
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,11 +139,11 @@ pub struct ToolPreview {
 
 /// Typed display-only result hints returned by [`Tool::render_result`].
 ///
-/// `markdown` is bounded to [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] including an
-/// explicit omission marker at a UTF-8 boundary. `max_lines` is an advisory client hint that is
+/// `markdown` is bounded to [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] including an
+/// explicit omission marker. `max_lines` is an advisory client hint that is
 /// preserved only with nonempty Markdown and never triggers a server-side line cut.
 /// `header_suffix` is terminal-safe single-line plain text within
-/// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES`] UTF-8 bytes and may stand alone with
+/// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS`] Unicode scalars and may stand alone with
 /// empty Markdown. `failure_reason` is an optional direct tool-owned failure reason selected
 /// only for confirmed failures and never rendered as Markdown body or header suffix.
 ///
@@ -283,11 +283,11 @@ impl ToolPresentation {
 
     /// Replaces this snapshot's callback-derived result display fields after shared sanitation.
     ///
-    /// Markdown is capped at [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] with an explicit
-    /// omission marker at a UTF-8 boundary; empty or whitespace-only Markdown clears both
+    /// Markdown is capped at [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] with an explicit
+    /// omission marker; empty or whitespace-only Markdown clears both
     /// Markdown and the line hint; the line hint is preserved only alongside nonempty Markdown;
     /// and the header suffix is reduced to terminal-safe single-line plain text within
-    /// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES`] UTF-8 bytes, standing alone when
+    /// [`TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS`] Unicode scalars, standing alone when
     /// Markdown is empty. Reference and backgrounded rows never retain callback display output.
     ///
     /// Spec: PROTO-API-13
@@ -673,7 +673,7 @@ impl ToolPresentation {
         history_result_at_for_agent(session_id, &agent_id, messages, registry, index)
     }
 
-    /// Projects one bounded UTF-8 byte range of a historical presentation's body.
+    /// Projects one bounded Unicode scalar range of a historical presentation's body.
     ///
     /// The matching row is selected by stable execution identity, its summary fields are built
     /// without copying the canonical body, and only the requested slice is placed on the
@@ -989,7 +989,7 @@ impl ToolPresentationHandle {
     /// Replaces or clears this invocation's transient live preview.
     ///
     /// `max_lines` is normalized to `1..=32`; the title prefix and message tail are kept within
-    /// [`TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES`] UTF-8 bytes at code-point boundaries. Sealed
+    /// [`TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS`] Unicode scalars. Sealed
     /// handles and unchanged values are suppressed without a revision change. An optional
     /// notifier runs outside the handle lock only when an update is applied.
     ///
@@ -1301,7 +1301,7 @@ impl ToolPresentationHandle {
         append_utf8_tail(
             &mut preview,
             text,
-            TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+            TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS,
         );
         if inner.presentation.content.as_deref() == Some(preview.as_str()) {
             return None;
@@ -1578,7 +1578,7 @@ impl ToolPresentationOwner {
     /// failures or panics are contained and never change execution, reference-mode bridges never
     /// render, and [`ToolPresentationHandle::discard_extra`] permanently revokes render
     /// eligibility. Rendered Markdown is capped at
-    /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] including an omission marker. Any live
+    /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS`] including an omission marker. Any live
     /// preview is closed and cleared, and the terminal snapshot plus rendered Markdown are
     /// installed atomically so no provisional terminal state is observable without its result.
     ///
@@ -1875,13 +1875,13 @@ pub struct ToolPresentationPage {
     pub next_cursor: Option<String>,
 }
 
-/// One UTF-8 byte-paged content view of a tool-presentation snapshot.
+/// One Unicode scalar-paged content view of a tool-presentation snapshot.
 ///
 /// Spec: PROTO-API-13
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPresentationDetail {
     pub presentation: ToolPresentation,
-    pub next_offset: Option<usize>,
+    pub next_offset_chars: Option<usize>,
 }
 
 /// Pure page projection over ordered, already merged session rows.
@@ -1930,12 +1930,10 @@ pub fn tool_presentation_page(
     Ok(ToolPresentationPage { items, next_cursor })
 }
 
-/// Pure UTF-8 byte-range projection of one presentation's content.
+/// Pure Unicode scalar-range projection of one presentation's content.
 ///
-/// Byte offsets must fall on UTF-8 code-point boundaries and limits must be in `1..=16384`.
-/// Reference presentations never expose a successful canonical bridge body; a confirmed failed
-/// reference exposes its stored canonical error. A body whose first code point cannot fit in the
-/// requested byte limit is rejected rather than split or stalled.
+/// Limits must be in `1..=16384`. Reference presentations never expose a successful canonical
+/// bridge body; a confirmed failed reference exposes its stored canonical error.
 /// Only the requested slice is cloned into the returned presentation.
 ///
 /// Spec: PROTO-API-13
@@ -1980,35 +1978,30 @@ fn detail_from_summary(
         presentation.content = None;
         return Ok(ToolPresentationDetail {
             presentation,
-            next_offset: None,
+            next_offset_chars: None,
         });
     };
 
-    let length = content.len();
-    if offset > length {
-        return Err(tool_presentation_error(
-            "invalid tool presentation detail offset",
-        ));
+    let mut indices = content.char_indices();
+    let start = if offset == 0 {
+        0
+    } else {
+        match indices.nth(offset - 1) {
+            Some((index, ch)) => index + ch.len_utf8(),
+            None => return Err(tool_presentation_error("invalid tool presentation detail offset")),
+        }
+    };
+    let mut end = start;
+    let mut taken = 0;
+    for ch in content[start..].chars().take(limit) {
+        end += ch.len_utf8();
+        taken += 1;
     }
-    if !content.is_char_boundary(offset) {
-        return Err(tool_presentation_error(
-            "tool presentation detail offset splits a UTF-8 code point",
-        ));
-    }
-    let mut end = offset.saturating_add(limit).min(length);
-    while end > offset && !content.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == offset && offset < length {
-        return Err(tool_presentation_error(
-            "tool presentation detail limit splits a UTF-8 code point",
-        ));
-    }
-    presentation.content = Some(content[offset..end].to_string());
-    let next_offset = (end < length).then_some(end);
+    presentation.content = Some(content[start..end].to_string());
+    let next_offset_chars = (end < content.len()).then_some(offset + taken);
     Ok(ToolPresentationDetail {
         presentation,
-        next_offset,
+        next_offset_chars,
     })
 }
 
@@ -2102,41 +2095,30 @@ fn fallback_title(name: &str) -> String {
 
 fn normalize_preview(mut preview: ToolPreview) -> ToolPreview {
     preview.max_lines = preview.max_lines.clamp(1, 32);
-    let budget = TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
-    if preview.title.len() > budget {
+    let budget = TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS;
+    let title_chars = preview.title.chars().count();
+    if title_chars > budget {
         truncate_utf8_prefix(&mut preview.title, budget);
         preview.message.clear();
     } else {
-        let remaining = budget - preview.title.len();
+        let remaining = budget - title_chars;
         retain_utf8_tail(&mut preview.message, remaining);
     }
     preview
 }
 
-fn truncate_utf8_prefix(target: &mut String, max_bytes: usize) {
-    if target.len() <= max_bytes {
-        return;
+fn truncate_utf8_prefix(target: &mut String, max_chars: usize) {
+    if let Some((end, _)) = target.char_indices().nth(max_chars) {
+        target.truncate(end);
     }
-    let mut end = max_bytes.min(target.len());
-    while end > 0 && !target.is_char_boundary(end) {
-        end -= 1;
-    }
-    target.truncate(end);
 }
 
-fn retain_utf8_tail(target: &mut String, max_bytes: usize) {
-    if target.len() <= max_bytes {
-        return;
+fn retain_utf8_tail(target: &mut String, max_chars: usize) {
+    let start = target.char_indices().rev().nth(max_chars)
+        .map(|(index, ch)| index + ch.len_utf8());
+    if let Some(start) = start {
+        target.drain(..start);
     }
-    if max_bytes == 0 {
-        target.clear();
-        return;
-    }
-    let mut start = target.len() - max_bytes;
-    while start < target.len() && !target.is_char_boundary(start) {
-        start += 1;
-    }
-    target.drain(..start);
 }
 
 fn invoke_preview_notifier(notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -2375,11 +2357,11 @@ fn normalize_result_markdown(markdown: String) -> Option<String> {
     if markdown.trim().is_empty() {
         return None;
     }
-    if markdown.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES {
+    if markdown.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS {
         return Some(markdown);
     }
-    let budget = TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES
-        .saturating_sub(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER.len());
+    let budget = TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS
+        .saturating_sub(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER.chars().count());
     let mut truncated = markdown;
     truncate_utf8_prefix(&mut truncated, budget);
     truncated.push_str(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER);
@@ -2403,9 +2385,9 @@ fn sanitize_result_header_suffix(raw: &str) -> Option<String> {
     if suffix.is_empty() {
         return None;
     }
-    if suffix.len() > TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES {
-        let budget = TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES
-            .saturating_sub('…'.len_utf8());
+    if suffix.chars().count() > TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS {
+        let budget = TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS
+            .saturating_sub(1);
         truncate_utf8_prefix(&mut suffix, budget);
         while suffix.ends_with(' ') {
             suffix.pop();
@@ -2461,8 +2443,8 @@ fn sanitize_presentation_target(raw: &str) -> Option<String> {
     if target.is_empty() {
         return None;
     }
-    if target.len() > TOOL_PRESENTATION_TARGET_MAX_BYTES {
-        let budget = TOOL_PRESENTATION_TARGET_MAX_BYTES.saturating_sub('…'.len_utf8());
+    if target.chars().count() > TOOL_PRESENTATION_TARGET_MAX_CHARS {
+        let budget = TOOL_PRESENTATION_TARGET_MAX_CHARS.saturating_sub(1);
         truncate_utf8_prefix(&mut target, budget);
         while target.ends_with(' ') {
             target.pop();
@@ -2628,23 +2610,16 @@ fn report_failure_reason_trusted(
     presentation.summary != generic_failure_summary(&result.output)
 }
 
-fn append_utf8_tail(target: &mut String, text: &str, max_bytes: usize) {
-    if text.len() >= max_bytes {
-        let mut start = text.len() - max_bytes;
-        while start < text.len() && !text.is_char_boundary(start) {
-            start += 1;
-        }
+fn append_utf8_tail(target: &mut String, text: &str, max_chars: usize) {
+    let text_chars = text.chars().count();
+    if text_chars >= max_chars {
+        let start = text.char_indices().rev().nth(max_chars)
+            .map_or(0, |(index, ch)| index + ch.len_utf8());
         target.clear();
         target.push_str(&text[start..]);
-        return;
-    }
-    target.push_str(text);
-    if target.len() > max_bytes {
-        let mut cut = target.len() - max_bytes;
-        while cut < target.len() && !target.is_char_boundary(cut) {
-            cut += 1;
-        }
-        target.drain(..cut);
+    } else {
+        retain_utf8_tail(target, max_chars - text_chars);
+        target.push_str(text);
     }
 }
 
@@ -3820,7 +3795,7 @@ mod tests {
         );
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
 
-        let huge_title = format!("T{}", "é".repeat(2_500));
+        let huge_title = format!("T{}", "é".repeat(4_500));
         handle.set_preview(Some(ToolPreview {
             title: huge_title,
             message: "tail-must-not-fit".to_string(),
@@ -3831,12 +3806,12 @@ mod tests {
         assert!(title_only.revision > first.revision);
         let preview = title_only.preview.expect("bounded title preview");
         assert_eq!(preview.max_lines, 32);
-        assert!(preview.title.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+        assert!(preview.title.chars().count() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS);
         assert!(preview.title.starts_with('T'));
         assert!(preview.message.is_empty());
         assert!(preview.title.chars().all(|character| !character.is_control()));
 
-        let long_message = format!("HEAD-{}", "é".repeat(3_000));
+        let long_message = format!("HEAD-{}", "é".repeat(5_000));
         handle.set_preview(Some(ToolPreview {
             title: "Title".to_string(),
             message: long_message,
@@ -3846,8 +3821,8 @@ mod tests {
         let tail = handle.snapshot();
         let preview = tail.preview.expect("tail preview");
         assert_eq!(preview.title, "Title");
-        assert!(preview.title.len() + preview.message.len() <= 4_096);
-        assert!(preview.message.len() <= 4_096 - preview.title.len());
+        assert!(preview.title.chars().count() + preview.message.chars().count() <= 4_096);
+        assert!(preview.message.chars().count() <= 4_096 - preview.title.chars().count());
         assert!(preview.message.chars().all(|character| character == 'é'));
         assert!(!preview.message.contains("HEAD-"));
         assert_eq!(notifications.load(Ordering::SeqCst), 3);
@@ -4091,7 +4066,7 @@ mod tests {
             row.result_header_suffix
         );
         assert!(detail.presentation.hook_rewritten);
-        assert_eq!(detail.next_offset, Some(3));
+        assert_eq!(detail.next_offset_chars, Some(3));
 
         let page = tool_presentation_page(std::slice::from_ref(&row), None, 10)
             .expect("page");
@@ -4245,12 +4220,12 @@ mod tests {
             .result_header_suffix
             .as_deref()
             .expect("suffix stands alone without Markdown");
-        assert!(suffix.len() <= TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_BYTES);
+        assert!(suffix.chars().count() <= TOOL_PRESENTATION_RESULT_HEADER_SUFFIX_MAX_CHARS);
         assert!(!suffix.chars().any(char::is_control));
         assert!(suffix.starts_with("HEAD-"));
         assert!(suffix.ends_with('…'));
 
-        let huge_markdown = format!("{}TAIL-SENTINEL", "é".repeat(40_000));
+        let huge_markdown = format!("{}TAIL-SENTINEL", "é".repeat(70_000));
         presentation.set_result_display(Some(ToolResultDisplay {
             markdown: huge_markdown,
             max_lines: NonZeroU16::new(8),
@@ -4261,7 +4236,7 @@ mod tests {
             .result_markdown
             .as_deref()
             .expect("capped Markdown");
-        assert!(markdown.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES);
+        assert!(markdown.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
         assert!(markdown.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
         assert!(!markdown.contains("TAIL-SENTINEL"));
         assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
@@ -5618,7 +5593,7 @@ mod tests {
     #[test]
     fn final_markdown_is_capped_on_utf8_boundary_identically_live_and_replayed() {
         let session = session_id_for_tests();
-        let huge = format!("{}TAIL-SENTINEL", "é".repeat(40_000));
+        let huge = format!("{}TAIL-SENTINEL", "é".repeat(70_000));
         let rendered_markdown = Arc::new(huge);
         let render_source = Arc::clone(&rendered_markdown);
         let tool = Arc::new(
@@ -5640,7 +5615,7 @@ mod tests {
             .finish(ToolPresentationStatus::Succeeded, Some(&result))
             .expect("seal cap");
         let live = finished.result_markdown.expect("capped markdown");
-        assert!(live.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES);
+        assert!(live.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
         assert!(live.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
         let prefix_len = live.len() - TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER.len();
         assert!(live[..prefix_len].chars().all(|character| character == 'é'));

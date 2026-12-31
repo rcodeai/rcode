@@ -2472,19 +2472,19 @@ async fn run_identity_parity(with_manager: bool) -> ParityObservation {
         assert_eq!(trace.counts.tools, provider_request.tools.len() as u64);
         assert_eq!(trace.counts.images, 0);
         assert_eq!(trace.counts.image_bytes, 0);
-        let expected_text_bytes = provider_prompt.len() as u64
+        let expected_text_chars = provider_prompt.chars().count() as u64
             + provider_request
                 .messages
                 .iter()
-                .map(|message| message.content.len() as u64)
+                .map(|message| message.content.chars().count() as u64)
                 .sum::<u64>();
-        assert_eq!(trace.counts.text_bytes, expected_text_bytes);
-        let expected_schema_bytes = provider_request
+        assert_eq!(trace.counts.text_chars, expected_text_chars);
+        let expected_schema_chars = provider_request
             .tools
             .iter()
-            .map(|tool| serde_json::to_string(tool).unwrap().len() as u64)
+            .map(|tool| serde_json::to_string(tool).unwrap().chars().count() as u64)
             .sum::<u64>();
-        assert_eq!(trace.counts.schema_bytes, expected_schema_bytes);
+        assert_eq!(trace.counts.schema_chars, expected_schema_chars);
         assert_eq!(trace.measurements, Some(TokenMeasurements::default()));
         assert_eq!(trace.decisions, manager.last_staged());
         assert!(!trace.decisions.is_empty());

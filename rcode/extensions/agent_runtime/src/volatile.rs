@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Per-iteration schema card cap for dynamic overlay additions.
-pub(crate) const MAX_DYNAMIC_TOOL_SCHEMA_CARD_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_DYNAMIC_TOOL_SCHEMA_CARD_CHARS: usize = 16 * 1024;
 
 /// Provider-facing label for projected volatile system notices.
 pub(crate) const VOLATILE_NOTICE_LABEL: &str = "[Volatile runtime notice]";
@@ -478,7 +478,7 @@ pub(crate) fn build_tail_messages(
     if !bridge_available {
         return Ok(tail);
     }
-    let mut schema_bytes = 0_usize;
+    let mut schema_chars = 0_usize;
     for (name, entry) in overlay.added() {
         if selected_epoch.contains_name(name)
             || registry.is_reserved(name)
@@ -502,13 +502,13 @@ pub(crate) fn build_tail_messages(
         let content = format!(
             "Tool '{name}' is available through dynamic_tool with schema:\n{schema_json}"
         );
-        let bytes = content.len();
-        if bytes > MAX_DYNAMIC_TOOL_SCHEMA_CARD_BYTES
-            || schema_bytes.saturating_add(bytes) > MAX_DYNAMIC_TOOL_SCHEMA_CARD_BYTES
+        let chars = content.chars().count();
+        if chars > MAX_DYNAMIC_TOOL_SCHEMA_CARD_CHARS
+            || schema_chars.saturating_add(chars) > MAX_DYNAMIC_TOOL_SCHEMA_CARD_CHARS
         {
             continue;
         }
-        schema_bytes += bytes;
+        schema_chars += chars;
         tail.push(volatile_message(content, turn_started_ms));
     }
     Ok(tail)

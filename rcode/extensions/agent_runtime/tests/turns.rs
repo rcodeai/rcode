@@ -985,7 +985,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             base_directory: None,
             workspace_root: PathBuf::from("sandbox-outer/project"),
             default_timeout_ms: 5_000,
-            max_output_bytes: 4_096,
+            max_output_chars: 4_096,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
             virtual_files: Default::default(),
@@ -9920,9 +9920,9 @@ fn expected_request_counts(request: &LlmRequest) -> ContextRequestCounts {
         tools: request.tools.len() as u64,
         ..Default::default()
     };
-    let mut text_bytes = request.system_prompt.as_deref().map_or(0, str::len) as u64;
+    let mut text_chars = request.system_prompt.as_deref().map_or(0, |text| text.chars().count()) as u64;
     for message in &request.messages {
-        text_bytes += message.content.len() as u64;
+        text_chars += message.content.chars().count() as u64;
         let Some(images) = message
             .extra
             .get(rcode_protocol::IMAGE_ATTACHMENTS_KEY)
@@ -9939,11 +9939,11 @@ fn expected_request_counts(request: &LlmRequest) -> ContextRequestCounts {
                 .map_or(0, str::len) as u64;
         }
     }
-    counts.text_bytes = text_bytes;
-    counts.schema_bytes = request
+    counts.text_chars = text_chars;
+    counts.schema_chars = request
         .tools
         .iter()
-        .map(|tool| serde_json::to_string(tool).unwrap().len() as u64)
+        .map(|tool| serde_json::to_string(tool).unwrap().chars().count() as u64)
         .sum();
     counts
 }
@@ -10092,14 +10092,14 @@ async fn identity_projection_trace_counts_staged_decisions_and_measured_usage() 
         assert_eq!(expected.tools, 2);
         assert_eq!(expected.images, 1);
         assert_eq!(expected.image_bytes, "aW1hZ2U=".len() as u64);
-        assert!(expected.schema_bytes > 0);
+        assert!(expected.schema_chars > 0);
         assert_eq!(
-            expected.text_bytes,
-            prompt.len() as u64
+            expected.text_chars,
+            prompt.chars().count() as u64
                 + request
                     .messages
                     .iter()
-                    .map(|message| message.content.len() as u64)
+                    .map(|message| message.content.chars().count() as u64)
                     .sum::<u64>()
         );
 

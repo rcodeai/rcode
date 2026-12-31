@@ -4571,7 +4571,7 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
     };
 
     let preview = FileApprovalPreview::Write {
-        content: "你好😀\n\"\\\tabc".repeat(8),
+        content: "你好😀e\u{301}✈\u{fe0f}\n\"\\\tabc".repeat(8),
     };
     let expected = serde_json::to_string(&preview).expect("serialize preview");
     let mut pending = Box::pin(broker.request_with_preview(
@@ -4600,7 +4600,7 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
                 json!({
                     "session_id": session,
                     "request_id": request_id,
-                    "offset": offset,
+                    "offset_chars": offset,
                     "limit": 5,
                 }),
             )
@@ -4611,26 +4611,34 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
         assert!(content.chars().count() <= 5);
         reconstructed.push_str(content);
         pages += 1;
-        if let Some(next) = page["result"].get("next_offset") {
+        if let Some(next) = page["result"].get("next_offset_chars") {
             let next = next.as_u64().expect("numeric next offset") as usize;
-            assert_eq!(next, offset + content.len());
-            assert!(next < expected.len());
+            assert_eq!(next, offset + content.chars().count());
+            assert!(next < expected.chars().count());
             offset = next;
         } else {
-            assert_eq!(offset + content.len(), expected.len());
+            assert_eq!(offset + content.chars().count(), expected.chars().count());
             break;
         }
     }
     assert_eq!(reconstructed, expected);
     assert!(pages > 3);
 
-    let char_start = expected.find('你').expect("multibyte preview content");
+    let end = owner.send_request(
+        "approval.preview.read",
+        json!({"session_id": session, "request_id": request_id, "offset_chars": expected.chars().count()}),
+    ).await;
+    let (end_page, _) = owner.read_until_response(end).await;
+    assert_eq!(end_page["result"]["content"], "");
+    assert!(end_page["result"].get("next_offset_chars").is_none());
+
     for invalid in [
-        json!({"session_id": session, "request_id": request_id, "offset": char_start + 1}),
-        json!({"session_id": session, "request_id": request_id, "offset": expected.len() + 1}),
-        json!({"session_id": session, "request_id": request_id, "offset": -1}),
-        json!({"session_id": session, "request_id": request_id, "offset": "1"}),
-        json!({"session_id": session, "request_id": request_id, "offset": null}),
+        json!({"session_id": session, "request_id": request_id, "offset": 0}),
+        json!({"session_id": session, "request_id": request_id, "offset_bytes": 0}),
+        json!({"session_id": session, "request_id": request_id, "offset_chars": expected.chars().count() + 1}),
+        json!({"session_id": session, "request_id": request_id, "offset_chars": -1}),
+        json!({"session_id": session, "request_id": request_id, "offset_chars": "1"}),
+        json!({"session_id": session, "request_id": request_id, "offset_chars": null}),
         json!({"session_id": session, "request_id": request_id, "limit": 0}),
         json!({"session_id": session, "request_id": request_id, "limit": 16_385}),
         json!({"session_id": session, "request_id": request_id, "limit": -1}),
@@ -4765,7 +4773,7 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
     let (first_page, _) = owner.read_until_response(first).await;
     let first_content = first_page["result"]["content"].as_str().unwrap();
     assert_eq!(first_content.chars().count(), 16_384);
-    let next_offset = first_page["result"]["next_offset"].as_u64().unwrap() as usize;
+    let next_offset = first_page["result"]["next_offset_chars"].as_u64().unwrap() as usize;
     assert_eq!(next_offset, 16_384);
     let second = owner
         .send_request(
@@ -4773,13 +4781,13 @@ async fn approval_preview_read_pages_utf8_reconstructs_json_and_rejects_invalid_
             json!({
                 "session_id": session,
                 "request_id": large_id,
-                "offset": next_offset,
+                "offset_chars": next_offset,
                 "limit": 16_384,
             }),
         )
         .await;
     let (second_page, _) = owner.read_until_response(second).await;
-    assert!(second_page["result"].get("next_offset").is_none());
+    assert!(second_page["result"].get("next_offset_chars").is_none());
     let second_content = second_page["result"]["content"].as_str().unwrap();
     assert_eq!(
         format!("{first_content}{second_content}"),
@@ -4844,13 +4852,13 @@ async fn approval_preview_read_revalidates_live_session_and_owner_each_page() {
             json!({
                 "session_id": session,
                 "request_id": request_id,
-                "offset": 0,
+                "offset_chars": 0,
                 "limit": 4,
             }),
         )
         .await;
     let (first_page, _) = owner.read_until_response(first).await;
-    let next_offset = first_page["result"]["next_offset"].as_u64().unwrap();
+    let next_offset = first_page["result"]["next_offset_chars"].as_u64().unwrap();
 
     let replacement_scope = controller.replace_session_scope(&session_id);
     assert_ne!(old_scope.id(), replacement_scope.id());
@@ -4860,7 +4868,7 @@ async fn approval_preview_read_revalidates_live_session_and_owner_each_page() {
             json!({
                 "session_id": session,
                 "request_id": request_id,
-                "offset": next_offset,
+                "offset_chars": next_offset,
                 "limit": 4,
             }),
         )
@@ -21915,7 +21923,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert!(detail["presentation"].get("result_max_lines").is_none());
     assert!(detail["presentation"].get("result_header_suffix").is_none());
     assert!(detail["presentation"].get("hook_rewritten").is_none());
-    assert_eq!(detail["next_offset"], Value::Null);
+    assert_eq!(detail["next_offset_chars"], Value::Null);
 
     let slice_id = client
         .send_request(
@@ -21923,15 +21931,15 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
             json!({
                 "session_id": session_id,
                 "execution_id": "exec-live",
-                "offset": 2,
-                "limit": 2
+                "offset_chars": 1,
+                "limit": 1
             }),
         )
         .await;
     let (slice_response, notifications) = client.read_until_response(slice_id).await;
     assert!(notifications.is_empty());
     assert_eq!(slice_response["result"]["presentation"]["content"], json!("β"));
-    assert_eq!(slice_response["result"]["next_offset"], json!(4));
+    assert_eq!(slice_response["result"]["next_offset_chars"], json!(2));
 
     let tail_id = client
         .send_request(
@@ -21939,7 +21947,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
             json!({
                 "session_id": session_id,
                 "execution_id": "exec-live",
-                "offset": 4,
+                "offset_chars": 2,
                 "limit": 2
             }),
         )
@@ -21947,7 +21955,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     let (tail_response, notifications) = client.read_until_response(tail_id).await;
     assert!(notifications.is_empty());
     assert_eq!(tail_response["result"]["presentation"]["content"], json!("γ"));
-    assert_eq!(tail_response["result"]["next_offset"], Value::Null);
+    assert_eq!(tail_response["result"]["next_offset_chars"], Value::Null);
 
     let done_view_id = client
         .send_request(
@@ -21968,7 +21976,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert_eq!(done_detail["result_max_lines"], json!(1));
     assert_eq!(done_detail["result_header_suffix"], json!("done suffix"));
     assert_eq!(done_detail["hook_rewritten"], json!(true));
-    assert_eq!(done_view_response["result"]["next_offset"], Value::Null);
+    assert_eq!(done_view_response["result"]["next_offset_chars"], Value::Null);
 
     let split_offset_id = client
         .send_request(
@@ -21976,7 +21984,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
             json!({
                 "session_id": session_id,
                 "execution_id": "exec-live",
-                "offset": 1,
+                "offset_chars": 4,
                 "limit": 2
             }),
         )
@@ -22065,8 +22073,16 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
             json!({
                 "session_id": session_id,
                 "execution_id": "exec-live",
-                "offset": -1
+                "offset_chars": -1
             }),
+        ),
+        (
+            "session.tools.view",
+            json!({ "session_id": session_id, "execution_id": "exec-live", "offset": 0 }),
+        ),
+        (
+            "session.tools.view",
+            json!({ "session_id": session_id, "execution_id": "exec-live", "offset_bytes": 0 }),
         ),
     ] {
         let id = client.send_request(method, params).await;
@@ -22127,10 +22143,10 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
         calls.tool_view_calls,
         vec![
             (session_id.to_string(), "exec-live".to_string(), 0, 16_384),
+            (session_id.to_string(), "exec-live".to_string(), 1, 1),
             (session_id.to_string(), "exec-live".to_string(), 2, 2),
-            (session_id.to_string(), "exec-live".to_string(), 4, 2),
             (session_id.to_string(), "exec-done".to_string(), 0, 16_384),
-            (session_id.to_string(), "exec-live".to_string(), 1, 2),
+            (session_id.to_string(), "exec-live".to_string(), 4, 2),
             (session_id.to_string(), "exec-foreign".to_string(), 0, 16_384),
             (other_session_id.to_string(), "exec-live".to_string(), 0, 16_384),
         ]
@@ -22678,7 +22694,7 @@ async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
                 json!({
                     "session_id": session_id,
                     "execution_id": "exec-failed-reference-nolinks",
-                    "offset": offset,
+                    "offset_chars": offset,
                     "limit": 512
                 }),
             )
@@ -22701,7 +22717,7 @@ async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
         }
         steps += 1;
         assert!(steps <= 20, "failed reference detail paging terminates");
-        match detail["next_offset"].as_u64() {
+        match detail["next_offset_chars"].as_u64() {
             Some(next) => offset = next as usize,
             None => break,
         }
@@ -22733,7 +22749,7 @@ async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
         linked_view["result"]["presentation"]["content"],
         json!(stored_error)
     );
-    assert_eq!(linked_view["result"]["next_offset"], Value::Null);
+    assert_eq!(linked_view["result"]["next_offset_chars"], Value::Null);
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");

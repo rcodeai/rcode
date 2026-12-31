@@ -12,9 +12,9 @@ pub(crate) fn request_counts(request: &LlmRequest) -> ContextRequestCounts {
         ..ContextRequestCounts::default()
     };
 
-    let mut text_bytes = request.system_prompt.as_deref().map_or(0, str::len) as u64;
+    let mut text_chars = request.system_prompt.as_deref().map_or(0, |text| text.chars().count()) as u64;
     for message in &request.messages {
-        text_bytes += message.content.len() as u64;
+        text_chars += message.content.chars().count() as u64;
         let Some(images) = message
             .extra
             .get(IMAGE_ATTACHMENTS_KEY)
@@ -31,26 +31,26 @@ pub(crate) fn request_counts(request: &LlmRequest) -> ContextRequestCounts {
                 .map_or(0, str::len) as u64;
         }
     }
-    counts.text_bytes = text_bytes;
+    counts.text_chars = text_chars;
 
     let mut schema = CountingWriter::default();
     for tool in &request.tools {
         let _ = serde_json::to_writer(&mut schema, tool);
     }
-    counts.schema_bytes = schema.bytes;
+    counts.schema_chars = schema.chars;
 
     counts
 }
 
-/// Counts serialized bytes without allocating the compact JSON document.
+/// Counts serialized Unicode scalars without allocating the compact JSON document.
 #[derive(Default)]
 struct CountingWriter {
-    bytes: u64,
+    chars: u64,
 }
 
 impl Write for CountingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes += buf.len() as u64;
+        self.chars += buf.iter().filter(|byte| **byte & 0xc0 != 0x80).count() as u64;
         Ok(buf.len())
     }
 
@@ -92,7 +92,7 @@ mod tests {
     fn read_tool() -> ToolDefinition {
         ToolDefinition {
             name: "read".into(),
-            description: "Read a value".into(),
+            description: "Read é 🦀\n\"value\"".into(),
             parameters: vec![ParameterSpec {
                 name: "path".into(),
                 description: "File path".into(),
@@ -107,6 +107,22 @@ mod tests {
         }
     }
 
+    // Spec: PROTO-API-14
+    #[test]
+    fn serialized_scalar_count_handles_split_utf8_and_json_escapes() {
+        let mut writer = CountingWriter::default();
+        let bytes = "aé🦀".as_bytes();
+        for byte in bytes {
+            writer.write_all(std::slice::from_ref(byte)).unwrap();
+        }
+        assert_eq!(writer.chars, 3);
+        let tool = read_tool();
+        let expected = serde_json::to_string(&tool).unwrap().chars().count() as u64;
+        let counts = request_counts(&request(vec![], vec![tool], Some("e\u{301}🦀")));
+        assert_eq!(counts.text_chars, 3);
+        assert_eq!(counts.schema_chars, expected);
+    }
+
     #[test]
     fn schema_and_text_deltas_follow_submitted_request() {
         let base = request(vec![DialogMessage::user("héllo", 1)], vec![], None);
@@ -117,8 +133,8 @@ mod tests {
                 messages: 1,
                 tools: 0,
                 images: 0,
-                text_bytes: "héllo".len() as u64,
-                schema_bytes: 0,
+                text_chars: "héllo".chars().count() as u64,
+                schema_chars: 0,
                 image_bytes: 0,
                 ..ContextRequestCounts::default()
             }
@@ -137,28 +153,28 @@ mod tests {
             Some("final system"),
         );
         let counts = request_counts(&with_system);
-        let expected_schema = serde_json::to_string(&read_tool()).unwrap().len() as u64;
+        let expected_schema = serde_json::to_string(&read_tool()).unwrap().chars().count() as u64;
         assert_eq!(counts.messages, 2);
         assert_eq!(counts.tools, 1);
         assert_eq!(
-            counts.text_bytes,
-            ("final system".len() + "rules".len() + "héllo".len()) as u64
+            counts.text_chars,
+            ("final system".chars().count() + "rules".chars().count() + "héllo".chars().count()) as u64
         );
-        assert_eq!(counts.schema_bytes, expected_schema);
+        assert_eq!(counts.schema_chars, expected_schema);
 
         with_system.tools.push(read_tool());
         let with_two_tools = request_counts(&with_system);
         assert_eq!(with_two_tools.tools, 2);
         assert_eq!(
-            with_two_tools.schema_bytes,
+            with_two_tools.schema_chars,
             expected_schema + expected_schema
         );
 
         with_system.system_prompt = None;
         let without_prompt = request_counts(&with_system);
         assert_eq!(
-            without_prompt.text_bytes,
-            counts.text_bytes - "final system".len() as u64
+            without_prompt.text_chars,
+            counts.text_chars - "final system".chars().count() as u64
         );
 
         let serialized = serde_json::to_string(&counts).unwrap();
@@ -208,7 +224,7 @@ mod tests {
             (first.data_base64.len() + second.data_base64.len() * 2) as u64
         );
         assert_eq!(
-            counts.text_bytes,
+            counts.text_chars,
             ("look".len() + "ok".len()) as u64
         );
 

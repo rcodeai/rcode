@@ -15,10 +15,18 @@ use crate::config::{self, ContextConfig};
 use crate::files;
 use crate::state::{self, ProjectionState, Replacement, StoredState, TargetPhase, TargetPolicy};
 
+#[cfg(not(test))]
 #[path = "projection.rs"]
 mod projection;
+#[cfg(test)]
+#[path = "projection.rs"]
+pub(crate) mod projection;
+#[cfg(not(test))]
 #[path = "strategies.rs"]
 mod strategies;
+#[cfg(test)]
+#[path = "strategies.rs"]
+pub(crate) mod strategies;
 #[path = "summary.rs"]
 mod summary;
 #[path = "native.rs"]

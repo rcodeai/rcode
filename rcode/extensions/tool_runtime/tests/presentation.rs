@@ -1036,7 +1036,7 @@ async fn after_hook_rewrite_bounded_back_to_authoritative_result_marks_hook_rewr
     std::fs::create_dir(&workspace).expect("workspace dir");
     let root = Scope::new_root(config_document(section_with(
         &workspace,
-        json!({ "max_output_bytes": 256 }),
+        json!({ "max_output_chars": 256 }),
     )));
     register_tool(&root, Arc::new(common::EchoTool::new("echo"))).expect("echo registration");
     root.hooks()

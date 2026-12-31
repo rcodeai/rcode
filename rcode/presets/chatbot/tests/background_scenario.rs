@@ -387,7 +387,7 @@ fn scenario_config(data_dir: &Path, auto_after_ms: u64, wake_delay_ms: u64) -> C
             "default_timeout_ms": 10_000,
             "bgtask_auto_after_ms": auto_after_ms,
             "bgtask_wake_delay_ms": wake_delay_ms,
-            "max_output_bytes": 4_096,
+            "max_output_chars": 4_096,
             "max_parallel_calls": 2,
             "enable_builtin_fs": false,
             "enable_builtin_subagent_tool": false,
@@ -1489,7 +1489,7 @@ async fn wait_consumption_suppresses_extra_wake_but_keeps_report() {
         .consumed_report_execution_ids
         .is_empty());
     assert_eq!(live_wait_detail.presentation.turn_interval, None);
-    assert_eq!(live_wait_detail.next_offset, None);
+    assert_eq!(live_wait_detail.next_offset_chars, None);
 
     // Release the managed task only after the wait tool has started; the wait consumes the
     // terminal snapshot, which must suppress the extra automatic wake even though the report is

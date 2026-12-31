@@ -116,11 +116,11 @@ Transferred tasks survive ordinary turn completion and cancellation; explicit st
 
 ## Tool presentation
 
-Daemon clients receive `ToolPresentation` snapshots with optional `result_max_lines` (advisory visual-row hint for `brief`), `result_header_suffix` (single-line plain text of at most 256 UTF-8 bytes at the header end), and `hook_rewritten`. Clients show one separate rewrite notice when `hook_rewritten` is true, even when frames are hidden, and apply the same framing rules as the CLI.
+Daemon clients receive `ToolPresentation` snapshots with optional `result_max_lines` (advisory visual-row hint for `brief`), `result_header_suffix` (single-line plain text of at most 256 Unicode scalar values at the header end), and `hook_rewritten`. Clients show one separate rewrite notice when `hook_rewritten` is true, even when frames are hidden, and apply the same framing rules as the CLI.
 
 Managed execution IDs encode `tool:<UTF-8 byte length>:<record_id>:<iteration>:<zero-based position>` with canonical decimal numbers; `record_id` may contain colons. Decode them to order each iteration's invocations by position before grouping reports and placing the batch footer. Reject malformed, overflowing, noncanonical, or unrelated IDs, preserve existing order for opaque IDs, and forward IDs unchanged.
 
-List summaries omit body and callback display fields; `session.tools.view` exposes `result_markdown`, `result_max_lines`, and `result_header_suffix`; rendered Markdown is capped at 64 KiB bytes including `[truncated]`.
+List summaries omit body and callback display fields; `session.tools.view` exposes `result_markdown`, `result_max_lines`, and `result_header_suffix`; rendered Markdown is capped at 65536 Unicode scalar values including `[truncated]`.
 
 A settled wait's presentation carries ordered `consumed_report_execution_ids` links from durable receipt acceptance. Clients group matching reports immediately after that wait in persisted order and before the batch footer, reprojecting late arrivals; unmatched reports remain independent.
 

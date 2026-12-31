@@ -21,7 +21,7 @@ const WORKSPACE_ROOT_FIELD: FieldKey = FieldKey::new("workspace_root");
 const DEFAULT_TIMEOUT_MS_FIELD: FieldKey = FieldKey::new("default_timeout_ms");
 const BGTASK_AUTO_AFTER_MS_FIELD: FieldKey = FieldKey::new("bgtask_auto_after_ms");
 const BGTASK_WAKE_DELAY_MS_FIELD: FieldKey = FieldKey::new("bgtask_wake_delay_ms");
-const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
+const MAX_OUTPUT_CHARS_FIELD: FieldKey = FieldKey::new("max_output_chars");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
 const ENABLE_BGTASK_FIELD: FieldKey = FieldKey::new("enable_bgtask");
@@ -41,7 +41,7 @@ const DECLARED_FIELDS: [FieldKey; 17] = [
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
     BGTASK_WAKE_DELAY_MS_FIELD,
-    MAX_OUTPUT_BYTES_FIELD,
+    MAX_OUTPUT_CHARS_FIELD,
     MAX_PARALLEL_CALLS_FIELD,
     ENABLE_BUILTIN_FS_FIELD,
     ENABLE_BGTASK_FIELD,
@@ -64,8 +64,8 @@ const BGTASK_AUTO_AFTER_MS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "bgtask_auto_after_ms"]);
 const BGTASK_WAKE_DELAY_MS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "bgtask_wake_delay_ms"]);
-const MAX_OUTPUT_BYTES_PATH: FieldPath =
-    FieldPath::new(&["tool_runtime", "max_output_bytes"]);
+const MAX_OUTPUT_CHARS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "max_output_chars"]);
 const MAX_PARALLEL_CALLS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_parallel_calls"]);
 const ENABLE_BUILTIN_FS_PATH: FieldPath =
@@ -95,8 +95,8 @@ const BGTASK_AUTO_AFTER_MS_DEFAULT: FactKey<u64> =
     FactKey::new("tool_runtime.owner_default.bgtask_auto_after_ms");
 const BGTASK_WAKE_DELAY_MS_DEFAULT: FactKey<u64> =
     FactKey::new("tool_runtime.owner_default.bgtask_wake_delay_ms");
-const MAX_OUTPUT_BYTES_DEFAULT: FactKey<usize> =
-    FactKey::new("tool_runtime.owner_default.max_output_bytes");
+const MAX_OUTPUT_CHARS_DEFAULT: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_default.max_output_chars");
 const MAX_PARALLEL_CALLS_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_parallel_calls");
 const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
@@ -130,8 +130,8 @@ const BGTASK_AUTO_AFTER_MS_FINAL: FactKey<u64> =
     FactKey::new("tool_runtime.owner_value.bgtask_auto_after_ms");
 const BGTASK_WAKE_DELAY_MS_FINAL: FactKey<u64> =
     FactKey::new("tool_runtime.owner_value.bgtask_wake_delay_ms");
-const MAX_OUTPUT_BYTES_FINAL: FactKey<usize> =
-    FactKey::new("tool_runtime.owner_value.max_output_bytes");
+const MAX_OUTPUT_CHARS_FINAL: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_value.max_output_chars");
 const MAX_PARALLEL_CALLS_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_parallel_calls");
 const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
@@ -169,8 +169,8 @@ const BGTASK_WAKE_DELAY_MS_PRESENTATION: PresentationKey = PresentationKey::new(
     "tool_runtime.bgtask_wake_delay_ms",
     BGTASK_WAKE_DELAY_MS_PATH,
 );
-const MAX_OUTPUT_BYTES_PRESENTATION: PresentationKey =
-    PresentationKey::new("tool_runtime.max_output_bytes", MAX_OUTPUT_BYTES_PATH);
+const MAX_OUTPUT_CHARS_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.max_output_chars", MAX_OUTPUT_CHARS_PATH);
 const MAX_PARALLEL_CALLS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_parallel_calls", MAX_PARALLEL_CALLS_PATH);
 const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
@@ -215,9 +215,9 @@ const TIMEOUT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
 const OUTPUT_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
     alternatives: &[
         InputSyntax::Integer(&IntegerSyntax { min: Some(256), max: None, rule: None }),
-        InputSyntax::ConstrainedString("ASCII decimal integer followed by B, KB, MB, GB, TB, KiB, MiB, GiB, or TiB; conversion must fit bytes"),
+        InputSyntax::ConstrainedString("exact base-1000 decimal count with k, m, g, or t unit, case-insensitive"),
     ],
-    rule: Some("converted size must be at least 256 bytes"),
+    rule: Some("converted count must be at least 256 Unicode scalar values"),
 });
 const FILE_OPERATIONS: &[&str] = &["read", "write", "edit"];
 const ACTIONS: &[&str] = &["allow", "deny", "ask"];
@@ -296,17 +296,17 @@ bgtask_auto_after_ms = 30000
 bgtask_wake_delay_ms = "5s"
 ```"#;
 
-const MAX_OUTPUT_BYTES_GUIDE: &str = r#"`max_output_bytes` caps returned output for each tool call.
+const MAX_OUTPUT_CHARS_GUIDE: &str = r#"`max_output_chars` caps returned output for each tool call.
 
-Use a nonnegative integer byte count or a strict byte-size string: ASCII decimal digits followed by exactly one case-sensitive unit `B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, or `TiB`. `KB`/`MB`/`GB`/`TB` are powers of 1000; `KiB`/`MiB`/`GiB`/`TiB` are powers of 1024. Signs, fractions, whitespace, bare numeric strings, and rounding are rejected, and the value must be at least 256 bytes.
+Use a nonnegative integer or an exact base-1000 decimal count string with a case-insensitive `k`, `m`, `g`, or `t` unit. The value must be at least 256 Unicode scalar values.
 
-Output beyond the cap is truncated on a UTF-8 boundary and marked truncated. The limit is captured per call, so a reload affects only calls that start later.
+Output beyond the cap is truncated by Unicode scalar count and marked truncated. The limit is captured per call, so a reload affects only calls that start later.
 
 Synthetic example (illustrative only):
 
 ```toml
 [tool_runtime]
-max_output_bytes = "32KiB"
+max_output_chars = "32k"
 ```"#;
 
 const EDIT_SELECTION_GUIDE: &str = r#"`edit_mode` selects the default edit grammar; `edit_rules` can override it by ordered rules. Both are captured into a session when it starts: a reload changes future sessions and the default `edit_mode` for unbound invocations, but not an existing bound session's captured mode and rules. An unbound or legacy invocation without captured settings uses the current owner default `edit_mode` and no rules.
@@ -464,7 +464,7 @@ impl OwnerBindings {
             default_timeout_ms: *evaluation.get(&DEFAULT_TIMEOUT_MS_FINAL)?,
             bgtask_auto_after_ms: *evaluation.get(&BGTASK_AUTO_AFTER_MS_FINAL)?,
             bgtask_wake_delay_ms: *evaluation.get(&BGTASK_WAKE_DELAY_MS_FINAL)?,
-            max_output_bytes: *evaluation.get(&MAX_OUTPUT_BYTES_FINAL)?,
+            max_output_chars: *evaluation.get(&MAX_OUTPUT_CHARS_FINAL)?,
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
             enable_bgtask: *evaluation.get(&ENABLE_BGTASK_FINAL)?,
@@ -511,9 +511,9 @@ impl OwnerBindings {
             configuration.bgtask_wake_delay_ms =
                 resolve_bgtask_wake_delay_ms(value, context, BGTASK_WAKE_DELAY_MS_FIELD.name())?;
         }
-        if let Some(value) = object.get(MAX_OUTPUT_BYTES_FIELD.name()) {
-            configuration.max_output_bytes =
-                resolve_max_output_bytes(value, context, MAX_OUTPUT_BYTES_FIELD.name())?;
+        if let Some(value) = object.get(MAX_OUTPUT_CHARS_FIELD.name()) {
+            configuration.max_output_chars =
+                resolve_max_output_chars(value, context, MAX_OUTPUT_CHARS_FIELD.name())?;
         }
         if let Some(value) = object.get(MAX_PARALLEL_CALLS_FIELD.name()) {
             configuration.max_parallel_calls =
@@ -628,11 +628,11 @@ pub(crate) fn register(
     register_field(
         &registration,
         context,
-        MAX_OUTPUT_BYTES_FIELD,
-        MAX_OUTPUT_BYTES_DEFAULT,
-        MAX_OUTPUT_BYTES_FINAL,
-        default_max_output_bytes,
-        max_output_bytes,
+        MAX_OUTPUT_CHARS_FIELD,
+        MAX_OUTPUT_CHARS_DEFAULT,
+        MAX_OUTPUT_CHARS_FINAL,
+        default_max_output_chars,
+        max_output_chars,
     )?;
     register_field(
         &registration,
@@ -801,10 +801,10 @@ fn declaration() -> OwnerDeclaration {
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
-                MAX_OUTPUT_BYTES_FIELD,
-                MAX_OUTPUT_BYTES_PATH,
-                MAX_OUTPUT_BYTES_FINAL,
-                MAX_OUTPUT_BYTES_DEFAULT,
+                MAX_OUTPUT_CHARS_FIELD,
+                MAX_OUTPUT_CHARS_PATH,
+                MAX_OUTPUT_CHARS_FINAL,
+                MAX_OUTPUT_CHARS_DEFAULT,
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
@@ -995,13 +995,13 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     )?;
     register_presentation(
         registration,
-        MAX_OUTPUT_BYTES_PRESENTATION,
-        "limit returned output bytes for each tool call",
-        Some(MAX_OUTPUT_BYTES_GUIDE),
+        MAX_OUTPUT_CHARS_PRESENTATION,
+        "limit returned output characters for each tool call",
+        Some(MAX_OUTPUT_CHARS_GUIDE),
         Some(OUTPUT_SYNTAX),
-        MAX_OUTPUT_BYTES_FIELD,
-        MAX_OUTPUT_BYTES_DEFAULT,
-        MAX_OUTPUT_BYTES_FINAL,
+        MAX_OUTPUT_CHARS_FIELD,
+        MAX_OUTPUT_CHARS_DEFAULT,
+        MAX_OUTPUT_CHARS_FINAL,
     )?;
     register_presentation(
         registration,
@@ -1255,14 +1255,14 @@ fn present(
             project_u64,
         );
     }
-    if selected == MAX_OUTPUT_BYTES_PRESENTATION {
+    if selected == MAX_OUTPUT_CHARS_PRESENTATION {
         return project_field(
             payload,
             owner,
-            MAX_OUTPUT_BYTES_PRESENTATION,
-            MAX_OUTPUT_BYTES_FIELD,
-            MAX_OUTPUT_BYTES_DEFAULT,
-            MAX_OUTPUT_BYTES_FINAL,
+            MAX_OUTPUT_CHARS_PRESENTATION,
+            MAX_OUTPUT_CHARS_FIELD,
+            MAX_OUTPUT_CHARS_DEFAULT,
+            MAX_OUTPUT_CHARS_FINAL,
             project_usize,
         );
     }
@@ -1574,8 +1574,8 @@ fn compute_default_bgtask_wake_delay_ms(
     Ok(ToolRuntimeConfig::default().bgtask_wake_delay_ms)
 }
 
-fn default_max_output_bytes(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
-    Ok(ToolRuntimeConfig::default().max_output_bytes)
+fn default_max_output_chars(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+    Ok(ToolRuntimeConfig::default().max_output_chars)
 }
 
 fn default_max_parallel_calls(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
@@ -1681,16 +1681,16 @@ fn bgtask_wake_delay_ms(
     )
 }
 
-fn max_output_bytes(
+fn max_output_chars(
     candidate: &Candidate<'_>,
     inputs: &DeclaredInputs<'_>,
 ) -> CoreResult<usize> {
     resolve_field(
         candidate,
         inputs,
-        &MAX_OUTPUT_BYTES_FIELD,
-        &MAX_OUTPUT_BYTES_DEFAULT,
-        resolve_max_output_bytes,
+        &MAX_OUTPUT_CHARS_FIELD,
+        &MAX_OUTPUT_CHARS_DEFAULT,
+        resolve_max_output_chars,
     )
 }
 
@@ -1878,8 +1878,6 @@ const WORKSPACE_ROOT_GUIDANCE: &str =
     "use a path string; a leading '~' expands only when a home directory is configured";
 const DURATION_GUIDANCE: &str =
     "use whole milliseconds or a duration string ending in 'ms', 's', 'm', 'h', or 'd'";
-const BYTE_SIZE_GUIDANCE: &str =
-    "use bytes or a byte-size string ending in 'B', 'KB', 'MB', 'GB', 'TB', 'KiB', 'MiB', 'GiB', or 'TiB'";
 
 fn section_type_diagnostic() -> ConfigDiagnostic {
     ConfigDiagnostic::new(
@@ -1987,13 +1985,13 @@ fn resolve_bgtask_wake_delay_ms(
     })
 }
 
-fn resolve_max_output_bytes(
+fn resolve_max_output_chars(
     value: &Value,
     _context: &ConfigResolutionContext,
     field: &'static str,
 ) -> Result<usize, ConfigDiagnostic> {
-    config::resolve_max_output_bytes(value).map_err(|error| {
-        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), BYTE_SIZE_GUIDANCE)
+    config::resolve_max_output_chars(value).map_err(|error| {
+        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), "use a nonnegative integer or exact base-1000 count string")
     })
 }
 
@@ -2050,7 +2048,7 @@ mod tests {
             "default_timeout_ms": 5_000,
             "bgtask_auto_after_ms": 120_000,
             "bgtask_wake_delay_ms": 5_000,
-            "max_output_bytes": 4_096,
+            "max_output_chars": 4_096,
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
             "enable_bgtask": true,
@@ -2076,7 +2074,7 @@ mod tests {
         assert_eq!(defaults.default_timeout_ms, 1_800_000);
         assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
-        assert_eq!(defaults.max_output_bytes, 64 * 1024);
+        assert_eq!(defaults.max_output_chars, 64 * 1024);
         assert!(defaults.enable_builtin_fs);
         assert!(defaults.enable_bgtask);
         assert!(defaults.enable_dynamic_tool);
@@ -2104,7 +2102,7 @@ mod tests {
         assert_eq!(minimal.default_timeout_ms, 1_800_000);
         assert_eq!(minimal.bgtask_auto_after_ms, 2_000);
         assert_eq!(minimal.bgtask_wake_delay_ms, 5_000);
-        assert_eq!(minimal.max_output_bytes, 64 * 1024);
+        assert_eq!(minimal.max_output_chars, 64 * 1024);
         assert_eq!(minimal.max_parallel_calls, 8);
         assert!(!minimal.enable_builtin_fs);
         assert!(minimal.enable_bgtask);
@@ -2138,7 +2136,7 @@ mod tests {
             ("default_timeout_ms", json!(-1)),
             ("bgtask_auto_after_ms", json!("1.5s")),
             ("bgtask_wake_delay_ms", json!(false)),
-            ("max_output_bytes", json!("not-a-size")),
+            ("max_output_chars", json!("not-a-size")),
             ("max_parallel_calls", json!(1.5)),
             ("enable_builtin_fs", json!(1)),
             ("enable_bgtask", json!("true")),
@@ -2179,7 +2177,7 @@ mod tests {
 
         for (field, invalid) in [
             ("default_timeout_ms", json!("49ms")),
-            ("max_output_bytes", json!("255B")),
+            ("max_output_chars", json!(255)),
             ("max_parallel_calls", json!(0)),
             ("workspace_root", json!("")),
         ] {
@@ -2382,7 +2380,7 @@ mod tests {
         assert_eq!(syntax("tool_runtime.default_timeout_ms"), Some(TIMEOUT_SYNTAX));
         assert_eq!(syntax("tool_runtime.bgtask_auto_after_ms"), Some(DURATION_SYNTAX));
         assert_eq!(syntax("tool_runtime.bgtask_wake_delay_ms"), Some(DURATION_SYNTAX));
-        assert_eq!(syntax("tool_runtime.max_output_bytes"), Some(OUTPUT_SYNTAX));
+        assert_eq!(syntax("tool_runtime.max_output_chars"), Some(OUTPUT_SYNTAX));
         assert!(matches!(syntax("tool_runtime.max_parallel_calls"), Some(InputSyntax::Integer(IntegerSyntax { min: Some(1), .. }))));
     }
 

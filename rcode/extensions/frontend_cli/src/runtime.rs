@@ -2526,11 +2526,11 @@ impl Ui {
         };
         if !crate::display::tool_detail_reveals_content(&detail.presentation) {
             detail.presentation.content = None;
-            detail.next_offset = None;
+            detail.next_offset_chars = None;
             return Ok(Some(detail));
         }
         let mut content = detail.presentation.content.take().unwrap_or_default();
-        let mut next = detail.next_offset.take();
+        let mut next = detail.next_offset_chars.take();
         let mut page_count = 0usize;
         while let Some(offset) = next {
             page_count = page_count.saturating_add(1);
@@ -2554,7 +2554,7 @@ impl Ui {
             if let Some(chunk) = page.presentation.content.take() {
                 content.push_str(&chunk);
             }
-            let next_offset = page.next_offset.take();
+            let next_offset = page.next_offset_chars.take();
             if let Some(next_offset) = next_offset {
                 if next_offset <= offset {
                     return Err(CoreError::External {
@@ -2567,7 +2567,7 @@ impl Ui {
             next = next_offset;
         }
         detail.presentation.content = Some(content);
-        detail.next_offset = None;
+        detail.next_offset_chars = None;
         Ok(Some(detail))
     }
 

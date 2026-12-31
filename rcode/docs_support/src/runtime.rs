@@ -211,7 +211,7 @@ fn assert_complex_guide_coverage(graph: &rcode_config_contract::BindingGraph) {
         "tool_runtime.enable_builtin_subagent_tool",
         "tool_runtime.enable_custom_subagent",
         "tool_runtime.file_policy",
-        "tool_runtime.max_output_bytes",
+        "tool_runtime.max_output_chars",
         "tool_runtime.virtual_files",
         "tool_runtime.workspace_root",
         "vault.key_path",

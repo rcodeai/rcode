@@ -46,7 +46,7 @@ fn workspace_policy() -> WorkspacePolicy {
         base_directory: None,
         workspace_root: std::path::PathBuf::from("."),
         default_timeout_ms: 30_000,
-        max_output_bytes: 65_536,
+        max_output_chars: 65_536,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
         virtual_files: Default::default(),

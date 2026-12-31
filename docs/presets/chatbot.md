@@ -224,7 +224,7 @@ The display modes are:
 
 - `inline`: direct declared detail policy with no collapsible body; a nonempty callback result still renders as a framed Markdown result below the tool.
 - `collapsible`: generic default; header and summary stay visible and canonical detail requires explicit inspection. Failed calls keep a bounded single-line failure reason in the summary without showing the full raw output automatically.
-- `stream`: intended for live updates; a provider preview (bounded to 4096 UTF-8 bytes) replaces prior content while running, and the final result is optional Markdown below the tool.
+- `stream`: intended for live updates; a provider preview (bounded to 4096 Unicode scalar values) replaces prior content while running, and the final result is optional Markdown below the tool.
 - `reference`: links to typed child detail without repeating any bridge body. A running reference may carry one latest visible child preview; child detail resolves only through `/subagent`, and a missing detail remains explicitly unavailable. A failed reference still shows its bounded failure reason even when no child link was established.
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
@@ -243,7 +243,7 @@ Confirmed failures with a matching error result show a bounded, terminal-safe si
 
 `truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix, with elapsed time subdued. Live running TUI headers show a one-cell Braille spinner at 100 ms intervals; its timer advances only while at least one running marker is visible, and replay and terminal rows are static.
 
-A tool preview contains `title`, `message` (plain text), `max_lines` (1–32 visual rows), and `kind` (`status`, `thinking`, `answer`, or `tool`). The producer keeps the combined title prefix and message tail within 4096 UTF-8 bytes. Previews are revisioned replacements, never synthetic raw chunks, and are cleared on settlement, cancellation, or ownership loss.
+A tool preview contains `title`, `message` (plain text), `max_lines` (1–32 visual rows), and `kind` (`status`, `thinking`, `answer`, or `tool`). The producer keeps the combined title prefix and message tail within 4096 Unicode scalar values. Previews are revisioned replacements, never synthetic raw chunks, and are cleared on settlement, cancellation, or ownership loss.
 
 Clients use different colors for title and message, prioritize the single-line title, and truncate only its end with an ellipsis if necessary. The wrapped message keeps its latest rows within `max_lines`, marking a clipped beginning with an ellipsis. Insert `: ` only between a visible title and visible message text; if no message fits, show only the title. Apply this at the client's width.
 
@@ -251,13 +251,13 @@ A tool may implement the optional deterministic callback `Tool::render_result(&s
 
 Nonempty Markdown renders below the tool in a four-sided frame spanning the transcript width, with one space inside each vertical border where space permits. The header sits in the top edge: the corner replaces the status glyph, the title aligns with unframed titles after their glyph and space, and one space separates header text from each rule where width permits. Status colors apply to text only; corners and rules use the neutral frame color. Tools without a result are unframed.
 
-Sanitize previews and Markdown, and wrap result bodies within the inset inside the frame (`PROTO-API-13`). Unframed transcript rows preserve the outer transcript inset. Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary, identical live and restored. Frames are local paint only and never alter history, Plain output, or daemon events.
+Sanitize previews and Markdown, and wrap result bodies within the inset inside the frame (`PROTO-API-13`). Unframed transcript rows preserve the outer transcript inset. Rendered Markdown is limited to 65536 Unicode scalar values including an explicit `[truncated]` omission marker, identical live and restored. Frames are local paint only and never alter history, Plain output, or daemon events.
 
-`ToolResultDisplay` carries Markdown, an optional `max_lines` visual-row hint, an optional `header_suffix`, and an optional `failure_reason`. `result_max_lines` applies only with Markdown and is advisory, never a server-side cut; `result_header_suffix` is terminal-safe single-line text of at most 256 UTF-8 bytes at the very end of the header and may stand alone with empty Markdown. `failure_reason` is an optional tool-owned reason honored only for confirmed failures and never rendered as Markdown or the header suffix.
+`ToolResultDisplay` carries Markdown, an optional `max_lines` visual-row hint, an optional `header_suffix`, and an optional `failure_reason`. `result_max_lines` applies only with Markdown and is advisory, never a server-side cut; `result_header_suffix` is terminal-safe single-line text of at most 256 Unicode scalar values at the very end of the header and may stand alone with empty Markdown. `failure_reason` is honored only for confirmed failures and never rendered as Markdown or the header suffix.
 
 `[frontend.cli].tool_result_mode` is TUI-only and hot-reloadable: `hidden` suppresses final result frames, `brief` (default) keeps leading wrapped visual rows within the provider hint (default 4, with a visible omission marker on overflow), and `full` shows all available rows. Borders and headers do not count. `show_tool_output` remains the master visibility switch.
 
-`brief` counts visual wrapped rows, not source lines or bytes; `result_max_lines` is advisory. Rendered Markdown keeps the 64 KiB byte cap with its `[truncated]` marker at a UTF-8 boundary, identical live and restored. Changes reproject retained and live results across sessions and child inspectors, while explicit `/tools` detail remains available.
+`brief` counts visual wrapped rows, not source lines or characters; `result_max_lines` is advisory. Rendered Markdown keeps the 65536-character cap with its `[truncated]` marker, identical live and restored. Changes reproject retained and live results across sessions and child inspectors, while explicit `/tools` detail remains available.
 
 In the TUI, `/toolresult [hidden|brief|full]` chooses a mode or cycles hidden → brief → full → hidden until a newer effective configuration version; it is never persisted, and invalid arguments change nothing. Plain CLI and daemon do not use it.
 

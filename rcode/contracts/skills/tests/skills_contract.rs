@@ -521,7 +521,7 @@ fn expected_budget_result(
         (&left.id, &left.source.source_id).cmp(&(&right.id, &right.source.source_id))
     });
     loop {
-        if render_catalog(&entries, &omitted).len() <= bound {
+        if render_catalog(&entries, &omitted).chars().count() <= bound {
             sort_omitted(&mut omitted);
             return Some((entries, omitted));
         }
@@ -610,7 +610,7 @@ fn registry_registration_revisions_and_publication() {
         empty,
         SkillCatalogSnapshot {
             generation: 0,
-            configured_byte_budget: usize::MAX,
+            configured_char_budget: usize::MAX,
             entries: Vec::new(),
             omitted: Vec::new(),
         }
@@ -636,7 +636,7 @@ fn registry_registration_revisions_and_publication() {
         .unwrap();
     let snapshot = registry.catalog(&scope, None).unwrap();
     assert_eq!(snapshot.generation, 1);
-    assert_eq!(snapshot.configured_byte_budget, 4096);
+    assert_eq!(snapshot.configured_char_budget, 4096);
     let ids: Vec<&str> = snapshot
         .entries
         .iter()
@@ -839,7 +839,7 @@ fn registry_idempotent_and_changed_version_publication_is_atomic() {
         .unwrap();
     let second = registry.catalog(&scope, None).unwrap();
     assert_eq!(second.generation, first.generation + 1);
-    assert_eq!(second.configured_byte_budget, 700);
+    assert_eq!(second.configured_char_budget, 700);
     assert_eq!(second.entries[0].version, ver("v1"));
     let second_body =
         block_on(registry.load_resource(&scope, &kid("alpha"), &SkillResourceKind::Body))
@@ -953,7 +953,7 @@ fn registry_ambiguous_cross_source_fails_closed() {
 }
 
 #[test]
-fn registry_catalog_rendered_budget_matches_canonical_bytes() {
+fn registry_catalog_rendered_budget_matches_canonical_chars() {
     let scope = scope();
     let registry = SkillRegistry::new();
     let registration = registry.register_source(sid("config")).unwrap();
@@ -979,7 +979,7 @@ fn registry_catalog_rendered_budget_matches_canonical_bytes() {
 
     let expected_items = vec![alpha.clone(), zeta.clone()];
     let full_rendered = render_catalog(&expected_items, &[]);
-    let full_budget = full_rendered.len();
+    let full_budget = full_rendered.chars().count();
 
     registry
         .replace_source(
@@ -992,11 +992,11 @@ fn registry_catalog_rendered_budget_matches_canonical_bytes() {
         .unwrap();
     let snapshot = registry.catalog(&scope, None).unwrap();
     assert_eq!(snapshot.generation, 1);
-    assert_eq!(snapshot.configured_byte_budget, full_budget);
+    assert_eq!(snapshot.configured_char_budget, full_budget);
     assert_eq!(snapshot.entries, expected_items);
     assert!(snapshot.omitted.is_empty());
-    assert_eq!(render_catalog(&snapshot.entries, &snapshot.omitted).len(), full_budget);
-    assert!(full_budget <= snapshot.configured_byte_budget);
+    assert_eq!(render_catalog(&snapshot.entries, &snapshot.omitted).chars().count(), full_budget);
+    assert!(full_budget <= snapshot.configured_char_budget);
 
     // A tight budget omits whole trailing entries without truncating descriptions.
     let tight_budget = full_budget - 1;
@@ -1010,7 +1010,7 @@ fn registry_catalog_rendered_budget_matches_canonical_bytes() {
         )
         .unwrap();
     let snapshot = registry.catalog(&scope, None).unwrap();
-    assert_eq!(snapshot.configured_byte_budget, tight_budget);
+    assert_eq!(snapshot.configured_char_budget, tight_budget);
     let expected = expected_budget_result(expected_items.clone(), Vec::new(), tight_budget).unwrap();
     assert_eq!(snapshot.entries, expected.0);
     assert_eq!(snapshot.omitted, expected.1);
@@ -1024,7 +1024,7 @@ fn registry_catalog_rendered_budget_matches_canonical_bytes() {
             reason: SkillOmissionReason::BudgetExceeded,
         }]
     );
-    assert!(render_catalog(&snapshot.entries, &snapshot.omitted).len() <= tight_budget);
+    assert!(render_catalog(&snapshot.entries, &snapshot.omitted).chars().count() <= tight_budget);
 
     // Omitting all entries still counts both BudgetExceeded diagnostics.
     let all_omitted_rendered = render_catalog(
@@ -1042,7 +1042,7 @@ fn registry_catalog_rendered_budget_matches_canonical_bytes() {
             },
         ],
     );
-    let minimal_with_diagnostics = all_omitted_rendered.len();
+    let minimal_with_diagnostics = all_omitted_rendered.chars().count();
     registry
         .replace_source(
             &registration,
@@ -1080,7 +1080,7 @@ fn registry_catalog_caller_cap_only_narrows_and_configured_budget_is_tightest() 
 
     let item_a = metadata("alpha", "s-a", true, "v1");
     let item_b = metadata("beta", "s-b", true, "v1");
-    let full_len = render_catalog(&[item_a.clone(), item_b.clone()], &[]).len();
+    let full_len = render_catalog(&[item_a.clone(), item_b.clone()], &[]).chars().count();
     assert!(full_len > 100);
 
     registry
@@ -1104,13 +1104,13 @@ fn registry_catalog_caller_cap_only_narrows_and_configured_budget_is_tightest() 
 
     // Tightest configured bound is reported; a larger caller cap never widens it.
     let snapshot = registry.catalog(&scope, Some(usize::MAX)).unwrap();
-    assert_eq!(snapshot.configured_byte_budget, 50_000);
+    assert_eq!(snapshot.configured_char_budget, 50_000);
     assert_eq!(snapshot.entries.len(), 2);
 
     // Smaller caller cap narrows the effective bound while the snapshot keeps the configured one.
     let cap = full_len - 1;
     let snapshot = registry.catalog(&scope, Some(cap)).unwrap();
-    assert_eq!(snapshot.configured_byte_budget, 50_000);
+    assert_eq!(snapshot.configured_char_budget, 50_000);
     let expected = expected_budget_result(vec![item_a.clone(), item_b.clone()], Vec::new(), cap)
         .unwrap();
     assert_eq!(snapshot.entries, expected.0);
@@ -1128,7 +1128,7 @@ fn registry_catalog_caller_cap_only_narrows_and_configured_budget_is_tightest() 
         )
         .unwrap();
     let snapshot = registry.catalog(&scope, Some(usize::MAX)).unwrap();
-    assert_eq!(snapshot.configured_byte_budget, small_configured);
+    assert_eq!(snapshot.configured_char_budget, small_configured);
     assert_eq!(snapshot.entries, vec![item_a.clone()]);
     assert_eq!(
         snapshot.omitted,
@@ -1142,13 +1142,13 @@ fn registry_catalog_caller_cap_only_narrows_and_configured_budget_is_tightest() 
     // Unregistering sources restores the tightest remaining configured bound.
     registry.unregister_source(&second).unwrap();
     let snapshot = registry.catalog(&scope, Some(usize::MAX)).unwrap();
-    assert_eq!(snapshot.configured_byte_budget, small_configured);
+    assert_eq!(snapshot.configured_char_budget, small_configured);
     assert_eq!(snapshot.entries, vec![item_a]);
     assert!(snapshot.omitted.is_empty());
 
     registry.unregister_source(&first).unwrap();
     let snapshot = registry.catalog(&scope, None).unwrap();
-    assert_eq!(snapshot.configured_byte_budget, usize::MAX);
+    assert_eq!(snapshot.configured_char_budget, usize::MAX);
     assert!(snapshot.entries.is_empty());
     assert!(snapshot.omitted.is_empty());
 }
@@ -1261,7 +1261,7 @@ fn registry_budget_orders_ambiguous_and_budget_diagnostics_deterministically() {
             },
         ]
     );
-    assert!(render_catalog(&snapshot.entries, &snapshot.omitted).len() <= bound);
+    assert!(render_catalog(&snapshot.entries, &snapshot.omitted).chars().count() <= bound);
 }
 
 #[test]
@@ -2272,7 +2272,7 @@ fn config_availability_gates_callbacks_and_preserves_sources_across_reenable() {
     let extension_calls_before = extension_calls.load(Ordering::SeqCst);
     let disabled_snapshot = registry.catalog(&scope, None).unwrap();
     assert_eq!(disabled_snapshot.generation, enabled_snapshot.generation + 1);
-    assert_eq!(disabled_snapshot.configured_byte_budget, 4096);
+    assert_eq!(disabled_snapshot.configured_char_budget, 4096);
     assert!(disabled_snapshot.entries.is_empty());
     assert!(disabled_snapshot.omitted.is_empty());
     assert_eq!(gate.calls(), gate_calls_before);
@@ -2434,9 +2434,9 @@ fn disabled_catalog_enforces_effective_empty_envelope_budget() {
         )
         .unwrap();
 
-    let empty_len = render_catalog(&[], &[]).len();
+    let empty_len = render_catalog(&[], &[]).chars().count();
     let full = registry.catalog(&scope, None).unwrap();
-    assert_eq!(full.configured_byte_budget, usize::MAX);
+    assert_eq!(full.configured_char_budget, usize::MAX);
     assert!(full.entries.is_empty());
     assert!(full.omitted.is_empty());
 

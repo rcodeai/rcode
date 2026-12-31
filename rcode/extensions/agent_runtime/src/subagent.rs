@@ -2859,7 +2859,7 @@ pub(crate) fn resume_child_workspace_policy(
         base_directory: parent.base_directory.clone(),
         workspace_root: effective_root.output,
         default_timeout_ms: parent.default_timeout_ms.min(original.default_timeout_ms),
-        max_output_bytes: parent.max_output_bytes.min(original.max_output_bytes),
+        max_output_chars: parent.max_output_chars.min(original.max_output_chars),
         shell: parent.shell.clone(),
         files: parent.files.clone(),
         virtual_files: parent.virtual_files.clone(),
@@ -2901,7 +2901,7 @@ fn narrow_child_workspace_policy(
         base_directory: parent.base_directory.clone(),
         workspace_root: parent.workspace_root.clone(),
         default_timeout_ms: parent.default_timeout_ms,
-        max_output_bytes: parent.max_output_bytes,
+        max_output_chars: parent.max_output_chars,
         shell: parent.shell.clone(),
         files: parent.files.clone(),
         virtual_files: parent.virtual_files.clone(),
@@ -2937,7 +2937,7 @@ mod resume_workspace_policy_tests {
         root: &str,
         ancestors: &[&str],
         default_timeout_ms: u64,
-        max_output_bytes: usize,
+        max_output_chars: usize,
         shell: ShellPolicy,
     ) -> WorkspacePolicy {
         WorkspacePolicy {
@@ -2949,7 +2949,7 @@ mod resume_workspace_policy_tests {
             base_directory: base.map(PathBuf::from),
             workspace_root: PathBuf::from(root),
             default_timeout_ms,
-            max_output_bytes,
+            max_output_chars,
             shell,
             files: FilePolicy::default(),
             virtual_files: Default::default(),
@@ -2961,7 +2961,7 @@ mod resume_workspace_policy_tests {
         root: &str,
         ancestors: &[&str],
         default_timeout_ms: u64,
-        max_output_bytes: usize,
+        max_output_chars: usize,
     ) -> WorkspaceCeiling {
         WorkspaceCeiling {
             ancestor_roots: ancestors
@@ -2972,7 +2972,7 @@ mod resume_workspace_policy_tests {
             base_directory: base.map(PathBuf::from),
             workspace_root: PathBuf::from(root),
             default_timeout_ms,
-            max_output_bytes,
+            max_output_chars,
             allowed_commands: vec!["legacy".to_string()],
         }
     }
@@ -3001,7 +3001,7 @@ mod resume_workspace_policy_tests {
             &[PathBuf::from("."), PathBuf::from("/workspace/project")]
         );
         assert_eq!(resumed.default_timeout_ms, 5_000);
-        assert_eq!(resumed.max_output_bytes, 1_024);
+        assert_eq!(resumed.max_output_chars, 1_024);
         assert_eq!(resumed.shell, parent.shell);
     }
 
@@ -3102,7 +3102,7 @@ mod resume_workspace_policy_tests {
         );
         assert!(!resumed.ancestor_roots.contains(&resumed.workspace_root));
         assert_eq!(resumed.default_timeout_ms, 7_000);
-        assert_eq!(resumed.max_output_bytes, 2_000);
+        assert_eq!(resumed.max_output_chars, 2_000);
         assert_eq!(resumed.shell, parent.shell);
         assert_eq!(resumed.files, parent.files);
     }
@@ -3224,7 +3224,7 @@ mod resume_workspace_policy_tests {
             .expect("resumed policy");
         assert_eq!(narrowed.workspace_root, PathBuf::from("/workspace/project"));
         assert_eq!(narrowed.default_timeout_ms, 5_000);
-        assert_eq!(narrowed.max_output_bytes, 2_000);
+        assert_eq!(narrowed.max_output_chars, 2_000);
         assert_eq!(narrowed.shell, parent.shell);
         assert_eq!(narrowed.files, parent_files);
     }
@@ -3247,7 +3247,7 @@ mod resume_workspace_policy_tests {
         assert!(narrowed.ancestor_roots.is_empty());
         assert_eq!(narrowed.base_directory, parent.base_directory);
         assert_eq!(narrowed.default_timeout_ms, parent.default_timeout_ms);
-        assert_eq!(narrowed.max_output_bytes, parent.max_output_bytes);
+        assert_eq!(narrowed.max_output_chars, parent.max_output_chars);
         assert_eq!(narrowed.shell, parent.shell);
         assert_eq!(narrowed.files, parent.files);
     }

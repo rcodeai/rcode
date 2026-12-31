@@ -761,7 +761,7 @@ async fn hashline_partial_read_credits_only_complete_lines() {
     write(&workspace.join("long.txt"), &content);
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "edit_mode": "hashline", "max_output_bytes": 256 }),
+        json!({ "edit_mode": "hashline", "max_output_chars": 256 }),
     ))
     .await;
     let caller = caller(&root);

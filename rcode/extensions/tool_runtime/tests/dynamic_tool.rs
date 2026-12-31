@@ -403,7 +403,7 @@ async fn dynamic_tool_dispatches_live_overlay_addition_through_effective_pipelin
         .expect("policy captured");
     assert_eq!(observed_policy.workspace_root, workspace);
     assert_eq!(observed_policy.default_timeout_ms, 5_000);
-    assert_eq!(observed_policy.max_output_bytes, 4_096);
+    assert_eq!(observed_policy.max_output_chars, 4_096);
     assert_eq!(
         *before_log.lock().expect("before log"),
         vec!["overlay_target:explicit".to_string()]
@@ -1110,8 +1110,8 @@ async fn workspace_context_provider_is_registered_summarizes_policy_and_respects
         .is_empty());
 
     let budget = PromptBudget {
-        max_static_bytes: Some(1),
-        max_volatile_bytes: Some(1),
+        max_static_chars: Some(1),
+        max_volatile_chars: Some(1),
     };
     let composed = SystemPromptRegistry::compose(sections, &budget);
     assert!(composed.static_prefix.is_none());

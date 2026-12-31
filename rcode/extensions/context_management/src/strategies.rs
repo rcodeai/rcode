@@ -179,7 +179,7 @@ fn reference_index(
     }
     let decoded = files::decode_ref(reference, scope)?;
     match decoded.kind {
-        's' => files::resolve_source_reference(canonical, scope, reference),
+        's' | 'c' => files::resolve_source_reference(canonical, scope, reference),
         'r' => {
             let derived = decoded.id.as_ref().filter(|id| !id.as_str().is_empty())
                 .ok_or_else(|| error("invalid replacement reference"))?;

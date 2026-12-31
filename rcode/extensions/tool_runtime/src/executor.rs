@@ -61,7 +61,7 @@ fn stage_inline_capture(
     presentation: &ToolPresentationHandle,
     capture: &CaptureGuard,
     inline_scope: &Scope,
-    max_output_bytes: usize,
+    max_output_chars: usize,
 ) {
     if !presentation.is_enrolled() || !capture.has_pending_capture() {
         return;
@@ -79,7 +79,7 @@ fn stage_inline_capture(
                     &action_scope,
                     action_grant,
                     &mut result,
-                    max_output_bytes,
+                    max_output_chars,
                 )
                 .await;
             result
@@ -2024,7 +2024,7 @@ impl ToolRuntimeExecutor {
                             &call.name,
                             format!("failed to read session metadata: {error}"),
                             started,
-                            workspace_policy.max_output_bytes,
+                            workspace_policy.max_output_chars,
                             ToolPresentationStatus::Failed,
                         )
                         .await;
@@ -2043,7 +2043,7 @@ impl ToolRuntimeExecutor {
                         &call.name,
                         error.to_string(),
                         started,
-                        workspace_policy.max_output_bytes,
+                        workspace_policy.max_output_chars,
                         ToolPresentationStatus::Failed,
                     )
                     .await;
@@ -2120,7 +2120,7 @@ impl ToolRuntimeExecutor {
                             &call.name,
                             error.to_string(),
                             started,
-                            workspace_policy.max_output_bytes,
+                            workspace_policy.max_output_chars,
                             ToolPresentationStatus::Failed,
                         )
                         .await;
@@ -2145,7 +2145,7 @@ impl ToolRuntimeExecutor {
             let work_tool = Arc::clone(&tool);
             let work_read_credit_state = read_credit_state.clone();
             let work_read_credit_mode = read_credit_mode;
-            let max_output_bytes = workspace_policy.max_output_bytes;
+            let max_output_chars = workspace_policy.max_output_chars;
             let inline_scope = scope.clone();
             let capture = CaptureGuard::new(
                 scope,
@@ -2193,7 +2193,7 @@ impl ToolRuntimeExecutor {
                                     .finalize_managed(
                                         &delivery_scope,
                                         &mut result,
-                                        max_output_bytes,
+                                        max_output_chars,
                                         Some(budget),
                                     )
                                     .await;
@@ -2204,7 +2204,7 @@ impl ToolRuntimeExecutor {
                                     .finalize_managed(
                                         &delivery_inline_scope,
                                         &mut result,
-                                        max_output_bytes,
+                                        max_output_chars,
                                         None,
                                     )
                                     .await;
@@ -2245,7 +2245,7 @@ impl ToolRuntimeExecutor {
                                 &presentation,
                                 &capture,
                                 &inline_scope,
-                                max_output_bytes,
+                                max_output_chars,
                             );
                         }
                         let meta = work_meta
@@ -2286,7 +2286,7 @@ impl ToolRuntimeExecutor {
                         &call.name,
                         error.to_string(),
                         started,
-                        max_output_bytes,
+                        max_output_chars,
                         status,
                     )
                     .await
@@ -2473,7 +2473,7 @@ impl ToolRuntimeExecutor {
                         &call.name,
                         body,
                         started,
-                        workspace_policy.max_output_bytes,
+                        workspace_policy.max_output_chars,
                         feedback,
                         ToolPresentationStatus::Failed,
                     )
@@ -2498,7 +2498,7 @@ impl ToolRuntimeExecutor {
                         &call.name,
                         error.to_string(),
                         started,
-                        workspace_policy.max_output_bytes,
+                        workspace_policy.max_output_chars,
                         status,
                     )
                     .await;
@@ -2515,10 +2515,10 @@ impl ToolRuntimeExecutor {
         if capture.enabled()
             && !virtual_result
             && !output.is_empty()
-            && output.len() > workspace_policy.max_output_bytes
+            && crate::char_prefix(&output, workspace_policy.max_output_chars).len() < output.len()
         {
             let (bounded, truncated) =
-                capture.stage_and_bound(output, workspace_policy.max_output_bytes);
+                capture.stage_and_bound(output, workspace_policy.max_output_chars);
             output = bounded;
             staged_truncated = truncated;
         }
@@ -2534,7 +2534,7 @@ impl ToolRuntimeExecutor {
             result.is_error = tool.output_is_error(&result.output);
             result.truncated = tool.output_truncated(&result.output);
         } else {
-            result = output::cap_result(result, workspace_policy.max_output_bytes);
+            result = output::cap_result(result, workspace_policy.max_output_chars);
             result.truncated |= read_clipped | staged_truncated;
         }
         let authoritative_result = result.clone();
@@ -2552,6 +2552,9 @@ impl ToolRuntimeExecutor {
         // Compare before the post-hook cap so an expanded rewrite that is bounded back to the
         // original bytes still counts as an actual hook change.
         let after_rewritten = after.result != authoritative_result;
+        if after.result.output == authoritative_result.output {
+            after.result.truncated |= authoritative_result.truncated;
+        }
         if after_rewritten || after.result.is_error {
             after.result.images.clear();
         } else {
@@ -2573,7 +2576,7 @@ impl ToolRuntimeExecutor {
                     &authoritative_result.name,
                     format!("tool.after_execute hook failed: {error}"),
                     started,
-                    workspace_policy.max_output_bytes,
+                    workspace_policy.max_output_chars,
                     ToolPresentationStatus::Failed,
                 )
                 .await;
@@ -2588,9 +2591,9 @@ impl ToolRuntimeExecutor {
         }
         // Re-apply the cap so a post-processing hook can never expand output past policy.
         let (mut result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
-            virtual_output::settle_result(&authoritative_result, &after.result, workspace_policy.max_output_bytes)
+            virtual_output::settle_result(&authoritative_result, &after.result, workspace_policy.max_output_chars)
         } else {
-            (output::cap_result(after.result, workspace_policy.max_output_bytes), false)
+            (output::cap_result(after.result, workspace_policy.max_output_chars), false)
         };
         result.truncated |= read_clipped;
         if bridge_target_name.is_some() {
@@ -2620,11 +2623,11 @@ impl ToolRuntimeExecutor {
                 &presentation,
                 &capture,
                 scope,
-                workspace_policy.max_output_bytes,
+                workspace_policy.max_output_chars,
             );
         } else {
             capture
-                .finalize_result(scope, &mut result, workspace_policy.max_output_bytes)
+                .finalize_result(scope, &mut result, workspace_policy.max_output_chars)
                 .await;
         }
         self.publish_completed(
@@ -2671,7 +2674,7 @@ impl ToolRuntimeExecutor {
         capture: CaptureGuard,
     ) -> ToolCallResult {
         capture.observe_scope(&scope);
-        let max_output_bytes = policy.max_output_bytes;
+        let max_output_chars = policy.max_output_chars;
         let default_timeout_ms = policy.default_timeout_ms;
         let wait_execution_id = presentation.snapshot().execution_id;
         let mut wait_receipt_guard =
@@ -2812,9 +2815,9 @@ impl ToolRuntimeExecutor {
                 if capture.enabled()
                     && !virtual_result
                     && !output.is_empty()
-                    && output.len() > max_output_bytes
+                    && crate::char_prefix(&output, max_output_chars).len() < output.len()
                 {
-                    let (bounded, truncated) = capture.stage_and_bound(output, max_output_bytes);
+                    let (bounded, truncated) = capture.stage_and_bound(output, max_output_chars);
                     output = bounded;
                     staged_truncated = truncated;
                 }
@@ -2830,7 +2833,7 @@ impl ToolRuntimeExecutor {
                     result.is_error = tool.output_is_error(&result.output);
                     result.truncated = tool.output_truncated(&result.output);
                 } else {
-                    result = output::cap_result(result, max_output_bytes);
+                    result = output::cap_result(result, max_output_chars);
                     result.truncated |= read_clipped | staged_truncated;
                 }
                 let authoritative_result = result.clone();
@@ -2847,6 +2850,9 @@ impl ToolRuntimeExecutor {
                 // Compare before the post-hook cap so an expanded rewrite that is bounded back to
                 // the original bytes still counts as an actual hook change.
                 let after_rewritten = after.result != authoritative_result;
+                if after.result.output == authoritative_result.output {
+                    after.result.truncated |= authoritative_result.truncated;
+                }
                 if after_rewritten || after.result.is_error {
                     after.result.images.clear();
                 } else {
@@ -2861,7 +2867,7 @@ impl ToolRuntimeExecutor {
                     capture.discard();
                     extra.discard();
                     let message = format!("tool.after_execute hook failed: {error}");
-                    let (message, truncated) = output::truncate(message, max_output_bytes);
+                    let (message, truncated) = output::truncate(message, max_output_chars);
                     trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                     let result = ToolCallResult {
                         call_id,
@@ -2886,9 +2892,9 @@ impl ToolRuntimeExecutor {
                     }
                     // Re-apply the cap so a post-processing hook can never expand output.
                     let (mut result, virtual_replaced) = if virtual_result && tool.preserve_output(&authoritative_result.output) {
-                        virtual_output::settle_result(&authoritative_result, &after.result, max_output_bytes)
+                        virtual_output::settle_result(&authoritative_result, &after.result, max_output_chars)
                     } else {
-                        (output::cap_result(after.result, max_output_bytes), false)
+                        (output::cap_result(after.result, max_output_chars), false)
                     };
                     result.truncated |= read_clipped;
                     result.call_id = call_id.clone();
@@ -2925,7 +2931,7 @@ impl ToolRuntimeExecutor {
                 read_credit.discard();
                 capture.discard();
                 extra.discard();
-                let (message, truncated) = output::truncate(body, max_output_bytes);
+                let (message, truncated) = output::truncate(body, max_output_chars);
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                 let result = ToolCallResult {
                     call_id,
@@ -2949,7 +2955,7 @@ impl ToolRuntimeExecutor {
                     _ => ToolPresentationStatus::Failed,
                 };
                 let (message, truncated) =
-                    output::truncate(error.to_string(), max_output_bytes);
+                    output::truncate(error.to_string(), max_output_chars);
                 trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
                 let result = ToolCallResult {
                     call_id,
@@ -3058,11 +3064,11 @@ impl ToolRuntimeExecutor {
         started: Instant,
         status: ToolPresentationStatus,
     ) -> (ToolCallResult, ToolPresentationStatus) {
-        let max_output_bytes = scope
+        let max_output_chars = scope
             .get_inherited(&keys::WORKSPACE_POLICY)
             .ok()
             .flatten()
-            .map(|policy| policy.max_output_bytes);
+            .map(|policy| policy.max_output_chars);
         self.reject_with_cap(
             scope,
             caller,
@@ -3071,7 +3077,7 @@ impl ToolRuntimeExecutor {
             tool_name,
             message,
             started,
-            max_output_bytes,
+            max_output_chars,
             ToolFeedback::Standard,
             status,
         )
@@ -3080,7 +3086,7 @@ impl ToolRuntimeExecutor {
 
     /// Rejects a failure after the call captured its admitted `WorkspacePolicy`.
     ///
-    /// The captured `max_output_bytes` is used even if the root policy is reloaded while the
+    /// The captured `max_output_chars` is used even if the root policy is reloaded while the
     /// call is in flight.
     ///
     /// Spec: TOOL-API-04, TOOL-ACC-04, TOOL-ACC-05
@@ -3093,7 +3099,7 @@ impl ToolRuntimeExecutor {
         tool_name: &str,
         message: String,
         started: Instant,
-        max_output_bytes: usize,
+        max_output_chars: usize,
         status: ToolPresentationStatus,
     ) -> (ToolCallResult, ToolPresentationStatus) {
         self.reject_with_cap(
@@ -3104,7 +3110,7 @@ impl ToolRuntimeExecutor {
             tool_name,
             message,
             started,
-            Some(max_output_bytes),
+            Some(max_output_chars),
             ToolFeedback::Standard,
             status,
         )
@@ -3119,7 +3125,7 @@ impl ToolRuntimeExecutor {
         tool_name: &str,
         message: String,
         started: Instant,
-        max_output_bytes: usize,
+        max_output_chars: usize,
         feedback: ToolFeedback,
         status: ToolPresentationStatus,
     ) -> (ToolCallResult, ToolPresentationStatus) {
@@ -3131,7 +3137,7 @@ impl ToolRuntimeExecutor {
             tool_name,
             message,
             started,
-            Some(max_output_bytes),
+            Some(max_output_chars),
             feedback,
             status,
         )
@@ -3150,15 +3156,15 @@ impl ToolRuntimeExecutor {
         tool_name: &str,
         message: String,
         started: Instant,
-        max_output_bytes: Option<usize>,
+        max_output_chars: Option<usize>,
         feedback: ToolFeedback,
         status: ToolPresentationStatus,
     ) -> (ToolCallResult, ToolPresentationStatus) {
         release_bgtask_wait_receipt(scope, &presentation.snapshot().execution_id);
         // TOOL-API-04 / TOOL-ACC-04: error results are tool output too. Apply the effective
         // output cap and report truncation accurately instead of letting an error bypass it.
-        let (message, truncated) = match max_output_bytes {
-            Some(max_output_bytes) => output::truncate(message, max_output_bytes),
+        let (message, truncated) = match max_output_chars {
+            Some(max_output_chars) => output::truncate(message, max_output_chars),
             None => (message, false),
         };
         trigger_tool_error(scope, caller, call_id, tool_name, &message)

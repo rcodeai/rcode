@@ -776,7 +776,7 @@ fn session_agent_and_turn_state_roundtrip() {
         base_directory: Some(PathBuf::from("/workspace/session")),
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 30_000,
-        max_output_bytes: 65_536,
+        max_output_chars: 65_536,
         shell: ShellPolicy {
             load_profile: false,
             load_bashrc: true,
@@ -896,7 +896,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         base_directory: Some(PathBuf::from("/workspace/session")),
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 1_000,
-        max_output_bytes: 4_096,
+        max_output_chars: 4_096,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
         virtual_files: Default::default(),
@@ -920,7 +920,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         base_directory: None,
         workspace_root: PathBuf::from("."),
         default_timeout_ms: 1_000,
-        max_output_bytes: 4_096,
+        max_output_chars: 4_096,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
         virtual_files: Default::default(),
@@ -941,7 +941,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         base_directory: None,
         workspace_root: PathBuf::from("nested/work"),
         default_timeout_ms: 1_000,
-        max_output_bytes: 4_096,
+        max_output_chars: 4_096,
         shell: ShellPolicy::default(),
         files: FilePolicy::default(),
         virtual_files: Default::default(),
@@ -1035,7 +1035,7 @@ fn file_policy_rules_use_snake_case_defaults_and_reject_unknown_fields() {
         "ancestor_roots": [],
         "workspace_root": ".",
         "default_timeout_ms": 1_000,
-        "max_output_bytes": 4_096,
+        "max_output_chars": 4_096,
         "shell": {}
     });
     let decoded: WorkspacePolicy =

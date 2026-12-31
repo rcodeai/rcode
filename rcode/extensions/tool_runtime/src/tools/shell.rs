@@ -17,7 +17,7 @@ use rcode_protocol::{
     validate_tool_description, ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPreview,
     ToolPreviewKind, ToolResultDisplay, WorkspacePolicy, PRIVATE_RESULT_MAX_BYTES,
-    TOOL_DESCRIPTION_ARGUMENT, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+    TOOL_DESCRIPTION_ARGUMENT, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -187,7 +187,7 @@ impl ShellTool {
             .await?;
             let captured = capture_output(
                 &mut child,
-                workspace_policy.max_output_bytes,
+                workspace_policy.max_output_chars,
                 scope,
                 identity.as_ref(),
                 call_id.as_deref(),
@@ -237,20 +237,11 @@ async fn capture_output<'a>(
         std::io::Error::new(ErrorKind::Other, "shell stderr pipe is unavailable")
     })?;
 
-    // Private result capture retains the full visible text before the output budget cut loses
-    // bytes; otherwise capture keeps the historical budget plus one truncation-detection byte.
+    // Private result storage remains byte bounded; visible output is bounded in scalars.
     let private_capture = crate::private_capture::enabled();
-    let retain_limit = if private_capture {
-        PRIVATE_RESULT_MAX_BYTES.max(cap.saturating_add(1))
-    } else {
-        cap.saturating_add(1)
-    };
     let visible_limit = cap.saturating_add(1);
-    let mut captured = CaptureBuffer::new(
-        retain_limit,
-        visible_limit,
-        cap.saturating_add(1),
-    );
+    let retain_limit = if private_capture { PRIVATE_RESULT_MAX_BYTES } else { 0 };
+    let mut captured = CaptureBuffer::new(retain_limit, visible_limit);
     let mut stdout_buffer = [0_u8; 8192];
     let mut stderr_buffer = [0_u8; 8192];
     let mut stdout_open = true;
@@ -270,7 +261,7 @@ async fn capture_output<'a>(
     let mut status = None;
     let mut drain_deadline = tokio::time::Instant::now();
     loop {
-        let capped = captured.collected.len() >= cap.saturating_add(1);
+        let capped = captured.chars >= visible_limit;
         if status.is_some()
             && ((!stdout_open && !stderr_open) || (!private_capture && capped))
         {
@@ -282,12 +273,7 @@ async fn capture_output<'a>(
                 // The worker supervisor has already terminated its process tree. A process
                 // outside that tree may still hold a pipe, so post-exit draining is bounded.
                 if child.denial().is_some() {
-                    let text = if private_capture {
-                        let bounded = captured.collected.len().min(cap.saturating_add(1));
-                        decode_output(captured.collected[..bounded].to_vec())
-                    } else {
-                        decode_output(captured.collected)
-                    };
+                    let text = crate::char_prefix(&captured.collected, visible_limit).to_owned();
                     return Ok((text, status.expect("status recorded")));
                 }
                 drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
@@ -308,92 +294,92 @@ async fn capture_output<'a>(
 
     let drained = !stdout_open && !stderr_open;
     if let Some(emitter) = emitter.as_mut() {
-        emitter
-            .finish(
-                stdout_open
-                    || stderr_open
-                    || captured.collected.len() >= cap.saturating_add(1),
-            )
-            .await;
+        emitter.finish(!drained || captured.chars >= visible_limit).await;
     }
 
     let status = status.expect("worker wait completed");
-    if !private_capture {
-        return Ok((decode_output(captured.collected), status));
+    if private_capture && status.success() && captured.chars > cap {
+        let returned = crate::char_prefix(&captured.collected, visible_limit).to_owned();
+        let complete = !captured.overflowed && drained;
+        crate::private_capture::stage_shell(captured.collected, complete);
+        return Ok((returned, status));
     }
-
-    if !status.success() {
-        let bounded = captured.collected.len().min(cap.saturating_add(1));
-        return Ok((
-            decode_output(captured.collected[..bounded].to_vec()),
-            status,
-        ));
-    }
-    let raw_over_budget = captured.collected.len() > cap;
-    let bounded = raw_over_budget.then(|| {
-        decode_output(captured.collected[..cap.saturating_add(1)].to_vec())
-    });
-    let complete = !captured.overflowed && drained;
-    let full = decode_output(captured.collected);
-    let over_budget = full.len() > cap;
-    let text = if over_budget {
-        let returned = match bounded {
-            Some(text) => text,
-            None => full.clone(),
-        };
-        crate::private_capture::stage_shell(full, complete);
-        returned
-    } else {
-        full
-    };
+    let text = crate::char_prefix(&captured.collected, visible_limit).to_owned();
     Ok((text, status))
 }
-
-/// Bounded byte accumulator for one shell call's merged stdout/stderr stream.
+ 
+/// Bounded decoded accumulator for one shell call's merged stdout/stderr stream.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-04, PROTO-API-16
 struct CaptureBuffer {
-    collected: Vec<u8>,
+    collected: String,
     retain_limit: usize,
     visible_limit: usize,
+    chars: usize,
     overflowed: bool,
+    stdout: Utf8Stream,
+    stderr: Utf8Stream,
 }
 
 impl CaptureBuffer {
-    fn new(retain_limit: usize, visible_limit: usize, initial_capacity: usize) -> Self {
+    fn new(retain_limit: usize, visible_limit: usize) -> Self {
         Self {
-            collected: Vec::with_capacity(initial_capacity),
+            collected: String::new(),
             retain_limit,
             visible_limit,
+            chars: 0,
             overflowed: false,
+            stdout: Utf8Stream::new(),
+            stderr: Utf8Stream::new(),
         }
     }
 
-    /// Retains bytes within the capture limit, marks any lost bytes, and feeds only the visible
-    /// prefix to the chunk emitter. Later bytes are drained without being stored.
     async fn push<'a>(
         &mut self,
         bytes: &[u8],
         emitter: &mut Option<ChunkEmitter<'a>>,
         stream: Stream,
     ) {
-        let room = self.retain_limit.saturating_sub(self.collected.len());
-        let taken = bytes.len().min(room);
-        if taken < bytes.len() {
-            self.overflowed = true;
+        let text = match stream {
+            Stream::Stdout => self.stdout.push(bytes),
+            Stream::Stderr => self.stderr.push(bytes),
+        };
+        self.push_text(&text, emitter, stream).await;
+    }
+
+    async fn push_text<'a>(&mut self, text: &str, emitter: &mut Option<ChunkEmitter<'a>>, stream: Stream) {
+        if let Some(emitter) = emitter.as_mut() {
+            emitter.emit(stream.label(), text).await;
         }
-        let visible_before = self.collected.len().min(self.visible_limit);
-        self.collected.extend_from_slice(&bytes[..taken]);
-        let visible_after = self.collected.len().min(self.visible_limit);
-        if visible_after > visible_before {
-            if let Some(emitter) = emitter.as_mut() {
-                emitter
-                    .push(stream, &self.collected[visible_before..visible_after])
-                    .await;
+        // Once a scalar is omitted, retain no later text: private capture must be a prefix.
+        if self.overflowed {
+            return;
+        }
+        let visible = crate::char_prefix(text, self.visible_limit.saturating_sub(self.chars));
+        let mut end = visible.len();
+        let room = self.retain_limit.saturating_sub(self.collected.len());
+        if room > end {
+            end = room.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
             }
+        }
+        self.chars = self.chars.saturating_add(text[..end].chars().count());
+        self.collected.push_str(&text[..end]);
+        self.overflowed |= end < text.len();
+    }
+
+    async fn finish_stream<'a>(&mut self, emitter: &mut Option<ChunkEmitter<'a>>, stream: Stream) {
+        let tail = match stream {
+            Stream::Stdout => self.stdout.finish(),
+            Stream::Stderr => self.stderr.finish(),
+        };
+        if let Some(text) = tail {
+            self.push_text(&text, emitter, stream).await;
         }
     }
 }
+
 
 /// Appends up to the capture limit while still draining the pipe, feeding newly captured bytes
 /// to the chunk emitter; returns whether the stream is still open.
@@ -406,6 +392,7 @@ async fn absorb<'a>(
 ) -> std::io::Result<bool> {
     let read = read?;
     if read == 0 {
+        captured.finish_stream(emitter, stream).await;
         return Ok(false);
     }
     captured.push(&buffer[..read], emitter, stream).await;
@@ -428,7 +415,7 @@ impl Stream {
     }
 }
 
-/// Publishes captured reads while enforcing the call-wide UTF-8 chunk budget.
+/// Publishes decoded captured reads while enforcing the call-wide scalar chunk budget.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-04, CTR-EVT-01
 struct ChunkEmitter<'a> {
@@ -440,8 +427,7 @@ struct ChunkEmitter<'a> {
     emitted: usize,
     exhausted: bool,
     preview_message: String,
-    stdout: Utf8Stream,
-    stderr: Utf8Stream,
+    preview_chars: usize,
 }
 
 impl<'a> ChunkEmitter<'a> {
@@ -461,46 +447,26 @@ impl<'a> ChunkEmitter<'a> {
             emitted: 0,
             exhausted: false,
             preview_message: String::new(),
-            stdout: Utf8Stream::new(),
-            stderr: Utf8Stream::new(),
+            preview_chars: 0,
         }
     }
 
-    async fn push(&mut self, stream: Stream, bytes: &[u8]) {
-        if self.exhausted || bytes.is_empty() {
-            return;
-        }
-        let text = match stream {
-            Stream::Stdout => self.stdout.push(bytes),
-            Stream::Stderr => self.stderr.push(bytes),
-        };
-        if !text.is_empty() {
-            self.emit(stream.label(), text).await;
-        }
-    }
 
-    async fn emit(&mut self, stream: &'static str, text: String) {
+
+    async fn emit(&mut self, stream: &'static str, text: &str) {
         if self.exhausted || text.is_empty() {
             return;
         }
         let remaining = self.budget.saturating_sub(self.emitted);
-        let mut fit = remaining.min(text.len());
-        while fit > 0 && !text.is_char_boundary(fit) {
-            fit -= 1;
-        }
-        if fit == 0 {
+        let chunk = crate::char_prefix(text, remaining);
+        let truncated = chunk.len() < text.len();
+        self.emitted = self.emitted.saturating_add(chunk.chars().count());
+        if chunk.is_empty() {
             self.exhaust();
             return;
         }
-        let truncated = fit < text.len();
-        let chunk = if truncated {
-            text[..fit].to_string()
-        } else {
-            text
-        };
-        self.emitted = self.emitted.saturating_add(chunk.len());
         if let Some(presentation) = self.presentation {
-            append_preview_tail(&mut self.preview_message, &chunk);
+            append_preview_tail(&mut self.preview_message, &mut self.preview_chars, chunk);
             presentation.set_preview(Some(ToolPreview {
                 title: String::new(),
                 message: self.preview_message.clone(),
@@ -514,7 +480,7 @@ impl<'a> ChunkEmitter<'a> {
                 identity,
                 call_id,
                 stream,
-                chunk,
+                chunk.to_owned(),
                 self.presentation,
             )
             .await;
@@ -525,27 +491,14 @@ impl<'a> ChunkEmitter<'a> {
     }
 
     async fn finish(&mut self, capture_budget_cut: bool) {
-        if self.exhausted {
-            return;
-        }
         if capture_budget_cut {
             self.exhaust();
-            return;
-        }
-        if let Some(text) = self.stdout.finish() {
-            self.emit(Stream::Stdout.label(), text).await;
-        }
-        if !self.exhausted {
-            if let Some(text) = self.stderr.finish() {
-                self.emit(Stream::Stderr.label(), text).await;
-            }
         }
     }
 
     fn exhaust(&mut self) {
         self.exhausted = true;
-        self.stdout.discard();
-        self.stderr.discard();
+
     }
 }
 
@@ -617,27 +570,23 @@ impl Utf8Stream {
         }
     }
 
+    #[cfg(test)]
     fn discard(&mut self) {
         self.pending.clear();
     }
 }
 
-fn decode_output(collected: Vec<u8>) -> String {
-    match String::from_utf8(collected) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(&error.into_bytes()).into_owned(),
-    }
-}
 
-/// Keeps the command preview message as a UTF-8-bounded tail within the live preview budget.
-fn append_preview_tail(tail: &mut String, text: &str) {
+
+/// Keeps the command preview message as a scalar-bounded tail.
+fn append_preview_tail(tail: &mut String, count: &mut usize, text: &str) {
     tail.push_str(text);
-    if tail.len() > TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES {
-        let mut cut = tail.len() - TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
-        while cut < tail.len() && !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
+    *count = count.saturating_add(text.chars().count());
+    let excess = count.saturating_sub(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS);
+    if excess > 0 {
+        let cut = crate::char_prefix(tail, excess).len();
         tail.drain(..cut);
+        *count -= excess;
     }
 }
 
@@ -721,14 +670,64 @@ mod tests {
     #[tokio::test]
     async fn capture_buffer_bounds_retention_and_marks_overflow() {
         use super::{CaptureBuffer, Stream};
-        let mut buffer = CaptureBuffer::new(4, 2, 2);
+        let mut buffer = CaptureBuffer::new(4, 2);
         let mut emitter = None;
         buffer.push(b"abc", &mut emitter, Stream::Stdout).await;
-        assert_eq!(buffer.collected, b"abc");
+        assert_eq!(buffer.collected, "abc");
         assert!(!buffer.overflowed);
         buffer.push(b"def", &mut emitter, Stream::Stdout).await;
-        assert_eq!(buffer.collected, b"abcd");
+        assert_eq!(buffer.collected, "abcd");
         assert!(buffer.overflowed);
+    }
+
+    #[tokio::test]
+    async fn private_capture_stays_a_prefix_after_multibyte_overflow() {
+        use super::{CaptureBuffer, Stream};
+        let mut buffer = CaptureBuffer::new(4, 1);
+        let mut emitter = None;
+        buffer.push(b"ab", &mut emitter, Stream::Stdout).await;
+        buffer.push("🦀".as_bytes(), &mut emitter, Stream::Stdout).await;
+        buffer.push(b"cd", &mut emitter, Stream::Stderr).await;
+        assert_eq!(buffer.collected, "ab");
+        assert!(buffer.overflowed);
+    }
+
+    #[tokio::test]
+    async fn capture_counts_scalars_and_decodes_streams_independently() {
+        use super::{CaptureBuffer, Stream};
+        let mut buffer = CaptureBuffer::new(0, 4);
+        let mut emitter = None;
+        buffer.push(&[0xe2, 0x82], &mut emitter, Stream::Stdout).await;
+        buffer.push("🦀".as_bytes(), &mut emitter, Stream::Stderr).await;
+        buffer.push(&[0xac, 0xff], &mut emitter, Stream::Stdout).await;
+        buffer.push("界x".as_bytes(), &mut emitter, Stream::Stderr).await;
+        assert_eq!(buffer.collected, "🦀€�界");
+        assert_eq!(buffer.chars, 4);
+        assert!(buffer.overflowed);
+    }
+
+    #[tokio::test]
+    async fn capture_flushes_incomplete_utf8_at_stream_end() {
+        use super::{CaptureBuffer, Stream};
+        let mut buffer = CaptureBuffer::new(0, 3);
+        let mut emitter = None;
+        buffer.push(&[0xf0, 0x9f], &mut emitter, Stream::Stdout).await;
+        buffer.finish_stream(&mut emitter, Stream::Stdout).await;
+        buffer.push("é🦀z".as_bytes(), &mut emitter, Stream::Stderr).await;
+        assert_eq!(buffer.collected, "�é🦀");
+        assert!(buffer.overflowed);
+    }
+
+    #[test]
+    fn preview_tail_counts_unicode_scalars() {
+        use super::{append_preview_tail, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS};
+        let mut tail = String::new();
+        let mut count = 0;
+        append_preview_tail(&mut tail, &mut count, &"é".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS));
+        append_preview_tail(&mut tail, &mut count, "🦀");
+        assert_eq!(count, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS);
+        assert_eq!(tail.chars().count(), count);
+        assert!(tail.ends_with('🦀'));
     }
 
     #[test]

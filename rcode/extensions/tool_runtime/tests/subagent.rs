@@ -179,19 +179,19 @@ impl BgTaskOwner for BackgroundTaskOwner {
 }
 
 async fn setup(
-    max_output_bytes: usize,
+    max_output_chars: usize,
 ) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
     let (temp, root, spawner, extension) =
-        setup_with_custom(max_output_bytes, false).await;
+        setup_with_custom(max_output_chars, false).await;
     (temp, root, spawner, extension)
 }
 
 async fn setup_with_custom(
-    max_output_bytes: usize,
+    max_output_chars: usize,
     enable_custom_subagent: bool,
 ) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
     let (temp, root, _authority, spawner, extension) = setup_with_spawner(
-        max_output_bytes,
+        max_output_chars,
         enable_custom_subagent,
         Arc::new(SpawnerMock::default()),
     )
@@ -200,7 +200,7 @@ async fn setup_with_custom(
 }
 
 async fn setup_with_spawner<S: SubagentSpawner + 'static>(
-    max_output_bytes: usize,
+    max_output_chars: usize,
     enable_custom_subagent: bool,
     spawner: Arc<S>,
 ) -> (
@@ -218,7 +218,7 @@ async fn setup_with_spawner<S: SubagentSpawner + 'static>(
         section_with(
             &workspace,
             json!({
-                "max_output_bytes": max_output_bytes,
+                "max_output_chars": max_output_chars,
                 "enable_custom_subagent": enable_custom_subagent,
             }),
         ),
@@ -1498,7 +1498,7 @@ async fn spawn_output_full_child_id_roundtrips_into_resume_at_minimum_budget() {
 #[tokio::test]
 async fn background_spawn_and_resume_results_keep_full_child_id_at_minimum_budget() {
     // The background acknowledgement carries only the task ID; the transferred real result still
-    // carries the full pre-status child ID prefix under the minimum 256-byte output bound.
+    // carries the full pre-status child ID prefix under the minimum 256-character output bound.
     let (_temp, root, spawner, _extension) = setup(256).await;
     let caller = caller(&root);
     caller.set_local(&SUBAGENT_ERRORS, 0usize);
@@ -1938,7 +1938,7 @@ async fn in_flight_resume_keeps_sampled_limits_and_survives_disable_reload() {
     run.reload(config_document(section_with(
         &workspace,
         json!({
-            "max_output_bytes": 256,
+            "max_output_chars": 256,
             "enable_builtin_subagent_tool": false,
             "enable_custom_subagent": false,
         }),

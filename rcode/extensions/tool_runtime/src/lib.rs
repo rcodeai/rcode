@@ -25,6 +25,16 @@ mod tools;
 mod virtual_access;
 mod virtual_output;
 
+/// Returns at most `limit` Unicode scalar values without allocating.
+///
+/// Spec: TOOL-API-03
+pub(crate) fn char_prefix(text: &str, limit: usize) -> &str {
+    match text.char_indices().nth(limit) {
+        Some((boundary, _)) => &text[..boundary],
+        None => text,
+    }
+}
+
 pub use config::{EditMode, EditRule, ToolRuntimeConfig};
 pub use shell_config::ShellConfig;
 pub use shell_worker::dispatch_shell_worker;
@@ -792,7 +802,7 @@ mod tests {
                 "default_timeout_ms": 5_000,
                 "bgtask_auto_after_ms": 120_000,
                 "bgtask_wake_delay_ms": 5_000,
-                "max_output_bytes": 4_096,
+                "max_output_chars": 4_096,
                 "max_parallel_calls": 4,
                 "enable_builtin_fs": true,
                 "edit_mode": "sloppy",

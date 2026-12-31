@@ -380,7 +380,7 @@ async fn default_preview_uses_existing_scalar_cap_and_artifact_totals() {
     let content = "x".repeat(9_000);
     let (root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": 20_000 }),
+        json!({ "max_output_chars": 20_000 }),
     ))
     .await;
     let grant = Arc::new(TestGrant::default());
@@ -612,7 +612,7 @@ async fn affordable_explicit_range_is_exact_and_unaffordable_range_is_rejected()
 
     let (root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": 700 }),
+        json!({ "max_output_chars": 700 }),
     ))
     .await;
     let scope = caller_with_grant(&root, Arc::clone(&grant));
@@ -664,7 +664,7 @@ async fn explicit_range_whose_envelope_would_clip_is_rejected() {
 
     let (root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     ))
     .await;
     let scope = caller_with_grant(&root, Arc::clone(&grant));
@@ -675,12 +675,12 @@ async fn explicit_range_whose_envelope_would_clip_is_rejected() {
     });
     let full = read(&scope, arguments.clone()).await;
     assert!(!full.is_error, "{}", full.output);
-    let exact_len = full.output.len();
+    let exact_len = full.output.chars().count();
     assert!(exact_len > 0);
 
     let (tight_root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": exact_len - 1 }),
+        json!({ "max_output_chars": exact_len - 1 }),
     ))
     .await;
     let tight_scope = caller_with_grant(&tight_root, Arc::clone(&grant));
@@ -744,7 +744,7 @@ async fn forwarded_alias_uses_only_requested_locator_in_provenance_and_feedback(
     );
     let (root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     ))
     .await;
     register_alias(&root);
@@ -817,11 +817,11 @@ async fn forwarded_alias_uses_only_requested_locator_in_provenance_and_feedback(
     });
     let full = read(&scope, arguments.clone()).await;
     assert!(!full.is_error, "{}", full.output);
-    let exact_len = full.output.len();
+    let exact_len = full.output.chars().count();
 
     let (exact_root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": exact_len }),
+        json!({ "max_output_chars": exact_len }),
     ))
     .await;
     register_alias(&exact_root);
@@ -836,7 +836,7 @@ async fn forwarded_alias_uses_only_requested_locator_in_provenance_and_feedback(
 
     let (tight_root, _extension) = initialized(section_with(
         temp.path(),
-        json!({ "max_output_bytes": exact_len - 1 }),
+        json!({ "max_output_chars": exact_len - 1 }),
     ))
     .await;
     register_alias(&tight_root);

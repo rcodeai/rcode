@@ -801,7 +801,7 @@ async fn schema_notice_cards_are_capped_at_16kib_and_omitted_whole() {
         assert_eq!(provider.call_count(), 2);
         let second = provider.request(1);
         let mut seen = Vec::new();
-        let mut card_bytes = 0usize;
+        let mut card_chars = 0usize;
         for message in tail_messages(&second) {
             if !message.content.contains("is available through dynamic_tool with schema:") {
                 continue;
@@ -820,7 +820,7 @@ async fn schema_notice_cards_are_capped_at_16kib_and_omitted_whole() {
                 .content
                 .strip_prefix("[Volatile runtime notice]\n")
                 .unwrap_or(&message.content);
-            card_bytes += raw.len();
+            card_chars += raw.chars().count();
         }
         assert!(!seen.is_empty(), "at least one bounded schema card must fit");
         assert!(
@@ -828,8 +828,8 @@ async fn schema_notice_cards_are_capped_at_16kib_and_omitted_whole() {
             "oversized cards must be omitted whole, not all fit: {seen:?}"
         );
         assert!(
-            card_bytes <= 16 * 1024,
-            "schema notice cards exceeded 16 KiB: {card_bytes} bytes for {seen:?}"
+            card_chars <= 16 * 1024,
+            "schema notice cards exceeded 16384 chars: {card_chars} chars for {seen:?}"
         );
         let absent: Vec<&str> = card_names
             .iter()

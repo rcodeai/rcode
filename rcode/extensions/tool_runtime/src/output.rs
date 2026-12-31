@@ -14,48 +14,35 @@ pub(crate) fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
     boundary
 }
 
-/// Truncates `output` to at most `max_bytes` without splitting a UTF-8 code point.
-///
-/// Returns the (possibly truncated) text and whether any bytes were removed. The string is
-/// mutated in place so a large tool output is not copied.
+/// Truncates output to at most `max_chars` Unicode scalar values.
 ///
 /// Spec: TOOL-API-03
-pub(crate) fn truncate(mut output: String, max_bytes: usize) -> (String, bool) {
-    if output.len() <= max_bytes {
-        return (output, false);
-    }
-    let boundary = floor_char_boundary(&output, max_bytes);
+pub(crate) fn truncate(mut output: String, max_chars: usize) -> (String, bool) {
+    let boundary = crate::char_prefix(&output, max_chars).len();
+    let truncated = boundary < output.len();
     output.truncate(boundary);
-    (output, true)
+    (output, truncated)
 }
 
-/// Prepends `prefix` as a leading line inside `max_bytes`, trimming the body tail if needed.
-///
-/// Returns whether the body was clipped. A prefix that cannot fit is itself bounded so the
-/// reference never exceeds the output ceiling.
+/// Prepends a reference line within the scalar output budget.
 ///
 /// Spec: PROTO-API-16, TOOL-API-03
 pub(crate) fn prefix_within_budget(
     output: &mut String,
     prefix: &str,
-    max_bytes: usize,
+    max_chars: usize,
 ) -> bool {
-    let header_len = prefix.len().saturating_add(1);
-    if header_len > max_bytes {
-        let boundary = floor_char_boundary(prefix, max_bytes);
+    let header_len = prefix.chars().count().saturating_add(1);
+    if header_len > max_chars {
+        let bounded = crate::char_prefix(prefix, max_chars);
         output.clear();
-        output.push_str(&prefix[..boundary]);
+        output.push_str(bounded);
         return true;
     }
-    let body_budget = max_bytes - header_len;
-    let clipped = if output.len() > body_budget {
-        let boundary = floor_char_boundary(output, body_budget);
-        output.truncate(boundary);
-        true
-    } else {
-        false
-    };
-    output.reserve(header_len);
+    let boundary = crate::char_prefix(output, max_chars - header_len).len();
+    let clipped = boundary < output.len();
+    output.truncate(boundary);
+    output.reserve(prefix.len() + 1);
     output.insert_str(0, "\n");
     output.insert_str(0, prefix);
     clipped
@@ -66,11 +53,34 @@ pub(crate) fn prefix_within_budget(
 /// Spec: TOOL-API-03
 pub(crate) fn cap_result(
     mut result: rcode_protocol::ToolCallResult,
-    max_bytes: usize,
+    max_chars: usize,
 ) -> rcode_protocol::ToolCallResult {
     let output = std::mem::take(&mut result.output);
-    let (output, truncated) = truncate(output, max_bytes);
+    let (output, truncated) = truncate(output, max_chars);
     result.output = output;
     result.truncated |= truncated;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prefix_within_budget, truncate};
+
+    #[test]
+    fn scalar_limit_preserves_unicode_and_exact_boundary() {
+        let text = "é😀e\u{301}";
+        assert_eq!(truncate(text.to_string(), 4), (text.to_string(), false));
+        assert_eq!(truncate(text.to_string(), 3), ("é😀e".to_string(), true));
+        assert_eq!(truncate(text.to_string(), 0), (String::new(), true));
+    }
+
+    #[test]
+    fn prefix_and_body_share_scalar_budget() {
+        let mut body = "😀éx".to_string();
+        assert!(prefix_within_budget(&mut body, "é", 4));
+        assert_eq!(body, "é\n😀é");
+        let mut body = "x".to_string();
+        assert!(prefix_within_budget(&mut body, "😀é", 1));
+        assert_eq!(body, "😀");
+    }
 }

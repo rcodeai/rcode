@@ -105,7 +105,7 @@ async fn omitted_bounds_cap_at_8000_scalars_with_totals_and_explicit_bypass() {
 
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "max_output_bytes": 20_000 }),
+        json!({ "max_output_chars": 20_000 }),
     ))
     .await;
     let caller = caller(&root);
@@ -157,7 +157,7 @@ async fn omitted_bounds_cap_at_8000_scalars_with_totals_and_explicit_bypass() {
         "partial-read suffix must include the total line count: {suffix}"
     );
 
-    // Explicit bounds bypass only the 8000-scalar default, not the hard byte budget.
+    // Explicit bounds bypass only the 8000-scalar default, not the hard scalar budget.
     let explicit = read_one(
         &caller,
         json!({ "path": "big.txt", "start_char": 1, "end_char": 9000 }),
@@ -182,7 +182,7 @@ async fn default_cap_totals_count_crlf_breaks_and_no_phantom_final_line() {
     write(&workspace.join("crlf.txt"), &content);
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "max_output_bytes": 20_000 }),
+        json!({ "max_output_chars": 20_000 }),
     ))
     .await;
     let caller = caller(&root);
@@ -211,7 +211,7 @@ async fn selection_counts_unicode_scalars_crlf_and_relative_positions() {
     write(&workspace.join("unicode.txt"), "αβγ\r\nδεζ\r\nηθι");
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     ))
     .await;
     let caller = caller(&root);
@@ -296,7 +296,7 @@ async fn selection_rejects_invalid_bounds_and_clamps_oversized_ends() {
     write(&workspace.join("empty.txt"), "");
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     ))
     .await;
     let caller = caller(&root);
@@ -392,14 +392,14 @@ async fn selection_rejects_invalid_bounds_and_clamps_oversized_ends() {
 }
 
 #[tokio::test]
-async fn explicit_selection_still_honors_hard_byte_cap_on_utf8_boundary() {
+async fn explicit_selection_still_honors_hard_scalar_cap() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = workspace(&temp);
-    let content = format!("{}\r\n", "é".repeat(200));
+    let content = format!("{}\r\n", "é".repeat(300));
     write(&workspace.join("wide.txt"), &content);
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "max_output_bytes": 256 }),
+        json!({ "max_output_chars": 256 }),
     ))
     .await;
     let caller = caller(&root);
@@ -414,14 +414,14 @@ async fn explicit_selection_still_honors_hard_byte_cap_on_utf8_boundary() {
     )
     .await;
     assert!(!explicit.is_error, "{}", explicit.output);
-    assert!(explicit.truncated);
-    assert_eq!(explicit.output, "é".repeat(128));
+    assert!(!explicit.truncated);
+    assert_eq!(explicit.output, "é".repeat(200));
 
     let default = read_one(&caller, json!({ "path": "wide.txt" })).await;
     assert!(!default.is_error, "{}", default.output);
     assert!(default.truncated);
-    assert!(default.output.len() <= 256);
-    assert_eq!(default.output, "é".repeat(128));
+    assert_eq!(default.output.chars().count(), 256);
+    assert_eq!(default.output, "é".repeat(256));
 }
 
 #[tokio::test]
@@ -436,7 +436,7 @@ async fn hashline_selection_keeps_absolute_lines_full_tag_and_partial_rejection(
     write(&workspace.join("long.txt"), &original);
     let (root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "edit_mode": "hashline", "max_output_bytes": 4_096 }),
+        json!({ "edit_mode": "hashline", "max_output_chars": 4_096 }),
     ))
     .await;
     let caller = caller(&root);

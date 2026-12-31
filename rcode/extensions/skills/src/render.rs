@@ -222,6 +222,27 @@ fn omission_key(entry: &OmissionEntry) -> (String, Option<SkillId>, Option<Skill
     )
 }
 
+fn push_usage_item(output: &mut String, metadata: &SkillMetadata) {
+    output.push_str("- ");
+    output.push_str(metadata.id.as_str());
+    output.push_str(" (");
+    output.push_str(metadata.source.source_id.as_str());
+    output.push_str("): ");
+    push_prompt_text(output, &metadata.name);
+    output.push_str(" - ");
+    push_prompt_text(output, &metadata.description);
+    if let Some(when_to_use) = &metadata.when_to_use {
+        output.push_str(" [when_to_use: ");
+        push_prompt_text(output, when_to_use);
+        output.push(']');
+    }
+    if metadata.has_resources {
+        output.push_str(" [resources: skill://skills/");
+        output.push_str(metadata.id.as_str());
+        output.push_str("/files/<rel>]");
+    }
+}
+
 fn build_usage_prompt(snapshot: &SkillCatalogSnapshot, keep: usize, aggregate: bool) -> String {
     let mut output = String::new();
     output.push_str(USAGE_INSTRUCTIONS);
@@ -230,24 +251,7 @@ fn build_usage_prompt(snapshot: &SkillCatalogSnapshot, keep: usize, aggregate: b
         if index > 0 {
             output.push('\n');
         }
-        output.push_str("- ");
-        output.push_str(metadata.id.as_str());
-        output.push_str(" (");
-        output.push_str(metadata.source.source_id.as_str());
-        output.push_str("): ");
-        push_prompt_text(&mut output, &metadata.name);
-        output.push_str(" - ");
-        push_prompt_text(&mut output, &metadata.description);
-        if let Some(when_to_use) = &metadata.when_to_use {
-            output.push_str(" [when_to_use: ");
-            push_prompt_text(&mut output, when_to_use);
-            output.push(']');
-        }
-        if metadata.has_resources {
-            output.push_str(" [resources: skill://skills/");
-            output.push_str(metadata.id.as_str());
-            output.push_str("/files/<rel>]");
-        }
+        push_usage_item(&mut output, metadata);
     }
     let mut omissions: Vec<OmissionEntry> = snapshot
         .omitted
@@ -280,7 +284,7 @@ fn build_usage_prompt(snapshot: &SkillCatalogSnapshot, keep: usize, aggregate: b
                 }
                 let _ = write!(output, "{count} {reason}");
             }
-            output.push_str(" (increase skills.max_description_bytes to include more)");
+            output.push_str(" (increase skills.max_description_chars to include more)");
         } else {
             for (index, omission) in omissions.iter().enumerate() {
                 if index > 0 {
@@ -308,23 +312,66 @@ fn build_usage_prompt(snapshot: &SkillCatalogSnapshot, keep: usize, aggregate: b
     output
 }
 
+// SKL-API-05: cost each candidate without repeatedly rendering the catalog.
+fn usage_keep(snapshot: &SkillCatalogSnapshot, budget: usize, aggregate: bool) -> Option<usize> {
+    let mut scratch = String::new();
+    let mut item_costs = Vec::with_capacity(snapshot.entries.len());
+    let mut items_len = 0usize;
+    for item in &snapshot.entries {
+        scratch.clear();
+        push_usage_item(&mut scratch, item);
+        let cost = scratch.chars().count();
+        items_len += cost;
+        item_costs.push(cost);
+    }
+    let mut detailed_len = 0usize;
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for omission in &snapshot.omitted {
+        let reason = omission.reason.as_str();
+        let id_len = omission.id.as_ref().map_or(0, |id| id.as_str().len());
+        let source_len = omission.source_id.as_ref().map_or(0, |id| id.as_str().len());
+        detailed_len += id_len + source_len + usize::from(omission.source_id.is_some()) + 3 + reason.len();
+        *counts.entry(reason).or_default() += 1;
+    }
+    let mut omitted_count = snapshot.omitted.len();
+    let frame_len = USAGE_INSTRUCTIONS.chars().count() + "\nAvailable skills:\n".len();
+    for keep in (0..=snapshot.entries.len()).rev() {
+        let omission_len = if omitted_count == 0 {
+            0
+        } else if aggregate {
+            let reasons_len: usize = counts.iter().map(|(reason, count)| {
+                count.ilog10() as usize + 2 + reason.len()
+            }).sum();
+            "\nOmitted: ".len() + reasons_len + counts.len().saturating_sub(1) * 2
+                + " (increase skills.max_description_chars to include more)".len()
+        } else {
+            "\nOmitted: ".len() + detailed_len + omitted_count.saturating_sub(1) * 2
+        };
+        if frame_len + items_len + keep.saturating_sub(1) + omission_len <= budget {
+            return Some(keep);
+        }
+        if keep > 0 {
+            let item = &snapshot.entries[keep - 1];
+            items_len -= item_costs[keep - 1];
+            let reason = SkillOmissionReason::BudgetExceeded.as_str();
+            detailed_len += item.id.as_str().len() + 1 + item.source.source_id.as_str().len() + 3 + reason.len();
+            *counts.entry(reason).or_default() += 1;
+            omitted_count += 1;
+        }
+    }
+    None
+}
+
 /// Renders the bounded `SkillUsage` prompt, or `None` when no visible skill exists or the
-/// fixed frame cannot fit the configured rendered-byte budget (`SKL-API-05`, `SKL-INV-08`).
+/// fixed frame cannot fit the configured rendered-character budget (`SKL-API-05`, `SKL-INV-08`).
 pub(crate) fn render_skill_usage(snapshot: &SkillCatalogSnapshot) -> Option<String> {
     if snapshot.entries.is_empty() && snapshot.omitted.is_empty() {
         return None;
     }
-    let budget = snapshot.configured_byte_budget;
-    for keep in (0..=snapshot.entries.len()).rev() {
-        let rendered = build_usage_prompt(snapshot, keep, false);
-        if rendered.len() <= budget {
-            return Some(rendered);
-        }
-    }
-    for keep in (0..=snapshot.entries.len()).rev() {
-        let rendered = build_usage_prompt(snapshot, keep, true);
-        if rendered.len() <= budget {
-            return Some(rendered);
+    let budget = snapshot.configured_char_budget;
+    for aggregate in [false, true] {
+        if let Some(keep) = usage_keep(snapshot, budget, aggregate) {
+            return Some(build_usage_prompt(snapshot, keep, aggregate));
         }
     }
     None

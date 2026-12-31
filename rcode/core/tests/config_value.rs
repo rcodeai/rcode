@@ -211,17 +211,17 @@ fn duration_resolver_rejects_invalid_types_syntax_and_units() {
 #[test]
 fn byte_size_resolver_handles_decimal_and_binary_units() {
     let resolver = ByteSizeResolver::new();
-    assert_eq!(resolver.resolve(&json!(1024), "max_output_bytes").unwrap(), 1024);
-    assert_eq!(resolver.resolve(&json!("10B"), "max_output_bytes").unwrap(), 10);
-    assert_eq!(resolver.resolve(&json!("2KB"), "max_output_bytes").unwrap(), 2_000);
-    assert_eq!(resolver.resolve(&json!("3MB"), "max_output_bytes").unwrap(), 3_000_000);
-    assert_eq!(resolver.resolve(&json!("1GB"), "max_output_bytes").unwrap(), 1_000_000_000);
-    assert_eq!(resolver.resolve(&json!("1TB"), "max_output_bytes").unwrap(), 1_000_000_000_000);
-    assert_eq!(resolver.resolve(&json!("1KiB"), "max_output_bytes").unwrap(), 1 << 10);
-    assert_eq!(resolver.resolve(&json!("1MiB"), "max_output_bytes").unwrap(), 1 << 20);
-    assert_eq!(resolver.resolve(&json!("1GiB"), "max_output_bytes").unwrap(), 1 << 30);
-    assert_eq!(resolver.resolve(&json!("1TiB"), "max_output_bytes").unwrap(), 1 << 40);
-    assert_eq!(resolver.resolve_usize(&json!("1KiB"), "max_output_bytes").unwrap(), 1024);
+    assert_eq!(resolver.resolve(&json!(1024), "max_frame_bytes").unwrap(), 1024);
+    assert_eq!(resolver.resolve(&json!("10B"), "max_frame_bytes").unwrap(), 10);
+    assert_eq!(resolver.resolve(&json!("2KB"), "max_frame_bytes").unwrap(), 2_000);
+    assert_eq!(resolver.resolve(&json!("3MB"), "max_frame_bytes").unwrap(), 3_000_000);
+    assert_eq!(resolver.resolve(&json!("1GB"), "max_frame_bytes").unwrap(), 1_000_000_000);
+    assert_eq!(resolver.resolve(&json!("1TB"), "max_frame_bytes").unwrap(), 1_000_000_000_000);
+    assert_eq!(resolver.resolve(&json!("1KiB"), "max_frame_bytes").unwrap(), 1 << 10);
+    assert_eq!(resolver.resolve(&json!("1MiB"), "max_frame_bytes").unwrap(), 1 << 20);
+    assert_eq!(resolver.resolve(&json!("1GiB"), "max_frame_bytes").unwrap(), 1 << 30);
+    assert_eq!(resolver.resolve(&json!("1TiB"), "max_frame_bytes").unwrap(), 1 << 40);
+    assert_eq!(resolver.resolve_usize(&json!("1KiB"), "max_frame_bytes").unwrap(), 1024);
 }
 
 #[test]
@@ -229,12 +229,12 @@ fn byte_size_resolver_rejects_invalid_types_syntax_units_and_overflow() {
     let resolver = ByteSizeResolver::new();
     for invalid in [json!(1.5), json!(-1), json!(1e20)] {
         assert_eq!(
-            resolver.resolve(&invalid, "max_output_bytes").unwrap_err().kind(),
+            resolver.resolve(&invalid, "max_frame_bytes").unwrap_err().kind(),
             ConfigValueErrorKind::InvalidValue
         );
     }
     assert_eq!(
-        resolver.resolve(&json!([]), "max_output_bytes").unwrap_err().kind(),
+        resolver.resolve(&json!([]), "max_frame_bytes").unwrap_err().kind(),
         ConfigValueErrorKind::InvalidType
     );
     for invalid in [
@@ -251,28 +251,28 @@ fn byte_size_resolver_rejects_invalid_types_syntax_units_and_overflow() {
         json!("1KB2"),
     ] {
         assert_eq!(
-            resolver.resolve(&invalid, "max_output_bytes").unwrap_err().kind(),
+            resolver.resolve(&invalid, "max_frame_bytes").unwrap_err().kind(),
             ConfigValueErrorKind::InvalidSyntax,
             "expected invalid syntax for {invalid}"
         );
     }
     for invalid in [json!("1kb"), json!("1K"), json!("1bytes"), json!("1Kb")] {
         assert_eq!(
-            resolver.resolve(&invalid, "max_output_bytes").unwrap_err().kind(),
+            resolver.resolve(&invalid, "max_frame_bytes").unwrap_err().kind(),
             ConfigValueErrorKind::UnsupportedUnit,
             "expected unsupported unit for {invalid}"
         );
     }
     assert_eq!(
         resolver
-            .resolve(&json!("18446744073709551615TiB"), "max_output_bytes")
+            .resolve(&json!("18446744073709551615TiB"), "max_frame_bytes")
             .unwrap_err()
             .kind(),
         ConfigValueErrorKind::Overflow
     );
     assert_eq!(
         resolver
-            .resolve(&json!("18446744073709551616B"), "max_output_bytes")
+            .resolve(&json!("18446744073709551616B"), "max_frame_bytes")
             .unwrap_err()
             .kind(),
         ConfigValueErrorKind::Overflow

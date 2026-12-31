@@ -64,7 +64,7 @@ pub(crate) fn config(data_dir: &Path) -> ConfigDocument {
         serde_json::json!({
             "workspace_root": data_dir.to_string_lossy().to_string(),
             "default_timeout_ms": 5_000,
-            "max_output_bytes": 1_024,
+            "max_output_chars": 1_024,
             "max_parallel_calls": 1,
             "enable_builtin_fs": true,
             "enable_builtin_subagent_tool": false,
@@ -319,8 +319,8 @@ pub(crate) async fn oversized_shell_artifact_hint_persists_across_jsonl_reopen_a
         "artifact locator hint reports complete capture"
     );
     assert!(
-        bounded_output.len() <= 1024,
-        "bounded shell result stays within max_output_bytes"
+        bounded_output.chars().count() <= 1024,
+        "bounded shell result stays within max_output_chars"
     );
     assert!(
         bounded_output.contains("context-wire-artifact-line-01"),

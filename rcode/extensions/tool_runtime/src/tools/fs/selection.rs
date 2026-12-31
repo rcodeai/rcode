@@ -175,11 +175,11 @@ impl ReadSelection {
         Ok(self.select(text))
     }
 
-    /// Creates a streaming scanner that retains at most `capture_bytes` of selected text.
+    /// Creates a streaming scanner that retains at most `capture_chars` selected scalars.
     ///
     /// Spec: TOOL-API-04
-    pub(crate) fn scanner(&self, capture_bytes: Option<usize>) -> SelectionScanner {
-        SelectionScanner::new(*self, capture_bytes)
+    pub(crate) fn scanner(&self, capture_chars: Option<usize>) -> SelectionScanner {
+        SelectionScanner::new(*self, capture_chars)
     }
 }
 
@@ -234,7 +234,7 @@ pub(crate) struct SelectedText {
     pub(crate) line_range_count: u64,
     /// True when the default 8,000-scalar limit omitted content with no explicit bound.
     pub(crate) default_clipped: bool,
-    /// True when the streaming capture byte budget omitted selected characters.
+    /// True when the streaming capture scalar budget omitted selected characters.
     pub(crate) capture_clipped: bool,
     /// Continuation hint for default omission, including its leading blank line separator.
     pub(crate) hint: Option<String>,
@@ -248,7 +248,7 @@ enum CharKind {
 
 /// Streaming UTF-8 scanner that applies a [`ReadSelection`] with bounded retained text.
 ///
-/// Totals always cover the complete source; only selected text up to the optional capture byte
+/// Totals always cover the complete source; only selected text up to the optional scalar
 /// budget is retained. Invalid UTF-8 fails with an invalid-data error.
 ///
 /// Spec: TOOL-API-04
@@ -259,6 +259,7 @@ pub(crate) struct SelectionScanner {
     end_char: u64,
     explicit: bool,
     capture_limit: Option<usize>,
+    captured_chars: usize,
     capturing: bool,
     capture_clipped: bool,
     total_chars: u64,
@@ -280,17 +281,18 @@ pub(crate) struct SelectionScanner {
 }
 
 impl SelectionScanner {
-    /// Creates a scanner for one parsed selection and optional retained-text byte budget.
+    /// Creates a scanner for one parsed selection and optional retained-text scalar budget.
     ///
     /// Spec: TOOL-API-04
-    pub(crate) fn new(selection: ReadSelection, capture_bytes: Option<usize>) -> Self {
+    pub(crate) fn new(selection: ReadSelection, capture_chars: Option<usize>) -> Self {
         Self {
             start_line: selection.start_line.unwrap_or(1),
             end_line: selection.end_line.unwrap_or(u64::MAX),
             start_char: selection.start_char.unwrap_or(1),
             end_char: selection.end_char.unwrap_or(u64::MAX),
             explicit: selection.is_explicit(),
-            capture_limit: capture_bytes,
+            capture_limit: capture_chars,
+            captured_chars: 0,
             capturing: true,
             capture_clipped: false,
             total_chars: 0,
@@ -452,11 +454,9 @@ impl SelectionScanner {
                     self.line_lf_selected = true;
                 }
                 if self.capturing {
-                    let next_len = self.text.len().saturating_add(character.len_utf8());
-                    let fits = self
-                        .capture_limit
-                        .is_none_or(|limit| next_len <= limit);
+                    let fits = self.capture_limit.is_none_or(|limit| self.captured_chars < limit);
                     if fits {
+                        self.captured_chars += 1;
                         self.text.push(character);
                         if kind == CharKind::Content {
                             self.line_fragment.push(character);
@@ -661,7 +661,7 @@ mod tests {
         let text = "αβγ\r\nδεζ\r\nηθι";
         let expected = selection(json!({ "start_line": 2, "end_line": 2 })).select(text);
         let range = selection(json!({ "start_line": 2, "end_line": 2 }));
-        let mut scanner = range.scanner(Some(4));
+        let mut scanner = range.scanner(Some(2));
         for chunk in text.as_bytes().chunks(1) {
             scanner.push_bytes(chunk).expect("valid UTF-8 chunk");
         }
@@ -673,6 +673,22 @@ mod tests {
         assert_eq!(streamed.line_range_count, 1);
         assert_eq!(streamed.lines.len(), 1);
         assert!(!streamed.lines[0].complete);
+
+        let mut exact = range.scanner(Some(5));
+        exact.push_str(text);
+        let exact = exact.finish_text();
+        assert_eq!(exact.text, "δεζ\r\n");
+        assert!(!exact.capture_clipped);
+        assert!(exact.lines[0].complete);
+
+        let mut unicode = selection(json!({ "start_char": 1 })).scanner(Some(3));
+        for chunk in "😀e\u{301}尾".as_bytes().chunks(1) {
+            unicode.push_bytes(chunk).expect("valid UTF-8 chunk");
+        }
+        let unicode = unicode.finish().expect("complete stream");
+        assert_eq!(unicode.text, "😀e\u{301}");
+        assert!(unicode.capture_clipped);
+        assert!(!unicode.lines[0].complete);
 
         let mut invalid = selection(json!({})).scanner(None);
         invalid.push_bytes(b"ok\xff").expect_err("invalid byte");

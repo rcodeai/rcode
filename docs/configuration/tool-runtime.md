@@ -64,7 +64,7 @@ For image files, `read` detects and validates the actual format before returning
 
 `read` selects line bounds first, then applies `start_char` and `end_char` relative to the selected text, including its line endings. Bounds are one-based and inclusive: LF separates lines, CRLF counts as one break, and no phantom final line exists. Omitted bounds mean the beginning or end, oversized ends clamp, ranges past EOF return empty, and invalid or reversed bounds are rejected. Images reject explicit ranges.
 
-Without any explicit bounds, `read` returns at most the first 8,000 source characters (Unicode scalar values). When it omits content, the tool tells the agent the full line and character totals and how to continue with explicit bounds. Any explicit bound bypasses only this 8,000-character default; the hard output byte budget, UTF-8 safety, cancellation, and timeouts still apply, and actual clipping is marked as truncation, not merely as an intentional range.
+Without any explicit bounds, `read` returns at most the first 8,000 source characters (Unicode scalar values). When it omits content, the tool tells the agent the full line and character totals and how to continue with explicit bounds. Any explicit bound bypasses only this 8,000-character default; the hard output character budget, cancellation, and timeouts still apply, and actual clipping is marked as truncation.
 
 The same selection applies to the final virtual or forwarded text, preserving the serialized envelope, target privacy, feedback, and per-target truncation.
 
@@ -120,7 +120,7 @@ New child spawns and resumes also require `agent_runtime.enable_subagents = true
 
 Tools may return display-only results through `Tool::render_result(&self, call, result, extra, hook_rewritten) -> Option<ToolResultDisplay>`, called once after hooks, limits, and batch validation; the default is `None`. The `hook_rewritten` flag signals an actual hook rewrite for live, replayed, and background results, defaulting to false for legacy history. `ToolResultDisplay` carries `markdown`, an optional `max_lines` visual-row hint, an optional `header_suffix`, and an optional `failure_reason`; `ToolResultDisplay::markdown(text)` sets only Markdown.
 
-`max_lines` is advisory for `brief` mode (default 4 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 UTF-8 bytes, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 64 KiB including `[truncated]` at a UTF-8 boundary.
+`max_lines` is advisory for `brief` mode (default 4 visual rows) and is kept only with Markdown; it is never a server-side line cut. `header_suffix` is terminal-safe single-line plain text of at most 256 Unicode scalar values, shown at the end of the header and allowed with empty Markdown. Rendered Markdown is capped at 65536 Unicode scalar values including `[truncated]`.
 
 `failure_reason` is an optional tool-owned reason honored only for confirmed failures, sanitized and bounded by the shared projection; it is never rendered as Markdown or the header suffix. Virtual-aware `read`, `write`, and `edit` derive it from trusted virtual-result handling, never by parsing raw envelopes or result JSON. Legacy rows without trusted failure provenance use the generic projection.
 
@@ -259,7 +259,7 @@ For the built-in `config://` provider, when no rule matches, a metadata `read` o
 
 `context://agent/<id>/{history,usage,notes,trace}` selects the registered root or same-session child with the same suffixes and target-bound references or cursors. The selected namespace is read-only, including explicit self, never writes notes, holds only the caller's existing lease, and never consumes the target's messages; invalid or unknown targets are rejected. Unqualified paths retain their normal behavior. For example, `context://agent/agent-amber-river-stone/history` is readable under the same policy.
 
-Trace exposes only bounded 2048-byte decision pages with nullable count/byte metrics and token fields, accepted measurements and cache only from a real accepted response, ordered decisions including lowercase `unknown` legacy attribution, and no message content; see [trace diagnostics](/configuration/context-management#trace-diagnostics). References bind stable message identities, not positional ordinals. Unmatched access uses the provider default under the same virtual-file policy. Without the extension, no `context://` provider exists. See [context virtual files](/configuration/context-management#virtual-files).
+Trace exposes only bounded 2048-character decision pages with nullable count, size, and token metrics, accepted measurements and cache only from a real accepted response, ordered decisions including lowercase `unknown` legacy attribution, and no message content; see [trace diagnostics](/configuration/context-management#trace-diagnostics). References bind stable message identities, not positional ordinals. Unmatched access uses the provider default under the same virtual-file policy. Without the extension, no `context://` provider exists.
 
 `rcode-tool-runtime` registers the built-in `artifact://ID` read-only provider for private tool results (`PROTO-API-16`). Unmatched reads default to `allow`; explicit rules still override it, and every recall observes current VFS policy and mandatory owner checks. When `tool_runtime.enable_result_read = false`, `artifact://` reads are denied before lookup, including through forwarding. See [Private tool results](#private-tool-results).
 
@@ -346,7 +346,7 @@ Use `PUT N.=M:` to replace inclusive lines, `PUT <N:` or `PUT >N:` to insert bef
 
 ## TOML examples
 
-`[tool_runtime]` accepts partial tables. This example adjusts background timings while keeping other fields at their defaults. Strict duration strings such as `"2m"` and `"5s"` and byte-size strings are accepted where those fields allow them:
+`[tool_runtime]` accepts partial tables. This example adjusts background timings while keeping other fields at their defaults. Strict duration strings such as `"2m"` and `"5s"` are accepted where those fields allow them. Text limits are counts of Unicode scalar values, not byte-size strings.
 
 ```toml
 [tool_runtime]
@@ -366,7 +366,7 @@ virtual_files = []
 default_timeout_ms = 1800000
 bgtask_auto_after_ms = 120000
 bgtask_wake_delay_ms = 5000
-max_output_bytes = 65536
+max_output_chars = 65536
 max_parallel_calls = 8
 enable_builtin_fs = true
 enable_bgtask = true

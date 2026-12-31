@@ -42,7 +42,7 @@ Compaction differentiates request-only projections from canonical history. The s
 
 All unsent or unconfirmed inputs are preserved verbatim and in order. Automatic and manual compaction may only replace a previously model-confirmed history prefix; unsent or unconfirmed input is never erased or reordered. When no eligible confirmed prefix exists, compaction reports that and leaves the input unchanged.
 
-Derived state uses stable IDs. Source references bind each message's stable identity (`DialogMessage.id`) with a content-validation digest; content digests validate content only and are never the identity key. Generated markers, summaries, and replacements use stable scoped derived IDs. Conversation ordinals and byte offsets are traversal cursors only.
+Derived state uses stable IDs. Source references bind each message's stable identity (`DialogMessage.id`) with a content-validation digest; content digests validate content only and are never the identity key. Generated markers, summaries, and replacements use stable scoped derived IDs. Conversation ordinals and character offsets are traversal cursors only.
 
 Derived projections and notes persist in the session's opaque per-agent `context_management` blob. JSONL sessions reopen valid state after restart only when source message identities, scope, agent identity, and bindings match; stale or corrupt derived state is discarded or rejected without rewriting history, while valid notes stay independent. Memory-backed sessions lose derived state on process end and start clean.
 
@@ -103,7 +103,7 @@ The extension registers the `context://` virtual-file provider. Standard [virtua
 - `context://history/<ref>` resolves a stable message identity to its exact bounded source unit, including history omitted or replaced by a projection; follow `next` to continue paging.
 - `context://usage` is read-only JSON status for the caller's context, or the addressed context under `context://agent/<id>/usage`.
 - `context://trace` is a read-only JSON diagnostic of the selected context's most recent actual provider dispatch; `context://trace/<cursor>` continues through bounded pages using opaque scoped cursors.
-- `context://notes` is scoped user-editable text with independent versioning, up to 64 KiB.
+- `context://notes` is scoped user-editable text with independent versioning, up to 65536 Unicode scalar values.
 
 `context://agent/<id>/{history,usage,notes,trace}` selects the session root or a registered child of the caller's session; any session agent may read it using the same suffixes, paging, and target-bound references or cursors. Open the caller's execution, validate the target on that session, and keep policy checks on the requested path. Reject invalid or unknown targets. Unqualified paths retain their normal behavior.
 
@@ -113,7 +113,13 @@ Unqualified history, usage, and trace are read-only. Notes accept normal virtual
 
 ## Trace diagnostics
 
-`context://trace` and `context://trace/<cursor>` expose the most recent actual dispatch for the caller's scoped session and agent under the same admission and default read policy as history. Each page is a bounded 2048-byte compact JSON snapshot carrying an opaque `next` cursor (or `null`). Each snapshot identifies the physical target, effective route window, opaque snapshot generation and runtime call identity, and reports counts and byte lengths measured on the submitted Protocol request: messages, tools, images, UTF-8 text including system instructions, compact JSON tool definitions, and encoded image attachment data. Separate nullable token fields `text_tokens`, `schema_tokens`, `media_tokens`, and `output_reserve_tokens` carry a value only with direct attribution or a computed policy value and are `null` when unknown; they are never estimated. Accepted measurements appear only for a real accepted response, and missing values stay `unknown`, never zero. Cache measurements belong to the accepted trace measurements, not the request counts. Ordered projection decisions report scoped source references, action (`included`, `omitted`, `replaced`, or lowercase `unknown` for ambiguous legacy attribution), reason, and token deltas only when directly attributable; unattributable token costs remain unknown.
+`context://trace` and `context://trace/<cursor>` expose the most recent actual dispatch for the caller's scoped session and agent under the same admission and default read policy as history. Each compact JSON page is bounded to 2048 Unicode scalar values and carries an opaque `next` cursor (or `null`). Old byte-based cursors are incompatible.
+
+Each snapshot identifies the physical target, effective route window, opaque snapshot generation and runtime call identity. Counts cover messages, tools, and images. Text including system instructions and compact serialized JSON tool definitions are measured in Unicode scalar values; encoded image attachment data is measured in bytes.
+
+Separate nullable token fields `text_tokens`, `schema_tokens`, `media_tokens`, and `output_reserve_tokens` carry a value only with direct attribution or a computed policy value and are `null` when unknown; they are never estimated. Accepted measurements appear only for a real accepted response, and missing values stay `unknown`, never zero. Cache measurements belong to the accepted trace measurements, not the request counts.
+
+Ordered projection decisions report scoped source references, action (`included`, `omitted`, `replaced`, or lowercase `unknown` for ambiguous legacy attribution), reason, and token deltas only when directly attributable; unattributable token costs remain unknown.
 
 Large decision reference groups are split across pages. Every segment carries `decision_index`, `ref_offset`, and `ref_total`; only the first segment (`ref_offset` 0) carries `action`, `reason`, and `token_delta`, and later segments continue the same decision's references.
 

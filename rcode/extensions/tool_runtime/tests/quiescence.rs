@@ -71,13 +71,13 @@ impl Extension for CustomToolExtension {
 fn configured_policy(
     workspace_root: &Path,
     default_timeout_ms: u64,
-    max_output_bytes: usize,
+    max_output_chars: usize,
 ) -> rcode_protocol::WorkspacePolicy {
     policy(
         Vec::new(),
         workspace_root.to_path_buf(),
         default_timeout_ms,
-        max_output_bytes,
+        max_output_chars,
     )
 }
 
@@ -135,7 +135,7 @@ async fn restart_uses_the_current_configuration_and_preserves_custom_tools() {
             &first_workspace,
             json!({
                 "default_timeout_ms": 1_100,
-                "max_output_bytes": 2_048,
+                "max_output_chars": 2_048,
                 "max_parallel_calls": 2
             }),
         )))
@@ -180,7 +180,7 @@ async fn restart_uses_the_current_configuration_and_preserves_custom_tools() {
             &second_workspace,
             json!({
                 "default_timeout_ms": 2_200,
-                "max_output_bytes": 512,
+                "max_output_chars": 512,
                 "max_parallel_calls": 3,
                 "enable_builtin_fs": false,
                 "enable_builtin_subagent_tool": false
@@ -275,7 +275,7 @@ async fn quiesce_is_a_prompt_noop_after_run_exited_and_applies_no_deferred_reloa
             &workspace,
             json!({
                 "default_timeout_ms": 777,
-                "max_output_bytes": 512,
+                "max_output_chars": 512,
                 "shell": { "default_action": "deny" },
                 "enable_builtin_fs": false
             }),
@@ -363,7 +363,7 @@ async fn quiesce_preserves_an_in_flight_call_and_its_captured_limits() {
 
     let root = Scope::new_root(config_document(section_with(
         &workspace,
-        json!({ "max_output_bytes": 256 }),
+        json!({ "max_output_chars": 256 }),
     )));
     let extension = init(&root).await;
     let started = Arc::new(Notify::new());

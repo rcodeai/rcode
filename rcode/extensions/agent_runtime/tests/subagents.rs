@@ -162,7 +162,7 @@ fn policy(ancestor: &str, root: &str, shell: ShellPolicy) -> WorkspacePolicy {
         base_directory: None,
         workspace_root: PathBuf::from(root),
         default_timeout_ms: 5_000,
-        max_output_bytes: 4_096,
+        max_output_chars: 4_096,
         shell,
         files: FilePolicy::default(),
         virtual_files: Default::default(),
@@ -1195,7 +1195,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             base_directory: Some(std::env::temp_dir().join("session-base")),
             workspace_root: PathBuf::from("outer-boundary/project"),
             default_timeout_ms: 5_000,
-            max_output_bytes: 4_096,
+            max_output_chars: 4_096,
             shell: shell_policy("ls"),
             files: files_policy.clone(),
             virtual_files: Default::default(),
@@ -1259,7 +1259,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             child_policy.default_timeout_ms,
             parent_policy.default_timeout_ms
         );
-        assert_eq!(child_policy.max_output_bytes, parent_policy.max_output_bytes);
+        assert_eq!(child_policy.max_output_chars, parent_policy.max_output_chars);
         assert_eq!(child_policy.shell, parent_policy.shell);
         assert_eq!(child_policy.files, files_policy);
         assert_eq!(child_policy.files, parent_policy.files);
@@ -1385,7 +1385,7 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
         assert_eq!(child_policy.files, captured_policy.files);
         assert_ne!(child_policy.files, live_policy.files);
         assert_eq!(child_policy.default_timeout_ms, captured_policy.default_timeout_ms);
-        assert_eq!(child_policy.max_output_bytes, captured_policy.max_output_bytes);
+        assert_eq!(child_policy.max_output_chars, captured_policy.max_output_chars);
         harness.stop().await;
     })
     .await;
@@ -1509,7 +1509,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             base_directory: None,
             workspace_root: PathBuf::from("live-outer/project"),
             default_timeout_ms: 7_000,
-            max_output_bytes: 8_192,
+            max_output_chars: 8_192,
             shell: shell_policy("cat"),
             files: FilePolicy::default(),
             virtual_files: Default::default(),
@@ -1521,7 +1521,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             base_directory: Some(std::env::temp_dir().join("captured-session-base")),
             workspace_root: PathBuf::from("."),
             default_timeout_ms: 3_000,
-            max_output_bytes: 2_048,
+            max_output_chars: 2_048,
             shell: shell_policy("ls"),
             files: FilePolicy {
                 rules: vec![FileRule {
@@ -1599,7 +1599,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
         assert_eq!(child_policy.files, captured_dot.files);
         assert_ne!(child_policy.files, live_policy.files);
         assert_eq!(child_policy.default_timeout_ms, 3_000);
-        assert_eq!(child_policy.max_output_bytes, 2_048);
+        assert_eq!(child_policy.max_output_chars, 2_048);
         assert_eq!(
             child_scope
                 .get_inherited(&keys::WORKSPACE_POLICY)
@@ -1645,7 +1645,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             base_directory: Some(std::env::temp_dir().join("inherited-session-base")),
             workspace_root: PathBuf::from("./"),
             default_timeout_ms: 4_500,
-            max_output_bytes: 3_072,
+            max_output_chars: 3_072,
             shell: shell_policy("pwd"),
             files: FilePolicy {
                 rules: vec![FileRule {
@@ -1720,7 +1720,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             base_directory: Some(std::env::temp_dir().join("replacement-session-base")),
             workspace_root: PathBuf::from("replacement-outer/project"),
             default_timeout_ms: 9_000,
-            max_output_bytes: 16_384,
+            max_output_chars: 16_384,
             shell: shell_policy("rm"),
             files: FilePolicy::default(),
             virtual_files: Default::default(),
@@ -1874,7 +1874,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
             base_directory: Some(PathBuf::from("/workspace")),
             workspace_root: PathBuf::from("/workspace/project/narrow"),
             default_timeout_ms: 7_000,
-            max_output_bytes: 3_000,
+            max_output_chars: 3_000,
             shell: shell_policy("ls"),
             files: FilePolicy {
                 rules: vec![FileRule {
@@ -1891,7 +1891,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
             base_directory: Some(PathBuf::from("/workspace")),
             workspace_root: PathBuf::from("."),
             default_timeout_ms: 9_000,
-            max_output_bytes: 2_000,
+            max_output_chars: 2_000,
             shell: shell_policy("cat"),
             files: FilePolicy {
                 rules: vec![FileRule {
@@ -2022,7 +2022,7 @@ async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_po
         );
         assert!(!resumed_policy.ancestor_roots.contains(&resumed_policy.workspace_root));
         assert_eq!(resumed_policy.default_timeout_ms, 7_000);
-        assert_eq!(resumed_policy.max_output_bytes, 2_000);
+        assert_eq!(resumed_policy.max_output_chars, 2_000);
         assert_eq!(resumed_policy.shell, current_policy.shell);
         assert_ne!(resumed_policy.shell, original_policy.shell);
         assert_eq!(

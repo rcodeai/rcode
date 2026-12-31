@@ -1244,7 +1244,7 @@ pub struct WorkspacePolicy {
     pub base_directory: Option<PathBuf>,
     pub workspace_root: PathBuf,
     pub default_timeout_ms: u64,
-    pub max_output_bytes: usize,
+    pub max_output_chars: usize,
     /// Immutable shell policy snapshot; children inherit the captured parent policy unchanged.
     pub shell: ShellPolicy,
     /// Immutable file policy snapshot; children inherit the captured parent policy unchanged.
@@ -1304,7 +1304,7 @@ impl WorkspacePolicy {
             base_directory: self.base_directory.clone(),
             workspace_root: child_root,
             default_timeout_ms: self.default_timeout_ms.min(requested.default_timeout_ms),
-            max_output_bytes: self.max_output_bytes.min(requested.max_output_bytes),
+            max_output_chars: self.max_output_chars.min(requested.max_output_chars),
             shell: self.shell.clone(),
             files: self.files.clone(),
             virtual_files: self.virtual_files.clone(),
@@ -1328,7 +1328,7 @@ pub struct WorkspaceCeiling {
     pub base_directory: Option<PathBuf>,
     pub workspace_root: PathBuf,
     pub default_timeout_ms: u64,
-    pub max_output_bytes: usize,
+    pub max_output_chars: usize,
     /// Inert legacy allowlist evidence. Previously stored lists round-trip unchanged; new captures
     /// write an empty list for older readers and never grant authority from it.
     #[serde(default)]
@@ -1343,7 +1343,7 @@ impl From<&WorkspacePolicy> for WorkspaceCeiling {
             base_directory: policy.base_directory.clone(),
             workspace_root: policy.workspace_root.clone(),
             default_timeout_ms: policy.default_timeout_ms,
-            max_output_bytes: policy.max_output_bytes,
+            max_output_chars: policy.max_output_chars,
             allowed_commands: Vec::new(),
         }
     }

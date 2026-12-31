@@ -1271,7 +1271,7 @@ struct ApprovalPreviewReadParams {
     session_id: SessionId,
     request_id: String,
     #[serde(default, deserialize_with = "deserialize_present")]
-    offset: Option<usize>,
+    offset_chars: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_present")]
     limit: Option<usize>,
 }
@@ -1293,7 +1293,7 @@ struct ToolViewParams {
     session_id: SessionId,
     execution_id: String,
     #[serde(default)]
-    offset: Option<usize>,
+    offset_chars: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -1601,7 +1601,7 @@ async fn dispatch(
             let ApprovalPreviewReadParams {
                 session_id,
                 request_id,
-                offset,
+                offset_chars,
                 limit,
             } = fixed_params(params)?;
             let limit = limit.unwrap_or(APPROVAL_PREVIEW_DEFAULT_LIMIT);
@@ -1610,7 +1610,7 @@ async fn dispatch(
             }
             let preview_json =
                 approval_preview_json(state, scope, &session_id, &request_id).await?;
-            let page = preview_page(preview_json.as_ref(), offset.unwrap_or(0), limit)?;
+            let page = preview_page(preview_json.as_ref(), offset_chars.unwrap_or(0), limit)?;
             serde_json::to_value(page).map_err(|_| RpcError::internal())
         }
         "approval.respond" => {
@@ -2032,7 +2032,7 @@ struct PagedApprovalRequest<'a> {
 struct ApprovalPreviewPage {
     content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_offset: Option<usize>,
+    next_offset_chars: Option<usize>,
 }
 
 async fn approval_snapshot(
@@ -2108,29 +2108,25 @@ async fn approval_preview_json(
         .ok_or_else(fixed_value_error)
 }
 
+// Spec: DMN-API-03. Offsets and limits address Unicode scalar values in serialized JSON.
 fn preview_page(
     json: &str,
-    offset: usize,
+    offset_chars: usize,
     limit: usize,
 ) -> Result<ApprovalPreviewPage, RpcError> {
-    if offset > json.len() || !json.is_char_boundary(offset) {
-        return Err(RpcError::invalid_params());
-    }
-    let source = &json[offset..];
-    let mut end = offset;
-    let mut collected = 0usize;
-    let mut next_offset = None;
-    for (relative, character) in source.char_indices() {
-        if collected == limit {
-            next_offset = Some(offset + relative);
-            break;
+    let mut indices = json.char_indices();
+    let start = if offset_chars == 0 {
+        0
+    } else {
+        match indices.nth(offset_chars - 1) {
+            Some((index, character)) => index + character.len_utf8(),
+            None => return Err(RpcError::invalid_params()),
         }
-        end = offset + relative + character.len_utf8();
-        collected += 1;
-    }
+    };
+    let end = indices.nth(limit).map(|(index, _)| index);
     Ok(ApprovalPreviewPage {
-        content: json[offset..end].to_owned(),
-        next_offset,
+        content: json[start..end.unwrap_or(json.len())].to_owned(),
+        next_offset_chars: end.map(|_| offset_chars + limit),
     })
 }
 
@@ -2596,16 +2592,16 @@ async fn session_tools_list(scope: &Scope, params: Value) -> Result<Value, RpcEr
     serde_json::to_value(page).map_err(|_| fixed_value_error())
 }
 
-// Spec: DMN-API-06 / PROTO-API-13. Private read-only detail with byte-paged content and the same
+// Spec: DMN-API-06 / PROTO-API-13. Private read-only detail with scalar-paged content and the same
 // live incarnation fence; references stay typed and are never resolved here.
 async fn session_tools_view(scope: &Scope, params: Value) -> Result<Value, RpcError> {
     let ToolViewParams {
         session_id,
         execution_id,
-        offset,
+        offset_chars,
         limit,
     } = fixed_params(params)?;
-    let offset = offset.unwrap_or(0);
+    let offset_chars = offset_chars.unwrap_or(0);
     let limit = limit.unwrap_or(rcode_protocol::TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT);
     if !(1..=rcode_protocol::TOOL_PRESENTATION_DETAIL_MAX_LIMIT).contains(&limit) {
         return Err(RpcError::invalid_params());
@@ -2617,7 +2613,7 @@ async fn session_tools_view(scope: &Scope, params: Value) -> Result<Value, RpcEr
         .map_err(|_| fixed_value_error())?
         .ok_or_else(fixed_value_error)?;
     let detail = controller
-        .view_tool_presentation(&session_id, &execution_id, offset, limit)
+        .view_tool_presentation(&session_id, &execution_id, offset_chars, limit)
         .await;
     let current = controller
         .read_live_session_status(&session_id, false)

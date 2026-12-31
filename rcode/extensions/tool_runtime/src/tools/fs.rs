@@ -1288,7 +1288,7 @@ impl ReadFileTool {
             .map(|presentation| presentation.snapshot().execution_id)
             .unwrap_or_default();
         let path = string_argument(&arguments, PATH_ARGUMENT)?;
-        let cap = workspace_policy.max_output_bytes;
+        let cap = workspace_policy.max_output_chars;
         let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
         let format = if hashline_mode {
             READ_FILE_FORMAT_HASHLINE
@@ -1538,7 +1538,7 @@ struct ReadStats {
 struct PlainRead {
     output: String,
     stats: ReadStats,
-    /// True when content was limited by the default 8,000-scalar omission or a hard byte budget.
+    /// True when content was limited by the default 8,000-scalar omission or a hard scalar budget.
     clipped: bool,
 }
 
@@ -1551,14 +1551,8 @@ struct RouteReadSuccess {
     file_len: Option<u64>,
 }
 
-fn truncate_utf8(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
-        return;
-    }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
+fn truncate_chars(text: &mut String, max_chars: usize) {
+    let boundary = crate::char_prefix(text, max_chars).len();
     text.truncate(boundary);
 }
 
@@ -1583,16 +1577,16 @@ fn finish_plain_read(
     } = selected;
     let mut clipped = capture_clipped || default_clipped;
     let mut body_clipped = capture_clipped;
-    let hint_bytes = hint.as_ref().map_or(0, String::len);
-    if hint_bytes > 0 && hint_bytes <= cap {
-        let available = cap - hint_bytes;
-        if body.len() > available {
-            truncate_utf8(&mut body, available);
+    let hint_chars = hint.as_ref().map_or(0, |hint| hint.chars().count());
+    if hint_chars > 0 && hint_chars <= cap {
+        let available = cap - hint_chars;
+        if body.chars().count() > available {
+            truncate_chars(&mut body, available);
             clipped = true;
             body_clipped = true;
         }
-    } else if body.len() > cap {
-        truncate_utf8(&mut body, cap);
+    } else if body.chars().count() > cap {
+        truncate_chars(&mut body, cap);
         clipped = true;
         body_clipped = true;
     }
@@ -1607,7 +1601,7 @@ fn finish_plain_read(
         returned_lines,
         selected: selection.is_explicit(),
     };
-    let output = if hint_bytes > 0 && hint_bytes <= cap {
+    let output = if hint_chars > 0 && hint_chars <= cap {
         let mut output = body;
         if let Some(hint) = hint {
             output.push_str(&hint);
@@ -2043,7 +2037,7 @@ impl WriteFileTool {
                     .await,
                     Ok(None) => unreachable!(),
                 };
-                return virtual_result(path, result, workspace_policy.max_output_bytes);
+                return virtual_result(path, result, workspace_policy.max_output_chars);
             }
         }
 
@@ -2167,7 +2161,7 @@ async fn read_virtual_route(
             };
             return Err(policy::tool_error(message));
         };
-        let cap = workspace_policy.max_output_bytes;
+        let cap = workspace_policy.max_output_chars;
         let artifact_provenance = if artifact::is_trusted_route(scope, &chain) {
             let final_id = chain
                 .virtual_target()
@@ -2265,7 +2259,7 @@ async fn read_virtual_route(
             .as_ref()
             .map(artifact::ArtifactProvenance::prefix_line);
         let body_cap = match &prefix {
-            Some(prefix) => cap.saturating_sub(prefix.len()),
+            Some(prefix) => cap.saturating_sub(prefix.chars().count()),
             None => cap,
         };
         let selected = scan_text_bounded(selection, &snapshot.text, body_cap)?;
@@ -2304,7 +2298,7 @@ async fn read_virtual_route(
         return Err(policy::tool_error("resolved file target is unavailable"));
     };
     chain.revalidate()?;
-    let cap = workspace_policy.max_output_bytes;
+    let cap = workspace_policy.max_output_chars;
     let hashline_mode = matches!(mode, ConfigEditMode::Hashline);
     if hashline_mode {
         let read = disk

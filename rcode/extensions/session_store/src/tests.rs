@@ -9874,6 +9874,46 @@ async fn jsonl_recovery_records_are_atomic_validated_and_survive_reopen() {
     recreated.release().await.expect("release recreated lease");
 }
 
+// Spec: STR-API-03, CTR-INV-13
+#[tokio::test]
+async fn jsonl_byte_only_ceiling_rejects_recovery_without_changing_history() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("legacy-byte-ceiling");
+    let agent = AgentId::new(format!("{}.agent-0", session.0));
+    harness.store.create_session(rich_meta(&session, 100)).await.expect("create session");
+    let lease = harness.store.lease_session(&session).await.expect("lease");
+    let message = DialogMessage::user("retained history", 1);
+    lease.append_message(&agent, message.clone()).await.expect("append history");
+    let mut record = sample_recovery(&session, &agent, false);
+    record.ceiling.workspace_policy = Some(WorkspaceCeiling {
+        ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
+        base_directory: None,
+        workspace_root: PathBuf::from("/workspace"),
+        default_timeout_ms: 30_000,
+        max_output_chars: 65_536,
+        allowed_commands: vec![],
+    });
+    let mut value = serde_json::to_value(record).expect("serialize recovery");
+    let policy = value["ceiling"]["workspace_policy"].as_object_mut().expect("policy");
+    let limit = policy.remove("max_output_chars").expect("character limit");
+    policy.insert("max_output_bytes".into(), limit);
+    let bytes = serde_json::to_vec(&json!({"durability": "verified", "recovery": value})).expect("serialize sidecar");
+    let path = temp.path().join("sessions").join(&session.0).join("agents")
+        .join(format!("{}.recovery.json", agent.0));
+    std::fs::write(&path, &bytes).expect("write legacy sidecar");
+    assert!(lease.load_agent_recovery(&agent).await.is_err());
+    assert_eq!(std::fs::read(&path).expect("read sidecar"), bytes);
+    assert_eq!(lease.load_messages(&agent).await.expect("read history"), vec![message.clone()]);
+    lease.release().await.expect("release lease");
+    assert!(harness.store.load_session(&session).await.is_ok());
+    let reopened = harness.store.lease_session(&session).await.expect("reopen lease");
+    assert!(reopened.load_agent_recovery(&agent).await.is_err());
+    assert_eq!(reopened.load_messages(&agent).await.expect("read reopened history"), vec![message]);
+    assert_eq!(std::fs::read(&path).expect("read unchanged sidecar"), bytes);
+    reopened.release().await.expect("release reopened lease");
+}
+
 #[tokio::test]
 async fn jsonl_legacy_recovery_workspace_ceiling_loads_without_rewriting_sidecar() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -9899,7 +9939,7 @@ async fn jsonl_legacy_recovery_workspace_ceiling_loads_without_rewriting_sidecar
         base_directory: Some(PathBuf::from("/workspace/session")),
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 30_000,
-        max_output_bytes: 65_536,
+        max_output_chars: 65_536,
         allowed_commands: vec!["git".to_string(), "cargo".to_string()],
     });
     let legacy_json = serde_json::to_value(&legacy_record).expect("serialize legacy record");

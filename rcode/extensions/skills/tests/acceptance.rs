@@ -213,7 +213,7 @@ fn assert_read_only(error: CoreError) {
 fn assert_limit(error: CoreError) {
     assert_eq!(
         external_error(error),
-        "skill content exceeds configured size limit\nIncrease skills.max_body_bytes or skills.max_description_bytes, or reduce the content size."
+        "skill content exceeds configured size limit\nIncrease skills.max_body_chars or skills.max_description_chars, or reduce the content size."
     );
 }
 
@@ -266,8 +266,8 @@ async fn config_validation_accepts_inline_skill_and_resolves_paths() {
     let h = harness(
         json!({
             "skills": {
-                "max_description_bytes": "4KiB",
-                "max_body_bytes": "128KiB",
+                "max_description_chars": "4.096k",
+                "max_body_chars": "131.072k",
                 "trusted_roots": ["~", "trusted"],
                 "items": {
                     "alpha": {
@@ -391,7 +391,7 @@ async fn config_validation_accepts_inline_skill_and_resolves_paths() {
     assert!(usage.contains("alpha"));
     assert!(usage.contains("beta"));
     assert!(!usage.contains("Read this body lazily."));
-    assert!(usage.len() <= 4096);
+    assert!(usage.chars().count() <= 4096);
 }
 
 struct ExtensionProvider;
@@ -871,7 +871,7 @@ async fn config_validation_rejects_invalid_reload_and_preserves_generation() {
 
     let oversized = invalid_reason(
         h.reload_skills(json!({
-            "max_body_bytes": 256,
+            "max_body_chars": 256,
             "items": {
                 "alpha": {
                     "name": "Alpha",
@@ -887,7 +887,7 @@ async fn config_validation_rejects_invalid_reload_and_preserves_generation() {
 
     let bad_unit = invalid_reason(
         h.reload_skills(json!({
-            "max_description_bytes": "12XB",
+            "max_description_chars": "12XB",
             "items": {
                 "alpha": {
                     "name": "Alpha",
@@ -900,6 +900,16 @@ async fn config_validation_rejects_invalid_reload_and_preserves_generation() {
         .expect_err("invalid unit must reject"),
     );
     assert_eq!(bad_unit.code(), "unsupported_unit");
+
+    // SKL-ACC-02: legacy names and byte units are not aliases for character counts.
+    for candidate in [
+        json!({"max_description_bytes": 4096}),
+        json!({"max_body_bytes": 131072}),
+        json!({"max_description_chars": "4KiB"}),
+        json!({"max_body_chars": "256B"}),
+    ] {
+        assert!(h.reload_skills(candidate).await.is_err());
+    }
 
     let missing_home = invalid_reason(
         h.reload_skills(json!({
@@ -965,6 +975,23 @@ async fn config_validation_rejects_invalid_reload_and_preserves_generation() {
     assert_eq!(after.version, before.version);
     assert_eq!(after_body.text, before_body.text);
     assert_eq!(after_body.version, before_body.version);
+}
+
+#[tokio::test]
+async fn inline_body_budget_counts_unicode_scalars() {
+    let h = harness(json!({}), false, false).await;
+    // SKL-ACC-02: exact scalar boundary, independent of UTF-8 byte length.
+    let boundary = json!({
+        "max_body_chars": 256,
+        "items": {"alpha": {"name": "Alpha", "description": "Unicode", "body": "🦀".repeat(256)}}
+    });
+    h.reload_skills(boundary).await.expect("256 scalar values fit");
+    let too_many = json!({
+        "max_body_chars": 256,
+        "items": {"alpha": {"name": "Alpha", "description": "Unicode", "body": "🦀".repeat(257)}}
+    });
+    assert!(h.reload_skills(too_many).await.is_err());
+
 }
 
 #[tokio::test]
@@ -1125,7 +1152,7 @@ async fn budgets_escape_and_prompt_bounds() {
     let h = harness(
         json!({
             "skills": {
-                "max_description_bytes": 512,
+                "max_description_chars": 512,
                 "items": {
                     "alpha": {
                         "name": "Alpha",
@@ -1157,7 +1184,7 @@ async fn budgets_escape_and_prompt_bounds() {
         .await
         .expect("index")
         .expect("index exists");
-    assert!(index.text.len() <= 512);
+    assert!(index.text.chars().count() <= 512);
     let parsed: Value = serde_json::from_str(&index.text).expect("index json");
     assert!(parsed["omitted"].as_array().expect("omitted").len() >= 1);
     for item in parsed["items"].as_array().expect("items") {
@@ -1165,7 +1192,7 @@ async fn budgets_escape_and_prompt_bounds() {
     }
 
     if let Some(usage) = skill_usage(&h.scope, &caller) {
-        assert!(usage.len() <= 512);
+        assert!(usage.chars().count() <= 512);
     }
 
     let mut many_items = serde_json::Map::new();
@@ -1182,7 +1209,7 @@ async fn budgets_escape_and_prompt_bounds() {
     let limited = harness(
         json!({
             "skills": {
-                "max_description_bytes": 256,
+                "max_description_chars": 256,
                 "items": Value::Object(many_items)
             }
         }),
@@ -1237,7 +1264,7 @@ async fn budgets_escape_and_prompt_bounds() {
     let h = harness(
         json!({
             "skills": {
-                "max_description_bytes": "4KiB",
+                "max_description_chars": "4.096k",
                 "items": {
                     "alpha": {
                         "name": "Alpha",
@@ -1255,7 +1282,7 @@ async fn budgets_escape_and_prompt_bounds() {
     .await;
     let caller = install_caller(&h.scope);
     let usage = skill_usage(&h.scope, &caller).expect("usage prompt");
-    assert!(usage.len() <= 4096);
+    assert!(usage.chars().count() <= 4096);
     assert!(usage.contains("alpha"));
     assert!(usage.contains("skill://skills/alpha/files/<rel>"));
     assert!(!usage.contains("Secret Alpha body"));
@@ -1841,7 +1868,7 @@ async fn master_enabled_switch_disables_and_restores_without_restart() {
     let disabled_invalid = invalid_reason(
         h.reload_skills(json!({
             "enabled": false,
-            "max_body_bytes": 256,
+            "max_body_chars": 256,
             "items": {
                 "alpha": {
                     "name": "Alpha",

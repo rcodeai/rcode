@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
 const INDEX_PAGE_SIZE: usize = 32;
-const SOURCE_PART_BYTES: usize = 2048;
-const TRACE_PAGE_BYTES: usize = 2048;
+const SOURCE_PART_CHARS: usize = 2048;
+const TRACE_PAGE_CHARS: usize = 2048;
 const TRACE_CURSOR_MAX_BYTES: usize = 1024;
-const NOTES_MAX_BYTES: usize = 64 * 1024;
+const NOTES_MAX_CHARS: usize = 64 * 1024;
 
 fn error(message: &str) -> CoreError {
     CoreError::External { extension: "context_management".into(), message: message.into() }
@@ -213,11 +213,11 @@ pub(crate) fn message_json(message: &DialogMessage) -> CoreResult<String> {
     serde_json::to_string(message).map_err(|_| error("cannot serialize canonical history"))
 }
 
-/// Decodes one scoped source reference into its stable message ID and traversal byte offset.
+/// Decodes one scoped source reference into its stable message ID and traversal scalar offset.
 #[cfg(test)]
 pub(crate) fn decode_source_reference(encoded: &str, scope: u64) -> CoreResult<(MessageId, usize)> {
     let reference = decode_ref(encoded, scope)?;
-    if reference.kind != 's' { return Err(error("invalid source reference")); }
+    if !matches!((reference.kind, reference.offset), ('s', None) | ('c', Some(_))) { return Err(error("invalid source reference")); }
     let id = reference.id.ok_or_else(|| error("message identity unavailable"))?;
     if id.as_str().is_empty() { return Err(error("message identity unavailable")); }
     Ok((id, reference.offset.unwrap_or(0)))
@@ -234,13 +234,13 @@ pub(crate) fn source_ref(messages: &[DialogMessage], scope: u64, index: usize) -
 /// Resolves one scoped source reference to its current canonical traversal index by stable ID.
 pub(crate) fn resolve_source_reference(messages: &[DialogMessage], scope: u64, encoded: &str) -> CoreResult<usize> {
     let reference = decode_ref(encoded, scope)?;
-    if reference.kind != 's' { return Err(error("invalid source reference")); }
+    if !matches!((reference.kind, reference.offset), ('s', None) | ('c', Some(_))) { return Err(error("invalid source reference")); }
     let id = reference.id.as_ref().filter(|id| !id.as_str().is_empty())
         .ok_or_else(|| error("message identity unavailable"))?;
     let index = message_index_by_id(messages, id)?;
     let text = message_json(&messages[index])?;
     let offset = reference.offset.unwrap_or(0);
-    if fingerprint(&text) != reference.digest || offset > text.len() || !text.is_char_boundary(offset) {
+    if fingerprint(&text) != reference.digest || offset > text.chars().count() {
         return Err(error("stale history reference"));
     }
     Ok(index)
@@ -296,27 +296,30 @@ fn history_page(messages: &[DialogMessage], scope: u64, encoded: &str) -> CoreRe
             }
             index_page(messages, scope, offset)
         }
-        's' => {
+        's' | 'c' if (reference.kind == 's' && reference.offset.is_none()) || (reference.kind == 'c' && reference.offset.is_some()) => {
             let id = reference.id.as_ref().filter(|id| !id.as_str().is_empty())
                 .ok_or_else(|| error("message identity unavailable"))?;
             let index = message_index_by_id(messages, id)?;
             let text = message_json(&messages[index])?;
             let offset = reference.offset.unwrap_or(0);
-            if fingerprint(&text) != reference.digest || offset >= text.len() || !text.is_char_boundary(offset) {
+            let total_chars = text.chars().count();
+            if fingerprint(&text) != reference.digest || offset >= total_chars {
                 return Err(error("stale history reference"));
             }
-            let mut end = offset.saturating_add(SOURCE_PART_BYTES).min(text.len());
-            while !text.is_char_boundary(end) { end -= 1; }
-            let next = if end < text.len() {
+            let start_byte = text.char_indices().nth(offset).map_or(text.len(), |(index, _)| index);
+            let end_char = offset.saturating_add(SOURCE_PART_CHARS).min(total_chars);
+            let end_byte = text[start_byte..].char_indices().nth(end_char - offset)
+                .map_or(text.len(), |(index, _)| start_byte + index);
+            let next = if end_char < total_chars {
                 Some(encode_ref(&Reference {
                     scope,
-                    kind: 's',
+                    kind: 'c',
                     id: Some(id.clone()),
-                    offset: Some(end),
+                    offset: Some(end_char),
                     digest: reference.digest,
                 })?)
             } else { None };
-            serde_json::to_string(&serde_json::json!({"content": &text[offset..end], "next": next}))
+            serde_json::to_string(&serde_json::json!({"content": &text[start_byte..end_byte], "start_char": offset, "end_char": end_char, "total_chars": total_chars, "next": next}))
                 .map_err(|_| error("cannot serialize history source"))
         }
         _ => Err(error("invalid history reference")),
@@ -333,6 +336,7 @@ struct TraceCursor {
     generation: u64,
     decision: usize,
     ref_offset: usize,
+    #[serde(rename = "char_digest")]
     digest: u64,
 }
 
@@ -360,7 +364,7 @@ fn trace_digest(header: &str, decisions: usize) -> u64 {
     fingerprint(&(header, decisions))
 }
 
-/// Renders only count/byte metrics, accepted measurements and ordered decisions; target is an
+/// Renders only count/character metrics, accepted measurements and ordered decisions; target is an
 /// explicit safe subset of `ModelSpec` and no private request content is ever included.
 fn render_trace_header(trace: &ContextDispatchTrace) -> CoreResult<String> {
     let counts = &trace.counts;
@@ -376,8 +380,8 @@ fn render_trace_header(trace: &ContextDispatchTrace) -> CoreResult<String> {
             "messages": counts.messages,
             "tools": counts.tools,
             "images": counts.images,
-            "text_bytes": counts.text_bytes,
-            "schema_bytes": counts.schema_bytes,
+            "text_chars": counts.text_chars,
+            "schema_chars": counts.schema_chars,
             "image_bytes": counts.image_bytes,
             "text_tokens": counts.text_tokens,
             "schema_tokens": counts.schema_tokens,
@@ -476,18 +480,18 @@ fn decision_segments(
     ref_jsons: &[String],
 ) -> CoreResult<Vec<(usize, usize)>> {
     let fixed = header_len + TRACE_DECISIONS_OPEN.len() + 1 + max_next_field_len + 1;
-    let entry_budget = TRACE_PAGE_BYTES.checked_sub(fixed)
+    let entry_budget = TRACE_PAGE_CHARS.checked_sub(fixed)
         .ok_or_else(|| error("cannot serialize context dispatch trace"))?;
     let total = ref_jsons.len();
     let mut segments = Vec::new();
     let mut start = 0;
     while start < total {
         let shell = render_segment_entry(decision_index, start, total, start == 0, decision, &[])?;
-        let budget = entry_budget.saturating_sub(shell.len());
+        let budget = entry_budget.saturating_sub(shell.chars().count());
         let mut used = 0;
         let mut end = start;
         while end < total {
-            let cost = if end == start { ref_jsons[end].len() } else { 1 + ref_jsons[end].len() };
+            let cost = ref_jsons[end].chars().count() + usize::from(end != start);
             if end == start && cost > budget {
                 return Err(error("cannot serialize context dispatch trace"));
             }
@@ -513,13 +517,13 @@ fn render_decision_position(
         .ok_or_else(|| error("invalid trace cursor"))?;
     let ref_jsons = decision_ref_jsons(decision)?;
     let normal_entry = render_decision_entry(decision, &ref_jsons)?;
-    if trace_page_shell_len(header.len(), normal_entry.len(), max_next_field_len) <= TRACE_PAGE_BYTES {
+    if trace_page_shell_len(header.chars().count(), normal_entry.chars().count(), max_next_field_len) <= TRACE_PAGE_CHARS {
         if ref_offset != 0 { return Err(error("invalid trace cursor")); }
         let next = (decision_index + 1 < trace.decisions.len())
             .then_some((decision_index + 1, 0));
         return Ok(TracePageContent { entry: normal_entry, next });
     }
-    let segments = decision_segments(header.len(), max_next_field_len, decision_index, decision, &ref_jsons)?;
+    let segments = decision_segments(header.chars().count(), max_next_field_len, decision_index, decision, &ref_jsons)?;
     let &(start, end) = segments.iter().find(|(start, _)| *start == ref_offset)
         .ok_or_else(|| error("invalid trace cursor"))?;
     let entry = render_segment_entry(
@@ -545,7 +549,7 @@ fn render_trace_page(
     entry: Option<&str>,
     next: Option<&str>,
 ) -> CoreResult<String> {
-    let mut output = String::with_capacity(TRACE_PAGE_BYTES);
+    let mut output = String::with_capacity(TRACE_PAGE_CHARS);
     output.push_str(header);
     output.push_str(TRACE_DECISIONS_OPEN);
     if let Some(entry) = entry { output.push_str(entry); }
@@ -559,7 +563,7 @@ fn render_trace_page(
         None => output.push_str(",\"next\":null"),
     }
     output.push('}');
-    if output.len() > TRACE_PAGE_BYTES {
+    if output.chars().count() > TRACE_PAGE_CHARS {
         return Err(error("cannot serialize context dispatch trace"));
     }
     Ok(output)
@@ -725,7 +729,7 @@ async fn commit_execution(
     let VirtualFileChange::Put { text } = commit.change else {
         return Err(error("context notes support only put"));
     };
-    if text.len() > NOTES_MAX_BYTES { return Err(error("context notes exceed 65536 bytes")); }
+    if text.chars().count() > NOTES_MAX_CHARS { return Err(error("context notes exceed 65536 characters")); }
     let mut state = crate::state::load(execution).await?;
     let _ = crate::state::normalize_fork(execution, &mut state)?;
     let scope_id = scope_fingerprint(&request.agent.session_id.0, &request.agent.agent_id.0);
@@ -808,7 +812,7 @@ mod tests {
 
     #[test]
     fn ctx_acc_01_history_pages_and_source_parts_are_complete() {
-        let mut messages = vec![DialogMessage::system("😀".repeat(1200), 1)];
+        let mut messages = vec![DialogMessage::system("😀".repeat(2200), 1)];
         messages.extend((0..32).map(|i| DialogMessage::system(format!("message {i}"), i)));
         let messages = identify(messages);
         let index: serde_json::Value = serde_json::from_str(&index_page(&messages, 7, 0).unwrap()).unwrap();
@@ -819,15 +823,63 @@ mod tests {
         assert!(second["next"].is_null());
         let mut reference = index["entries"][0]["ref"].as_str().unwrap().to_owned();
         let mut content = String::new();
+        let mut end = 0;
+        let expected = message_json(&messages[0]).unwrap();
         loop {
             let part: serde_json::Value = serde_json::from_str(&history_page(&messages, 7, &reference).unwrap()).unwrap();
-            content.push_str(part["content"].as_str().unwrap());
+            let chunk = part["content"].as_str().unwrap();
+            assert_eq!(part["start_char"], end);
+            end += chunk.chars().count();
+            assert_eq!(part["end_char"], end);
+            assert_eq!(part["total_chars"], expected.chars().count());
+            assert!(chunk.chars().count() <= SOURCE_PART_CHARS);
+            content.push_str(chunk);
             match part["next"].as_str() {
                 Some(next) => reference = next.to_owned(),
                 None => break,
             }
         }
-        assert_eq!(content, message_json(&messages[0]).unwrap());
+        assert_eq!(content, expected);
+    }
+
+    #[test]
+    fn ctx_api_02_rejects_byte_unit_history_and_trace_cursors() {
+        let messages = identify(vec![DialogMessage::system("😀".repeat(2200), 1)]);
+        let mut old = decode_ref(&source_ref(&messages, 7, 0).unwrap(), 7).unwrap();
+        old.offset = Some(2048);
+        let old = encode_ref(&old).unwrap();
+        assert!(history_page(&messages, 7, &old).is_err());
+        assert!(resolve_source_reference(&messages, 7, &old).is_err());
+        let old_trace = URL_SAFE_NO_PAD.encode(br#"{"scope":7,"generation":1,"decision":1,"ref_offset":0,"digest":0}"#);
+        assert!(decode_trace_cursor(&old_trace, 7).is_err());
+    }
+
+    #[test]
+    fn ctx_api_02_trace_unicode_serialized_pages_count_scalars() {
+        let mut trace = trace_sample(1, None);
+        trace.decisions = vec![ContextDecision {
+            refs: (0..12).map(|_| "😀\"\\e\u{301}".repeat(40)).collect(),
+            action: ContextDecisionAction::Included,
+            reason: ContextDecisionReason::Retained,
+            token_delta: None,
+        }];
+        let header = render_trace_header(&trace).unwrap();
+        let max_next = trace_max_next_field_len().unwrap();
+        let mut offset = 0;
+        let mut rebuilt = Vec::new();
+        loop {
+            let position = render_decision_position(&trace, &header, max_next, 0, offset).unwrap();
+            let page = render_trace_page(&header, Some(&position.entry), None).unwrap();
+            assert!(page.chars().count() <= TRACE_PAGE_CHARS);
+            let value: serde_json::Value = serde_json::from_str(&page).unwrap();
+            rebuilt.extend(value["decisions"][0]["refs"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()));
+            match position.next {
+                Some((0, next)) => offset = next,
+                None => break,
+                _ => panic!("unexpected decision"),
+            }
+        }
+        assert_eq!(rebuilt, trace.decisions[0].refs);
     }
 
     #[test]
@@ -1142,8 +1194,8 @@ mod tests {
                 messages: 3,
                 tools: 2,
                 images: 1,
-                text_bytes: 512,
-                schema_bytes: 256,
+                text_chars: 512,
+                schema_chars: 256,
                 image_bytes: 128,
                 text_tokens: Some(0),
                 schema_tokens: None,
@@ -1262,6 +1314,82 @@ mod tests {
         assert_eq!(f.lease_b.releases.load(Ordering::SeqCst), 0);
     }
 
+    // CTX-API-02, C61/C62: follow actual prune-marker references through the scoped provider.
+    #[test]
+    fn c61_c62_prune_marker_vfs_unicode_provenance_and_denial() {
+        use crate::planner::{projection, strategies, BindingParams};
+        use crate::state::ProjectionState;
+        use rcode_protocol::{AcceptedReplyProof, ToolCallRequest, ToolCallResult};
+
+        let f = fixture();
+        let call = ToolCallRequest { id: "call-1".into(), name: "read".into(), arguments: serde_json::Map::new() };
+        let result = ToolCallResult {
+            call_id: "call-1".into(), name: "read".into(),
+            output: "😀e\u{301}\"\\\n".repeat(700), is_error: false, truncated: false, images: Vec::new(),
+        };
+        let mut canonical = identify(vec![
+            DialogMessage::system("system", 0),
+            DialogMessage::user("request", 1),
+            DialogMessage::assistant("reading", vec![call], 2),
+            DialogMessage::tool_result(&result, 3),
+            DialogMessage::user("next", 4),
+            DialogMessage::assistant("answer", Vec::new(), 5),
+        ]);
+        for index in [2, 5] {
+            let proof = AcceptedReplyProof::new(
+                SessionId::new("session-a"), AgentId::new("agent-1"),
+                canonical[index].id.clone().unwrap(), canonical[index - 1].id.clone().unwrap(),
+            );
+            proof.write_to_message(&mut canonical[index]).unwrap();
+        }
+        f.lease_a.histories.lock().unwrap().insert("agent-1".into(), canonical.clone());
+        let scope_id = scope_fingerprint("session-a", "agent-1");
+        let selected = source_ref(&canonical, scope_id, 3).unwrap();
+        let model = ModelSpec::parse("provider/model:default").unwrap();
+        let config = serde_json::json!({});
+        let binding = BindingParams { session_id: "session-a", agent_id: "agent-1", target: &model, config: &config };
+        let generation = projection::source_generation(&canonical).unwrap();
+        let (replacement, _) = strategies::prune(&selected, &canonical, &ProjectionState::default(), &binding, &generation).unwrap();
+        let marker = &replacement.replacement[0].content;
+        let references = marker.split_once("sources=").map(|(_, refs)| refs)
+            .or_else(|| marker.split_once("source=").map(|(_, refs)| refs)).unwrap()
+            .trim_end_matches(']').split(',').collect::<Vec<_>>();
+        assert_eq!(references.len(), replacement.end - replacement.start);
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+            for (path, message) in references.iter().zip(&canonical[replacement.start..replacement.end]) {
+                let expected = message_json(message).unwrap();
+                let mut path = path.strip_prefix("context://").unwrap().to_owned();
+                let mut rebuilt = String::new();
+                let mut end = 0;
+                loop {
+                    let snapshot = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &path)).await.unwrap().unwrap();
+                    let page: serde_json::Value = serde_json::from_str(&snapshot.text).unwrap();
+                    let text = page["content"].as_str().unwrap();
+                    assert_eq!(page["start_char"], end);
+                    end += text.chars().count();
+                    assert_eq!(page["end_char"], end);
+                    assert_eq!(page["total_chars"], expected.chars().count());
+                    assert!(text.chars().count() <= SOURCE_PART_CHARS);
+                    rebuilt.push_str(text);
+                    match page["next"].as_str() {
+                        Some(next) => path = format!("history/{next}"),
+                        None => break,
+                    }
+                }
+                assert_eq!(rebuilt, expected);
+            }
+            let path = references[0].strip_prefix("context://").unwrap();
+            let (foreign_scope, foreign_agent, foreign_turn) = in_turn(&f.root, "session-b", "agent-1", "turn-2");
+            assert!(ContextFiles.read(&foreign_scope, &vreq(&foreign_agent, &foreign_turn, FileOperation::Read, path)).await.is_err());
+            f.runtime.deny_open.store(true, Ordering::SeqCst);
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_err());
+            f.runtime.deny_open.store(false, Ordering::SeqCst);
+            f.lease_a.histories.lock().unwrap().get_mut("agent-1").unwrap()[replacement.start].content.push('!');
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, path)).await.is_err());
+        });
+    }
+
     #[test]
     fn ctx_acc_01_context_files_read_returns_scoped_usage_history_and_notes() {
         let f = fixture();
@@ -1378,8 +1506,8 @@ mod tests {
             assert!(ContextFiles.commit(&scope, &vreq(&agent, &turn, FileOperation::Edit, "notes"), put(&foreign_same_number, "foreign")).await.is_err());
             assert_eq!(stored_notes(&f.lease_a, "agent-1"), (43, 5, "second".into()));
 
-            // Exactly 64 KiB succeeds; one byte over is rejected with no write or version bump.
-            let max_text = "x".repeat(NOTES_MAX_BYTES);
+            // Exactly 65536 scalars succeeds; one more is rejected atomically.
+            let max_text = "😀".repeat(NOTES_MAX_CHARS);
             let v6 = notes_version("session-a", "agent-1", 6);
             let bounded = ContextFiles.commit(
                 &scope,
@@ -1388,7 +1516,7 @@ mod tests {
             ).await.unwrap();
             assert_eq!(bounded.version, Some(v6.clone()));
             assert_eq!(stored_notes(&f.lease_a, "agent-1"), (44, 6, max_text.clone()));
-            let oversized = "x".repeat(NOTES_MAX_BYTES + 1);
+            let oversized = "😀".repeat(NOTES_MAX_CHARS + 1);
             assert!(ContextFiles.commit(&scope, &vreq(&agent, &turn, FileOperation::Edit, "notes"), put(&v6, &oversized)).await.is_err());
 
             // Unsupported intent and non-Put change are rejected.
@@ -1604,11 +1732,11 @@ mod tests {
         let mut cursors = Vec::new();
         loop {
             let snapshot = ContextFiles.read(scope, &vreq(agent, turn, FileOperation::Read, &path)).await.unwrap().unwrap();
-            assert!(snapshot.text.len() <= TRACE_PAGE_BYTES, "trace page exceeds bounded JSON bytes");
+            assert!(snapshot.text.chars().count() <= TRACE_PAGE_CHARS, "trace page exceeds bounded JSON characters");
             assert_eq!(snapshot.version.0, format!("trace-{:x}", fingerprint(&snapshot.text)));
             let page: serde_json::Value = serde_json::from_str(&snapshot.text).unwrap();
             let next = page["next"].as_str().map(str::to_owned);
-            pages.push((page, snapshot.text.len()));
+            pages.push((page, snapshot.text.chars().count()));
             match next {
                 Some(cursor) => {
                     cursors.push(cursor.clone());
@@ -1643,7 +1771,7 @@ mod tests {
             assert!(pages.len() > 1, "large trace must paginate");
             assert_eq!(cursors.len(), pages.len() - 1);
             for (page, bytes) in &pages {
-                assert!(*bytes <= TRACE_PAGE_BYTES, "normal trace page exceeds bounded JSON bytes");
+                assert!(*bytes <= TRACE_PAGE_CHARS, "normal trace page exceeds bounded JSON characters");
                 assert_eq!(page["generation"], 9);
                 assert_eq!(page["call_id"], 42);
                 assert_eq!(page["target"]["provider"], "provider");
@@ -1652,7 +1780,7 @@ mod tests {
                 assert_eq!(page["window"], 4096);
                 assert_eq!(page["counts"], serde_json::json!({
                     "messages": 3, "tools": 2, "images": 1,
-                    "text_bytes": 512, "schema_bytes": 256, "image_bytes": 128,
+                    "text_chars": 512, "schema_chars": 256, "image_bytes": 128,
                     "text_tokens": 0, "schema_tokens": null,
                     "media_tokens": 12, "output_reserve_tokens": null,
                 }));
@@ -1696,7 +1824,7 @@ mod tests {
                 let raw = URL_SAFE_NO_PAD.decode(cursor).unwrap();
                 let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(value.as_object().unwrap().len(), 5);
-                for key in ["scope", "generation", "decision", "ref_offset", "digest"] {
+                for key in ["scope", "generation", "decision", "ref_offset", "char_digest"] {
                     assert!(value.get(key).is_some(), "cursor missing {key}");
                 }
                 cursor_scope.insert(value["generation"].as_u64().unwrap(), value["scope"].as_u64().unwrap());
@@ -1771,7 +1899,7 @@ mod tests {
             assert_eq!(issued_cursor.scope, scope_fingerprint("session-a", "agent-1"));
             assert_eq!(issued_cursor.generation, 11);
             let (pages, _) = read_trace_pages(&scope, &agent, &turn).await;
-            assert!(pages.iter().all(|(_, bytes)| *bytes <= TRACE_PAGE_BYTES));
+            assert!(pages.iter().all(|(_, bytes)| *bytes <= TRACE_PAGE_CHARS));
 
             // The actually issued boundary remains usable.
             assert!(ContextFiles.read(
@@ -1845,7 +1973,7 @@ mod tests {
             let mut segment_count = 0usize;
             let mut first_segment_refs = 0usize;
             for (page, bytes) in &pages {
-                assert!(*bytes <= TRACE_PAGE_BYTES, "every serialized trace page must fit the cap");
+                assert!(*bytes <= TRACE_PAGE_CHARS, "every serialized trace page must fit the cap");
                 let decisions = page["decisions"].as_array().unwrap();
                 assert_eq!(decisions.len(), 1);
                 let entry = &decisions[0];

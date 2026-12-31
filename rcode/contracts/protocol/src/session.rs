@@ -1608,9 +1608,9 @@ pub trait SessionController: Send + Sync {
     ) -> CoreResult<Option<ToolPresentationPage>> {
         Ok(None)
     }
-    /// Views one bounded UTF-8 byte range of a session tool presentation's content.
+    /// Views one bounded Unicode scalar range of a session tool presentation's content.
     ///
-    /// `offset` defaults to zero and `limit` must be in `1..=16384`; `None` means unsupported or
+    /// `offset_chars` defaults to zero and `limit` must be in `1..=16384`; `None` means unsupported or
     /// not found. The default reports unsupported.
     ///
     /// Spec: PROTO-API-13
@@ -1618,7 +1618,7 @@ pub trait SessionController: Send + Sync {
         &self,
         _session_id: &SessionId,
         _execution_id: &str,
-        _offset: usize,
+        _offset_chars: usize,
         _limit: usize,
     ) -> CoreResult<Option<ToolPresentationDetail>> {
         Ok(None)

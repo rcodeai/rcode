@@ -411,18 +411,18 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
     let definitions = registry.definitions(None);
-    let expected_schema_bytes = definitions
+    let expected_schema_chars = definitions
         .iter()
         .map(|tool| {
             serde_json::to_string(tool)
                 .expect("serialize tool definition")
-                .len() as u64
+                .chars().count() as u64
         })
         .sum::<u64>();
-    let expected_text_bytes = wire_text(&recovered_messages[0]).len() as u64
+    let expected_text_chars = wire_text(&recovered_messages[0]).chars().count() as u64
         + recovered_messages[1..]
             .iter()
-            .map(|message| wire_text(message).len() as u64)
+            .map(|message| wire_text(message).chars().count() as u64)
             .sum::<u64>();
     assert_eq!(
         requests[3]["tools"]
@@ -437,8 +437,8 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
             messages: 3,
             tools: definitions.len() as u64,
             images: 1,
-            text_bytes: expected_text_bytes,
-            schema_bytes: expected_schema_bytes,
+            text_chars: expected_text_chars,
+            schema_chars: expected_schema_chars,
             image_bytes: TINY_PNG_BASE64.len() as u64,
             text_tokens: None,
             schema_tokens: None,

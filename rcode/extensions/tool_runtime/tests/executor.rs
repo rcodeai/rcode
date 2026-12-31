@@ -1,5 +1,5 @@
 //! `TOOL-ACC-02` / `TOOL-ACC-04` / `TOOL-ACC-05`: bounded concurrency, deterministic result
-//! order, caller cancellation and timeout propagation, and UTF-8-safe output caps.
+//! order, caller cancellation and timeout propagation, and Unicode scalar output caps.
 //!
 //! CTR-INV-07: deterministic synchronization via `Semaphore`/`Notify` and bounded verification
 //! deadlines; no arbitrary sleeps and no global state.
@@ -609,7 +609,7 @@ async fn execution_timeout_returns_an_error_result() {
 }
 
 #[tokio::test]
-async fn output_is_truncated_on_a_utf8_boundary() {
+async fn output_is_truncated_at_the_unicode_scalar_limit() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
@@ -624,18 +624,23 @@ async fn output_is_truncated_on_a_utf8_boundary() {
 
     let results = execute(
         &caller,
-        vec![call(
-            "1",
-            "long_output",
-            json!({ "unit": "é", "size": 300 }),
-        )],
+        vec![
+            call("over", "long_output", json!({ "unit": "é", "size": 300 })),
+            call("exact", "long_output", json!({ "unit": "é", "size": 257 })),
+            call("mixed", "long_output", json!({ "unit": "😀e\u{301}", "size": 130 })),
+        ],
     )
     .await;
 
     assert!(!results[0].is_error);
     assert!(results[0].truncated);
-    assert_eq!(results[0].output.len(), 256);
-    assert!(results[0].output.chars().all(|character| character == 'é'));
+    assert_eq!(results[0].output, "é".repeat(257));
+    assert!(!results[1].is_error);
+    assert!(!results[1].truncated);
+    assert_eq!(results[1].output, "é".repeat(257));
+    assert!(!results[2].is_error);
+    assert!(results[2].truncated);
+    assert_eq!(results[2].output, format!("{}😀e", "😀e\u{301}".repeat(85)));
 }
 
 #[tokio::test]

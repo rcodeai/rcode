@@ -96,11 +96,11 @@ pub struct PromptSection {
     pub source: String,
 }
 
-/// Independent per-tier byte caps for composed prompt sections (`SPM-API-01`).
+/// Independent per-tier character caps for composed prompt sections (`SPM-API-01`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromptBudget {
-    pub max_static_bytes: Option<usize>,
-    pub max_volatile_bytes: Option<usize>,
+    pub max_static_chars: Option<usize>,
+    pub max_volatile_chars: Option<usize>,
 }
 
 /// Closed, value-free reason a section was omitted (`SPM-API-01`).
@@ -115,7 +115,7 @@ pub struct PromptOmission {
     pub id: String,
     pub kind: PromptSectionKind,
     pub placement: PromptPlacement,
-    pub byte_len: usize,
+    pub char_len: usize,
     pub reason: PromptOmissionReason,
 }
 
@@ -262,30 +262,30 @@ fn rendered_tier_len(sections: &[PromptSection]) -> usize {
         if index > 0 {
             total = total.saturating_add(2);
         }
-        total = total.saturating_add(section.content.len());
+        total = total.saturating_add(section.content.chars().count());
     }
     total
 }
 
 fn apply_budget(
     mut sections: Vec<PromptSection>,
-    max_bytes: Option<usize>,
+    max_chars: Option<usize>,
     omissions: &mut Vec<PromptOmission>,
 ) -> Vec<PromptSection> {
-    let Some(max_bytes) = max_bytes else {
+    let Some(max_chars) = max_chars else {
         return sections;
     };
     let mut rendered_len = rendered_tier_len(&sections);
-    while rendered_len > max_bytes {
+    while rendered_len > max_chars {
         let Some(removed) = sections.pop() else {
             break;
         };
-        let removed_len = removed.content.len();
+        let removed_len = removed.content.chars().count();
         omissions.push(PromptOmission {
             id: removed.id,
             kind: removed.kind,
             placement: removed.placement,
-            byte_len: removed_len,
+            char_len: removed_len,
             reason: PromptOmissionReason::BudgetExceeded,
         });
         if sections.is_empty() {
@@ -439,12 +439,12 @@ impl SystemPromptRegistry {
         let mut omissions = Vec::new();
         let static_survivors = apply_budget(
             static_sections,
-            budget.max_static_bytes,
+            budget.max_static_chars,
             &mut omissions,
         );
         let volatile_survivors = apply_budget(
             volatile_sections,
-            budget.max_volatile_bytes,
+            budget.max_volatile_chars,
             &mut omissions,
         );
         let static_prefix = render_static_prefix(&static_survivors);

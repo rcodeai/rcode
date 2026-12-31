@@ -1,5 +1,5 @@
 //! Pure, zero-I/O shared contract for scoped skill discovery, trust gating, lazy content access,
-//! explicit activation/revocation, config-matched generation publication, canonical metadata byte
+//! explicit activation/revocation, config-matched generation publication, canonical metadata character
 //! accounting, and parent-to-child scope intersection.
 //!
 //! The crate defines types, traits, keys, topics, hooks, and pure in-memory registry/policy/budget
@@ -263,7 +263,7 @@ pub struct SkillOmissionDiagnostic {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillCatalogSnapshot {
     pub generation: u64,
-    pub configured_byte_budget: usize,
+    pub configured_char_budget: usize,
     pub entries: Vec<SkillMetadata>,
     pub omitted: Vec<SkillOmissionDiagnostic>,
 }
@@ -318,7 +318,7 @@ pub struct SkillRegistration {
 
 struct PublishedSource {
     entries: BTreeMap<SkillId, SkillMetadata>,
-    configured_byte_budget: usize,
+    configured_char_budget: usize,
     provider: Arc<dyn SkillContentProvider>,
 }
 
@@ -331,7 +331,7 @@ struct RegisteredSource {
 struct RegistryInner {
     generation: u64,
     enabled: bool,
-    configured_byte_budget: usize,
+    configured_char_budget: usize,
     sources: BTreeMap<SkillSourceId, RegisteredSource>,
 }
 
@@ -340,7 +340,7 @@ const CONFIG_SOURCE_ID: &str = "config";
 struct PublishedSnapshot {
     enabled: bool,
     generation: u64,
-    configured_byte_budget: usize,
+    configured_char_budget: usize,
     sources: Vec<Arc<PublishedSource>>,
 }
 
@@ -349,7 +349,7 @@ fn tightest_configured_budget(inner: &RegistryInner) -> usize {
         .sources
         .values()
         .filter_map(|source| source.published.as_ref())
-        .map(|published| published.configured_byte_budget)
+        .map(|published| published.configured_char_budget)
         .min()
         .unwrap_or(usize::MAX)
 }
@@ -379,7 +379,7 @@ impl SkillRegistry {
             inner: Mutex::new(RegistryInner {
                 generation: 0,
                 enabled: true,
-                configured_byte_budget: usize::MAX,
+                configured_char_budget: usize::MAX,
                 sources: BTreeMap::new(),
             }),
         }
@@ -429,7 +429,7 @@ impl SkillRegistry {
         registration: &SkillRegistration,
         revision: u64,
         entries: Vec<SkillMetadata>,
-        configured_byte_budget: usize,
+        configured_char_budget: usize,
         provider: Arc<dyn SkillContentProvider>,
     ) -> CoreResult<()> {
         self.publish_source(
@@ -437,7 +437,7 @@ impl SkillRegistry {
             revision,
             None,
             entries,
-            configured_byte_budget,
+            configured_char_budget,
             provider,
         )
     }
@@ -454,7 +454,7 @@ impl SkillRegistry {
         revision: u64,
         enabled: bool,
         entries: Vec<SkillMetadata>,
-        configured_byte_budget: usize,
+        configured_char_budget: usize,
         provider: Arc<dyn SkillContentProvider>,
     ) -> CoreResult<()> {
         if registration.source_id.as_str() != CONFIG_SOURCE_ID {
@@ -465,7 +465,7 @@ impl SkillRegistry {
             revision,
             Some(enabled),
             entries,
-            configured_byte_budget,
+            configured_char_budget,
             provider,
         )
     }
@@ -476,7 +476,7 @@ impl SkillRegistry {
         revision: u64,
         enabled: Option<bool>,
         entries: Vec<SkillMetadata>,
-        configured_byte_budget: usize,
+        configured_char_budget: usize,
         provider: Arc<dyn SkillContentProvider>,
     ) -> CoreResult<()> {
         if registration.registry_id != self.registry_id {
@@ -522,12 +522,12 @@ impl SkillRegistry {
                 source.last_revision = revision;
                 let published = Arc::new(PublishedSource {
                     entries: map,
-                    configured_byte_budget,
+                    configured_char_budget,
                     provider,
                 });
                 source.published.replace(published)
             };
-            inner.configured_byte_budget = tightest_configured_budget(&inner);
+            inner.configured_char_budget = tightest_configured_budget(&inner);
             retired
         };
         drop(retired);
@@ -563,7 +563,7 @@ impl SkillRegistry {
                 .sources
                 .remove(&registration.source_id)
                 .expect("validated source exists");
-            inner.configured_byte_budget = tightest_configured_budget(&inner);
+            inner.configured_char_budget = tightest_configured_budget(&inner);
             removed.published
         };
         drop(retired);
@@ -590,7 +590,7 @@ impl SkillRegistry {
         PublishedSnapshot {
             enabled: inner.enabled,
             generation: inner.generation,
-            configured_byte_budget: inner.configured_byte_budget,
+            configured_char_budget: inner.configured_char_budget,
             sources,
         }
     }
@@ -616,24 +616,24 @@ impl SkillRegistry {
         (true, inner.generation, sources, any_match)
     }
 
-    /// Returns the canonical accepted catalog projection under trust, scope, and byte budgets.
+    /// Returns the canonical accepted catalog projection under trust, scope, and character budgets.
     ///
     /// Spec: SKC-API-02, SKC-ACC-02, SKC-ACC-04
     pub fn catalog(
         &self,
         scope: &Scope,
-        caller_byte_cap: Option<usize>,
+        caller_char_cap: Option<usize>,
     ) -> CoreResult<SkillCatalogSnapshot> {
         let snapshot = self.published_snapshot();
-        let configured_byte_budget = snapshot.configured_byte_budget;
-        let effective_bound = configured_byte_budget.min(caller_byte_cap.unwrap_or(usize::MAX));
+        let configured_char_budget = snapshot.configured_char_budget;
+        let effective_bound = configured_char_budget.min(caller_char_cap.unwrap_or(usize::MAX));
         if !snapshot.enabled {
-            if catalog_frame_bytes() > effective_bound {
+            if catalog_frame_chars() > effective_bound {
                 return Err(catalog_limit_error(effective_bound));
             }
             return Ok(SkillCatalogSnapshot {
                 generation: snapshot.generation,
-                configured_byte_budget,
+                configured_char_budget,
                 entries: Vec::new(),
                 omitted: Vec::new(),
             });
@@ -680,7 +680,7 @@ impl SkillRegistry {
             (&left.id, &left.source.source_id).cmp(&(&right.id, &right.source.source_id))
         });
 
-        let mut item_costs: Vec<usize> = items.iter().map(item_bytes).collect();
+        let mut item_costs: Vec<usize> = items.iter().map(item_chars).collect();
         let mut items_sum = 0usize;
         for cost in &item_costs {
             items_sum = items_sum
@@ -690,13 +690,13 @@ impl SkillRegistry {
         let mut omitted_sum = 0usize;
         for diagnostic in &omitted {
             omitted_sum = omitted_sum
-                .checked_add(diagnostic_bytes(diagnostic))
+                .checked_add(diagnostic_chars(diagnostic))
                 .ok_or_else(|| catalog_limit_error(effective_bound))?;
         }
 
         loop {
             let total = catalog_len(items.len(), items_sum, omitted.len(), omitted_sum);
-            if total.map_or(false, |bytes| bytes <= effective_bound) {
+            if total.map_or(false, |chars| chars <= effective_bound) {
                 break;
             }
             let Some(removed) = items.pop() else {
@@ -710,7 +710,7 @@ impl SkillRegistry {
                 reason: SkillOmissionReason::BudgetExceeded,
             };
             omitted_sum = omitted_sum
-                .checked_add(diagnostic_bytes(&diagnostic))
+                .checked_add(diagnostic_chars(&diagnostic))
                 .ok_or_else(|| catalog_limit_error(effective_bound))?;
             omitted.push(diagnostic);
         }
@@ -718,7 +718,7 @@ impl SkillRegistry {
 
         Ok(SkillCatalogSnapshot {
             generation: snapshot.generation,
-            configured_byte_budget,
+            configured_char_budget,
             entries: items,
             omitted,
         })
@@ -900,38 +900,38 @@ fn collect_eligible(
 }
 
 // ---------------------------------------------------------------------------
-// Private canonical `{items, omitted}` byte accounting (no public rendering API)
+// Private canonical `{items, omitted}` character accounting (no public rendering API)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct ByteCounter {
-    bytes: usize,
+struct CharCounter {
+    chars: usize,
 }
 
-impl ByteCounter {
+impl CharCounter {
     fn new() -> Self {
-        Self { bytes: 0 }
+        Self { chars: 0 }
     }
 
     fn push(&mut self, text: &str) {
-        self.bytes += text.len();
+        self.chars += text.chars().count();
     }
 
     fn push_json_string(&mut self, value: &str) {
-        self.bytes += 1;
+        self.chars += 1;
         for ch in value.chars() {
             match ch {
-                '"' | '\\' => self.bytes += 2,
-                '\u{0008}' | '\u{0009}' | '\u{000A}' | '\u{000C}' | '\u{000D}' => self.bytes += 2,
-                ch if (ch as u32) <= 0x1F => self.bytes += 6,
-                ch => self.bytes += ch.len_utf8(),
+                '"' | '\\' => self.chars += 2,
+                '\u{0008}' | '\u{0009}' | '\u{000A}' | '\u{000C}' | '\u{000D}' => self.chars += 2,
+                ch if (ch as u32) <= 0x1F => self.chars += 6,
+                _ => self.chars += 1,
             }
         }
-        self.bytes += 1;
+        self.chars += 1;
     }
 }
 
-fn count_string_array(counter: &mut ByteCounter, values: &[String]) {
+fn count_string_array(counter: &mut CharCounter, values: &[String]) {
     for (index, value) in values.iter().enumerate() {
         if index > 0 {
             counter.push(",");
@@ -940,7 +940,7 @@ fn count_string_array(counter: &mut ByteCounter, values: &[String]) {
     }
 }
 
-fn count_item(counter: &mut ByteCounter, item: &SkillMetadata) {
+fn count_item(counter: &mut CharCounter, item: &SkillMetadata) {
     counter.push("{\"id\":");
     counter.push_json_string(item.id.as_str());
     counter.push(",\"source_id\":");
@@ -977,7 +977,7 @@ fn count_item(counter: &mut ByteCounter, item: &SkillMetadata) {
     counter.push("}");
 }
 
-fn count_diagnostic(counter: &mut ByteCounter, diagnostic: &SkillOmissionDiagnostic) {
+fn count_diagnostic(counter: &mut CharCounter, diagnostic: &SkillOmissionDiagnostic) {
     counter.push("{");
     let mut first = true;
     if let Some(id) = &diagnostic.id {
@@ -1001,24 +1001,24 @@ fn count_diagnostic(counter: &mut ByteCounter, diagnostic: &SkillOmissionDiagnos
     counter.push("}");
 }
 
-fn item_bytes(item: &SkillMetadata) -> usize {
-    let mut counter = ByteCounter::new();
+fn item_chars(item: &SkillMetadata) -> usize {
+    let mut counter = CharCounter::new();
     count_item(&mut counter, item);
-    counter.bytes
+    counter.chars
 }
 
-fn diagnostic_bytes(diagnostic: &SkillOmissionDiagnostic) -> usize {
-    let mut counter = ByteCounter::new();
+fn diagnostic_chars(diagnostic: &SkillOmissionDiagnostic) -> usize {
+    let mut counter = CharCounter::new();
     count_diagnostic(&mut counter, diagnostic);
-    counter.bytes
+    counter.chars
 }
 
-fn catalog_frame_bytes() -> usize {
-    let mut counter = ByteCounter::new();
+fn catalog_frame_chars() -> usize {
+    let mut counter = CharCounter::new();
     counter.push("{\"items\":[");
     counter.push("],\"omitted\":[");
     counter.push("]}");
-    counter.bytes
+    counter.chars
 }
 
 fn catalog_len(
@@ -1027,7 +1027,7 @@ fn catalog_len(
     omitted_count: usize,
     omitted_sum: usize,
 ) -> Option<usize> {
-    catalog_frame_bytes()
+    catalog_frame_chars()
         .checked_add(items_sum)?
         .checked_add(omitted_sum)?
         .checked_add(items_count.saturating_sub(1))?

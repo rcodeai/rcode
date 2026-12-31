@@ -396,7 +396,7 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
             push_tool_detail_content(
                 &mut lines,
                 presentation.content.as_deref(),
-                detail.next_offset,
+                detail.next_offset_chars,
             );
         }
         return lines;
@@ -410,7 +410,7 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
     push_tool_detail_content(
         &mut lines,
         presentation.content.as_deref(),
-        detail.next_offset,
+        detail.next_offset_chars,
     );
     lines
 }
@@ -889,7 +889,7 @@ mod tests {
         assert!(list.ends_with(" · src/main.rs:10@301-600 · 42 lines"), "{list}");
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation,
-            next_offset: None,
+            next_offset_chars: None,
         });
         let target = detail.find("target: src/main.rs:10@301-600").expect("detail target");
         let suffix = detail.find("result suffix: 42 lines").expect("detail suffix");
@@ -974,7 +974,7 @@ mod tests {
 
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation,
-            next_offset: None,
+            next_offset_chars: None,
         });
         assert!(detail.contains("duration: 4 ms"), "{detail}");
         assert!(!detail.contains("0.004 s"), "{detail}");
@@ -1092,7 +1092,7 @@ mod tests {
         assert_eq!(line.matches(reason).count(), 1, "{line}");
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation: without_links,
-            next_offset: None,
+            next_offset_chars: None,
         });
         let summary_line = format!("summary: {reason}");
         for expected in [
@@ -1124,7 +1124,7 @@ mod tests {
         }];
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation: with_link,
-            next_offset: None,
+            next_offset_chars: None,
         });
         assert!(detail.contains("child child-7"), "{detail}");
         assert!(detail.contains("content:"), "{detail}");
@@ -1143,7 +1143,7 @@ mod tests {
         succeeded_reference.summary = "opened child".to_string();
         let detail = plain_tool_detail(&ToolPresentationDetail {
             presentation: succeeded_reference,
-            next_offset: None,
+            next_offset_chars: None,
         });
         assert!(detail.contains("references:"), "{detail}");
         assert!(!detail.contains("content:"), "{detail}");

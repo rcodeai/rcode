@@ -1196,7 +1196,7 @@ async fn hidden_hashline_rejection_does_not_grant_credit() {
     let temp = TempDir::new().unwrap();
     let root = Scope::new_root(config_document(section_with(temp.path(), json!({
         "edit_mode": "hashline",
-        "max_output_bytes": 512,
+        "max_output_chars": 512,
         "virtual_files": [{"path":"mem://long", "action":"allow"}]
     }))));
     root.hooks().register(&hooks::TOOL_AFTER_EXECUTE, 0, hide_edit_diagnostic).unwrap();
@@ -1436,7 +1436,7 @@ async fn patch_reports_earlier_cross_domain_destination_failure() {
 async fn displayed_failed_diagnostic_never_grants_hashline_credit() {
     let temp = TempDir::new().unwrap();
     let (root, _extension) = initialized(section_with(temp.path(), json!({
-        "edit_mode":"hashline", "max_output_bytes":2048,
+        "edit_mode":"hashline", "max_output_chars":2048,
         "virtual_files":[{"path":"mem://long", "action":"allow"}]
     }))).await;
     let registry = root.get_or_init_service::<VirtualFileRegistry, _>(|| Arc::new(VirtualFileRegistry::new()));
@@ -1462,7 +1462,7 @@ async fn displayed_failed_diagnostic_never_grants_hashline_credit() {
 async fn hidden_success_output_does_not_credit_changed_or_unread_lines() {
     let temp = TempDir::new().unwrap();
     let root = Scope::new_root(config_document(section_with(temp.path(), json!({
-        "edit_mode":"hashline", "max_output_bytes":512,
+        "edit_mode":"hashline", "max_output_chars":512,
         "virtual_files":[{"path":"mem://long", "action":"allow"}]
     }))));
     let captured = Arc::new(Mutex::new(None::<String>));
@@ -1677,10 +1677,10 @@ fn virtual_policy_matches_prefix_literal_star_and_ordering_returns_optional() {
         {"path": "mem://values/tool_runtime.*", "action": "allow"}
     ]));
     assert_eq!(prefix.action("mem://values/tool_runtime.", FileOperation::Read), Some(FileAction::Allow));
-    assert_eq!(prefix.action("mem://values/tool_runtime.max_output_bytes", FileOperation::Write), Some(FileAction::Allow));
-    assert_eq!(prefix.action("MEM://values/tool_runtime.max_output_bytes", FileOperation::Read), Some(FileAction::Allow));
+    assert_eq!(prefix.action("mem://values/tool_runtime.max_output_chars", FileOperation::Write), Some(FileAction::Allow));
+    assert_eq!(prefix.action("MEM://values/tool_runtime.max_output_chars", FileOperation::Read), Some(FileAction::Allow));
     assert_eq!(prefix.action("mem://values/tool_runtimeX", FileOperation::Read), None);
-    assert_eq!(prefix.action("mem://values/Tool_Runtime.max_output_bytes", FileOperation::Read), None);
+    assert_eq!(prefix.action("mem://values/Tool_Runtime.max_output_chars", FileOperation::Read), None);
     assert_eq!(prefix.action("mem://other", FileOperation::Read), None);
 
     let all = virtual_policy(json!([

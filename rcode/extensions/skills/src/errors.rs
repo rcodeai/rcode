@@ -17,7 +17,7 @@ pub(crate) const UNAVAILABLE_REMEDIATION: &str =
     "Check skill://index for trusted, enabled, in-scope skills; ensure ambiguous IDs, resources_dir, and trusted_roots rules are resolved.";
 pub(crate) const LIMIT_REASON: &str = "skill content exceeds configured size limit";
 pub(crate) const LIMIT_REMEDIATION: &str =
-    "Increase skills.max_body_bytes or skills.max_description_bytes, or reduce the content size.";
+    "Increase skills.max_body_chars or skills.max_description_chars, or reduce the content size.";
 
 pub(crate) fn two_line(reason: &'static str, remediation: &'static str) -> CoreError {
     CoreError::External {

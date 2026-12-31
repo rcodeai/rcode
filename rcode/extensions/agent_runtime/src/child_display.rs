@@ -20,8 +20,8 @@ const MAX_BASELINE_BYTES: usize = MAX_CAPTURE_BYTES / 2;
 const MAX_BASELINE_ITEMS: usize = MAX_CAPTURE_ITEMS / 2;
 const MAX_ITEM_BYTES: usize = 32 * 1024;
 const MAX_ACTIVITY_PRESENTATION_BYTES: usize = MAX_ITEM_BYTES / 2;
-const MAX_TASK_SUMMARY_BYTES: usize = 1024;
-const MAX_PREVIEW_TEXT_TAIL_BYTES: usize = 512;
+const MAX_TASK_SUMMARY_CHARS: usize = 1024;
+const MAX_PREVIEW_TEXT_TAIL_CHARS: usize = 512;
 const MAX_PREVIEW_TOOL_NAME_CHARS: usize = 48;
 
 #[derive(Debug, Default)]
@@ -495,7 +495,8 @@ impl CaptureState {
             .saturating_add(state.turn_id.0.len());
 
         if let Some(summary) = task_summary {
-            let clipped = prefix(&summary, MAX_TASK_SUMMARY_BYTES);
+            let scalar_end = summary.char_indices().nth(MAX_TASK_SUMMARY_CHARS).map_or(summary.len(), |(index, _)| index);
+            let clipped = &summary[..scalar_end];
             if clipped.len() < summary.len() {
                 state.truncated = true;
             }
@@ -1774,21 +1775,16 @@ fn append_preview_fragment(text: &mut String, pending_space: &mut bool, fragment
             text.push(character);
         }
     }
-    trim_preview_text_tail(text, MAX_PREVIEW_TEXT_TAIL_BYTES);
+    trim_preview_text_tail(text, MAX_PREVIEW_TEXT_TAIL_CHARS);
 }
 
-fn trim_preview_text_tail(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
+fn trim_preview_text_tail(text: &mut String, max_chars: usize) {
+    let Some((start, _)) = text.char_indices().rev().nth(max_chars) else {
         return;
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
+    };
+    let start = start + text[start..].chars().next().unwrap().len_utf8();
+    let start = start + text[start..].len() - text[start..].trim_start_matches(' ').len();
     text.drain(..start);
-    while text.starts_with(' ') {
-        text.remove(0);
-    }
 }
 
 fn preview_text_tail(raw: &str) -> String {
@@ -2378,6 +2374,16 @@ mod tests {
             duration_ms: 7,
             feedback,
         }
+    }
+
+    // Spec: AGT-API-05
+    #[test]
+    fn preview_tail_limits_unicode_scalars() {
+        let mut text = "aé🦀e\u{301}".to_owned();
+        trim_preview_text_tail(&mut text, 3);
+        assert_eq!(text, "🦀e\u{301}");
+        trim_preview_text_tail(&mut text, 0);
+        assert!(text.is_empty());
     }
 
     #[test]
@@ -3350,7 +3356,7 @@ mod tests {
         let preview = handle.snapshot().preview.expect("latest answer");
         assert_eq!(preview.title, "Answer");
         assert_eq!(preview.kind, ToolPreviewKind::Answer);
-        assert_eq!(preview.message.len(), MAX_PREVIEW_TEXT_TAIL_BYTES);
+        assert_eq!(preview.message.chars().count(), MAX_PREVIEW_TEXT_TAIL_CHARS);
         assert!(preview.message.ends_with('\u{00e9}'));
 
         let started = ToolCallStartedEvent {

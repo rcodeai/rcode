@@ -172,7 +172,7 @@ impl ToolExecutor for SpawnAwareExecutor {
         presentations: Vec<ToolPresentationHandle>,
     ) -> CoreResult<Vec<ToolCallResult>> {
         if calls.len() == 1 && calls[0].name == "spawn_subagent" {
-            let presentation = presentation.clone();
+            let presentation = presentations.first().expect("spawn call presentation").clone();
             presentation.configure(ToolPresentationHints {
                 mode: ToolPresentationMode::Reference,
                 title: None,
@@ -285,6 +285,7 @@ async fn root_tool_presentations_keep_live_and_legacy_order_without_second_lease
                 .iter()
                 .map(|result| DialogMessage::tool_result(result, 3)),
         );
+        legacy[2].content = "é🦀e\u{301}tail".to_string();
         legacy.push(DialogMessage::assistant("earlier done", Vec::new(), 4));
         store.seed_messages(&session.session_id, &root_agent, legacy);
 
@@ -313,6 +314,16 @@ async fn root_tool_presentations_keep_live_and_legacy_order_without_second_lease
             .iter()
             .all(|item| item.content.is_none()));
         let active_execution_id = active_page.items[1].execution_id.clone();
+        let unicode_head = harness.controller
+            .view_tool_presentation(&session.session_id, &active_page.items[0].execution_id, 1, 2)
+            .await.expect("unicode detail").expect("tool detail is supported");
+        assert_eq!(unicode_head.presentation.content.as_deref(), Some("🦀e"));
+        assert_eq!(unicode_head.next_offset_chars, Some(3));
+        let unicode_tail = harness.controller
+            .view_tool_presentation(&session.session_id, &active_page.items[0].execution_id, 3, 64)
+            .await.expect("unicode tail").expect("tool detail is supported");
+        assert_eq!(unicode_tail.presentation.content.as_deref(), Some("\u{301}tail"));
+        assert_eq!(unicode_tail.next_offset_chars, None);
         let active_view = tokio::time::timeout(
             Duration::from_secs(3),
             harness.controller.view_tool_presentation(
@@ -334,7 +345,7 @@ async fn root_tool_presentations_keep_live_and_legacy_order_without_second_lease
             active_view.presentation.content.as_deref(),
             Some("live preview")
         );
-        assert_eq!(active_view.next_offset, None);
+        assert_eq!(active_view.next_offset_chars, None);
         assert_eq!(store.lease_session_calls(), 1);
 
         executor.release.open();
@@ -369,7 +380,7 @@ async fn root_tool_presentations_keep_live_and_legacy_order_without_second_lease
             settled_detail.presentation.content.as_deref(),
             Some("executed")
         );
-        assert_eq!(settled_detail.next_offset, Some(8));
+        assert_eq!(settled_detail.next_offset_chars, Some(8));
         let settled_tail = harness
             .controller
             .view_tool_presentation(&session.session_id, &active_execution_id, 8, 64)
@@ -380,7 +391,7 @@ async fn root_tool_presentations_keep_live_and_legacy_order_without_second_lease
             settled_tail.presentation.content.as_deref(),
             Some(":echo")
         );
-        assert_eq!(settled_tail.next_offset, None);
+        assert_eq!(settled_tail.next_offset_chars, None);
 
         harness
             .submit(&session.session_id, "turn-b", "again")
@@ -602,7 +613,7 @@ async fn concurrent_tool_presentation_inspection_borrows_active_lease_and_keeps_
             legacy_head.presentation.content.as_deref(),
             Some("executed")
         );
-        assert_eq!(legacy_head.next_offset, Some(8));
+        assert_eq!(legacy_head.next_offset_chars, Some(8));
         let legacy_tail = legacy_tail
             .expect("concurrent legacy detail tail")
             .expect("tool detail is supported");
@@ -610,7 +621,7 @@ async fn concurrent_tool_presentation_inspection_borrows_active_lease_and_keeps_
             legacy_tail.presentation.content.as_deref(),
             Some(":echo")
         );
-        assert_eq!(legacy_tail.next_offset, None);
+        assert_eq!(legacy_tail.next_offset_chars, None);
         assert_eq!(store.lease_session_calls(), 1);
         assert_eq!(store.active_lease_count(), 1);
 
@@ -637,7 +648,7 @@ async fn concurrent_tool_presentation_inspection_borrows_active_lease_and_keeps_
                 detail.presentation.content.as_deref(),
                 Some("live preview")
             );
-            assert_eq!(detail.next_offset, None);
+            assert_eq!(detail.next_offset_chars, None);
         }
         assert_eq!(store.lease_session_calls(), 1);
         assert_eq!(store.active_lease_count(), 1);
@@ -917,7 +928,7 @@ async fn cancelled_dispatched_batch_persists_unknown_metadata_and_display_only_t
                 detail.presentation.content.as_deref(),
                 Some("No tool outcome was observed; side effects may have occurred.")
             );
-            assert_eq!(detail.next_offset, None);
+            assert_eq!(detail.next_offset_chars, None);
         }
         harness.stop().await;
     })
@@ -2788,7 +2799,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
             );
             assert_eq!(detail.presentation.content.as_deref(), Some(output));
             assert_eq!(detail.presentation.hook_rewritten, tag == "first");
-            assert_eq!(detail.next_offset, None);
+            assert_eq!(detail.next_offset_chars, None);
             assert!(detail.presentation.result_markdown.is_none());
             assert!(detail.presentation.result_max_lines.is_none());
             assert!(detail.presentation.result_header_suffix.is_none());
@@ -3106,7 +3117,7 @@ async fn failed_reference_resume_diagnostic_survives_settlement_and_replay() {
             .expect("failed reference detail content");
         assert!(!first_content.is_empty());
         assert!(error_output.starts_with(&first_content));
-        assert_eq!(first_page.next_offset, Some(first_content.len()));
+        assert_eq!(first_page.next_offset_chars, Some(first_content.chars().count()));
         let full_detail = harness
             .controller
             .view_tool_presentation(&session.session_id, &failed_execution_id, 0, 16_384)
@@ -3118,7 +3129,7 @@ async fn failed_reference_resume_diagnostic_survives_settlement_and_replay() {
             full_detail.presentation.content.as_deref(),
             Some(error_output.as_str())
         );
-        assert_eq!(full_detail.next_offset, None);
+        assert_eq!(full_detail.next_offset_chars, None);
 
         let mut legacy_stored = store.messages(&session.session_id, &root_agent);
         let legacy_message = legacy_stored

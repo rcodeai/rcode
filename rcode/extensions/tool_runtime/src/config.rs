@@ -6,7 +6,7 @@ use crate::bindings::OwnerBindings;
 use crate::shell_config::ShellConfig;
 use rcode_config_contract::{session_setting, FieldPath};
 use rcode_core::{
-    ByteSizeResolver, ConfigDiagnostic, ConfigResolutionContext, ConfigSnapshot,
+    CountResolver, ConfigDiagnostic, ConfigResolutionContext, ConfigSnapshot,
     ConfigValidationPayload, ConfigValueError, CoreError, CoreResult, DurationResolver,
     DurationUnit, HookOutcome, PathExpansion, PathResolver, Scope, HOOK_CONFIG_VALIDATE,
 };
@@ -31,7 +31,7 @@ const WORKSPACE_ROOT_FIELD: &str = "workspace_root";
 const DEFAULT_TIMEOUT_MS_FIELD: &str = "default_timeout_ms";
 const BGTASK_AUTO_AFTER_MS_FIELD: &str = "bgtask_auto_after_ms";
 const BGTASK_WAKE_DELAY_MS_FIELD: &str = "bgtask_wake_delay_ms";
-const MAX_OUTPUT_BYTES_FIELD: &str = "max_output_bytes";
+const MAX_OUTPUT_CHARS_FIELD: &str = "max_output_chars";
 const EDIT_MODE_FIELD: &str = "edit_mode";
 const EDIT_RULES_FIELD: &str = "edit_rules";
 const FILE_POLICY_FIELD: &str = "file_policy";
@@ -67,8 +67,8 @@ const BGTASK_AUTO_AFTER_MS_RESOLVER: DurationResolver =
 /// Declared native millisecond unit for `bgtask_wake_delay_ms`.
 const BGTASK_WAKE_DELAY_MS_RESOLVER: DurationResolver =
     DurationResolver::new(DurationUnit::Milliseconds);
-/// Declared native byte unit for `max_output_bytes`.
-const MAX_OUTPUT_BYTES_RESOLVER: ByteSizeResolver = ByteSizeResolver::new();
+/// Declared scalar count unit for `max_output_chars`.
+const MAX_OUTPUT_CHARS_RESOLVER: CountResolver = CountResolver::new();
 
 pub(crate) fn resolve_workspace_root(
     value: &Value,
@@ -89,8 +89,8 @@ pub(crate) fn resolve_bgtask_wake_delay_ms(value: &Value) -> Result<u64, ConfigV
     BGTASK_WAKE_DELAY_MS_RESOLVER.resolve(value, BGTASK_WAKE_DELAY_MS_FIELD)
 }
 
-pub(crate) fn resolve_max_output_bytes(value: &Value) -> Result<usize, ConfigValueError> {
-    MAX_OUTPUT_BYTES_RESOLVER.resolve_usize(value, MAX_OUTPUT_BYTES_FIELD)
+pub(crate) fn resolve_max_output_chars(value: &Value) -> Result<usize, ConfigValueError> {
+    MAX_OUTPUT_CHARS_RESOLVER.resolve_usize(value, MAX_OUTPUT_CHARS_FIELD)
 }
 
 /// Edit tool grammar selection (`TOOL-API-02`).
@@ -792,7 +792,7 @@ struct RawToolRuntimeConfig {
     #[serde(default, deserialize_with = "present_value")]
     bgtask_wake_delay_ms: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
-    max_output_bytes: Option<Value>,
+    max_output_chars: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     max_parallel_calls: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
@@ -843,9 +843,9 @@ impl RawToolRuntimeConfig {
             Some(value) => resolve_bgtask_wake_delay_ms(&value).map_err(ConfigReadError::Value)?,
             None => defaults.bgtask_wake_delay_ms,
         };
-        let max_output_bytes = match self.max_output_bytes {
-            Some(value) => resolve_max_output_bytes(&value).map_err(ConfigReadError::Value)?,
-            None => defaults.max_output_bytes,
+        let max_output_chars = match self.max_output_chars {
+            Some(value) => resolve_max_output_chars(&value).map_err(ConfigReadError::Value)?,
+            None => defaults.max_output_chars,
         };
         let max_parallel_calls = match self.max_parallel_calls {
             Some(value) => serde_json::from_value::<usize>(value)
@@ -912,7 +912,7 @@ impl RawToolRuntimeConfig {
             default_timeout_ms,
             bgtask_auto_after_ms,
             bgtask_wake_delay_ms,
-            max_output_bytes,
+            max_output_chars,
             max_parallel_calls,
             enable_builtin_fs,
             enable_bgtask,
@@ -1003,8 +1003,8 @@ pub struct ToolRuntimeConfig {
     /// Raw integer-millisecond or strict `ms|s|m|h|d` input for the owner wake debounce delay;
     /// this is not a hard execution deadline.
     pub bgtask_wake_delay_ms: u64,
-    /// Maximum captured output size per tool call in bytes (`>= 256`), also accepting byte-size strings.
-    pub max_output_bytes: usize,
+    /// Maximum output per tool call in Unicode scalar values (`>= 256`).
+    pub max_output_chars: usize,
     /// Maximum number of tool calls executed concurrently within one batch (`>= 1`).
     pub max_parallel_calls: usize,
     /// Exposes the built-in `read`, `write`, and `edit` tools when true.
@@ -1041,7 +1041,7 @@ impl Default for ToolRuntimeConfig {
             default_timeout_ms: 1_800_000,
             bgtask_auto_after_ms: 120_000,
             bgtask_wake_delay_ms: 5_000,
-            max_output_bytes: 64 * 1024,
+            max_output_chars: 64 * 1024,
             max_parallel_calls: 8,
             enable_builtin_fs: true,
             enable_bgtask: true,
@@ -1071,12 +1071,12 @@ impl ToolRuntimeConfig {
                 "use a timeout of at least 50 milliseconds",
             ));
         }
-        if self.max_output_bytes < 256 {
+        if self.max_output_chars < 256 {
             return Err(ConfigDiagnostic::new(
                 NAMESPACE,
-                MAX_OUTPUT_BYTES_FIELD,
+                MAX_OUTPUT_CHARS_FIELD,
                 "range",
-                "use an output cap of at least 256 bytes",
+                "use an output cap of at least 256 characters",
             ));
         }
         if self.max_parallel_calls < 1 {
@@ -1130,7 +1130,7 @@ impl ToolRuntimeConfig {
             ancestor_roots: Arc::<[PathBuf]>::from(Vec::new()),
             workspace_root: self.workspace_root.clone(),
             default_timeout_ms: self.default_timeout_ms,
-            max_output_bytes: self.max_output_bytes,
+            max_output_chars: self.max_output_chars,
             shell: shell.to_policy(),
             files: FilePolicy { rules: self.file_policy.clone() },
             virtual_files: VirtualFilePolicy { rules: self.virtual_files.clone() },
@@ -1214,7 +1214,7 @@ mod tests {
             "default_timeout_ms": 5_000,
             "bgtask_auto_after_ms": 120_000,
             "bgtask_wake_delay_ms": 5_000,
-            "max_output_bytes": 4_096,
+            "max_output_chars": 4_096,
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
             "enable_bgtask": true,
@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!(configuration.default_timeout_ms, 1_800_000);
         assert_eq!(configuration.bgtask_auto_after_ms, 120_000);
         assert_eq!(configuration.bgtask_wake_delay_ms, 5_000);
-        assert_eq!(configuration.max_output_bytes, 64 * 1024);
+        assert_eq!(configuration.max_output_chars, 64 * 1024);
         assert_eq!(configuration.max_parallel_calls, 8);
         assert!(configuration.enable_builtin_fs);
         assert!(configuration.enable_bgtask);
@@ -1383,22 +1383,19 @@ mod tests {
     }
 
     #[test]
-    fn byte_size_strings_convert_exactly_to_bytes() {
+    fn count_strings_convert_exactly_to_scalars() {
         for (raw, expected) in [
-            ("10B", 10usize),
-            ("2KB", 2_000),
-            ("3MB", 3_000_000),
-            ("1KiB", 1 << 10),
-            ("1MiB", 1 << 20),
-            ("1GiB", 1 << 30),
+            ("1k", 1_000usize),
+            ("1.5K", 1_500),
+            ("3m", 3_000_000),
         ] {
-            let configuration = resolve(json!({ "max_output_bytes": raw }), None)
-                .expect("byte size resolves");
-            assert_eq!(configuration.max_output_bytes, expected);
+            let configuration = resolve(json!({ "max_output_chars": raw }), None)
+                .expect("count resolves");
+            assert_eq!(configuration.max_output_chars, expected);
         }
-        let integer = resolve(json!({ "max_output_bytes": 2_048 }), None)
+        let integer = resolve(json!({ "max_output_chars": 2_048 }), None)
             .expect("integer form resolves");
-        assert_eq!(integer.max_output_bytes, 2_048);
+        assert_eq!(integer.max_output_chars, 2_048);
     }
 
     #[test]
@@ -1418,13 +1415,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_byte_size_syntax_and_units_are_rejected() {
-        for raw in ["1.5KiB", "1 KiB", "1024", "+1KB", "1e3KB", "1B2KB"] {
-            let error = resolve(json!({ "max_output_bytes": raw }), None)
+    fn invalid_count_syntax_and_units_are_rejected() {
+        for raw in ["1.5KiB", "1 KiB", "1024", "+1KB", "1e3KB", "1B2KB", "1B"] {
+            let error = resolve(json!({ "max_output_chars": raw }), None)
                 .expect_err("invalid syntax rejects");
             assert!(matches!(error, ConfigReadError::Value(_)), "{raw}");
         }
-        let error = resolve(json!({ "max_output_bytes": "1kib" }), None)
+        let error = resolve(json!({ "max_output_chars": "1kib" }), None)
             .expect_err("unknown unit rejects");
         assert!(matches!(
             error,
@@ -1432,7 +1429,7 @@ mod tests {
                 if error.kind() == ConfigValueErrorKind::UnsupportedUnit
         ));
         let error = resolve(
-            json!({ "max_output_bytes": "18446744073709551616B" }),
+            json!({ "max_output_chars": "18446744073709551616k" }),
             None,
         )
         .expect_err("overflow rejects");
@@ -1440,6 +1437,18 @@ mod tests {
             error,
             ConfigReadError::Value(error)
                 if error.kind() == ConfigValueErrorKind::Overflow
+        ));
+    }
+
+    #[test]
+    fn legacy_output_key_is_rejected() {
+        assert!(resolve(json!({ "max_output_bytes": 256 }), None).is_err());
+        let error = resolve(json!({ "max_output_chars": "0.0001k" }), None)
+            .expect_err("fractional scalar count rejects");
+        assert!(matches!(
+            error,
+            ConfigReadError::Value(error)
+                if error.kind() == ConfigValueErrorKind::InexactConversion
         ));
     }
 
@@ -1456,12 +1465,12 @@ mod tests {
         assert!(!error.guidance().is_empty());
 
         let configuration =
-            resolve(json!({ "max_output_bytes": "255B" }), None).expect("conversion succeeds");
+            resolve(json!({ "max_output_chars": 255 }), None).expect("conversion succeeds");
         let error = configuration
             .validate()
             .expect_err("output cap below minimum rejects");
         assert_eq!(error.owner(), NAMESPACE);
-        assert_eq!(error.field(), "max_output_bytes");
+        assert_eq!(error.field(), "max_output_chars");
         assert_eq!(error.code(), "range");
         assert!(!error.guidance().is_empty());
     }
@@ -1475,7 +1484,7 @@ mod tests {
         let invalid_cases = [
             (json!({ "default_timeout_ms": "1.5s" }), "default_timeout_ms", "invalid_syntax"),
             (json!({ "bgtask_wake_delay_ms": "1w" }), "bgtask_wake_delay_ms", "unsupported_unit"),
-            (json!({ "max_output_bytes": "not-a-size" }), "max_output_bytes", "invalid_syntax"),
+            (json!({ "max_output_chars": "not-a-size" }), "max_output_chars", "invalid_syntax"),
             (json!({ "enable_builtin_fs": "true" }), "enable_builtin_fs", "invalid_type"),
             (json!({ "enable_bgtask": "true" }), "enable_bgtask", "invalid_type"),
             (json!({ "enable_dynamic_tool": 1 }), "enable_dynamic_tool", "invalid_type"),
@@ -1626,7 +1635,7 @@ mod tests {
         assert_eq!(defaults.default_timeout_ms, 1_800_000);
         assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
-        assert_eq!(defaults.max_output_bytes, 64 * 1024);
+        assert_eq!(defaults.max_output_chars, 64 * 1024);
         assert_eq!(defaults.max_parallel_calls, 8);
         assert!(defaults.enable_builtin_fs);
         assert!(defaults.enable_bgtask);

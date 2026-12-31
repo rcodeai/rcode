@@ -41,7 +41,7 @@ fn policy_with_ancestry_and_shell(
     ancestor_roots: &[&str],
     root: &str,
     default_timeout_ms: u64,
-    max_output_bytes: usize,
+    max_output_chars: usize,
     shell: ShellPolicy,
 ) -> WorkspacePolicy {
     WorkspacePolicy {
@@ -49,7 +49,7 @@ fn policy_with_ancestry_and_shell(
         base_directory: None,
         workspace_root: PathBuf::from(root),
         default_timeout_ms,
-        max_output_bytes,
+        max_output_chars,
         shell,
         files: FilePolicy::default(),
         virtual_files: Default::default(),
@@ -60,13 +60,13 @@ fn policy_with_ancestry(
     ancestor_roots: &[&str],
     root: &str,
     default_timeout_ms: u64,
-    max_output_bytes: usize,
+    max_output_chars: usize,
 ) -> WorkspacePolicy {
     policy_with_ancestry_and_shell(
         ancestor_roots,
         root,
         default_timeout_ms,
-        max_output_bytes,
+        max_output_chars,
         ShellPolicy::default(),
     )
 }
@@ -74,9 +74,9 @@ fn policy_with_ancestry(
 fn policy(
     root: &str,
     default_timeout_ms: u64,
-    max_output_bytes: usize,
+    max_output_chars: usize,
 ) -> WorkspacePolicy {
-    policy_with_ancestry(&[], root, default_timeout_ms, max_output_bytes)
+    policy_with_ancestry(&[], root, default_timeout_ms, max_output_chars)
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn narrow_caps_timeout_and_output() {
         PathBuf::from("/workspace/project")
     );
     assert_eq!(narrowed.default_timeout_ms, 5_000);
-    assert_eq!(narrowed.max_output_bytes, 1_024);
+    assert_eq!(narrowed.max_output_chars, 1_024);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn narrow_never_widens_caps_requested_above_the_parent() {
 
     let narrowed = parent.narrow(&requested).expect("equal root is allowed");
     assert_eq!(narrowed.default_timeout_ms, 1_000);
-    assert_eq!(narrowed.max_output_bytes, 2_048);
+    assert_eq!(narrowed.max_output_chars, 2_048);
 }
 
 #[test]
@@ -290,7 +290,7 @@ fn repeated_narrowing_is_monotonic() {
         .expect("second narrowing");
 
     assert!(twice.default_timeout_ms <= once.default_timeout_ms);
-    assert!(twice.max_output_bytes <= once.max_output_bytes);
+    assert!(twice.max_output_chars <= once.max_output_chars);
     assert!(twice
         .workspace_root
         .starts_with(once.workspace_root.as_path()));

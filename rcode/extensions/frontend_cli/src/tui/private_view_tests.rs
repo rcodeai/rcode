@@ -4146,7 +4146,7 @@ async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
     surface
         .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
             presentation,
-            next_offset: None,
+            next_offset_chars: None,
         })
         .await
         .expect("opens reference detail");
@@ -4436,7 +4436,7 @@ async fn cli_api_10_failed_reference_detail_shows_error_and_links_even_when_coll
     surface
         .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
             presentation: with_link,
-            next_offset: None,
+            next_offset_chars: None,
         })
         .await
         .expect("opens failed reference detail");
@@ -4475,7 +4475,7 @@ async fn cli_api_10_failed_reference_detail_shows_error_and_links_even_when_coll
     surface
         .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
             presentation: without_links,
-            next_offset: None,
+            next_offset_chars: None,
         })
         .await
         .expect("opens failed reference detail without links");

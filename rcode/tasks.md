@@ -73,7 +73,7 @@
 
 ### Next Context focus
 
-C61–C62: verify existing exact scoped history retrieval and source provenance; C61 follows completed C28 and C22.
+C67: verify or close concrete gaps in bounded exact authorized lookup, provenance, opt-out and private metadata protection.
 
 ### Concrete gaps and optional future proposals
 
@@ -187,8 +187,8 @@ Historical entries below retain their IDs and rationale without active checkboxe
 
 ### Exact Scoped Retrieval
 
-- [ ] C61 — Evidence (after: C28, C22) Provide exact bounded retrieval of authorized canonical history through existing scoped `context://history` references, including omitted source units; unauthorized or stale references fail closed.
-- [ ] C62 — Evidence (after: C61) Verify exact source provenance and truncation metadata for authorized retrieval, including exact omitted bounds; injection is not required.
+- [x] C61 — Evidence (after: C28, C22) Focused `c61_c62`, `ctx_api_02`, history and trace tests verify a real prune marker resolves through authorized `ContextFiles.read` to exact canonical history, including omitted source units; scoped, stale and denied references fail closed.
+- [x] C62 — Evidence (after: C61) The focused retrieval tests verify exact source provenance and scalar `start_char`, `end_char` and `total_chars` bounds across 2048-character pages, separately from tool clipping and frontend pagination; injection is not required.
 - [ ] C63 — Deferred (optional, after: C61) Consider metadata filters and term search only for demonstrated need; an index is not required for exact retrieval.
 - [ ] C64 — Deferred (optional, after: C61) Consider bounded symbol lookup only for demonstrated need; exact source ranges remain available without an index.
 - [ ] C65 — Deferred (optional, after: C63) If an index is justified and approved, prevent stale edited or deleted content from being returned.

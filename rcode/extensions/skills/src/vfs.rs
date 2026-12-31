@@ -278,7 +278,7 @@ impl VirtualFileProvider for SkillVirtualFiles {
                     .catalog(scope, None)
                     .map_err(map_catalog_error)?;
                 let text = render_index(&snapshot);
-                if text.len() > snapshot.configured_byte_budget {
+                if text.chars().count() > snapshot.configured_char_budget {
                     return Err(limit_error());
                 }
                 let version = VirtualFileVersion(format!(
@@ -349,7 +349,7 @@ impl VirtualFileProvider for SkillVirtualFiles {
                 }
                 if metadata.source.source_id == self.shared.source_id {
                     if let Some(state) = self.shared.current() {
-                        if content.text.len() > state.config.max_body_bytes {
+                        if content.text.chars().count() > state.config.max_body_chars {
                             return Err(limit_error());
                         }
                     }

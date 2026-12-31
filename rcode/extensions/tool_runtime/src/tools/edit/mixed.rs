@@ -455,7 +455,7 @@ pub(super) async fn execute(
                     let _ = presentation.submit_extra(extra);
                 }
             }
-            return Ok(envelope(results, workspace.max_output_bytes));
+            return Ok(envelope(results, workspace.max_output_chars));
         }
     };
     let planned_destinations: Vec<Vec<String>> =
@@ -973,7 +973,7 @@ pub(super) async fn execute(
             active_results.contains(&index).then(|| result.with_feedback(feedback))
         }).collect();
     let results = enrich_malformed_results(scope, results);
-    let output = envelope(results, workspace.max_output_bytes);
+    let output = envelope(results, workspace.max_output_chars);
     if direct {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&output) {
             let outputs: Vec<_> = value.get("results").and_then(|value| value.as_array()).into_iter().flatten()

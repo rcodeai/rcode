@@ -69,7 +69,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
     assert!(installed.ancestor_roots.is_empty());
     assert_eq!(installed.workspace_root, workspace);
     assert_eq!(installed.default_timeout_ms, 5_000);
-    assert_eq!(installed.max_output_bytes, 4_096);
+    assert_eq!(installed.max_output_chars, 4_096);
     assert_eq!(installed.shell, rcode_protocol::ShellPolicy::default());
     assert_eq!(installed.files, rcode_protocol::FilePolicy::default());
     assert_eq!(
@@ -110,7 +110,7 @@ async fn absent_section_uses_fallback_defaults() {
     assert!(policy.ancestor_roots.is_empty());
     assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
     assert_eq!(policy.default_timeout_ms, 1_800_000);
-    assert_eq!(policy.max_output_bytes, 64 * 1024);
+    assert_eq!(policy.max_output_chars, 64 * 1024);
     assert_eq!(policy.shell, rcode_protocol::ShellPolicy::default());
 
     let registry = root
@@ -145,7 +145,7 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
     let policy = workspace_policy(&root);
     assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
     assert_eq!(policy.default_timeout_ms, 1_800_000);
-    assert_eq!(policy.max_output_bytes, 64 * 1024);
+    assert_eq!(policy.max_output_chars, 64 * 1024);
     assert_eq!(policy.shell, rcode_protocol::ShellPolicy::default());
     let registry = root
         .require_service::<ToolRegistry>()
@@ -504,7 +504,7 @@ async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
 
     let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace,
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     )));
     let extension = init(&root).await;
     root.config_store()
@@ -541,14 +541,14 @@ async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
-    assert_eq!(workspace_policy(&root).max_output_bytes, 4_096);
+    assert_eq!(workspace_policy(&root).max_output_chars, 4_096);
 
     let valid = config_document(section_with(
         &workspace,
-        json!({ "max_output_bytes": 256 }),
+        json!({ "max_output_chars": 256 }),
     ));
     run.reload(valid).await;
-    assert_eq!(workspace_policy(&root).max_output_bytes, 256);
+    assert_eq!(workspace_policy(&root).max_output_chars, 256);
 
     let after = execute(
         &caller,

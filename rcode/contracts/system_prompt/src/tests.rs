@@ -170,8 +170,8 @@ fn taxonomy_and_placement_names_priorities_match_contract() {
     assert_eq!(
         PromptBudget::default(),
         PromptBudget {
-            max_static_bytes: None,
-            max_volatile_bytes: None,
+            max_static_chars: None,
+            max_volatile_chars: None,
         }
     );
 }
@@ -618,15 +618,15 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
     let full = SystemPromptRegistry::compose(
         sections.clone(),
         &PromptBudget {
-            max_static_bytes: Some(19),
-            max_volatile_bytes: Some(6),
+            max_static_chars: Some(13),
+            max_volatile_chars: Some(6),
         },
     );
     assert_eq!(
         full.static_prefix.as_deref(),
         Some("12345\n\néé\n\n你好")
     );
-    assert_eq!(full.static_prefix.as_ref().unwrap().len(), 19);
+    assert_eq!(full.static_prefix.as_ref().unwrap().chars().count(), 13);
     let full_volatile_ids: Vec<&str> = full
         .volatile_tail
         .iter()
@@ -638,21 +638,21 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
     let trim_one = SystemPromptRegistry::compose(
         sections.clone(),
         &PromptBudget {
-            max_static_bytes: Some(18),
-            max_volatile_bytes: Some(5),
+            max_static_chars: Some(12),
+            max_volatile_chars: Some(5),
         },
     );
     assert_eq!(trim_one.static_prefix.as_deref(), Some("12345\n\néé"));
-    assert_eq!(trim_one.static_prefix.as_ref().unwrap().len(), 11);
+    assert_eq!(trim_one.static_prefix.as_ref().unwrap().chars().count(), 9);
     assert_eq!(trim_one.omissions.len(), 2);
     assert_eq!(trim_one.omissions[0].id, "c-low");
     assert_eq!(trim_one.omissions[0].kind, PromptSectionKind::Role);
     assert_eq!(trim_one.omissions[0].placement, PromptPlacement::StaticPrefix);
-    assert_eq!(trim_one.omissions[0].byte_len, 6);
+    assert_eq!(trim_one.omissions[0].char_len, 2);
     assert_eq!(trim_one.omissions[0].reason, PromptOmissionReason::BudgetExceeded);
     assert_eq!(trim_one.omissions[1].id, "v-second");
     assert_eq!(trim_one.omissions[1].placement, PromptPlacement::TurnVolatile);
-    assert_eq!(trim_one.omissions[1].byte_len, 2);
+    assert_eq!(trim_one.omissions[1].char_len, 2);
     let trim_one_volatile_ids: Vec<&str> = trim_one
         .volatile_tail
         .iter()
@@ -664,8 +664,8 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
     let exact_static_boundary = SystemPromptRegistry::compose(
         sections.clone(),
         &PromptBudget {
-            max_static_bytes: Some(11),
-            max_volatile_bytes: None,
+            max_static_chars: Some(9),
+            max_volatile_chars: None,
         },
     );
     assert_eq!(
@@ -684,8 +684,8 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
     let trim_static = SystemPromptRegistry::compose(
         sections.clone(),
         &PromptBudget {
-            max_static_bytes: Some(10),
-            max_volatile_bytes: None,
+            max_static_chars: Some(8),
+            max_volatile_chars: None,
         },
     );
     assert_eq!(trim_static.static_prefix.as_deref(), Some("12345"));
@@ -695,14 +695,14 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
         .map(|entry| entry.id.as_str())
         .collect();
     assert_eq!(trim_static_omitted, vec!["c-low", "b-mid"]);
-    assert_eq!(trim_static.omissions[0].byte_len, 6);
-    assert_eq!(trim_static.omissions[1].byte_len, 4);
+    assert_eq!(trim_static.omissions[0].char_len, 2);
+    assert_eq!(trim_static.omissions[1].char_len, 2);
 
     let trim_both = SystemPromptRegistry::compose(
         sections.clone(),
         &PromptBudget {
-            max_static_bytes: Some(4),
-            max_volatile_bytes: Some(5),
+            max_static_chars: Some(4),
+            max_volatile_chars: Some(5),
         },
     );
     assert_eq!(trim_both.static_prefix, None);
@@ -715,13 +715,13 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
     let trim_both_omitted: Vec<(&str, usize, PromptPlacement)> = trim_both
         .omissions
         .iter()
-        .map(|entry| (entry.id.as_str(), entry.byte_len, entry.placement))
+        .map(|entry| (entry.id.as_str(), entry.char_len, entry.placement))
         .collect();
     assert_eq!(
         trim_both_omitted,
         vec![
-            ("c-low", 6, PromptPlacement::StaticPrefix),
-            ("b-mid", 4, PromptPlacement::StaticPrefix),
+            ("c-low", 2, PromptPlacement::StaticPrefix),
+            ("b-mid", 2, PromptPlacement::StaticPrefix),
             ("a-top", 5, PromptPlacement::StaticPrefix),
             ("v-second", 2, PromptPlacement::TurnVolatile),
         ]
@@ -730,8 +730,8 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
     let zero_caps = SystemPromptRegistry::compose(
         sections,
         &PromptBudget {
-            max_static_bytes: Some(0),
-            max_volatile_bytes: Some(0),
+            max_static_chars: Some(0),
+            max_volatile_chars: Some(0),
         },
     );
     assert_eq!(zero_caps.static_prefix, None);
@@ -741,9 +741,9 @@ fn compose_enforces_independent_budgets_by_whole_section_omission() {
         zero_caps
             .omissions
             .iter()
-            .map(|entry| entry.byte_len)
+            .map(|entry| entry.char_len)
             .collect::<Vec<_>>(),
-        vec![6, 4, 5, 2, 2]
+        vec![2, 2, 5, 2, 2]
     );
 }
 

@@ -63,7 +63,7 @@ fn child_recovery() -> AgentRecovery {
                 base_directory: Some(PathBuf::from("/workspace")),
                 workspace_root: PathBuf::from("/workspace/session"),
                 default_timeout_ms: 30_000,
-                max_output_bytes: 65_536,
+                max_output_chars: 65_536,
                 allowed_commands: vec!["git".to_string()],
             }),
         },
@@ -245,7 +245,7 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
         "base_directory": "/workspace/session",
         "workspace_root": "/workspace/project",
         "default_timeout_ms": 30_000,
-        "max_output_bytes": 65_536,
+        "max_output_chars": 65_536,
         "allowed_commands": ["git", "cargo"]
     });
     let ceiling: WorkspaceCeiling =
@@ -266,7 +266,7 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
         base_directory: Some(PathBuf::from("/workspace")),
         workspace_root: PathBuf::from("/workspace/session"),
         default_timeout_ms: 12_000,
-        max_output_bytes: 1_024,
+        max_output_chars: 1_024,
         shell: ShellPolicy {
             load_profile: false,
             load_bashrc: false,
@@ -294,7 +294,7 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
     assert_eq!(captured.base_directory, live.base_directory);
     assert_eq!(captured.workspace_root, live.workspace_root);
     assert_eq!(captured.default_timeout_ms, live.default_timeout_ms);
-    assert_eq!(captured.max_output_bytes, live.max_output_bytes);
+    assert_eq!(captured.max_output_chars, live.max_output_chars);
     assert!(
         captured.allowed_commands.is_empty(),
         "new captures write an empty inert list"
@@ -308,7 +308,7 @@ fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
             "base_directory": "/workspace",
             "workspace_root": "/workspace/session",
             "default_timeout_ms": 12_000,
-            "max_output_bytes": 1_024,
+            "max_output_chars": 1_024,
             "allowed_commands": []
         }),
         "captured ceilings serialize the legacy fields without shell state"
@@ -330,23 +330,31 @@ fn workspace_ceiling_missing_legacy_fields_use_safe_defaults() {
         "ancestor_roots": [],
         "workspace_root": ".",
         "default_timeout_ms": 1_000,
-        "max_output_bytes": 4_096
+        "max_output_chars": 4_096
     });
     let ceiling: WorkspaceCeiling = serde_json::from_value(old_without_allowlist)
         .expect("missing inert allowlist and optional base directory use safe defaults");
     assert!(ceiling.allowed_commands.is_empty());
     assert_eq!(ceiling.base_directory, None);
 
+    let byte_only = json!({
+        "ancestor_roots": [],
+        "workspace_root": ".",
+        "default_timeout_ms": 1_000,
+        "max_output_bytes": 4_096
+    });
+    assert!(serde_json::from_value::<WorkspaceCeiling>(byte_only).is_err());
+
     for missing_required in [
         json!({
             "default_timeout_ms": 1_000,
-            "max_output_bytes": 4_096,
+            "max_output_chars": 4_096,
             "allowed_commands": []
         }),
         json!({
             "workspace_root": ".",
             "default_timeout_ms": 1_000,
-            "max_output_bytes": 4_096,
+            "max_output_chars": 4_096,
             "allowed_commands": []
         }),
     ] {

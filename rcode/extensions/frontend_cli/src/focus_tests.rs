@@ -2836,7 +2836,7 @@ async fn tools_detail_keeps_failed_reference_error_and_links_but_hides_succeeded
     assert_eq!(detail.presentation.summary, reason);
     assert_eq!(detail.presentation.duration_ms, Some(34));
     assert_eq!(detail.presentation.content.as_deref(), Some(full_error.as_str()));
-    assert_eq!(detail.next_offset, None);
+    assert_eq!(detail.next_offset_chars, None);
     assert_eq!(
         detail.presentation.references,
         vec![rcode_protocol::ToolReference::Subagent {
@@ -2850,7 +2850,7 @@ async fn tools_detail_keeps_failed_reference_error_and_links_but_hides_succeeded
         .expect("succeeded reference detail loads")
         .expect("succeeded reference detail exists");
     assert!(detail.presentation.content.is_none());
-    assert_eq!(detail.next_offset, None);
+    assert_eq!(detail.next_offset_chars, None);
 }
 
 #[tokio::test]

@@ -2029,7 +2029,7 @@ async fn hashline_read_numbers_lines_and_uses_full_file_tag() {
 
     let (full_root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "edit_mode": "hashline", "max_output_bytes": 4_096 }),
+        json!({ "edit_mode": "hashline", "max_output_chars": 4_096 }),
     ))
     .await;
     let full = execute(
@@ -2052,7 +2052,7 @@ async fn hashline_read_numbers_lines_and_uses_full_file_tag() {
 
     let (small_root, _extension) = initialized(section_with(
         &workspace,
-        json!({ "edit_mode": "hashline", "max_output_bytes": 256 }),
+        json!({ "edit_mode": "hashline", "max_output_chars": 256 }),
     ))
     .await;
     let small = execute(

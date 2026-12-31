@@ -26,15 +26,15 @@ const VALIDATOR_ID: &str = "skills.validate";
 
 const ENABLED_FIELD: FieldKey = FieldKey::new("enabled");
 const DEFAULT_ENABLED_FIELD: FieldKey = FieldKey::new("default_enabled");
-const MAX_DESCRIPTION_FIELD: FieldKey = FieldKey::new("max_description_bytes");
-const MAX_BODY_FIELD: FieldKey = FieldKey::new("max_body_bytes");
+const MAX_DESCRIPTION_FIELD: FieldKey = FieldKey::new("max_description_chars");
+const MAX_BODY_FIELD: FieldKey = FieldKey::new("max_body_chars");
 const TRUSTED_ROOTS_FIELD: FieldKey = FieldKey::new("trusted_roots");
 const ITEMS_FIELD: FieldKey = FieldKey::new("items");
 
 const ENABLED_PATH: FieldPath = FieldPath::new(&["skills", "enabled"]);
 const DEFAULT_ENABLED_PATH: FieldPath = FieldPath::new(&["skills", "default_enabled"]);
-const MAX_DESCRIPTION_PATH: FieldPath = FieldPath::new(&["skills", "max_description_bytes"]);
-const MAX_BODY_PATH: FieldPath = FieldPath::new(&["skills", "max_body_bytes"]);
+const MAX_DESCRIPTION_PATH: FieldPath = FieldPath::new(&["skills", "max_description_chars"]);
+const MAX_BODY_PATH: FieldPath = FieldPath::new(&["skills", "max_body_chars"]);
 const TRUSTED_ROOTS_PATH: FieldPath = FieldPath::new(&["skills", "trusted_roots"]);
 const ITEMS_PATH: FieldPath = FieldPath::new(&["skills", "items"]);
 
@@ -42,8 +42,8 @@ const ENABLED_KEY: PresentationKey = PresentationKey::new("skills.enabled", ENAB
 const DEFAULT_ENABLED_KEY: PresentationKey =
     PresentationKey::new("skills.default_enabled", DEFAULT_ENABLED_PATH);
 const MAX_DESCRIPTION_KEY: PresentationKey =
-    PresentationKey::new("skills.max_description_bytes", MAX_DESCRIPTION_PATH);
-const MAX_BODY_KEY: PresentationKey = PresentationKey::new("skills.max_body_bytes", MAX_BODY_PATH);
+    PresentationKey::new("skills.max_description_chars", MAX_DESCRIPTION_PATH);
+const MAX_BODY_KEY: PresentationKey = PresentationKey::new("skills.max_body_chars", MAX_BODY_PATH);
 const TRUSTED_ROOTS_KEY: PresentationKey =
     PresentationKey::new("skills.trusted_roots", TRUSTED_ROOTS_PATH);
 const ITEMS_KEY: PresentationKey = PresentationKey::new("skills.items", ITEMS_PATH);
@@ -51,20 +51,20 @@ const ITEMS_KEY: PresentationKey = PresentationKey::new("skills.items", ITEMS_PA
 const SKILLS_DEFAULT: FactKey<ParsedSkillsConfig> = FactKey::new("skills.default");
 const SKILLS_VALUE: FactKey<ParsedSkillsConfig> = FactKey::new("skills.value");
 
-static MAX_BYTES_ALTERNATIVES: [InputSyntax; 2] = [
+static MAX_CHARS_ALTERNATIVES: [InputSyntax; 2] = [
     InputSyntax::Integer(&IntegerSyntax {
         min: Some(256),
         max: None,
-        rule: Some("byte count of at least 256"),
+        rule: Some("character count of at least 256"),
     }),
     InputSyntax::ConstrainedString(
-        "exact byte-size string with one unit such as 4KiB or 128KiB, at least 256 bytes",
+        "exact count string such as 4.096k, at least 256 characters",
     ),
 ];
 
-static MAX_BYTES_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
-    alternatives: &MAX_BYTES_ALTERNATIVES,
-    rule: Some("rendered output budget of at least 256 bytes"),
+static MAX_CHARS_SYNTAX: InputSyntax = InputSyntax::OneOf(&OneOfSyntax {
+    alternatives: &MAX_CHARS_ALTERNATIVES,
+    rule: Some("rendered output budget of at least 256 characters"),
 });
 
 static TRUSTED_ROOTS_ARRAY_SYNTAX: ArraySyntax = ArraySyntax {
@@ -228,7 +228,7 @@ body = "Synthetic instructions."
 enabled = true
 ```"#;
 
-const MAX_DESCRIPTION_GUIDE: &str = r#"`skills.max_description_bytes` bounds the complete rendered UTF-8 output of both the canonical `skill://index` JSON object and the `SkillUsage` prompt. It accepts an integer byte count or a strict byte-size string with one case-sensitive unit (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`; `KB`/`MB`/`GB`/`TB` are powers of 1000 and `KiB`/`MiB`/`GiB`/`TiB` are powers of 1024), and the value must be at least 256 bytes.
+const MAX_DESCRIPTION_GUIDE: &str = r#"`skills.max_description_chars` bounds rendered index JSON and SkillUsage prompt in Unicode scalar values, including escaping, separators, and omission diagnostics. The minimum is 256 and the default is 4096. Use an integer or an exact decimal count string with case-insensitive base-1000 k, m, g, or t suffix, such as 4.096k. Byte units and legacy byte keys are rejected.
 
 The bound counts JSON or prompt escaping, structural framing and separators, and omission diagnostics. Entries that do not fit are omitted whole; descriptions are never truncated. The resolved bound is captured with the accepted catalog generation; a committed change applies on the next turn, and callers may only narrow it.
 
@@ -236,18 +236,18 @@ Synthetic example (illustrative only):
 
 ```toml
 [skills]
-max_description_bytes = "8KiB"
+max_description_chars = "8k"
 ```"#;
 
-const MAX_BODY_GUIDE: &str = r#"`skills.max_body_bytes` bounds each configured inline `body` in bytes and must be at least 256 bytes. It accepts an integer byte count or a strict byte-size string with one case-sensitive unit (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`; decimal units are powers of 1000, binary units powers of 1024). An oversized body rejects the configuration candidate.
+const MAX_BODY_GUIDE: &str = r#"`skills.max_body_chars` bounds each inline body in Unicode scalar values. The minimum is 256 and the default is 131072. Use an integer or an exact decimal count string with case-insensitive base-1000 k, m, g, or t suffix. Byte units and legacy byte keys are rejected.
 
-This limit covers only inline bodies. Auxiliary files read through a skill's `resources_dir` are bounded by normal disk authorization and `tool_runtime.max_output_bytes`, not by this setting. A committed change applies on the next turn.
+This limit covers only inline bodies. Auxiliary files read through a skill's `resources_dir` are bounded by normal disk authorization and `tool_runtime.max_output_chars`, not by this setting. A committed change applies on the next turn.
 
 Synthetic example (illustrative only):
 
 ```toml
 [skills]
-max_body_bytes = "64KiB"
+max_body_chars = "64k"
 ```"#;
 
 const TRUSTED_ROOTS_GUIDE: &str = r#"`skills.trusted_roots` is an array of explicitly approved parent directories. A skill item's optional `resources_dir` must resolve inside at least one trusted root; when several roots contain it, the most specific (deepest) root is used. If the array is empty, auxiliary `files/<rel>` reads are denied while inline metadata and bodies remain available.
@@ -265,7 +265,7 @@ trusted_roots = ["/opt/example/skills", "shared/skills"]
 
 static ITEMS_GUIDE_SOURCES: &[GuideSource] = &[GuideSource::ToolNames];
 
-const ITEMS_GUIDE: &str = r#"`skills.items` maps stable lowercase skill ids (`[a-z0-9][a-z0-9_-]*`, 1 to 64 bytes) to inline skill definitions. Each item requires inline `body` (bounded by `skills.max_body_bytes`), `name`, and `description`; unknown or legacy `source`, `path`, and `trusted` fields are rejected.
+const ITEMS_GUIDE: &str = r#"`skills.items` maps stable lowercase skill ids (`[a-z0-9][a-z0-9_-]*`, 1 to 64 bytes) to inline skill definitions. Each item requires inline `body` (bounded by `skills.max_body_chars`), `name`, and `description`; unknown or legacy `source`, `path`, and `trusted` fields are rejected.
 
 Optional fields: `resources_dir`, `enabled` (inherits `skills.default_enabled`), `version` (omitted means a deterministic SHA-256 hex digest of canonical metadata and inline body), unique ASCII `tags`, `when_to_use`, `allowed_tools`, non-secret string `metadata`, and `visibility` (`listed` or `hidden`). Hidden skills are omitted from `skill://index` and `SkillUsage` and are not implicitly activated; explicit activation still requires `allow_hidden_activation`.
 
@@ -435,7 +435,7 @@ pub(crate) fn register(
         )
         .with_guide(MAX_DESCRIPTION_GUIDE)
         .with_member_selection(MemberSelection::Scalar)
-        .with_syntax(MAX_BYTES_SYNTAX),
+        .with_syntax(MAX_CHARS_SYNTAX),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -446,7 +446,7 @@ pub(crate) fn register(
         )
         .with_guide(MAX_BODY_GUIDE)
         .with_member_selection(MemberSelection::Scalar)
-        .with_syntax(MAX_BYTES_SYNTAX),
+        .with_syntax(MAX_CHARS_SYNTAX),
     )?;
     owner.register_presentation(
         PresentationDeclaration::new(
@@ -554,9 +554,9 @@ fn default_display_for_key(config: &ParsedSkillsConfig, key: PresentationKey) ->
     } else if key == DEFAULT_ENABLED_KEY {
         SafeDisplayValue::boolean(config.default_enabled)
     } else if key == MAX_DESCRIPTION_KEY {
-        SafeDisplayValue::integer(config.max_description_bytes as i128)
+        SafeDisplayValue::integer(config.max_description_chars as i128)
     } else if key == MAX_BODY_KEY {
-        SafeDisplayValue::integer(config.max_body_bytes as i128)
+        SafeDisplayValue::integer(config.max_body_chars as i128)
     } else if key == TRUSTED_ROOTS_KEY {
         SafeDisplayValue::array(
             config

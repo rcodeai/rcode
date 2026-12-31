@@ -568,7 +568,7 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
 
     let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &first_root,
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     )));
     register_spawner(&root, spawner);
     let extension = init(&root).await;
@@ -600,14 +600,14 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
     run.reload(config_document(section_with(
         &second_root,
         json!({
-            "max_output_bytes": 256,
+            "max_output_chars": 256,
             "shell": { "default_action": "deny" },
             "enable_builtin_subagent_tool": false
         }),
     )))
     .await;
     assert!(registry.get("spawn_subagent").is_none());
-    assert_eq!(workspace_policy(&root).max_output_bytes, 256);
+    assert_eq!(workspace_policy(&root).max_output_chars, 256);
 
     release.notify_one();
     let results = batch.await.expect("in-flight batch");
@@ -749,7 +749,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
 
     let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &first_root,
-        json!({ "max_output_bytes": 4_096 }),
+        json!({ "max_output_chars": 4_096 }),
     )));
     let extension = init(&root).await;
     root.config_store()
@@ -786,17 +786,17 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
     run.reload(config_document(section_with(
         &second_root,
         json!({
-            "max_output_bytes": 256,
+            "max_output_chars": 256,
             "shell": { "default_action": "deny" }
         }),
     )))
     .await;
-    assert_eq!(workspace_policy(&root).max_output_bytes, 256);
+    assert_eq!(workspace_policy(&root).max_output_chars, 256);
 
     release.notify_one();
     let results = batch.await.expect("in-flight batch");
     assert!(!results[0].is_error, "{}", results[0].output);
-    // The call captured the 4 KiB cap before the reload; the new 256-byte cap is not retroactive.
+    // The call captured the 4,096-character cap before the reload; the new cap is not retroactive.
     assert!(!results[0].truncated, "{}", results[0].output);
     assert_eq!(results[0].output.len(), 1_000);
 
@@ -806,7 +806,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
         .clone()
         .expect("captured workspace policy");
     assert_eq!(captured.workspace_root, first_root);
-    assert_eq!(captured.max_output_bytes, 4_096);
+    assert_eq!(captured.max_output_chars, 4_096);
     assert_eq!(captured.shell, rcode_protocol::ShellPolicy::default());
 
     // Future calls resolve the new workspace root and shell policy.
@@ -821,7 +821,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
 
     assert_eq!(workspace_policy(&root).shell.default_action, rcode_protocol::ShellAction::Deny);
 
-    // A call started after the reload observes the new 256-byte cap.
+    // A call started after the reload observes the new 256-character cap.
     let results = execute(
         &caller,
         vec![call("after", "long_output", json!({ "size": 1_000 }))],
@@ -897,7 +897,7 @@ async fn run_post_capture_tool_error(
 
     let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
-        json!({ "max_output_bytes": initial_cap }),
+        json!({ "max_output_chars": initial_cap }),
     )));
     let extension = init(&root).await;
     root.config_store()
@@ -941,10 +941,10 @@ async fn run_post_capture_tool_error(
 
     run.reload(config_document(section_with(
         &workspace_root,
-        json!({ "max_output_bytes": reloaded_cap }),
+        json!({ "max_output_chars": reloaded_cap }),
     )))
     .await;
-    assert_eq!(workspace_policy(&root).max_output_bytes, reloaded_cap);
+    assert_eq!(workspace_policy(&root).max_output_chars, reloaded_cap);
     release.notify_one();
 
     let results = batch.await.expect("in-flight batch");
@@ -1012,7 +1012,7 @@ async fn run_post_capture_after_hook_error(
 
     let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
-        json!({ "max_output_bytes": initial_cap }),
+        json!({ "max_output_chars": initial_cap }),
     )));
     let extension = init(&root).await;
     root.config_store()
@@ -1053,10 +1053,10 @@ async fn run_post_capture_after_hook_error(
 
     run.reload(config_document(section_with(
         &workspace_root,
-        json!({ "max_output_bytes": reloaded_cap }),
+        json!({ "max_output_chars": reloaded_cap }),
     )))
     .await;
-    assert_eq!(workspace_policy(&root).max_output_bytes, reloaded_cap);
+    assert_eq!(workspace_policy(&root).max_output_chars, reloaded_cap);
     after_release.notify_one();
 
     let results = batch.await.expect("in-flight batch");

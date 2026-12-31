@@ -94,7 +94,7 @@ impl SkillsShared {
             Vec::new()
         };
         let enabled = parsed.enabled;
-        let configured_byte_budget = parsed.max_description_bytes;
+        let configured_char_budget = parsed.max_description_chars;
         let provider: Arc<dyn SkillContentProvider> = Arc::new(GenerationProvider {
             shared: Arc::downgrade(self),
             snapshot: Arc::clone(&snapshot),
@@ -115,7 +115,7 @@ impl SkillsShared {
             revision,
             enabled,
             published_entries,
-            configured_byte_budget,
+            configured_char_budget,
             provider,
         ) {
             Ok(()) => Ok(true),
@@ -233,7 +233,7 @@ impl GenerationProvider {
         let (text, media_type) = match resource {
             SkillResourceKind::Meta => (render_metadata(entry), "application/json"),
             SkillResourceKind::Body => {
-                if item.body.len() > state.config.max_body_bytes {
+                if item.body.chars().count() > state.config.max_body_chars {
                     return Err(limit_error());
                 }
                 (item.body.clone(), "text/markdown")

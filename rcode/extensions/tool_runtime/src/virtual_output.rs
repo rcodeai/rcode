@@ -227,11 +227,11 @@ pub(crate) fn is_truncated(output: &str) -> bool { parse(output).is_some_and(|va
 
 fn serialize(value: &Envelope) -> String { serde_json::to_string(value).expect("virtual result serialization") }
 
-struct ByteCounter(usize);
+struct CharCounter(usize);
 
-impl std::io::Write for ByteCounter {
+impl std::io::Write for CharCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
+        self.0 = self.0.saturating_add(bytes.iter().filter(|byte| **byte & 0xc0 != 0x80).count());
         Ok(bytes.len())
     }
 
@@ -239,7 +239,7 @@ impl std::io::Write for ByteCounter {
 }
 
 fn serialized_len(value: &Envelope) -> usize {
-    let mut counter = ByteCounter(0);
+    let mut counter = CharCounter(0);
     serde_json::to_writer(&mut counter, value).expect("virtual result serialization");
     counter.0
 }
@@ -266,14 +266,14 @@ fn feedback_ref_absent(feedback: &Option<&VirtualFileFeedback>) -> bool {
 }
 
 /// Whether one successful per-target envelope with optional trusted feedback serializes within
-/// `max_bytes` without clipping output or dropping feedback.
+/// `max_chars` without clipping output or dropping feedback.
 ///
 /// Spec: PROTO-API-04, TOOL-API-06, PROTO-API-16
 pub(crate) fn success_with_feedback_fits(
     path: &str,
     output: &str,
     feedback: Option<&VirtualFileFeedback>,
-    max_bytes: usize,
+    max_chars: usize,
 ) -> bool {
     let feedback = feedback.filter(|value| !value.is_empty());
     let value = EnvelopeRef {
@@ -287,20 +287,20 @@ pub(crate) fn success_with_feedback_fits(
             feedback,
         }],
     };
-    let mut counter = ByteCounter(0);
+    let mut counter = CharCounter(0);
     serde_json::to_writer(&mut counter, &value).expect("virtual result serialization");
-    counter.0 <= max_bytes
+    counter.0 <= max_chars
 }
 
-fn bounded(mut value: Envelope, max_bytes: usize) -> String {
+fn bounded(mut value: Envelope, max_chars: usize) -> String {
     normalize_feedback_in(&mut value.results);
-    if serialized_len(&value) <= max_bytes { return serialize(&value); }
+    if serialized_len(&value) <= max_chars { return serialize(&value); }
     // Feedback is optional observational metadata: drop each whole object rather than cutting
     // any field, marking affected targets truncated.
     for index in (0..value.results.len()).rev() {
         if value.results[index].feedback.take().is_some() {
             value.results[index].truncated = true;
-            if serialized_len(&value) <= max_bytes { return serialize(&value); }
+            if serialized_len(&value) <= max_chars { return serialize(&value); }
         }
     }
     // Remove variable details from the end first, retaining as much of earlier results as fits.
@@ -309,7 +309,7 @@ fn bounded(mut value: Envelope, max_bytes: usize) -> String {
             let field = if error { &mut value.results[index].error } else { &mut value.results[index].output };
             let Some(original) = field.take() else { continue };
             value.results[index].truncated = true;
-            if serialized_len(&value) > max_bytes { continue; }
+            if serialized_len(&value) > max_chars { continue; }
             let (mut low, mut high) = (0, original.len() + 1);
             while low < high {
                 let mid = (low + high) / 2;
@@ -317,7 +317,7 @@ fn bounded(mut value: Envelope, max_bytes: usize) -> String {
                 while !original.is_char_boundary(boundary) { boundary -= 1; }
                 let field = if error { &mut value.results[index].error } else { &mut value.results[index].output };
                 *field = Some(original[..boundary].to_owned());
-                if serialized_len(&value) <= max_bytes { low = mid + 1; } else { high = mid; }
+                if serialized_len(&value) <= max_chars { low = mid + 1; } else { high = mid; }
             }
             let field = if error { &mut value.results[index].error } else { &mut value.results[index].output };
             *field = low.checked_sub(1).map(|mut boundary| {
@@ -337,9 +337,9 @@ fn bounded(mut value: Envelope, max_bytes: usize) -> String {
     serialize(&value)
 }
 
-pub(crate) fn envelope(results: Vec<TargetResult>, max_bytes: usize) -> String {
+pub(crate) fn envelope(results: Vec<TargetResult>, max_chars: usize) -> String {
     let value = Envelope { status: status(&results).to_owned(), results };
-    bounded(value, max_bytes)
+    bounded(value, max_chars)
 }
 
 /// A confirmed success without output has unavailable content, including withheld commits and
@@ -349,7 +349,7 @@ fn content_unavailable(result: &TargetResult) -> bool {
     result.status == "success" && result.output.is_none()
 }
 
-fn settle_with_replacement(original: &str, replacement: &str, max_bytes: usize) -> (String, bool) {
+fn settle_with_replacement(original: &str, replacement: &str, max_chars: usize) -> (String, bool) {
     let Some(authoritative) = parse(original) else { return (original.to_owned(), false) };
     let accepted = parse(replacement).filter(|candidate| {
         candidate.status == authoritative.status && candidate.results.len() == authoritative.results.len()
@@ -366,16 +366,16 @@ fn settle_with_replacement(original: &str, replacement: &str, max_bytes: usize) 
             a.output != b.output || a.error != b.error
         })
     });
-    (bounded(accepted.unwrap_or(authoritative), max_bytes), replaced)
+    (bounded(accepted.unwrap_or(authoritative), max_chars), replaced)
 }
 
 #[cfg(test)]
-fn settle(original: &str, replacement: &str, max_bytes: usize) -> String {
-    settle_with_replacement(original, replacement, max_bytes).0
+fn settle(original: &str, replacement: &str, max_chars: usize) -> String {
+    settle_with_replacement(original, replacement, max_chars).0
 }
 
-pub(crate) fn settle_result(original: &ToolCallResult, replacement: &ToolCallResult, max_bytes: usize) -> (ToolCallResult, bool) {
-    let (output, replaced) = settle_with_replacement(&original.output, &replacement.output, max_bytes);
+pub(crate) fn settle_result(original: &ToolCallResult, replacement: &ToolCallResult, max_chars: usize) -> (ToolCallResult, bool) {
+    let (output, replaced) = settle_with_replacement(&original.output, &replacement.output, max_chars);
     (ToolCallResult {
         call_id: original.call_id.clone(),
         name: original.name.clone(),
@@ -439,11 +439,12 @@ mod tests {
         value.to_string()
     }
     #[test]
-    fn budget_counts_json_escaping_and_utf8() {
+    fn budget_counts_json_escaping_and_scalars() {
         let full = envelope(vec![target("\"é\\long")], usize::MAX);
-        let bounded = envelope(vec![target("\"é\\long")], full.len() - 2);
-        assert!(bounded.len() < full.len());
-        assert!(bounded.len() <= full.len() - 2);
+        let cap = full.chars().count();
+        assert_eq!(envelope(vec![target("\"é\\long")], cap), full);
+        let bounded = envelope(vec![target("\"é\\long")], cap - 2);
+        assert!(bounded.chars().count() <= cap - 2);
         assert!(is_truncated(&bounded));
         assert!(is_envelope(&bounded));
     }
@@ -599,18 +600,18 @@ mod tests {
             suggestions: vec!["try".into()],
         };
         let full = envelope(vec![target("body").with_feedback(Some(rich.clone()))], usize::MAX);
-        let exact = envelope(vec![target("body").with_feedback(Some(rich.clone()))], full.len());
+        let exact = envelope(vec![target("body").with_feedback(Some(rich.clone()))], full.chars().count());
         assert_eq!(exact, full);
         assert!(parse(&exact).unwrap().results[0].feedback.is_some());
 
-        let dropped = envelope(vec![target("body").with_feedback(Some(rich))], full.len() - 1);
+        let dropped = envelope(vec![target("body").with_feedback(Some(rich))], full.chars().count() - 1);
         let decoded = parse(&dropped).unwrap();
         assert!(decoded.results[0].feedback.is_none());
         assert_eq!(decoded.results[0].output.as_deref(), Some("body"));
         assert!(decoded.results[0].truncated);
         assert!(is_truncated(&dropped));
         assert!(is_envelope(&dropped));
-        assert!(dropped.len() <= full.len() - 1);
+        assert!(dropped.chars().count() <= full.chars().count() - 1);
     }
 
     #[test]

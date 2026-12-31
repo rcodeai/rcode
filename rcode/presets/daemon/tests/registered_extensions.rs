@@ -121,8 +121,8 @@ async fn generated_registry_discovers_config_data_store_and_skills_with_generic_
     .expect("complete config paths from the discovered skills metadata");
     for label in [
         "skills.default_enabled",
-        "skills.max_description_bytes",
-        "skills.max_body_bytes",
+        "skills.max_description_chars",
+        "skills.max_body_chars",
         "skills.trusted_roots",
         "skills.items",
     ] {
@@ -175,10 +175,10 @@ async fn generated_registry_discovers_config_data_store_and_skills_with_generic_
     for (input, field) in [
         ("/config show skills.default_enabled", "default_enabled"),
         (
-            "/config show skills.max_description_bytes",
-            "max_description_bytes",
+            "/config show skills.max_description_chars",
+            "max_description_chars",
         ),
-        ("/config show skills.max_body_bytes", "max_body_bytes"),
+        ("/config show skills.max_body_chars", "max_body_chars"),
         ("/config show skills.trusted_roots", "trusted_roots"),
         ("/config show skills.items", "items"),
     ] {

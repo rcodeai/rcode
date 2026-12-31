@@ -313,6 +313,16 @@ fn rewrite_after<'a>(
     })
 }
 
+fn clear_truncated_after<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.result.truncated = false;
+        Ok(HookOutcome::Continue)
+    })
+}
+
 fn rewrite_before<'a>(
     _scope: &'a Scope,
     payload: &'a mut rcode_protocol::ToolExecuteHookPayload,
@@ -692,6 +702,29 @@ async fn foreground_cap_captures_full_text_and_keeps_hook_visibility() {
 }
 
 #[tokio::test]
+async fn unchanged_hook_output_keeps_truncation_in_foreground_and_managed_paths() {
+    let (_temp, workspace, root) = long_workspace();
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, clear_truncated_after)
+        .expect("after hook");
+    let _extension = init(&root).await;
+    let foreground = caller_with_policy(&root, policy(Vec::new(), workspace.clone(), 5_000, 256));
+    let managed = caller_with_policy(&root, policy(Vec::new(), workspace, 5_000, 256));
+    let service: Arc<dyn BgTaskOwner> = Arc::new(ForegroundOwner);
+    managed.register_service::<dyn BgTaskOwner>(service).expect("owner service");
+
+    for (scope, arguments) in [
+        (&foreground, json!({"unit": "界", "size": 300})),
+        (&managed, json!({"unit": "界", "size": 300, "bgtask": {"mode": "foreground"}})),
+    ] {
+        let results = execute(scope, vec![call("cap", "long_output", arguments)]).await;
+        assert!(!results[0].is_error);
+        assert!(results[0].truncated);
+        assert_eq!(results[0].output, "界".repeat(256));
+    }
+}
+
+#[tokio::test]
 async fn rewritten_results_discard_preimages_and_publish_nothing() {
     let (_temp, _workspace, root) = long_workspace();
     root.hooks()
@@ -897,6 +930,37 @@ async fn managed_report_budget_below_output_publishes_under_tool_cap() {
     let captures = grant.captures();
     assert_eq!(captures.len(), 1);
     assert_eq!(captures[0].1, "y".repeat(20_000));
+    assert!(captures[0].2);
+}
+
+#[tokio::test]
+async fn managed_report_byte_limit_captures_multibyte_output_under_scalar_cap() {
+    let (_temp, workspace, root) = long_workspace();
+    let grant = Arc::new(MockGrant::default());
+    let _extension = init(&root).await;
+    let owner = ReportingOwner::new(root.clone(), 256);
+    let caller = caller_with_policy(&root, policy(Vec::new(), workspace, 5_000, 300));
+    let service: Arc<dyn BgTaskOwner> = owner.clone();
+    caller.register_service::<dyn BgTaskOwner>(service).expect("owner service");
+    let grant_handle: Arc<dyn PrivateResultAccess> = grant.clone();
+    caller.set_local(&keys::PRIVATE_RESULTS, grant_handle);
+
+    let _ack = execute(
+        &caller,
+        vec![call("managed", "long_output", json!({
+            "unit": "界", "size": 200, "bgtask": {"mode": "background"}
+        }))],
+    ).await;
+    let result = owner.finish().await;
+    let prefix = "artifact://amber-river-0 (tool: long_output; completeness: complete)\n";
+    assert!(!result.is_error);
+    assert!(result.truncated);
+    assert!(result.output.len() <= 256);
+    assert!(result.output.chars().count() <= 300);
+    assert_eq!(result.output, format!("{}{}", prefix, "界".repeat((256 - prefix.len()) / 3)));
+    let captures = grant.captures();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].1, "界".repeat(200));
     assert!(captures[0].2);
 }
 

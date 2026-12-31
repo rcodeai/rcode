@@ -2,7 +2,7 @@
 //! version derivation (`SKL-API-02`, `SKL-API-03`, `CTR-API-05`, `PROTO-API-15`).
 
 use rcode_core::{
-    ByteSizeResolver, ConfigDiagnostic, ConfigDocument, ConfigResolutionContext,
+    CountResolver, ConfigDiagnostic, ConfigDocument, ConfigResolutionContext,
     ConfigValueErrorKind, CoreResult, PathExpansion, PathResolver,
 };
 use rcode_protocol::DataRoot;
@@ -18,9 +18,9 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) const CONFIG_SOURCE_ID: &str = "config";
 pub(crate) const DEFAULT_SKILLS_ENABLED: bool = true;
 pub(crate) const DEFAULT_ENABLED: bool = true;
-pub(crate) const DEFAULT_MAX_DESCRIPTION_BYTES: usize = 4096;
-pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 131072;
-pub(crate) const MIN_BUDGET_BYTES: usize = 256;
+pub(crate) const DEFAULT_MAX_DESCRIPTION_CHARS: usize = 4096;
+pub(crate) const DEFAULT_MAX_BODY_CHARS: usize = 131072;
+pub(crate) const MIN_BUDGET_CHARS: usize = 256;
 
 const SKILL_ID_RULE: &str =
     "use lowercase skill ids matching [a-z0-9][a-z0-9_-]* of length 1 to 64";
@@ -42,8 +42,8 @@ impl ParsedSkillItem {
 pub(crate) struct ParsedSkillsConfig {
     pub(crate) enabled: bool,
     pub(crate) default_enabled: bool,
-    pub(crate) max_description_bytes: usize,
-    pub(crate) max_body_bytes: usize,
+    pub(crate) max_description_chars: usize,
+    pub(crate) max_body_chars: usize,
     pub(crate) trusted_roots: Vec<PathBuf>,
     pub(crate) items: BTreeMap<SkillId, ParsedSkillItem>,
 }
@@ -53,8 +53,8 @@ impl ParsedSkillsConfig {
         Self {
             enabled: DEFAULT_SKILLS_ENABLED,
             default_enabled: DEFAULT_ENABLED,
-            max_description_bytes: DEFAULT_MAX_DESCRIPTION_BYTES,
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_description_chars: DEFAULT_MAX_DESCRIPTION_CHARS,
+            max_body_chars: DEFAULT_MAX_BODY_CHARS,
             trusted_roots: Vec::new(),
             items: BTreeMap::new(),
         }
@@ -95,18 +95,18 @@ fn tags_safe(value: &str) -> bool {
 fn budget_guidance(kind: ConfigValueErrorKind) -> &'static str {
     match kind {
         ConfigValueErrorKind::InvalidType => {
-            "use a nonnegative byte count or an exact byte-size string such as 4KiB"
+            "use a nonnegative character count or an exact count string such as 4.096k"
         }
         ConfigValueErrorKind::InvalidSyntax => {
-            "use a decimal byte-size string with one exact unit such as 4KiB"
+            "use a decimal count string with one unit such as 4.096k"
         }
         ConfigValueErrorKind::UnsupportedUnit => {
-            "use B, KB, MB, GB, TB, KiB, MiB, GiB, or TiB"
+            "use k, m, g, or t"
         }
-        ConfigValueErrorKind::InvalidValue => "use a nonnegative byte count",
+        ConfigValueErrorKind::InvalidValue => "use a nonnegative character count",
         ConfigValueErrorKind::MissingHome => "use an absolute path",
         ConfigValueErrorKind::Overflow | ConfigValueErrorKind::InexactConversion => {
-            "use a byte count exactly representable on this platform"
+            "use a character count exactly representable on this platform"
         }
     }
 }
@@ -128,7 +128,7 @@ fn parse_budget(
     let Some(raw) = section.get(field) else {
         return Ok(default);
     };
-    let value = ByteSizeResolver::new()
+    let value = CountResolver::new()
         .resolve_usize(raw, field)
         .map_err(|error| {
             diagnostic(
@@ -137,11 +137,11 @@ fn parse_budget(
                 budget_guidance(error.kind()),
             )
         })?;
-    if value < MIN_BUDGET_BYTES {
+    if value < MIN_BUDGET_CHARS {
         return Err(diagnostic(
             field,
             "out_of_range",
-            "use a value of at least 256 bytes",
+            "use a value of at least 256 characters",
         ));
     }
     Ok(value)
@@ -493,15 +493,15 @@ pub(crate) fn parse_config(
             key.as_str(),
             "enabled"
                 | "default_enabled"
-                | "max_description_bytes"
-                | "max_body_bytes"
+                | "max_description_chars"
+                | "max_body_chars"
                 | "trusted_roots"
                 | "items"
         ) {
             return Err(diagnostic(
                 "skills",
                 "unknown_field",
-                "remove unsupported keys from [skills]; allowed keys are enabled, default_enabled, max_description_bytes, max_body_bytes, trusted_roots, and items",
+                "remove unsupported keys from [skills]; allowed keys are enabled, default_enabled, max_description_chars, max_body_chars, trusted_roots, and items",
             ));
         }
     }
@@ -527,12 +527,12 @@ pub(crate) fn parse_config(
             ))
         }
     };
-    let max_description_bytes = parse_budget(
+    let max_description_chars = parse_budget(
         section,
-        "max_description_bytes",
-        DEFAULT_MAX_DESCRIPTION_BYTES,
+        "max_description_chars",
+        DEFAULT_MAX_DESCRIPTION_CHARS,
     )?;
-    let max_body_bytes = parse_budget(section, "max_body_bytes", DEFAULT_MAX_BODY_BYTES)?;
+    let max_body_chars = parse_budget(section, "max_body_chars", DEFAULT_MAX_BODY_CHARS)?;
     let trusted_roots = parse_trusted_roots(section, context, data_root, enforce_relative_root)?;
 
     let source_id = SkillSourceId::new(CONFIG_SOURCE_ID).map_err(|_| {
@@ -615,11 +615,11 @@ pub(crate) fn parse_config(
                     ))
                 }
             };
-            if body.len() > max_body_bytes {
+            if body.chars().count() > max_body_chars {
                 return Err(diagnostic(
                     "items.body",
                     "body_too_large",
-                    "reduce the inline body to at most skills.max_body_bytes",
+                    "reduce the inline body to at most skills.max_body_chars",
                 ));
             }
             let name = parse_required_text(
@@ -730,8 +730,8 @@ pub(crate) fn parse_config(
     Ok(ParsedSkillsConfig {
         enabled,
         default_enabled,
-        max_description_bytes,
-        max_body_bytes,
+        max_description_chars,
+        max_body_chars,
         trusted_roots,
         items,
     })

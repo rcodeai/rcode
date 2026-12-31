@@ -348,10 +348,10 @@ fn handle_configures_streams_bounded_previews_links_children_and_seals_once() {
     assert_eq!(first.summary, "reading");
     assert_eq!(clone.snapshot(), first);
 
-    let oversized = "x".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES + 500);
+    let oversized = "x".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS + 500);
     let bounded = handle.chunk(&oversized).expect("large chunk updates bounded preview");
     let preview = bounded.content.as_deref().expect("preview content");
-    assert_eq!(preview.len(), TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+    assert_eq!(preview.len(), TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS);
     assert!(preview.bytes().all(|byte| byte == b'x'));
 
     let unicode_handle = ToolPresentationHandle::new(running_root(&call, "exec-unicode"));
@@ -366,7 +366,7 @@ fn handle_configures_streams_bounded_previews_links_children_and_seals_once() {
         .chunk(&repeated)
         .expect("unicode chunk updates preview");
     let unicode_preview = unicode.content.as_deref().expect("unicode preview");
-    assert!(unicode_preview.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+    assert_eq!(unicode_preview.chars().count(), 3_000);
     assert!(unicode_preview.chars().all(|character| character == 'é'));
 
     let before_children = handle.snapshot();
@@ -433,7 +433,7 @@ fn target_is_sanitized_bounded_independent_of_title_and_preserved_across_project
     let live = handle.snapshot();
     assert_eq!(live.title, "Read selected range");
     let target = live.target.as_deref().expect("bounded target configured");
-    assert!(target.len() <= TOOL_PRESENTATION_TARGET_MAX_BYTES);
+    assert!(target.chars().count() <= TOOL_PRESENTATION_TARGET_MAX_CHARS);
     assert!(target.starts_with("éé"));
     assert!(target.ends_with('…'));
     assert!(target.chars().all(|character| !character.is_control()));
@@ -553,7 +553,7 @@ fn target_is_sanitized_bounded_independent_of_title_and_preserved_across_project
         .target
         .as_deref()
         .expect("decoded target");
-    assert!(decoded_target.len() <= TOOL_PRESENTATION_TARGET_MAX_BYTES);
+    assert!(decoded_target.chars().count() <= TOOL_PRESENTATION_TARGET_MAX_CHARS);
     assert!(decoded_target.ends_with('…'));
     assert!(decoded_target.chars().all(|character| !character.is_control()));
     assert!(!decoded_target.contains('\u{1b}'));
@@ -1576,57 +1576,47 @@ fn pages_bind_cursors_to_stable_identities_and_reject_stale_or_invalid_limits() 
 }
 
 #[test]
-fn detail_pages_utf8_bytes_rejects_splits_and_never_reprints_reference_bodies() {
+fn detail_pages_unicode_scalars_and_never_reprints_reference_bodies() {
     let row = finished_root("call-1", "read_file", "exec-1", "aé😀z");
-    assert_eq!(row.content.as_deref().map(str::len), Some(8));
+    assert_eq!(row.content.as_deref().map(|s| s.chars().count()), Some(4));
 
     let full = tool_presentation_detail(&row, 0, TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT)
         .expect("full detail");
     assert_eq!(full.presentation.content.as_deref(), Some("aé😀z"));
-    assert_eq!(full.next_offset, None);
+    assert_eq!(full.next_offset_chars, None);
 
-    let first = tool_presentation_detail(&row, 0, 2).expect("first byte page");
-    assert_eq!(first.presentation.content.as_deref(), Some("a"));
-    assert_eq!(first.next_offset, Some(1));
+    let first = tool_presentation_detail(&row, 0, 2).expect("first character page");
+    assert_eq!(first.presentation.content.as_deref(), Some("aé"));
+    assert_eq!(first.next_offset_chars, Some(2));
+    let wire = serde_json::to_value(&first).unwrap();
+    assert_eq!(wire["next_offset_chars"], 2);
+    assert!(wire.get("next_offset").is_none());
 
-    let second = tool_presentation_detail(&row, 1, 2).expect("second byte page");
-    assert_eq!(second.presentation.content.as_deref(), Some("é"));
-    assert_eq!(second.next_offset, Some(3));
+    let second = tool_presentation_detail(&row, 2, 1).expect("second character page");
+    assert_eq!(second.presentation.content.as_deref(), Some("😀"));
+    assert_eq!(second.next_offset_chars, Some(3));
 
-    let third = tool_presentation_detail(&row, 3, 4).expect("third byte page");
-    assert_eq!(third.presentation.content.as_deref(), Some("😀"));
-    assert_eq!(third.next_offset, Some(7));
+    let third = tool_presentation_detail(&row, 3, 1).expect("final character page");
+    assert_eq!(third.presentation.content.as_deref(), Some("z"));
+    assert_eq!(third.next_offset_chars, None);
 
-    let fourth = tool_presentation_detail(&row, 7, 1).expect("final byte page");
-    assert_eq!(fourth.presentation.content.as_deref(), Some("z"));
-    assert_eq!(fourth.next_offset, None);
-
-    let at_end = tool_presentation_detail(&row, 8, 1).expect("offset at content end");
+    let at_end = tool_presentation_detail(&row, 4, 1).expect("offset at content end");
     assert_eq!(at_end.presentation.content.as_deref(), Some(""));
-    assert_eq!(at_end.next_offset, None);
-
-    for offset in [2, 4, 9] {
-        assert!(
-            tool_presentation_detail(&row, offset, 4).is_err(),
-            "split codepoint or out-of-range offset is rejected"
-        );
-    }
+    assert_eq!(at_end.next_offset_chars, None);
+    assert!(tool_presentation_detail(&row, 5, 4).is_err());
     for invalid_limit in [0, TOOL_PRESENTATION_DETAIL_MAX_LIMIT + 1] {
         assert!(tool_presentation_detail(&row, 0, invalid_limit).is_err());
     }
 
     let mut split_limit = row.clone();
     split_limit.content = Some("é".to_string());
-    assert!(
-        tool_presentation_detail(&split_limit, 0, 1).is_err(),
-        "a limit that cannot include the first codepoint is rejected"
-    );
+    assert_eq!(tool_presentation_detail(&split_limit, 0, 1).unwrap().presentation.content.as_deref(), Some("é"));
 
     let mut no_content = row.clone();
     no_content.content = None;
     let absent = tool_presentation_detail(&no_content, 0, 8).expect("absent content detail");
     assert_eq!(absent.presentation.content, None);
-    assert_eq!(absent.next_offset, None);
+    assert_eq!(absent.next_offset_chars, None);
     assert!(tool_presentation_detail(&no_content, 1, 8).is_err());
 
     let mut reference = row.clone();
@@ -1635,7 +1625,7 @@ fn detail_pages_utf8_bytes_rejects_splits_and_never_reprints_reference_bodies() 
     let reference_detail =
         tool_presentation_detail(&reference, 0, 1024).expect("reference detail");
     assert_eq!(reference_detail.presentation.content, None);
-    assert_eq!(reference_detail.next_offset, None);
+    assert_eq!(reference_detail.next_offset_chars, None);
     assert!(tool_presentation_detail(&reference, 1, 1024).is_err());
 }
 
@@ -1722,11 +1712,11 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
     .expect("metadata detail")
     .expect("metadata row found");
     let expected_metadata = ToolPresentation {
-        content: Some("é".to_string()),
+        content: Some("é😀".to_string()),
         ..history[0].clone()
     };
     assert_eq!(metadata_detail.presentation, expected_metadata);
-    assert_eq!(metadata_detail.next_offset, Some(3));
+    assert_eq!(metadata_detail.next_offset_chars, Some(3));
 
     let metadata_full = ToolPresentation::history_detail(
         &session,
@@ -1738,7 +1728,7 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
     .expect("full metadata detail")
     .expect("metadata row found");
     assert_eq!(metadata_full.presentation.content.as_deref(), Some("aé😀z"));
-    assert_eq!(metadata_full.next_offset, None);
+    assert_eq!(metadata_full.next_offset_chars, None);
 
     let reference_detail = ToolPresentation::history_detail(
         &session,
@@ -1751,7 +1741,7 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
     .expect("reference row found");
     assert_eq!(reference_detail.presentation, reference_finished);
     assert_eq!(reference_detail.presentation.content, None);
-    assert_eq!(reference_detail.next_offset, None);
+    assert_eq!(reference_detail.next_offset_chars, None);
     assert!(ToolPresentation::history_detail(
         &session,
         &messages,
@@ -1766,7 +1756,7 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
         .expect("legacy detail")
         .expect("legacy row found");
     assert_eq!(legacy_detail.presentation.content.as_deref(), Some("legacy"));
-    assert_eq!(legacy_detail.next_offset, Some(6));
+    assert_eq!(legacy_detail.next_offset_chars, Some(6));
     let legacy_rest = ToolPresentation::history_detail(&session, &messages, legacy_id, 6, 64)
         .expect("legacy rest")
         .expect("legacy row found");
@@ -1774,7 +1764,7 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
         legacy_rest.presentation.content.as_deref(),
         Some("-body-😀")
     );
-    assert_eq!(legacy_rest.next_offset, None);
+    assert_eq!(legacy_rest.next_offset_chars, None);
 
     assert_eq!(
         ToolPresentation::history_detail(&session, &messages, "missing-execution", 0, 16)
@@ -2015,7 +2005,7 @@ fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
     .expect("failed reference row");
     assert_eq!(full_detail.presentation.summary, reason);
     assert_eq!(full_detail.presentation.content.as_deref(), Some(output));
-    assert_eq!(full_detail.next_offset, None);
+    assert_eq!(full_detail.next_offset_chars, None);
 
     let mut offset = 0;
     let mut paged = String::new();
@@ -2030,7 +2020,7 @@ fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
         .expect("paged failed reference detail")
         .expect("failed reference row");
         paged.push_str(detail.presentation.content.as_deref().unwrap_or_default());
-        match detail.next_offset {
+        match detail.next_offset_chars {
             Some(next) => {
                 assert!(next > offset);
                 offset = next;
@@ -2043,7 +2033,7 @@ fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
     let row = history[0].clone();
     let row_detail = tool_presentation_detail(&row, 0, 4).expect("stored failed reference row detail");
     assert_eq!(row_detail.presentation.content.as_deref(), Some("firs"));
-    assert_eq!(row_detail.next_offset, Some(4));
+    assert_eq!(row_detail.next_offset_chars, Some(4));
 
     let projected = SubagentMessage::from_dialog(&message);
     let presentation = projected
@@ -2211,7 +2201,7 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
         detail.presentation.content.as_deref(),
         Some("canonical")
     );
-    assert_eq!(detail.next_offset, Some(9));
+    assert_eq!(detail.next_offset_chars, Some(9));
 
     let legacy_output = "legacy boom\nfull detail";
     let legacy_result = result_for("call-legacy-fail", "write_file", legacy_output, true, false);
@@ -2234,7 +2224,7 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
     .expect("legacy failed row");
     assert_eq!(legacy_detail.presentation.summary, "legacy boom");
     assert_eq!(legacy_detail.presentation.content.as_deref(), Some("legacy"));
-    assert_eq!(legacy_detail.next_offset, Some(6));
+    assert_eq!(legacy_detail.next_offset_chars, Some(6));
 
     let unknown = DialogMessage::tool_outcome_unknown("call-unknown".to_string(), 57);
     let unknown_summaries = ToolPresentation::history_summaries(&session, &[unknown]);
@@ -2263,7 +2253,7 @@ fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
 
     let huge = format!(
         "{}\n\u{1b}[31mtail",
-        "x".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES + 128)
+        "x".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_CHARS + 128)
     );
     let huge_call = tool_call("call-huge", "read_file");
     let huge_result = result_for("call-huge", "read_file", &huge, true, false);
@@ -2342,25 +2332,25 @@ fn tool_result_display_serde_and_sanitation_contract() {
         "advisory hints never truncate server-side"
     );
 
-    let huge = format!("{}TAIL-SENTINEL", "é".repeat(40_000));
+    let huge = format!("{}TAIL-SENTINEL", "é".repeat(70_000));
     presentation.set_result_display(Some(ToolResultDisplay {
         markdown: huge,
         max_lines: NonZeroU16::new(8),
-        header_suffix: Some(format!("{}TAIL", "é".repeat(200))),
+        header_suffix: Some(format!("{}TAIL", "é".repeat(300))),
         failure_reason: None,
     }));
     let markdown = presentation
         .result_markdown
         .as_deref()
         .expect("bounded Markdown");
-    assert!(markdown.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES);
+    assert!(markdown.chars().count() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_CHARS);
     assert!(!markdown.contains("TAIL-SENTINEL"));
     assert_eq!(presentation.result_max_lines, NonZeroU16::new(8));
     let suffix = presentation
         .result_header_suffix
         .as_deref()
         .expect("bounded header suffix");
-    assert!(suffix.len() <= 256);
+    assert!(suffix.chars().count() <= 256);
     assert!(!suffix.chars().any(char::is_control));
     assert!(suffix.ends_with('…'));
 }

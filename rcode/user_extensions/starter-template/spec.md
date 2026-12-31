@@ -81,7 +81,7 @@ async fn execute(
 
 - `definition()` exposes a required string parameter `note` and an optional boolean `uppercase` (default `false`).
 - Execution reads the live `"starter_template"` section, rejects a missing/non-string `note` or non-boolean `uppercase` with `CoreError::External`, rejects a `note` longer than `max_note_chars` (message never echoes the note), and returns `echo_prefix` followed by the note (uppercased when requested).
-- The tool performs no filesystem, process, or network I/O. It honors the `workspace_policy` snapshot by truncating its output to `workspace_policy.max_output_bytes` on a UTF-8 character boundary; because it never touches paths, `workspace_root`/`ancestor_roots` constrain nothing it does and cannot be widened by it. `scope` is used only to read the committed configuration and turn cancellation is implicitly honored by the awaited call.
+- The tool performs no filesystem, process, or network I/O. It honors the `workspace_policy` snapshot by truncating its output to `workspace_policy.max_output_chars` by Unicode scalar count; because it never touches paths, `workspace_root`/`ancestor_roots` constrain nothing it does and cannot be widened by it. `scope` is used only to read the committed configuration and turn cancellation is implicitly honored by the awaited call.
 
 ### `USTR-API-04`: `session.before_turn` Guard Hook
 
@@ -107,7 +107,7 @@ async fn execute(
 ## Acceptance / Verification
 
 - **`USTR-ACC-01`**: `create_extension()` returns an extension named `starter_template` with the declared soft ordering and default no-op graceful drain; `init` registers both hooks and `post_init` registers a visible `echo_note` in `ToolRegistry`.
-- **`USTR-ACC-02`**: `echo_note` produces `echo_prefix + note` (uppercased when requested), enforces `max_note_chars`, truncates to `workspace_policy.max_output_bytes` on a UTF-8 boundary, and performs no I/O; an invalid candidate section is rejected value-free by `HOOK_CONFIG_VALIDATE`, and a valid committed reload changes subsequent tool and hook behavior.
+- **`USTR-ACC-02`**: `echo_note` produces `echo_prefix + note` (uppercased when requested), enforces `max_note_chars`, truncates to `workspace_policy.max_output_chars` by Unicode scalar count, and performs no I/O; an invalid candidate section is rejected value-free by `HOOK_CONFIG_VALIDATE`, and a valid committed reload changes subsequent tool and hook behavior.
 - **`USTR-ACC-03`**: Isolated tests use `Scope::new_root` and never mutate env/cwd/ports; the `Engine` lifecycle test initializes with no storage or global lifecycle backend, observes the registered tool, and shuts down cleanly with no global lifecycle state.
 
 ## Decisions

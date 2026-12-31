@@ -125,7 +125,7 @@ fn workspace_policy_or_default(scope: &Scope) -> WorkspacePolicy {
             base_directory: None,
             workspace_root: PathBuf::from("."),
             default_timeout_ms: 0,
-            max_output_bytes: 0,
+            max_output_chars: 0,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
             virtual_files: Default::default(),

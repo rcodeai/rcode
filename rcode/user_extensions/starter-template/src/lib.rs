@@ -277,7 +277,7 @@ impl Tool for EchoNoteTool {
         } else {
             output.push_str(&note);
         }
-        Ok(truncate_utf8(output, workspace_policy.max_output_bytes))
+        Ok(truncate_chars(output, workspace_policy.max_output_chars))
     }
 }
 
@@ -288,12 +288,8 @@ fn tool_error(message: &str) -> CoreError {
     }
 }
 
-fn truncate_utf8(mut output: String, max_output_bytes: usize) -> String {
-    if output.len() > max_output_bytes {
-        let mut end = max_output_bytes;
-        while !output.is_char_boundary(end) {
-            end -= 1;
-        }
+fn truncate_chars(mut output: String, max_output_chars: usize) -> String {
+    if let Some((end, _)) = output.char_indices().nth(max_output_chars) {
         output.truncate(end);
     }
     output
@@ -322,13 +318,13 @@ mod tests {
         document
     }
 
-    fn workspace_policy(max_output_bytes: usize) -> WorkspacePolicy {
+    fn workspace_policy(max_output_chars: usize) -> WorkspacePolicy {
         WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
             workspace_root: PathBuf::new(),
             base_directory: None,
             default_timeout_ms: 1_000,
-            max_output_bytes,
+            max_output_chars,
             shell: ShellPolicy::default(),
             files: FilePolicy::default(),
             virtual_files: Default::default(),
@@ -369,7 +365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn echo_note_enforces_note_limit_and_utf8_output_budget() {
+    async fn echo_note_enforces_note_limit_and_scalar_output_budget() {
         let scope = Scope::new_root(config_document(json!({
             "echo_prefix": "🔔",
             "max_note_chars": 2,
@@ -385,20 +381,17 @@ mod tests {
             .unwrap();
 
         let truncated = tool
-            .execute(&scope, &workspace_policy(6), tool_args("é🍰", false))
+            .execute(&scope, &workspace_policy(2), tool_args("é🍰", false))
             .await
             .unwrap();
         assert_eq!(truncated, "🔔é");
-        assert_eq!(truncated.len(), 6);
+        assert_eq!(truncated.chars().count(), 2);
 
-        let budget = 7;
         let truncated = tool
-            .execute(&scope, &workspace_policy(budget), tool_args("é🍰", false))
+            .execute(&scope, &workspace_policy(7), tool_args("é🍰", false))
             .await
             .unwrap();
-        assert_eq!(truncated, "🔔é");
-        assert_eq!(truncated.len(), 6);
-        assert!(truncated.len() < budget);
+        assert_eq!(truncated, "🔔é🍰");
 
         let uppercased = tool
             .execute(&scope, &workspace_policy(32), tool_args("ab", true))

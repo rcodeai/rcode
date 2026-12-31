@@ -39,7 +39,7 @@ fn quote(path: &Path) -> String {
 async fn fixture(workspace: &Path, action: &str, cap: usize) -> (Scope, std::sync::Arc<dyn rcode_core::Extension>) {
     common::initialized(common::section_with(workspace, json!({
         "default_timeout_ms": 10_000,
-        "max_output_bytes": cap,
+        "max_output_chars": cap,
         "shell": {"load_profile": false, "load_bashrc": false, "default_action": action}
     }))).await
 }
@@ -147,7 +147,7 @@ async fn output() {
     let (small_root, _) = fixture(&workspace.0, "allow", 256).await;
     let result = run(&common::caller(&small_root), helper_command("emit-large")).await;
     assert!(result.is_error && result.truncated, "{:?}", result);
-    assert!(result.output.contains("exit status: 9") && result.output.len() <= 256, "{:?}", result);
+    assert!(result.output.contains("exit status: 9") && result.output.chars().count() <= 256, "{:?}", result);
     let pwd = run(&caller, "pwd".to_string()).await;
     assert!(!pwd.is_error, "{:?}", pwd);
     assert_eq!(Path::new(pwd.output.trim()).canonicalize().expect("reported cwd"), workspace.0.canonicalize().expect("workspace"));
@@ -246,7 +246,7 @@ async fn refusal_provenance() {
     let marker = workspace.0.join("rule-denied-marker");
     let (rule_root, _) = common::initialized(common::section_with(&workspace.0, json!({
         "default_timeout_ms": 10_000,
-        "max_output_bytes": 4096,
+        "max_output_chars": 4096,
         "shell": {
             "load_profile": false,
             "load_bashrc": false,
@@ -641,7 +641,7 @@ async fn keep_pipe_refusal() {
         .expect("liveness watcher");
     let (root, _) = common::initialized(common::section_with(&workspace.0, json!({
         "default_timeout_ms": 30_000,
-        "max_output_bytes": 4096,
+        "max_output_chars": 4096,
         "shell": {
             "load_profile": false,
             "load_bashrc": false,
@@ -1115,7 +1115,7 @@ async fn split_utf8() {
     assert!(!result.is_error, "{:?}", result);
     assert_eq!(result.output, "A€B");
     let mut text = first.payload.chunk.clone();
-    while text.len() < result.output.len() {
+    while text.chars().count() < result.output.chars().count() {
         let event = tokio::time::timeout(Duration::from_secs(5), chunks.recv()).await.expect("remaining chunk").expect("chunk");
         assert_eq!(event.payload.stream, "stdout");
         text.push_str(&event.payload.chunk);
@@ -1136,7 +1136,7 @@ async fn private_capture() {
         .expect("chunks");
     let result = run(&caller, helper_command("emit-utf8-large")).await;
     assert!(!result.is_error && result.truncated, "{result:?}");
-    assert!(result.output.len() <= 256, "{result:?}");
+    assert!(result.output.chars().count() <= 256, "{result:?}");
     assert!(
         result.output.contains("artifact://recorded-private-result"),
         "successful oversized output advertises the captured reference: {result:?}"
@@ -1148,7 +1148,7 @@ async fn private_capture() {
         .clone();
     assert_eq!(captures.len(), 1, "one capture for the oversized success");
     assert_eq!(captures[0].0, "shell");
-    assert_eq!(captures[0].1, "\u{20AC}".repeat(120));
+    assert_eq!(captures[0].1, "\u{20AC}".repeat(300));
     assert!(captures[0].2, "complete merged output was captured");
     let events = chunks.drain_observer_snapshot().expect("chunk snapshot");
     let streamed: String = events
@@ -1158,8 +1158,8 @@ async fn private_capture() {
         .collect();
     assert_eq!(
         streamed,
-        "\u{20AC}".repeat(85),
-        "chunks stay within the original budget and reassemble split UTF-8"
+        "\u{20AC}".repeat(256),
+        "chunks stay within the scalar budget and reassemble split UTF-8"
     );
 
     recorder
@@ -1167,6 +1167,17 @@ async fn private_capture() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    for (scenario, count) in [("emit-utf8-under", 120), ("emit-utf8-exact", 256)] {
+        let result = run(&caller, helper_command(scenario)).await;
+        assert!(!result.is_error && !result.truncated, "{result:?}");
+        assert_eq!(result.output, "\u{20AC}".repeat(count));
+        assert!(result.output.len() > 256, "UTF-8 bytes exceed the scalar budget");
+        assert!(
+            recorder.captures.lock().unwrap_or_else(|error| error.into_inner()).is_empty(),
+            "output within the scalar budget must not be staged"
+        );
+    }
+
     let small = run(&caller, "printf tiny".to_string()).await;
     assert!(!small.is_error && !small.truncated, "{small:?}");
     assert_eq!(small.output, "tiny");
@@ -1186,7 +1197,7 @@ async fn private_capture() {
     let failed = run(&caller, helper_command("emit-utf8-large-nonzero")).await;
     assert!(failed.is_error && failed.truncated, "{failed:?}");
     assert!(failed.output.contains("exit status: 9"), "{failed:?}");
-    assert!(failed.output.len() <= 256, "{failed:?}");
+    assert!(failed.output.chars().count() <= 256, "{failed:?}");
     assert!(
         recorder
             .captures
@@ -1417,8 +1428,9 @@ fn main() {
         "emit-nonzero" => { print!("stdout-payload"); eprint!("stderr-payload"); std::io::stdout().flush().unwrap(); std::io::stderr().flush().unwrap(); std::process::exit(7); }
         "emit-invalid" => { std::io::stdout().write_all(b"A\xffB").unwrap(); return; }
         "emit-large" => { print!("{}", "x".repeat(1000)); std::io::stdout().flush().unwrap(); std::process::exit(9); }
-        "emit-utf8-large" => {
-            let payload = "\u{20AC}".repeat(120);
+        "emit-utf8-large" | "emit-utf8-under" | "emit-utf8-exact" => {
+            let count = match scenario { "emit-utf8-under" => 120, "emit-utf8-exact" => 256, _ => 300 };
+            let payload = "\u{20AC}".repeat(count);
             let bytes = payload.as_bytes();
             std::io::stdout().write_all(&bytes[..1]).unwrap();
             std::io::stdout().flush().unwrap();
@@ -1428,7 +1440,7 @@ fn main() {
             return;
         }
         "emit-utf8-large-nonzero" => {
-            std::io::stdout().write_all("\u{20AC}".repeat(120).as_bytes()).unwrap();
+            std::io::stdout().write_all("\u{20AC}".repeat(300).as_bytes()).unwrap();
             std::io::stdout().flush().unwrap();
             std::process::exit(9);
         }

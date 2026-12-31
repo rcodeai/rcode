@@ -292,7 +292,7 @@ fn provider_route_returns_explicit_virtual_and_disk_targets() {
 fn virtual_rules_are_captured_and_legacy_policy_defaults_empty() {
     let parent: WorkspacePolicy = serde_json::from_value(serde_json::json!({
         "ancestor_roots": [], "workspace_root": ".", "default_timeout_ms": 10,
-        "max_output_bytes": 100, "shell": ShellPolicy::default()
+        "max_output_chars": 100, "shell": ShellPolicy::default()
     })).unwrap();
     assert!(parent.virtual_files.rules.is_empty());
     let mut parent = parent;

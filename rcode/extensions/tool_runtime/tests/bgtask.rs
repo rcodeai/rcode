@@ -1101,7 +1101,7 @@ async fn managed_background_enforces_timeout_and_output_cap_inside_moved_future(
     let root = Scope::new_root(config_document(section_with(
         &workspace,
         json!({
-            "max_output_bytes": 256,
+            "max_output_chars": 256,
             "default_timeout_ms": 50,
             "bgtask_auto_after_ms": 5,
             "bgtask_wake_delay_ms": 1
@@ -1285,7 +1285,7 @@ async fn background_timeout_revokes_provider_render_eligibility() {
     std::fs::create_dir(&workspace).expect("workspace dir");
     let root = Scope::new_root(config_document(section_with(
         &workspace,
-        json!({"default_timeout_ms": 50, "max_output_bytes": 4096}),
+        json!({"default_timeout_ms": 50, "max_output_chars": 4096}),
     )));
     register_tool(&root, Arc::new(BlockingTool)).expect("blocking registration");
     let _extension = init(&root).await;

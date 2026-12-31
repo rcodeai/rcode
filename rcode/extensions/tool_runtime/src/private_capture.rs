@@ -146,20 +146,19 @@ impl CaptureGuard {
         }
     }
 
-    /// Stages a preimage owned by the caller that must be truncated to `max_bytes`.
+    /// Stages a preimage owned by the caller that exceeds the scalar output limit.
     ///
-    /// Returns the bounded output prefix and whether truncation removed bytes. When a preimage
-    /// was already staged by the tool itself (shell streams), the output is left untouched and
-    /// the existing preimage is retained.
-    pub(crate) fn stage_and_bound(&self, mut output: String, max_bytes: usize) -> (String, bool) {
+    /// Spec: PROTO-API-16, TOOL-API-03
+    pub(crate) fn stage_and_bound(&self, mut output: String, max_chars: usize) -> (String, bool) {
         if !self.enabled() || self.is_discarded() {
             return (output, false);
         }
         let original_len = output.len();
-        if original_len > max_bytes {
+        let bound_boundary = crate::char_prefix(&output, max_chars).len();
+        if bound_boundary < original_len {
             self.state.cap_truncated.store(true, Ordering::SeqCst);
         }
-        if self.has_preimage() || original_len <= max_bytes {
+        if self.has_preimage() || bound_boundary == original_len {
             return (output, false);
         }
         let capture_cut = original_len > PRIVATE_RESULT_MAX_BYTES;
@@ -171,7 +170,6 @@ impl CaptureGuard {
                 original_len
             },
         );
-        let bound_boundary = output::floor_char_boundary(&output, max_bytes);
         let bounded = output[..bound_boundary].to_string();
         if capture_cut {
             output.truncate(cap_boundary);
@@ -241,21 +239,29 @@ impl CaptureGuard {
         scope: &Scope,
         grant: Option<Arc<dyn PrivateResultAccess>>,
         result: &mut ToolCallResult,
-        max_output_bytes: usize,
+        max_output_chars: usize,
+        report_bytes: Option<usize>,
     ) {
         match self.publish_with_grant(scope, grant).await {
             CapturePublication::NotStaged => {}
             CapturePublication::Captured { id, complete } => {
                 let prefix = reference_prefix(&id, &self.state.tool, complete);
-                if output::prefix_within_budget(&mut result.output, &prefix, max_output_bytes) {
+                if output::prefix_within_budget(&mut result.output, &prefix, max_output_chars) {
                     result.truncated = true;
                 }
             }
             CapturePublication::Unavailable => {
                 let prefix = unavailable_prefix(&self.state.tool);
-                if output::prefix_within_budget(&mut result.output, &prefix, max_output_bytes) {
+                if output::prefix_within_budget(&mut result.output, &prefix, max_output_chars) {
                     result.truncated = true;
                 }
+            }
+        }
+        if let Some(report_bytes) = report_bytes {
+            let boundary = output::floor_char_boundary(&result.output, report_bytes);
+            if boundary < result.output.len() {
+                result.output.truncate(boundary);
+                result.truncated = true;
             }
         }
     }
@@ -267,7 +273,7 @@ impl CaptureGuard {
         &self,
         scope: &Scope,
         result: &mut ToolCallResult,
-        max_output_bytes: usize,
+        max_output_chars: usize,
     ) {
         if result.is_error {
             self.discard();
@@ -280,7 +286,7 @@ impl CaptureGuard {
             .get_inherited(&keys::PRIVATE_RESULTS)
             .ok()
             .flatten();
-        self.publish_and_prefix(scope, grant, result, max_output_bytes)
+        self.publish_and_prefix(scope, grant, result, max_output_chars, None)
             .await;
     }
 
@@ -291,7 +297,7 @@ impl CaptureGuard {
         scope: &Scope,
         grant: Option<Arc<dyn PrivateResultAccess>>,
         result: &mut ToolCallResult,
-        max_output_bytes: usize,
+        max_output_chars: usize,
     ) {
         if result.is_error {
             self.discard();
@@ -300,7 +306,7 @@ impl CaptureGuard {
         if !self.enabled() || self.is_discarded() {
             return;
         }
-        self.publish_and_prefix(scope, grant, result, max_output_bytes)
+        self.publish_and_prefix(scope, grant, result, max_output_chars, None)
             .await;
     }
 
@@ -315,7 +321,7 @@ impl CaptureGuard {
         &self,
         scope: &Scope,
         result: &mut ToolCallResult,
-        tool_max_output_bytes: usize,
+        tool_max_output_chars: usize,
         report_budget: Option<usize>,
     ) {
         if result.is_error {
@@ -326,8 +332,7 @@ impl CaptureGuard {
             return;
         }
         let cap_lost = self.state.cap_truncated.load(Ordering::SeqCst) || self.has_preimage();
-        let report_exceeds = report_budget
-            .is_some_and(|budget| result.output.len() > budget);
+        let report_exceeds = report_budget.is_some_and(|budget| result.output.len() > budget);
         if !cap_lost && !report_exceeds {
             self.discard();
             return;
@@ -336,15 +341,11 @@ impl CaptureGuard {
             self.discard();
             return;
         }
-        let budget = match report_budget {
-            Some(report_budget) => tool_max_output_bytes.min(report_budget),
-            None => tool_max_output_bytes,
-        };
         let grant: Option<Arc<dyn PrivateResultAccess>> = scope
             .get_inherited(&keys::PRIVATE_RESULTS)
             .ok()
             .flatten();
-        self.publish_and_prefix(scope, grant, result, budget).await;
+        self.publish_and_prefix(scope, grant, result, tool_max_output_chars, report_budget).await;
     }
 }
 
@@ -379,13 +380,10 @@ pub(crate) fn stage_shell(mut text: String, complete: bool) {
 }
 
 fn bounded_tool_label(tool: &str) -> String {
-    let clean = tool
-        .chars()
+    tool.chars()
         .map(|character| if character.is_control() { ' ' } else { character })
         .take(64)
-        .collect::<String>();
-    let boundary = output::floor_char_boundary(&clean, 64);
-    clean[..boundary].to_string()
+        .collect()
 }
 
 pub(crate) fn reference_prefix(id: &str, tool: &str, complete: bool) -> String {
@@ -421,6 +419,24 @@ mod tests {
                 discarded: AtomicBool::new(false),
             }),
         }
+    }
+
+    #[test]
+    fn capture_uses_scalar_limit_and_byte_storage_guard() {
+        let capture = guard("tool", true);
+        let (output, truncated) = capture.stage_and_bound("😀éx".to_string(), 2);
+        assert_eq!(output, "😀é");
+        assert!(truncated);
+        let slot = capture.state.preimage.lock().unwrap();
+        let preimage = slot.as_ref().unwrap();
+        assert_eq!(preimage.text, "😀éx");
+        assert!(preimage.complete);
+
+        let exact = guard("tool", true);
+        let (output, truncated) = exact.stage_and_bound("😀é".to_string(), 2);
+        assert_eq!(output, "😀é");
+        assert!(!truncated);
+        assert!(!exact.has_preimage());
     }
 
     #[tokio::test]
