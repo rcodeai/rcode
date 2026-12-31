@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod config_bindings;
 mod context;
+mod dispatch_trace;
 mod execution_metrics;
 mod injection;
 mod injection_projection;

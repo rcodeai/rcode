@@ -6,6 +6,9 @@
 //! single physical attempt. Stale, foreign or incompatible stored state is discarded while notes
 //! and observations remain independent.
 
+#[path = "projection/decisions.rs"]
+pub(crate) mod decisions;
+
 use crate::files;
 use crate::planner::BindingParams;
 use crate::state::{ProjectionState, Replacement};
@@ -2248,7 +2251,7 @@ mod tests {
         };
         let parent_scope = files::scope_fingerprint("session-1", "parent-agent");
         let child_scope = files::scope_fingerprint("session-1", "child-agent");
-        let parent_ref = files::source_reference(&canonical, parent_scope, 3).unwrap();
+        let parent_ref = files::source_ref(&canonical, parent_scope, 3).unwrap();
         let marker = format!(
             "[context_management:prune omitted; source=context://history/{parent_ref}]"
         );
@@ -2280,7 +2283,7 @@ mod tests {
         assert_eq!(state.replacements[0].agent_id, "child-agent");
         assert_eq!(state.replacements[0].replacement[0].content, format!(
             "[context_management:prune omitted; source=context://history/{}]",
-            files::source_reference(&canonical, child_scope, 3).unwrap()
+            files::source_ref(&canonical, child_scope, 3).unwrap()
         ));
         let remapped = state.replacements[0].replacement[0].content
             .trim_end_matches(']')

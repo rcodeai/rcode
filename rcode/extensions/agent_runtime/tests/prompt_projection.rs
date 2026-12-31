@@ -20,6 +20,11 @@ use rcode_protocol::{
     TurnState, ACCEPTED_REPLY_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
     TURN_DISPLAY_ANCHOR_KEY, VOLATILE_TAIL_KEY,
 };
+use rcode_protocol::{
+    ContextDecision, ContextDecisionAction, ContextDecisionReason, ContextExecution,
+    ContextManager, ContextProjection, ContextRuntime, ContextStatus, NativeCompaction,
+    SessionStore, TokenMeasurements,
+};
 use rcode_system_prompt_contract::{
     hooks as prompt_hooks, PromptContext, PromptPlacement, PromptSection, PromptSectionKind,
     SystemPromptRegistry,
@@ -2017,5 +2022,798 @@ async fn reload_of_system_prompts_and_time_context_applies_next_turn_only() {
         assert_no_forbidden_tail_extra(tail[0]);
         harness.stop().await;
     })
+    .await;
+}
+
+// Spec: PROTO-API-14, CTX-API-03, CTX-ACC-06: post-hook identity projection parity, copy-only
+// canonical history, and native continuation route/prefix validation before dispatch.
+
+struct IdentityPromptManager {
+    native: Option<NativeCompaction>,
+    before_requests: Mutex<Vec<LlmRequest>>,
+    canonical: Mutex<Vec<Vec<DialogMessage>>>,
+    staged: Mutex<Vec<Vec<ContextDecision>>>,
+}
+
+impl IdentityPromptManager {
+    fn identity() -> Arc<Self> {
+        Arc::new(Self {
+            native: None,
+            before_requests: Mutex::new(Vec::new()),
+            canonical: Mutex::new(Vec::new()),
+            staged: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn with_native(native: NativeCompaction) -> Arc<Self> {
+        Arc::new(Self {
+            native: Some(native),
+            before_requests: Mutex::new(Vec::new()),
+            canonical: Mutex::new(Vec::new()),
+            staged: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn last_staged(&self) -> Vec<ContextDecision> {
+        self.staged
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl ContextManager for IdentityPromptManager {
+    fn normalize_images(
+        &self,
+        images: &[rcode_protocol::ImageInput],
+    ) -> CoreResult<Vec<rcode_protocol::ImageAttachment>> {
+        Ok(images
+            .iter()
+            .map(|_| rcode_protocol::ImageAttachment {
+                mime_type: "image/png".to_string(),
+                data_base64: "aW1hZ2U=".to_string(),
+            })
+            .collect())
+    }
+
+    async fn status(&self, _execution: &dyn ContextExecution) -> CoreResult<ContextStatus> {
+        Ok(ContextStatus::default())
+    }
+
+    async fn before_dispatch(
+        &self,
+        execution: &dyn ContextExecution,
+        request: &LlmRequest,
+        _target: &ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<ContextProjection> {
+        let canonical = execution
+            .lease()
+            .load_messages(execution.agent_id())
+            .await?;
+        let decisions = canonical
+            .iter()
+            .map(|message| ContextDecision {
+                refs: message
+                    .id
+                    .as_ref()
+                    .map(|id| vec![format!("context://history/{}", id.as_str())])
+                    .unwrap_or_default(),
+                action: ContextDecisionAction::Included,
+                reason: ContextDecisionReason::Retained,
+                token_delta: None,
+            })
+            .collect::<Vec<_>>();
+        execution.stage_decisions(decisions.clone());
+        self.before_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.canonical.lock().unwrap().push(canonical);
+        self.staged.lock().unwrap().push(decisions);
+        Ok(ContextProjection {
+            messages: request.messages.clone(),
+            native: self.native.clone(),
+        })
+    }
+
+    async fn after_response(
+        &self,
+        _execution: &dyn ContextExecution,
+        _target: &ModelSpec,
+        _effective_window: Option<u64>,
+        _response: &LlmResponse,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn on_overflow(
+        &self,
+        _execution: &dyn ContextExecution,
+        _request: &LlmRequest,
+        _target: &ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<Option<ContextProjection>> {
+        Ok(None)
+    }
+}
+
+async fn open_prompt_trace(
+    harness: &Harness,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Option<Arc<rcode_protocol::ContextDispatchTrace>> {
+    let runtime: Arc<dyn ContextRuntime> = harness
+        .root
+        .require_service::<dyn ContextRuntime>()
+        .expect("context runtime service");
+    let execution: Box<dyn ContextExecution> = runtime
+        .open(&harness.root, session_id, agent_id)
+        .await
+        .expect("authorized context open");
+    let trace = execution.dispatch_trace();
+    execution.close().await.expect("close context execution");
+    trace
+}
+
+fn seed_prompt_history() -> Vec<DialogMessage> {
+    let mut user = DialogMessage::user("seed-question", 1);
+    user.id = Some(rcode_protocol::MessageId::new("seed-u1"));
+    user.extra
+        .insert("seed_meta".to_string(), json!("keep-user"));
+    let mut call = DialogMessage::assistant(
+        "seed tool call",
+        vec![tool_call("seed-call", "alpha", &[])],
+        2,
+    );
+    call.id = Some(rcode_protocol::MessageId::new("seed-a1"));
+    call.extra
+        .insert("seed_meta".to_string(), json!("keep-assistant"));
+    let result = rcode_protocol::ToolCallResult {
+        call_id: "seed-call".to_string(),
+        name: "alpha".to_string(),
+        output: "seed-result".to_string(),
+        is_error: false,
+        truncated: false,
+        images: Vec::new(),
+    };
+    let mut tool = DialogMessage::tool_result(&result, 3);
+    tool.id = Some(rcode_protocol::MessageId::new("seed-t1"));
+    tool.extra
+        .insert("seed_meta".to_string(), json!("keep-tool"));
+    let mut answer = DialogMessage::assistant("seed-answer", Vec::new(), 4);
+    answer.id = Some(rcode_protocol::MessageId::new("seed-a2"));
+    answer.extra
+        .insert("seed_meta".to_string(), json!("keep-answer"));
+    vec![user, call, tool, answer]
+}
+
+async fn seed_prompt_session(
+    store: &common::MemoryStore,
+    session_id: &SessionId,
+    seeded: &[DialogMessage],
+) -> AgentId {
+    let meta = SessionMeta {
+        session_id: session_id.clone(),
+        title: None,
+        directory: None,
+        created_at_ms: 0,
+        tags: Vec::new(),
+        metadata: BTreeMap::new(),
+        extra: serde_json::Map::new(),
+    };
+    store.create_session(meta).await.expect("seed session");
+    let agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
+    let lease = store.lease_session(session_id).await.expect("seed lease");
+    for message in seeded {
+        lease
+            .append_message(&agent_id, message.clone())
+            .await
+            .expect("append seeded message");
+    }
+    lease.release().await.expect("release seed lease");
+    agent_id
+}
+
+fn normalize_id_string(value: &str) -> Option<String> {
+    if uuid::Uuid::parse_str(value).is_ok() {
+        return Some("<uuid>".to_string());
+    }
+    for prefix in ["execution-", "injection-", "turn-"] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            if uuid::Uuid::parse_str(rest).is_ok() {
+                return Some(format!("{prefix}<uuid>"));
+            }
+        }
+    }
+    if value.len() > 3
+        && value.starts_with("op-")
+        && value[3..]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Some("<op>".to_string());
+    }
+    None
+}
+
+fn normalize_event_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => {
+            Value::String(normalize_id_string(&text).unwrap_or(text))
+        }
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(normalize_event_value).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| {
+                    let value = if matches!(
+                        key.as_str(),
+                        "completed_at_ms"
+                            | "duration_ms"
+                            | "timestamp_ms"
+                            | "started_at_ms"
+                            | "created_at_ms"
+                    ) && value.is_number()
+                    {
+                        Value::from(0)
+                    } else {
+                        normalize_event_value(value)
+                    };
+                    (key, value)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn normalize_request_for_parity(request: &LlmRequest) -> LlmRequest {
+    let mut normalized = request.clone();
+    for message in &mut normalized.messages {
+        let seeded = message
+            .id
+            .as_ref()
+            .is_some_and(|id| id.as_str().starts_with("seed-"));
+        if !seeded {
+            message.id = None;
+            message.timestamp_ms = 0;
+        }
+    }
+    normalized
+}
+
+struct ParityObservation {
+    provider_calls: usize,
+    hook_requests: Vec<Value>,
+    provider_request: Value,
+    events: Vec<Value>,
+    history: Value,
+    trace_present: bool,
+}
+
+async fn run_identity_parity(with_manager: bool) -> ParityObservation {
+    let config = runtime_config(json!({
+        "time_context": "off",
+        "stream_responses": false,
+        "max_retries": 0,
+        "system_prompt": "LEGACY-SYSTEM",
+        "system_prompts": [volatile_rule("turn-rule", "VOLATILE-NOTICE")],
+        "auto_create_session": false,
+    }));
+    let provider = FakeProvider::new(
+        "fake",
+        Arc::new(
+            |_scope: Scope,
+             _request: LlmRequest,
+             _index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async { Ok(text_response("parity reply")) })
+            },
+        ),
+    );
+    let manager = IdentityPromptManager::identity();
+    let store = common::MemoryStore::new();
+    let executor = ok_executor();
+    let provider_setup = Arc::clone(&provider);
+    let manager_setup = Arc::clone(&manager);
+    let store_setup = Arc::clone(&store);
+    let executor_setup = Arc::clone(&executor);
+    let harness = Harness::start(&config, move |root, providers, tools| {
+        providers.declare_provider(as_provider(provider_setup));
+        tools.register(NamedTool::new("alpha")).expect("register alpha");
+        root.register_service::<dyn ToolExecutor>(common::as_executor(executor_setup))
+            .expect("register executor");
+        root.register_service::<dyn SessionStore>(common::as_store(store_setup))
+            .expect("register store");
+        if with_manager {
+            root.register_service::<dyn ContextManager>(manager_setup)
+                .expect("register context manager");
+        }
+    })
+    .await;
+    let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+    let hook_records = Arc::clone(&hook_requests);
+    harness
+        .root
+        .hooks()
+        .register(
+            &rcode_protocol::hooks::LLM_BEFORE_REQUEST,
+            0,
+            move |_scope, payload| {
+                hook_records.lock().unwrap().push(payload.request.clone());
+                if let Some(prompt) = payload.request.system_prompt.as_mut() {
+                    prompt.push_str("\nHOOK-EDIT");
+                }
+                payload
+                    .request
+                    .messages
+                    .push(DialogMessage::user("HOOK-DRAFT", 0));
+                Box::pin(async { Ok(HookOutcome::Continue) })
+            },
+        )
+        .expect("register before_request hook");
+    let session_id = SessionId::new("prompt-identity-parity");
+    let seeded = seed_prompt_history();
+    let agent_id = seed_prompt_session(&store, &session_id, &seeded).await;
+    harness
+        .controller
+        .attach_session(common::operation_context(), &session_id)
+        .await
+        .expect("attach seeded session");
+    let meta_before = store
+        .load_session(&session_id)
+        .await
+        .expect("load session metadata before turn");
+    let before_history = harness
+        .controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load seeded history");
+    assert_eq!(before_history, seeded);
+
+    let mut request_sent = harness.subscribe(&topics::LLM_REQUEST_SENT);
+    let mut response_completed = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+    let mut turn_completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+    harness
+        .submit(&session_id, "parity-turn", "hello")
+        .await;
+    let done =
+        Harness::next_completion(&mut turn_completed, &TurnId::new("parity-turn")).await;
+    assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+    assert_eq!(done.final_content.as_deref(), Some("parity reply"));
+    let sent = request_sent.recv().await.expect("request sent event");
+    let response_event = response_completed
+        .recv()
+        .await
+        .expect("response completed event");
+    assert_eq!(
+        response_event.payload.usage.measured,
+        TokenMeasurements::default(),
+        "unknown measured usage remains unknown"
+    );
+
+    assert_eq!(provider.call_count(), 1);
+    let provider_request = provider.request(0);
+    let provider_prompt = provider_request
+        .system_prompt
+        .as_deref()
+        .expect("provider system prompt");
+    assert!(provider_prompt.starts_with("LEGACY-SYSTEM\n\n"));
+    assert!(provider_prompt.ends_with("\nHOOK-EDIT"));
+    assert_tail_contiguous_at_end(&provider_request);
+    let tail = tail_messages(&provider_request);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].role, Role::User);
+    assert_eq!(tail[0].content, "[Volatile runtime notice]\nVOLATILE-NOTICE");
+    assert_eq!(
+        canonical_messages(&provider_request)
+            .iter()
+            .filter(|message| message.content == "HOOK-DRAFT")
+            .count(),
+        1
+    );
+    assert!(canonical_messages(&provider_request)
+        .iter()
+        .all(|message| !message.content.contains("VOLATILE-NOTICE")));
+
+    let hook_records_snapshot = hook_requests.lock().unwrap().clone();
+    assert_eq!(hook_records_snapshot.len(), 1);
+    assert!(hook_records_snapshot[0]
+        .messages
+        .iter()
+        .all(|message| !is_tail(message) && !message.content.contains("VOLATILE-NOTICE")));
+    assert!(!hook_records_snapshot[0]
+        .messages
+        .iter()
+        .any(|message| message.content == "HOOK-DRAFT"));
+    let hook_prompt = hook_records_snapshot[0]
+        .system_prompt
+        .as_deref()
+        .expect("hook baseline prompt");
+    assert!(hook_prompt.starts_with("LEGACY-SYSTEM\n\n"));
+    assert!(!hook_prompt.contains("HOOK-EDIT"));
+    assert!(!hook_prompt.contains("VOLATILE-NOTICE"));
+
+    let after_history = harness
+        .controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load committed history");
+    assert_eq!(&after_history[..seeded.len()], &seeded[..]);
+    assert_eq!(after_history.len(), seeded.len() + 2);
+    assert_eq!(after_history[seeded.len()].content, "hello");
+    assert_eq!(after_history[seeded.len() + 1].content, "parity reply");
+    for message in &after_history {
+        assert!(!is_tail(message));
+        assert!(!message.content.contains("VOLATILE-NOTICE"));
+        assert!(!message.content.contains("HOOK-DRAFT"));
+    }
+    let meta_after = store
+        .load_session(&session_id)
+        .await
+        .expect("load session metadata after turn");
+    assert_eq!(meta_before.metadata, meta_after.metadata);
+    assert_eq!(meta_before.extra, meta_after.extra);
+
+    let trace = open_prompt_trace(&harness, &session_id, &agent_id).await;
+    if with_manager {
+        let trace = trace
+            .as_ref()
+            .expect("identity projection manager publishes dispatch trace");
+        assert_eq!(
+            trace.counts.messages,
+            provider_request.messages.len() as u64
+        );
+        assert_eq!(trace.counts.tools, provider_request.tools.len() as u64);
+        assert_eq!(trace.counts.images, 0);
+        assert_eq!(trace.counts.image_bytes, 0);
+        let expected_text_bytes = provider_prompt.len() as u64
+            + provider_request
+                .messages
+                .iter()
+                .map(|message| message.content.len() as u64)
+                .sum::<u64>();
+        assert_eq!(trace.counts.text_bytes, expected_text_bytes);
+        let expected_schema_bytes = provider_request
+            .tools
+            .iter()
+            .map(|tool| serde_json::to_string(tool).unwrap().len() as u64)
+            .sum::<u64>();
+        assert_eq!(trace.counts.schema_bytes, expected_schema_bytes);
+        assert_eq!(trace.measurements, Some(TokenMeasurements::default()));
+        assert_eq!(trace.decisions, manager.last_staged());
+        assert!(!trace.decisions.is_empty());
+        assert_eq!(manager.before_requests.lock().unwrap().len(), 1);
+        let manager_request = manager.before_requests.lock().unwrap()[0].clone();
+        let provider_canonical = canonical_messages(&provider_request)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(manager_request.messages, provider_canonical);
+
+        assert_eq!(manager_request.system_prompt, provider_request.system_prompt);
+        assert_eq!(manager_request.tools, provider_request.tools);
+        let loaded_canonical = manager.canonical.lock().unwrap()[0].clone();
+        assert_eq!(&loaded_canonical[..seeded.len()], &seeded[..]);
+        assert_eq!(loaded_canonical.len(), seeded.len() + 1);
+        assert_eq!(loaded_canonical.last().unwrap().content, "hello");
+    } else {
+        assert!(
+            trace.is_none(),
+            "extension-absence baseline publishes no dispatch trace"
+        );
+        assert!(manager.before_requests.lock().unwrap().is_empty());
+    }
+
+    let hook_requests_value = hook_records_snapshot
+        .iter()
+        .map(|request| {
+            serde_json::to_value(normalize_request_for_parity(request)).unwrap()
+        })
+        .collect();
+    let events = vec![
+        normalize_event_value(serde_json::to_value(&*sent.payload).unwrap()),
+        normalize_event_value(serde_json::to_value(&*response_event.payload).unwrap()),
+        normalize_event_value(serde_json::to_value(&done).unwrap()),
+    ];
+    let history = normalize_event_value(serde_json::to_value(&after_history).unwrap());
+    let observation = ParityObservation {
+        provider_calls: provider.call_count(),
+        hook_requests: hook_requests_value,
+        provider_request: serde_json::to_value(normalize_request_for_parity(
+            &provider_request,
+        ))
+        .unwrap(),
+        events,
+        history,
+        trace_present: trace.is_some(),
+    };
+    harness.stop().await;
+    observation
+}
+
+#[tokio::test]
+async fn identity_projection_matches_baseline_requests_hooks_events_and_canonical_metadata() {
+    let baseline = run_identity_parity(false).await;
+    let identity = run_identity_parity(true).await;
+    assert_eq!(baseline.provider_calls, 1);
+    assert_eq!(identity.provider_calls, 1);
+    assert!(!baseline.trace_present);
+    assert!(identity.trace_present);
+    assert_eq!(baseline.hook_requests, identity.hook_requests);
+    assert_eq!(baseline.provider_request, identity.provider_request);
+    assert_eq!(baseline.events, identity.events);
+    assert_eq!(baseline.history, identity.history);
+}
+
+#[tokio::test]
+async fn identity_projection_preserves_active_native_continuation_prefix() {
+    within(async {
+        let config = runtime_config(json!({
+            "default_provider": "native",
+            "default_model": "model-a",
+            "time_context": "off",
+            "max_retries": 0,
+            "stream_responses": false,
+            "system_prompt": "LEGACY-SYSTEM",
+            "system_prompts": [volatile_rule("vol", "NATIVE-VOL")],
+            "auto_create_session": false,
+        }));
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "prompt-projection-native-identity".to_string(),
+        };
+        let responder_capability = capability.clone();
+        let responder: Respond = Arc::new(
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let capability = responder_capability.clone();
+                Box::pin(async move {
+                    let response = if index == 0 {
+                        tool_response("working", vec![tool_call("call-1", "alpha", &[])])
+                    } else {
+                        text_response("native identity done")
+                    };
+                    Ok(response_with_canonical_continuation(
+                        response,
+                        &request,
+                        &capability,
+                    ))
+                })
+            },
+        );
+        let inner = FakeProvider::new("native", responder);
+        let manager = IdentityPromptManager::identity();
+        let executor = ok_executor();
+        let inner_setup = Arc::clone(&inner);
+        let capability_setup = capability.clone();
+        let manager_setup = Arc::clone(&manager);
+        let executor_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, tools| {
+            providers.declare_provider(Arc::new(NativeProvider {
+                inner: Arc::clone(&inner_setup),
+                capability: capability_setup,
+            }) as Arc<dyn LlmProvider>);
+            tools.register(NamedTool::new("alpha")).expect("register alpha");
+            root.register_service::<dyn ToolExecutor>(common::as_executor(executor_setup))
+                .expect("register executor");
+            root.register_service::<dyn ContextManager>(manager_setup)
+                .expect("register context manager");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "native-identity", "hello")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("native-identity")).await;
+        assert_eq!(done.status, rcode_protocol::TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("native identity done"));
+        assert_eq!(inner.call_count(), 2);
+
+        let request0 = inner.request(0);
+        let request1 = inner.request(1);
+        for request in [&request0, &request1] {
+            assert_tail_contiguous_at_end(request);
+            for message in tail_messages(request) {
+                assert_eq!(message.role, Role::User);
+                assert_no_forbidden_tail_extra(message);
+            }
+            assert!(canonical_messages(request)
+                .iter()
+                .all(|message| !message.content.contains("NATIVE-VOL")));
+        }
+        assert_eq!(canonical_messages(&request0).len(), 1);
+        assert_eq!(canonical_messages(&request1).len(), 3);
+
+        let history = harness
+            .controller
+            .load_session_messages(&session.session_id)
+            .await
+            .expect("load canonical history");
+        assert_eq!(history.len(), 4);
+        let assistant_tool_call = &history[1];
+        assert_eq!(assistant_tool_call.role, Role::Assistant);
+        let final_assistant = history.last().expect("final assistant");
+        assert_eq!(final_assistant.role, Role::Assistant);
+        assert_eq!(final_assistant.content, "native identity done");
+        for (message, request) in [
+            (assistant_tool_call, &request0),
+            (final_assistant, &request1),
+        ] {
+            let continuation: ProviderContinuation = serde_json::from_value(
+                message
+                    .extra
+                    .get(PROVIDER_CONTINUATION_KEY)
+                    .expect("native continuation persisted")
+                    .clone(),
+            )
+            .expect("valid persisted continuation");
+            assert_eq!(
+                continuation.prefix,
+                canonical_prefix_digest(request, canonical_prefix_len(request)),
+                "identity projection must preserve the active prefix fingerprint"
+            );
+        }
+        let request1_canonical = canonical_messages(&request1);
+        let request1_continuation = request1_canonical
+            .iter()
+            .find(|message| !message.tool_calls.is_empty())
+            .and_then(|message| message.extra.get(PROVIDER_CONTINUATION_KEY))
+            .expect("active native continuation is attached to the provider request");
+        assert_eq!(
+            Some(request1_continuation),
+            assistant_tool_call.extra.get(PROVIDER_CONTINUATION_KEY)
+        );
+
+        let manager_requests = manager.before_requests.lock().unwrap().clone();
+        assert_eq!(manager_requests.len(), 2);
+        for (index, provider_request) in [&request0, &request1].into_iter().enumerate() {
+            let mut provider_canonical = canonical_messages(provider_request)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            for message in &mut provider_canonical {
+                message.extra.remove(PROVIDER_CONTINUATION_KEY);
+            }
+            assert_eq!(manager_requests[index].messages, provider_canonical);
+            assert_eq!(
+                manager_requests[index].system_prompt,
+                provider_request.system_prompt
+            );
+            assert_eq!(manager_requests[index].tools, provider_request.tools);
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+async fn assert_bad_native_projection_rejected(bad: NativeCompaction, expected: &str) {
+    within(async {
+        let config = runtime_config(json!({
+            "default_provider": "native",
+            "default_model": "model-a",
+            "time_context": "off",
+            "max_retries": 0,
+            "stream_responses": false,
+            "auto_create_session": false,
+        }));
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "native-reject".to_string(),
+        };
+        let inner = FakeProvider::new(
+            "native",
+            Arc::new(
+                |_scope: Scope,
+                 _request: LlmRequest,
+                 _index: usize|
+                 -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    Box::pin(async { Ok(text_response("must not dispatch")) })
+                },
+            ),
+        );
+        let manager = IdentityPromptManager::with_native(bad);
+        let store = common::MemoryStore::new();
+        let inner_setup = Arc::clone(&inner);
+        let capability_setup = capability.clone();
+        let manager_setup = Arc::clone(&manager);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(Arc::new(NativeProvider {
+                inner: Arc::clone(&inner_setup),
+                capability: capability_setup,
+            }) as Arc<dyn LlmProvider>);
+            root.register_service::<dyn ContextManager>(manager_setup)
+                .expect("register context manager");
+            root.register_service::<dyn SessionStore>(common::as_store(store_setup))
+                .expect("register store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let outcome = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("bad-native"),
+                "hello".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("bad native turn result")
+            .outcome;
+        assert_eq!(
+            outcome.status,
+            rcode_protocol::TurnCompletionStatus::Failed
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected),
+            "unexpected error: {:?}",
+            outcome.error
+        );
+        assert_eq!(inner.call_count(), 0);
+        assert_eq!(manager.before_requests.lock().unwrap().len(), 1);
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        assert!(
+            open_prompt_trace(&harness, &session.session_id, &root_agent)
+                .await
+                .is_none(),
+            "rejected native projection must not publish a dispatch trace"
+        );
+        let history = harness
+            .controller
+            .load_session_messages(&session.session_id)
+            .await
+            .expect("load canonical history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "hello");
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn identity_projection_rejects_incompatible_native_compaction_before_dispatch() {
+    let base = NativeCompaction {
+        version: 1,
+        provider: "native".to_string(),
+        model: "model-a".to_string(),
+        dialect: NativeContinuationDialect::OpenaiResponses,
+        scope: "native-reject".to_string(),
+        source_prefix: "not-a-settled-boundary".to_string(),
+        payload: json!({ "opaque": ["bad"] }),
+    };
+    let capability_error = "does not match the physical provider capability";
+    let mut wrong_provider = base.clone();
+    wrong_provider.provider = "other".to_string();
+    assert_bad_native_projection_rejected(wrong_provider, capability_error).await;
+    let mut wrong_model = base.clone();
+    wrong_model.model = "other-model".to_string();
+    assert_bad_native_projection_rejected(wrong_model, capability_error).await;
+    let mut wrong_dialect = base.clone();
+    wrong_dialect.dialect = NativeContinuationDialect::AnthropicMessages;
+    assert_bad_native_projection_rejected(wrong_dialect, capability_error).await;
+    let mut wrong_scope = base.clone();
+    wrong_scope.scope = "other-scope".to_string();
+    assert_bad_native_projection_rejected(wrong_scope, capability_error).await;
+    assert_bad_native_projection_rejected(
+        base,
+        "native compaction source prefix does not match a settled request boundary",
+    )
     .await;
 }

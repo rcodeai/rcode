@@ -339,21 +339,21 @@ fn effective_provenance_prefix(
     projection::effective_prefix_origins(state, canonical, &effective[..known], binding).ok()
 }
 
-/// Validates a stored native layer against the effective request, its stable-ID provenance and
-/// the canonical confirmed eligible source.
+/// Returns the exact effective-prefix boundary covered by a validated native layer.
 ///
 /// Native layers bind only prefixes covered by an actual accepted reply and mapped through stable
-/// message IDs (canonical survivors or validated derived replacements). Returns `Ok(false)` for
-/// any binding, source, boundary, provenance or prefix mismatch so the caller can withhold and
-/// discard the derived native state; `Err` is reserved for infrastructure failures.
-pub(crate) fn validate_stored(
+/// message IDs (canonical survivors or validated derived replacements). `None` means the layer
+/// does not bind the current provider, model, dialect, scope, effective source prefix and
+/// confirmed stable-ID provenance; inspect only this verified boundary, never the opaque payload
+/// bytes. `Err` is reserved for infrastructure failures.
+pub(crate) fn validated_boundary(
     native: &NativeCompaction,
     canonical: &[DialogMessage],
     effective_request: &LlmRequest,
     target: &ModelSpec,
     state: &crate::state::ProjectionState,
     binding: &BindingParams<'_>,
-) -> CoreResult<bool> {
+) -> CoreResult<Option<usize>> {
     if native.version != VERSION
         || native.provider != target.provider
         || native.provider != effective_request.provider
@@ -362,10 +362,10 @@ pub(crate) fn validate_stored(
         || native.scope.is_empty()
         || !valid_prefix(&native.source_prefix)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(eligible_end) = safe_boundary(canonical, binding.session_id) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(boundary) = matched_boundary(
         effective_request,
@@ -373,7 +373,7 @@ pub(crate) fn validate_stored(
         effective_request.messages.len(),
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(origins) = projection::effective_prefix_origins(
         state,
@@ -381,10 +381,10 @@ pub(crate) fn validate_stored(
         &effective_request.messages[..boundary],
         binding,
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     if origins.len() != boundary {
-        return Ok(false);
+        return Ok(None);
     }
     if origins_eligible_prefix_len(
         canonical,
@@ -394,9 +394,22 @@ pub(crate) fn validate_stored(
         &origins,
     ) != Some(boundary)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(boundary))
+}
+
+/// Validates a stored native layer against the effective request, its stable-ID provenance and
+/// the canonical confirmed eligible source.
+pub(crate) fn validate_stored(
+    native: &NativeCompaction,
+    canonical: &[DialogMessage],
+    effective_request: &LlmRequest,
+    target: &ModelSpec,
+    state: &crate::state::ProjectionState,
+    binding: &BindingParams<'_>,
+) -> CoreResult<bool> {
+    Ok(validated_boundary(native, canonical, effective_request, target, state, binding)?.is_some())
 }
 
 /// Native compaction strategy: attempt provider-native compaction on the confirmed effective

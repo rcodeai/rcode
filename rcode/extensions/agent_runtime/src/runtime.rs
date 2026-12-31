@@ -534,6 +534,8 @@ pub(crate) struct SessionHandle {
     /// Weak live execution injection queues for this exact session incarnation.
     pub(crate) injections: SessionInjections,
     pub(crate) routes: tokio::sync::Mutex<crate::route_state::RouteState>,
+    /// Memory-only per-agent diagnostics of the last actual provider invocation (`PROTO-API-14`).
+    pub(crate) dispatch_traces: crate::dispatch_trace::DispatchTraces,
 }
 
 impl SessionHandle {
@@ -3797,6 +3799,7 @@ impl RuntimeCore {
             settings_initialized: AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
+            dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
         });
 
         (handle, queue_rx)

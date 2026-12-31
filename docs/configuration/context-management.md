@@ -93,9 +93,18 @@ The extension registers the `context://` virtual-file provider. Standard [virtua
 - `context://history` is a bounded index page of canonical history with stable message-ID source references and a `next` reference.
 - `context://history/<ref>` resolves a stable message identity to its exact bounded source unit, including history omitted or replaced by a projection; follow `next` to continue paging.
 - `context://usage` is read-only JSON status for the caller's context.
+- `context://trace` is a read-only JSON diagnostic of the caller's most recent actual provider dispatch; `context://trace/<cursor>` continues through bounded pages using opaque scoped cursors.
 - `context://notes` is scoped user-editable text with independent versioning, up to 64 KiB.
 
-History and usage are read-only. Notes accept normal virtual-file writes and edits with version checks; an oversized or stale write fails atomically. Notes survive projection invalidation.
+History, usage, and trace are read-only. Notes accept normal virtual-file writes and edits with version checks; an oversized or stale write fails atomically. Notes survive projection invalidation.
+
+## Trace diagnostics
+
+`context://trace` and `context://trace/<cursor>` expose the most recent actual dispatch for the caller's scoped session and agent under the same admission and default read policy as history. Each page is a bounded 2048-byte compact JSON snapshot carrying an opaque `next` cursor (or `null`). Each snapshot identifies the physical target, effective route window, opaque snapshot generation and runtime call identity, and reports counts and byte lengths measured on the submitted Protocol request: messages, tools, images, UTF-8 text including system instructions, compact JSON tool definitions, and encoded image attachment data. Separate nullable token fields `text_tokens`, `schema_tokens`, `media_tokens`, and `output_reserve_tokens` carry a value only with direct attribution or a computed policy value and are `null` when unknown; they are never estimated. Accepted measurements appear only for a real accepted response, and missing values stay `unknown`, never zero. Cache measurements belong to the accepted trace measurements, not the request counts. Ordered projection decisions report scoped source references, action (`included`, `omitted`, `replaced`, or lowercase `unknown` for ambiguous legacy attribution), reason, and token deltas only when directly attributable; unattributable token costs remain unknown.
+
+Large decision reference groups are split across pages. Every segment carries `decision_index`, `ref_offset`, and `ref_total`; only the first segment (`ref_offset` 0) carries `action`, `reason`, and `token_delta`, and later segments continue the same decision's references.
+
+Trace never includes message text, prompts, tool arguments, schemas, native data, provider secrets, or internal error strings. Stale, invalid, and foreign cursors are rejected, and unavailable snapshots are reported explicitly. A trace is memory-only and diagnostic: it is not persisted, forked, or carried into a new live session, and it never alters requests, hooks, events, stored messages, or policy.
 
 ## Images
 

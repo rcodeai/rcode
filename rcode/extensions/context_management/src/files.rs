@@ -2,13 +2,15 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::{DialogMessage, MessageId};
+use rcode_protocol::{ContextDecision, ContextDispatchTrace, DialogMessage, MessageId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
 const INDEX_PAGE_SIZE: usize = 32;
 const SOURCE_PART_BYTES: usize = 2048;
+const TRACE_PAGE_BYTES: usize = 2048;
+const TRACE_CURSOR_MAX_BYTES: usize = 1024;
 const NOTES_MAX_BYTES: usize = 64 * 1024;
 
 fn error(message: &str) -> CoreError {
@@ -187,7 +189,7 @@ pub(crate) fn decode_source_reference(encoded: &str, scope: u64) -> CoreResult<(
 }
 
 /// Encodes the stable scoped source reference for one canonical message located by traversal index.
-pub(crate) fn source_reference(messages: &[DialogMessage], scope: u64, index: usize) -> CoreResult<String> {
+pub(crate) fn source_ref(messages: &[DialogMessage], scope: u64, index: usize) -> CoreResult<String> {
     let message = messages.get(index).ok_or_else(|| error("stale history reference"))?;
     let id = message_identity(message)?;
     let digest = fingerprint(&message_json(message)?);
@@ -286,6 +288,311 @@ fn history_page(messages: &[DialogMessage], scope: u64, encoded: &str) -> CoreRe
     }
 }
 
+// Trace cursors bind the hashed caller owner, opaque snapshot generation and a locally derivable
+// page position (decision index plus ref-segment offset); no raw session, agent, message or
+// content data participates.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TraceCursor {
+    scope: u64,
+    generation: u64,
+    decision: usize,
+    ref_offset: usize,
+    digest: u64,
+}
+
+fn encode_trace_cursor(cursor: &TraceCursor) -> CoreResult<String> {
+    serde_json::to_vec(cursor).map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        .map_err(|_| error("cannot encode trace cursor"))
+}
+
+fn decode_trace_cursor(encoded: &str, scope: u64) -> CoreResult<TraceCursor> {
+    if encoded.len() > TRACE_CURSOR_MAX_BYTES { return Err(error("invalid trace cursor")); }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| error("invalid trace cursor"))?;
+    let cursor: TraceCursor = serde_json::from_slice(&bytes).map_err(|_| error("invalid trace cursor"))?;
+    if cursor.scope != scope { return Err(error("inaccessible trace cursor")); }
+    Ok(cursor)
+}
+
+const TRACE_DECISIONS_OPEN: &str = ",\"decisions\":[";
+
+struct TracePageContent {
+    entry: String,
+    next: Option<(usize, usize)>,
+}
+
+fn trace_digest(header: &str, decisions: usize) -> u64 {
+    fingerprint(&(header, decisions))
+}
+
+/// Renders only count/byte metrics, accepted measurements and ordered decisions; target is an
+/// explicit safe subset of `ModelSpec` and no private request content is ever included.
+fn render_trace_header(trace: &ContextDispatchTrace) -> CoreResult<String> {
+    let counts = &trace.counts;
+    let header = serde_json::json!({
+        "generation": trace.generation,
+        "call_id": trace.call_id,
+        "target": {
+            "provider": &trace.target.provider,
+            "model": &trace.target.model,
+        },
+        "window": trace.window,
+        "counts": {
+            "messages": counts.messages,
+            "tools": counts.tools,
+            "images": counts.images,
+            "text_bytes": counts.text_bytes,
+            "schema_bytes": counts.schema_bytes,
+            "image_bytes": counts.image_bytes,
+            "text_tokens": counts.text_tokens,
+            "schema_tokens": counts.schema_tokens,
+            "media_tokens": counts.media_tokens,
+            "output_reserve_tokens": counts.output_reserve_tokens,
+        },
+        "measurements": trace.measurements,
+    });
+    let mut encoded = serde_json::to_string(&header)
+        .map_err(|_| error("cannot serialize context dispatch trace"))?;
+    if encoded.pop() != Some('}') { return Err(error("cannot serialize context dispatch trace")); }
+    Ok(encoded)
+}
+
+fn render_decision_entry(decision: &ContextDecision, refs: &[String]) -> CoreResult<String> {
+    let mut entry = String::from("{\"refs\":[");
+    for (index, reference) in refs.iter().enumerate() {
+        if index > 0 { entry.push(','); }
+        entry.push_str(reference);
+    }
+    entry.push_str("],\"action\":");
+    entry.push_str(&serde_json::to_string(&decision.action)
+        .map_err(|_| error("cannot serialize context dispatch trace"))?);
+    entry.push_str(",\"reason\":");
+    entry.push_str(&serde_json::to_string(&decision.reason)
+        .map_err(|_| error("cannot serialize context dispatch trace"))?);
+    entry.push_str(",\"token_delta\":");
+    entry.push_str(&serde_json::to_string(&decision.token_delta)
+        .map_err(|_| error("cannot serialize context dispatch trace"))?);
+    entry.push('}');
+    Ok(entry)
+}
+
+/// Renders one bounded ref segment of a large decision. Every segment carries the same decision
+/// index, `ref_offset` and `ref_total`; the action attribution appears only on the first segment.
+fn render_segment_entry(
+    decision_index: usize,
+    ref_offset: usize,
+    ref_total: usize,
+    first: bool,
+    decision: &ContextDecision,
+    refs: &[String],
+) -> CoreResult<String> {
+    let mut entry = format!(
+        "{{\"decision_index\":{decision_index},\"ref_offset\":{ref_offset},\"ref_total\":{ref_total},\"refs\":["
+    );
+    for (index, reference) in refs.iter().enumerate() {
+        if index > 0 { entry.push(','); }
+        entry.push_str(reference);
+    }
+    entry.push(']');
+    if first {
+        entry.push_str(",\"action\":");
+        entry.push_str(&serde_json::to_string(&decision.action)
+            .map_err(|_| error("cannot serialize context dispatch trace"))?);
+        entry.push_str(",\"reason\":");
+        entry.push_str(&serde_json::to_string(&decision.reason)
+            .map_err(|_| error("cannot serialize context dispatch trace"))?);
+        entry.push_str(",\"token_delta\":");
+        entry.push_str(&serde_json::to_string(&decision.token_delta)
+            .map_err(|_| error("cannot serialize context dispatch trace"))?);
+    }
+    entry.push('}');
+    Ok(entry)
+}
+
+fn decision_ref_jsons(decision: &ContextDecision) -> CoreResult<Vec<String>> {
+    decision.refs.iter()
+        .map(|reference| serde_json::to_string(reference)
+            .map_err(|_| error("cannot serialize context dispatch trace")))
+        .collect()
+}
+
+fn trace_max_next_field_len() -> CoreResult<usize> {
+    let cursor = encode_trace_cursor(&TraceCursor {
+        scope: u64::MAX,
+        generation: u64::MAX,
+        decision: usize::MAX,
+        ref_offset: usize::MAX,
+        digest: u64::MAX,
+    })?;
+    Ok(12usize.max(10 + cursor.len()))
+}
+
+fn trace_page_shell_len(header_len: usize, entry_len: usize, next_field_len: usize) -> usize {
+    header_len + TRACE_DECISIONS_OPEN.len() + entry_len + 1 + next_field_len + 1
+}
+
+/// Deterministic ref-segment boundaries for one large decision, including header and cursor in
+/// the page cap. Only this decision's refs are examined, so validation stays local per request.
+fn decision_segments(
+    header_len: usize,
+    max_next_field_len: usize,
+    decision_index: usize,
+    decision: &ContextDecision,
+    ref_jsons: &[String],
+) -> CoreResult<Vec<(usize, usize)>> {
+    let fixed = header_len + TRACE_DECISIONS_OPEN.len() + 1 + max_next_field_len + 1;
+    let entry_budget = TRACE_PAGE_BYTES.checked_sub(fixed)
+        .ok_or_else(|| error("cannot serialize context dispatch trace"))?;
+    let total = ref_jsons.len();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    while start < total {
+        let shell = render_segment_entry(decision_index, start, total, start == 0, decision, &[])?;
+        let budget = entry_budget.saturating_sub(shell.len());
+        let mut used = 0;
+        let mut end = start;
+        while end < total {
+            let cost = if end == start { ref_jsons[end].len() } else { 1 + ref_jsons[end].len() };
+            if end == start && cost > budget {
+                return Err(error("cannot serialize context dispatch trace"));
+            }
+            if end > start && used + cost > budget { break; }
+            used += cost;
+            end += 1;
+        }
+        if end == start { return Err(error("cannot serialize context dispatch trace")); }
+        segments.push((start, end));
+        start = end;
+    }
+    Ok(segments)
+}
+
+fn render_decision_position(
+    trace: &ContextDispatchTrace,
+    header: &str,
+    max_next_field_len: usize,
+    decision_index: usize,
+    ref_offset: usize,
+) -> CoreResult<TracePageContent> {
+    let decision = trace.decisions.get(decision_index)
+        .ok_or_else(|| error("invalid trace cursor"))?;
+    let ref_jsons = decision_ref_jsons(decision)?;
+    let normal_entry = render_decision_entry(decision, &ref_jsons)?;
+    if trace_page_shell_len(header.len(), normal_entry.len(), max_next_field_len) <= TRACE_PAGE_BYTES {
+        if ref_offset != 0 { return Err(error("invalid trace cursor")); }
+        let next = (decision_index + 1 < trace.decisions.len())
+            .then_some((decision_index + 1, 0));
+        return Ok(TracePageContent { entry: normal_entry, next });
+    }
+    let segments = decision_segments(header.len(), max_next_field_len, decision_index, decision, &ref_jsons)?;
+    let &(start, end) = segments.iter().find(|(start, _)| *start == ref_offset)
+        .ok_or_else(|| error("invalid trace cursor"))?;
+    let entry = render_segment_entry(
+        decision_index,
+        start,
+        ref_jsons.len(),
+        start == 0,
+        decision,
+        &ref_jsons[start..end],
+    )?;
+    let next = if end < ref_jsons.len() {
+        Some((decision_index, end))
+    } else if decision_index + 1 < trace.decisions.len() {
+        Some((decision_index + 1, 0))
+    } else {
+        None
+    };
+    Ok(TracePageContent { entry, next })
+}
+
+fn render_trace_page(
+    header: &str,
+    entry: Option<&str>,
+    next: Option<&str>,
+) -> CoreResult<String> {
+    let mut output = String::with_capacity(TRACE_PAGE_BYTES);
+    output.push_str(header);
+    output.push_str(TRACE_DECISIONS_OPEN);
+    if let Some(entry) = entry { output.push_str(entry); }
+    output.push(']');
+    match next {
+        Some(cursor) => {
+            output.push_str(",\"next\":");
+            output.push_str(&serde_json::to_string(cursor)
+                .map_err(|_| error("cannot serialize context dispatch trace"))?);
+        }
+        None => output.push_str(",\"next\":null"),
+    }
+    output.push('}');
+    if output.len() > TRACE_PAGE_BYTES {
+        return Err(error("cannot serialize context dispatch trace"));
+    }
+    Ok(output)
+}
+
+fn trace_page(
+    execution: &dyn rcode_protocol::ContextExecution,
+    scope: u64,
+    encoded: Option<&str>,
+) -> CoreResult<String> {
+    let cursor = match encoded {
+        Some(encoded) => Some(decode_trace_cursor(encoded, scope)?),
+        None => None,
+    };
+    let Some(trace) = execution.dispatch_trace() else {
+        return Err(error("context dispatch trace is unavailable"));
+    };
+    let header = render_trace_header(trace.as_ref())?;
+    let digest = trace_digest(&header, trace.decisions.len());
+    let max_next_field_len = trace_max_next_field_len()?;
+    let (entry, next) = match cursor {
+        Some(cursor) => {
+            if cursor.generation != trace.generation || cursor.digest != digest {
+                return Err(error("stale trace cursor"));
+            }
+            if cursor.decision == 0 && cursor.ref_offset == 0 {
+                return Err(error("invalid trace cursor"));
+            }
+            let position = render_decision_position(
+                trace.as_ref(),
+                &header,
+                max_next_field_len,
+                cursor.decision,
+                cursor.ref_offset,
+            )?;
+            let next = match position.next {
+                Some((decision, ref_offset)) => Some(encode_trace_cursor(&TraceCursor {
+                    scope,
+                    generation: trace.generation,
+                    decision,
+                    ref_offset,
+                    digest,
+                })?),
+                None => None,
+            };
+            (position.entry, next)
+        }
+        None => {
+            if trace.decisions.is_empty() {
+                return render_trace_page(&header, None, None);
+            }
+            let position = render_decision_position(trace.as_ref(), &header, max_next_field_len, 0, 0)?;
+            let next = match position.next {
+                Some((decision, ref_offset)) => Some(encode_trace_cursor(&TraceCursor {
+                    scope,
+                    generation: trace.generation,
+                    decision,
+                    ref_offset,
+                    digest,
+                })?),
+                None => None,
+            };
+            (position.entry, next)
+        }
+    };
+    render_trace_page(&header, Some(&entry), next.as_deref())
+}
+
 fn snapshot(text: String, version: String) -> rcode_protocol::VirtualFileSnapshot {
     rcode_protocol::VirtualFileSnapshot {
         text,
@@ -326,6 +633,13 @@ async fn read_execution(
                 history_page(&messages, scope_id, &path["history/".len()..])?
             };
             let version = format!("history-{:x}", fingerprint(&text));
+            Ok(snapshot(text, version))
+        }
+        path if path == "trace" || path.starts_with("trace/") => {
+            if request.intent != FileOperation::Read { return Err(error("context trace is read-only")); }
+            let cursor = if path == "trace" { None } else { Some(&path["trace/".len()..]) };
+            let text = trace_page(execution, scope_id, cursor)?;
+            let version = format!("trace-{:x}", fingerprint(&text));
             Ok(snapshot(text, version))
         }
         "usage" => Err(error("context usage is read-only")),
@@ -496,11 +810,13 @@ mod tests {
 
     use crate::state::{Notes, OwnerBinding, StoredState};
     use rcode_protocol::{
-        keys, AgentBlob, AgentContextState, AgentId, ContextExecution, ContextManager,
-        ContextMode, ContextObservation, ContextRuntime, ContextStatus, FileAction, FileOperation,
-        LlmRequest, LlmResponse, ModelSpec, NativeCompaction, SessionId, SessionLease, TurnId,
-        TurnState, VirtualFileChange, VirtualFileCommit, VirtualFileExpected, VirtualFilePolicy,
-        VirtualFileProvider, VirtualFileRequest, VirtualFileRule, VirtualFileVersion,
+        keys, AgentBlob, AgentContextState, AgentId, ContextDecision, ContextDecisionAction,
+        ContextDecisionReason, ContextDispatchTrace, ContextExecution, ContextManager, ContextMode,
+        ContextObservation, ContextRequestCounts, ContextRuntime, ContextStatus, FileAction,
+        FileOperation, LlmRequest, LlmResponse, ModelSpec, NativeCompaction, SessionId, SessionLease,
+        TokenMeasurements, TurnId, TurnState, VirtualFileChange, VirtualFileCommit,
+        VirtualFileExpected, VirtualFilePolicy, VirtualFileProvider, VirtualFileRequest,
+        VirtualFileRule, VirtualFileVersion,
     };
     use std::collections::HashMap;
     use std::future::Future;
@@ -588,6 +904,7 @@ mod tests {
         lease: Arc<FakeLease>,
         agent: AgentId,
         calls: Arc<BridgeCalls>,
+        trace: Arc<Mutex<Option<Arc<ContextDispatchTrace>>>>,
     }
 
     #[async_trait::async_trait]
@@ -602,6 +919,9 @@ mod tests {
         async fn compact_native(&self, _: &ModelSpec, _: &LlmRequest) -> CoreResult<Option<NativeCompaction>> {
             Ok(None)
         }
+        fn dispatch_trace(&self) -> Option<Arc<ContextDispatchTrace>> {
+            self.trace.lock().unwrap().clone()
+        }
         async fn close(self: Box<Self>) -> CoreResult<()> {
             self.calls.closes.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -613,6 +933,7 @@ mod tests {
         calls: Arc<BridgeCalls>,
         deny_open: AtomicBool,
         execution_override: Mutex<Option<(String, String)>>,
+        trace: Arc<Mutex<Option<Arc<ContextDispatchTrace>>>>,
     }
 
     #[async_trait::async_trait]
@@ -639,7 +960,13 @@ mod tests {
                 None => (lease, agent_id.clone()),
             };
             self.calls.opens.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(FakeExecution { scope: scope.clone(), lease, agent, calls: Arc::clone(&self.calls) }))
+            Ok(Box::new(FakeExecution {
+                scope: scope.clone(),
+                lease,
+                agent,
+                calls: Arc::clone(&self.calls),
+                trace: Arc::clone(&self.trace),
+            }))
         }
 
         async fn status(&self, _: &Scope, _: &SessionId, _: &AgentId) -> CoreResult<ContextStatus> {
@@ -656,16 +983,19 @@ mod tests {
         messages_a1: Vec<DialogMessage>,
         messages_a2: Vec<DialogMessage>,
         messages_b1: Vec<DialogMessage>,
+        trace: Arc<Mutex<Option<Arc<ContextDispatchTrace>>>>,
     }
 
     fn fixture() -> Fixture {
         let root = Scope::new_root(Default::default());
         let calls = Arc::new(BridgeCalls::default());
+        let trace = Arc::new(Mutex::new(None));
         let runtime = Arc::new(FakeContextRuntime {
             leases: Mutex::new(HashMap::new()),
             calls: Arc::clone(&calls),
             deny_open: AtomicBool::new(false),
             execution_override: Mutex::new(None),
+            trace: Arc::clone(&trace),
         });
         root.register_service::<dyn ContextRuntime>(runtime.clone()).unwrap();
         root.register_service::<dyn ContextManager>(Arc::new(crate::Manager)).unwrap();
@@ -707,6 +1037,39 @@ mod tests {
             messages_a1,
             messages_a2,
             messages_b1,
+            trace,
+        }
+    }
+
+    fn trace_sample(generation: u64, measurements: Option<TokenMeasurements>) -> ContextDispatchTrace {
+        ContextDispatchTrace {
+            generation,
+            call_id: 42,
+            target: ModelSpec::parse("provider/model:high").unwrap(),
+            window: Some(4096),
+            counts: ContextRequestCounts {
+                messages: 3,
+                tools: 2,
+                images: 1,
+                text_bytes: 512,
+                schema_bytes: 256,
+                image_bytes: 128,
+                text_tokens: Some(0),
+                schema_tokens: None,
+                media_tokens: Some(12),
+                output_reserve_tokens: None,
+            },
+            measurements,
+            decisions: (0..24).map(|index| ContextDecision {
+                refs: (0..=(index % 3)).map(|part| format!("scoped-ref-{index}-{part}-{}", "x".repeat(48))).collect(),
+                action: match index % 3 {
+                    0 => ContextDecisionAction::Included,
+                    1 => ContextDecisionAction::Omitted,
+                    _ => ContextDecisionAction::Replaced,
+                },
+                reason: ContextDecisionReason::Retained,
+                token_delta: if index % 2 == 0 { Some(index as i64) } else { None },
+            }).collect(),
         }
     }
 
@@ -1123,6 +1486,417 @@ mod tests {
         });
 
         assert_eq!(stored_notes(&f.lease_a, "agent-2"), (8, 1, "sibling notes".into()));
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    async fn read_trace_pages(
+        scope: &Scope,
+        agent: &AgentContextState,
+        turn: &TurnState,
+    ) -> (Vec<(serde_json::Value, usize)>, Vec<String>) {
+        let mut path = "trace".to_owned();
+        let mut pages = Vec::new();
+        let mut cursors = Vec::new();
+        loop {
+            let snapshot = ContextFiles.read(scope, &vreq(agent, turn, FileOperation::Read, &path)).await.unwrap().unwrap();
+            assert!(snapshot.text.len() <= TRACE_PAGE_BYTES, "trace page exceeds bounded JSON bytes");
+            assert_eq!(snapshot.version.0, format!("trace-{:x}", fingerprint(&snapshot.text)));
+            let page: serde_json::Value = serde_json::from_str(&snapshot.text).unwrap();
+            let next = page["next"].as_str().map(str::to_owned);
+            pages.push((page, snapshot.text.len()));
+            match next {
+                Some(cursor) => {
+                    cursors.push(cursor.clone());
+                    path = format!("trace/{cursor}");
+                }
+                None => break,
+            }
+        }
+        (pages, cursors)
+    }
+
+    #[test]
+    fn ctx_acc_06_trace_pages_bind_generation_and_never_disclose_private_data() {
+        let f = fixture();
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+
+            // No actual dispatch yet: unavailable is explicit, never fabricated content.
+            let unavailable = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.unwrap_err();
+            assert!(unavailable.to_string().contains("context dispatch trace is unavailable"));
+
+            *f.trace.lock().unwrap() = Some(Arc::new(trace_sample(9, None)));
+            let (pages, cursors) = read_trace_pages(&scope, &agent, &turn).await;
+            assert!(pages.len() > 1, "large trace must paginate");
+            assert_eq!(cursors.len(), pages.len() - 1);
+            for (page, bytes) in &pages {
+                assert!(*bytes <= TRACE_PAGE_BYTES, "normal trace page exceeds bounded JSON bytes");
+                assert_eq!(page["generation"], 9);
+                assert_eq!(page["call_id"], 42);
+                assert_eq!(page["target"]["provider"], "provider");
+                assert_eq!(page["target"]["model"], "model");
+                assert!(page["target"].get("thinking_level").is_none());
+                assert_eq!(page["window"], 4096);
+                assert_eq!(page["counts"], serde_json::json!({
+                    "messages": 3, "tools": 2, "images": 1,
+                    "text_bytes": 512, "schema_bytes": 256, "image_bytes": 128,
+                    "text_tokens": 0, "schema_tokens": null,
+                    "media_tokens": 12, "output_reserve_tokens": null,
+                }));
+                assert!(page["measurements"].is_null(), "absent measurement stays unknown");
+                let allowed_top = ["generation", "call_id", "target", "window", "counts", "measurements", "decisions", "next"];
+                for key in page.as_object().unwrap().keys() {
+                    assert!(allowed_top.contains(&key.as_str()), "unexpected trace field {key}");
+                }
+                for decision in page["decisions"].as_array().unwrap() {
+                    let allowed_decision = ["refs", "action", "reason", "token_delta"];
+                    for key in decision.as_object().unwrap().keys() {
+                        assert!(allowed_decision.contains(&key.as_str()), "unexpected decision field {key}");
+                    }
+                }
+            }
+            let mut decisions = Vec::new();
+            let mut serialized = String::new();
+            for (page, _) in &pages {
+                for decision in page["decisions"].as_array().unwrap() {
+                    decisions.push(decision.clone());
+                }
+                let mut visible = page.clone();
+                visible.as_object_mut().unwrap().remove("next");
+                serialized.push_str(&serde_json::to_string(&visible).unwrap());
+            }
+            assert_eq!(decisions.len(), 24);
+            assert_eq!(decisions[0]["action"], "included");
+            assert_eq!(decisions[1]["action"], "omitted");
+            assert_eq!(decisions[2]["action"], "replaced");
+            assert_eq!(decisions[0]["reason"], "retained");
+            assert_eq!(decisions[0]["token_delta"], 0);
+            assert!(decisions[1]["token_delta"].is_null());
+            for forbidden in ["session-a", "agent-1", "thinking_level"] {
+                assert!(!serialized.contains(forbidden), "trace discloses {forbidden}");
+            }
+
+            // Cursors carry hashed scope only, never raw session/agent identity.
+            let mut cursor_scope = HashMap::new();
+            for cursor in &cursors {
+                assert!(!cursor.contains("session-a") && !cursor.contains("agent-1"));
+                let raw = URL_SAFE_NO_PAD.decode(cursor).unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(value.as_object().unwrap().len(), 5);
+                for key in ["scope", "generation", "decision", "ref_offset", "digest"] {
+                    assert!(value.get(key).is_some(), "cursor missing {key}");
+                }
+                cursor_scope.insert(value["generation"].as_u64().unwrap(), value["scope"].as_u64().unwrap());
+            }
+            assert!(cursor_scope.values().all(|scope| *scope == scope_fingerprint("session-a", "agent-1")));
+
+            // A cursor from the previous snapshot generation is stale after a new dispatch.
+            let old_cursor = cursors[0].clone();
+            let trace_ten = trace_sample(10, Some(TokenMeasurements {
+                input_tokens: Some(0),
+                output_tokens: None,
+                cache_read_input_tokens: Some(7),
+                cache_write_input_tokens: None,
+            }));
+            *f.trace.lock().unwrap() = Some(Arc::new(trace_ten.clone()));
+            let stale = ContextFiles.read(
+                &scope,
+                &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{old_cursor}")),
+            ).await.unwrap_err();
+            assert!(stale.to_string().contains("stale trace cursor"));
+            assert!(!stale.to_string().contains(&old_cursor));
+
+            // The new snapshot completes with fresh cursors, preserving measured zero vs unknown.
+            let (new_pages, _) = read_trace_pages(&scope, &agent, &turn).await;
+            let document = &new_pages[0].0;
+            assert_eq!(document["generation"], 10);
+            assert_eq!(document["measurements"]["input_tokens"], 0);
+            assert!(document["measurements"]["output_tokens"].is_null());
+            assert_eq!(document["measurements"]["cache_read_input_tokens"], 7);
+            assert!(document["measurements"]["cache_write_input_tokens"].is_null());
+
+            // Cursor at end-of-decisions, empty, malformed and secret-bearing inputs fail statically.
+            let digest = trace_digest(&render_trace_header(&trace_ten).unwrap(), trace_ten.decisions.len());
+            let end_cursor = encode_trace_cursor(&TraceCursor {
+                scope: scope_fingerprint("session-a", "agent-1"),
+                generation: 10,
+                decision: trace_ten.decisions.len(),
+                ref_offset: 0,
+                digest,
+            }).unwrap();
+            let end_error = ContextFiles.read(
+                &scope,
+                &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{end_cursor}")),
+            ).await.unwrap_err();
+            assert!(end_error.to_string().contains("invalid trace cursor"));
+            for bad in ["", "SECRET-CURSOR-MARKER"] {
+                let error = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{bad}"))).await.unwrap_err();
+                assert!(error.to_string().contains("invalid trace cursor"));
+                assert!(!error.to_string().contains("SECRET-CURSOR-MARKER"));
+            }
+        });
+
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_06_trace_cursors_reject_forged_non_boundary_offsets() {
+        let f = fixture();
+        let trace = trace_sample(11, None);
+        let decision_count = trace.decisions.len();
+        let digest = trace_digest(&render_trace_header(&trace).unwrap(), decision_count);
+        *f.trace.lock().unwrap() = Some(Arc::new(trace));
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+            let first = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.unwrap().unwrap();
+            let issued = serde_json::from_str::<serde_json::Value>(&first.text).unwrap()["next"].as_str().unwrap().to_owned();
+            let issued_cursor: TraceCursor = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&issued).unwrap()).unwrap();
+            assert_eq!(issued_cursor.decision, 1);
+            assert_eq!(issued_cursor.ref_offset, 0);
+            assert_eq!(issued_cursor.digest, digest);
+            assert_eq!(issued_cursor.scope, scope_fingerprint("session-a", "agent-1"));
+            assert_eq!(issued_cursor.generation, 11);
+            let (pages, _) = read_trace_pages(&scope, &agent, &turn).await;
+            assert!(pages.iter().all(|(_, bytes)| *bytes <= TRACE_PAGE_BYTES));
+
+            // The actually issued boundary remains usable.
+            assert!(ContextFiles.read(
+                &scope,
+                &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{issued}")),
+            ).await.is_ok());
+
+            // Root replay, non-zero ref offsets on an unsegmented decision and out-of-range
+            // decisions are rejected even when owner/generation/digest are otherwise valid.
+            for (decision, ref_offset) in [
+                (0usize, 0usize),
+                (1, 1),
+                (2, 2),
+                (decision_count, 0),
+                (decision_count + 5, 3),
+            ] {
+                let forged = encode_trace_cursor(&TraceCursor {
+                    scope: issued_cursor.scope,
+                    generation: 11,
+                    decision,
+                    ref_offset,
+                    digest,
+                }).unwrap();
+                let error = ContextFiles.read(
+                    &scope,
+                    &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{forged}")),
+                ).await.unwrap_err();
+                assert!(error.to_string().contains("invalid trace cursor"), "position ({decision}, {ref_offset}) must be rejected");
+                assert!(!error.to_string().contains(&forged));
+            }
+        });
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_06_trace_pages_segment_oversized_tool_group_within_cap() {
+        let f = fixture();
+        let mut trace = trace_sample(12, None);
+        let large_refs: Vec<String> = (0..16)
+            .map(|index| format!("group-ref-{index}-{}", "y".repeat(160)))
+            .collect();
+        trace.decisions = vec![ContextDecision {
+            refs: vec!["small-0".into()],
+            action: ContextDecisionAction::Included,
+            reason: ContextDecisionReason::Retained,
+            token_delta: None,
+        }, ContextDecision {
+            refs: large_refs.clone(),
+            action: ContextDecisionAction::Included,
+            reason: ContextDecisionReason::Protected,
+            token_delta: Some(-7),
+        }];
+        for index in 2..8 {
+            trace.decisions.push(ContextDecision {
+                refs: vec![format!("small-{index}")],
+                action: ContextDecisionAction::Included,
+                reason: ContextDecisionReason::Retained,
+                token_delta: None,
+            });
+        }
+        let digest = trace_digest(&render_trace_header(&trace).unwrap(), trace.decisions.len());
+        *f.trace.lock().unwrap() = Some(Arc::new(trace));
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+            let (pages, cursors) = read_trace_pages(&scope, &agent, &turn).await;
+            assert_eq!(cursors.len(), pages.len() - 1);
+            let mut rebuilt = Vec::new();
+            let mut segment_refs = Vec::new();
+            let mut segment_first: Option<serde_json::Value> = None;
+            let mut segment_count = 0usize;
+            let mut first_segment_refs = 0usize;
+            for (page, bytes) in &pages {
+                assert!(*bytes <= TRACE_PAGE_BYTES, "every serialized trace page must fit the cap");
+                let decisions = page["decisions"].as_array().unwrap();
+                assert_eq!(decisions.len(), 1);
+                let entry = &decisions[0];
+                if let Some(index) = entry.get("decision_index") {
+                    assert_eq!(index.as_u64().unwrap(), 1);
+                    assert_eq!(entry["ref_total"].as_u64().unwrap() as usize, large_refs.len());
+                    let refs = entry["refs"].as_array().unwrap();
+                    assert!(!refs.is_empty());
+                    let offset = entry["ref_offset"].as_u64().unwrap() as usize;
+                    assert_eq!(offset, segment_refs.len(), "ref segments must be contiguous in order");
+                    if offset == 0 {
+                        assert!(segment_first.is_none());
+                        assert!(entry["action"].is_string());
+                        assert!(entry["reason"].is_string());
+                        assert!(entry.get("token_delta").is_some());
+                        segment_first = Some(entry.clone());
+                        first_segment_refs = refs.len();
+                    } else {
+                        assert!(entry.get("action").is_none(), "action attribution must not repeat");
+                        assert!(entry.get("reason").is_none(), "reason attribution must not repeat");
+                        assert!(entry.get("token_delta").is_none(), "token attribution must not repeat");
+                    }
+                    for reference in refs {
+                        segment_refs.push(reference.as_str().unwrap().to_owned());
+                    }
+                    segment_count += 1;
+                    if segment_refs.len() == large_refs.len() {
+                        let first = segment_first.take().unwrap();
+                        rebuilt.push(serde_json::json!({
+                            "refs": segment_refs.clone(),
+                            "action": first["action"].clone(),
+                            "reason": first["reason"].clone(),
+                            "token_delta": first["token_delta"].clone(),
+                        }));
+                        segment_refs.clear();
+                    }
+                } else {
+                    assert!(segment_refs.is_empty(), "normal decision cannot interrupt a segmented decision");
+                    let mut keys: Vec<&str> = entry.as_object().unwrap().keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    assert_eq!(keys, vec!["action", "reason", "refs", "token_delta"]);
+                    rebuilt.push(entry.clone());
+                }
+            }
+            assert!(segment_refs.is_empty());
+            assert!(segment_count > 1, "oversized tool group must use multiple bounded ref segments");
+            assert!(first_segment_refs > 1, "fixture must exercise a non-boundary ref offset");
+            assert_eq!(rebuilt.len(), 8);
+            assert_eq!(rebuilt[0]["refs"].as_array().unwrap()[0].as_str().unwrap(), "small-0");
+            assert_eq!(rebuilt[1]["refs"], serde_json::json!(large_refs));
+            assert_eq!(rebuilt[1]["action"], "included");
+            assert_eq!(rebuilt[1]["reason"], "protected");
+            assert_eq!(rebuilt[1]["token_delta"], -7);
+            for index in 2..8 {
+                let refs = rebuilt[index]["refs"].as_array().unwrap();
+                assert_eq!(refs.len(), 1);
+                assert_eq!(refs[0].as_str().unwrap(), format!("small-{index}"));
+            }
+
+            // A forged ref offset inside the first segment is not an issued segment boundary.
+            let scope_id = scope_fingerprint("session-a", "agent-1");
+            let forged = encode_trace_cursor(&TraceCursor {
+                scope: scope_id,
+                generation: 12,
+                decision: 1,
+                ref_offset: 1,
+                digest,
+            }).unwrap();
+            let error = ContextFiles.read(
+                &scope,
+                &vreq(&agent, &turn, FileOperation::Read, &format!("trace/{forged}")),
+            ).await.unwrap_err();
+            assert!(error.to_string().contains("invalid trace cursor"));
+            assert!(!error.to_string().contains(&forged));
+        });
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_06_trace_cursors_reject_foreign_callers() {
+        let f = fixture();
+        *f.trace.lock().unwrap() = Some(Arc::new(trace_sample(3, None)));
+        block_on(async {
+            let (scope_a1, agent_a1, turn_a1) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+            let first = ContextFiles.read(&scope_a1, &vreq(&agent_a1, &turn_a1, FileOperation::Read, "trace")).await.unwrap().unwrap();
+            let cursor = serde_json::from_str::<serde_json::Value>(&first.text).unwrap()["next"].as_str().unwrap().to_owned();
+            let path = format!("trace/{cursor}");
+            assert!(ContextFiles.read(&scope_a1, &vreq(&agent_a1, &turn_a1, FileOperation::Read, &path)).await.is_ok());
+
+            let (scope_a2, agent_a2, turn_a2) = in_turn(&f.root, "session-a", "agent-2", "turn-2");
+            let sibling = ContextFiles.read(&scope_a2, &vreq(&agent_a2, &turn_a2, FileOperation::Read, &path)).await.unwrap_err();
+            assert!(sibling.to_string().contains("inaccessible trace cursor"));
+            assert!(!sibling.to_string().contains(&cursor));
+            let (scope_b1, agent_b1, turn_b1) = in_turn(&f.root, "session-b", "agent-1", "turn-b1");
+            let foreign = ContextFiles.read(&scope_b1, &vreq(&agent_b1, &turn_b1, FileOperation::Read, &path)).await.unwrap_err();
+            assert!(foreign.to_string().contains("inaccessible trace cursor"));
+            assert!(!foreign.to_string().contains(&cursor));
+        });
+        assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
+        assert_canonical_unchanged(&f);
+    }
+
+    #[test]
+    fn ctx_acc_06_trace_is_read_only_and_obeys_policy_and_bridge_denials() {
+        let f = fixture();
+        *f.trace.lock().unwrap() = Some(Arc::new(trace_sample(5, None)));
+        block_on(async {
+            let (scope, agent, turn) = in_turn(&f.root, "session-a", "agent-1", "turn-1");
+            let first = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.unwrap().unwrap();
+            let cursor = serde_json::from_str::<serde_json::Value>(&first.text).unwrap()["next"].as_str().unwrap().to_owned();
+            let cursor_path = format!("trace/{cursor}");
+
+            // Mutating pre-reads and commits are rejected for trace paths.
+            for path in ["trace", cursor_path.as_str()] {
+                for intent in [FileOperation::Write, FileOperation::Edit] {
+                    assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, intent, path)).await.is_err());
+                }
+                assert!(ContextFiles.commit(
+                    &scope,
+                    &vreq(&agent, &turn, FileOperation::Edit, path),
+                    put(&first.version, "overwrite"),
+                ).await.is_err());
+            }
+
+            // Default policy asks, explicit deny matches both the root and cursors.
+            for (intent, path) in [
+                (FileOperation::Read, "trace"),
+                (FileOperation::Read, cursor_path.as_str()),
+                (FileOperation::Write, "trace"),
+            ] {
+                assert_eq!(ContextFiles.default_action(&vreq(&agent, &turn, intent, path)).await, FileAction::Ask);
+            }
+            let policy = VirtualFilePolicy {
+                rules: vec![VirtualFileRule { path: "context://trace*".into(), operation: None, action: FileAction::Deny }],
+            };
+            policy.validate().unwrap();
+            let cursor_uri = format!("context://{cursor_path}");
+            for path in ["context://trace", cursor_uri.as_str()] {
+                for intent in [FileOperation::Read, FileOperation::Write, FileOperation::Edit] {
+                    assert_eq!(policy.action(path, intent), Some(FileAction::Deny));
+                }
+            }
+
+            // Bridge admission denial fails closed before execution and recovers cleanly.
+            f.runtime.deny_open.store(true, Ordering::SeqCst);
+            let opens_before = f.calls.opens.load(Ordering::SeqCst);
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.is_err());
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, &cursor_path)).await.is_err());
+            assert_eq!(f.calls.opens.load(Ordering::SeqCst), opens_before);
+            f.runtime.deny_open.store(false, Ordering::SeqCst);
+            assert!(ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.is_ok());
+
+            // No stored trace survives clearing the runtime snapshot: explicit unavailable.
+            *f.trace.lock().unwrap() = None;
+            let unavailable = ContextFiles.read(&scope, &vreq(&agent, &turn, FileOperation::Read, "trace")).await.unwrap_err();
+            assert!(unavailable.to_string().contains("context dispatch trace is unavailable"));
+            let cursor_unavailable = ContextFiles.read(
+                &scope,
+                &vreq(&agent, &turn, FileOperation::Read, &cursor_path),
+            ).await.unwrap_err();
+            assert!(cursor_unavailable.to_string().contains("context dispatch trace is unavailable"));
+        });
         assert_eq!(f.calls.opens.load(Ordering::SeqCst), f.calls.closes.load(Ordering::SeqCst));
         assert_canonical_unchanged(&f);
     }

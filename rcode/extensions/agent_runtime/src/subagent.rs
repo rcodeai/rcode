@@ -3602,6 +3602,7 @@ mod report_continuation_quota_tests {
             settings_initialized: std::sync::atomic::AtomicBool::new(true),
             injections: SessionInjections::new(),
             routes: tokio::sync::Mutex::new(crate::route_state::RouteState::default()),
+            dispatch_traces: crate::dispatch_trace::DispatchTraces::new(),
         });
         lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
 

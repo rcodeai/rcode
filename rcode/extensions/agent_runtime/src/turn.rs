@@ -341,6 +341,31 @@ fn trusted_display_accepts(finish_reason: FinishReason, tool_free: bool) -> bool
     }
 }
 
+/// Publishes one actual provider invocation after all request shaping, as its future starts.
+#[allow(clippy::too_many_arguments)]
+fn publish_provider_dispatch_trace(
+    session: &SessionHandle,
+    agent: &AgentContextState,
+    turn_id: &TurnId,
+    execution: &crate::context::TurnContextExecution,
+    llm_call_id: u64,
+    target: ModelSpec,
+    effective_window: Option<u64>,
+    provider_request: &LlmRequest,
+) {
+    let counts = crate::dispatch_trace::request_counts(provider_request);
+    let decisions = execution.take_pending_decisions();
+    session.dispatch_traces.publish(
+        agent.agent_id.clone(),
+        turn_id.clone(),
+        llm_call_id,
+        target,
+        effective_window,
+        counts,
+        decisions,
+    );
+}
+
 async fn append_history_message(
     turn_scope: &Scope,
     session: &SessionHandle,
@@ -3177,7 +3202,7 @@ impl RuntimeCore {
                     .map(|recovery| recovery.model_dispatch_guard());
                 let context_execution = crate::context::TurnContextExecution::new(
                     iteration_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
-                );
+                ).with_trace_handle(Arc::downgrade(session));
                 let raced = queue
                     .race_iteration(
                         &iteration_scope,
@@ -3862,6 +3887,16 @@ impl RuntimeCore {
             {
                 return TurnOutcome::failed(error);
             }
+            if trusted_completion_accepted {
+                if let Some(attempt) = attempt.as_ref() {
+                    session.dispatch_traces.attach_measurements(
+                        &agent.agent_id,
+                        &turn_id,
+                        attempt.llm_call_id,
+                        provider_usage,
+                    );
+                }
+            }
             if agent.parent_agent_id.is_none() {
                 if let (Some(manager), Some(attempt), Some(observed)) = (
                     turn_scope.service::<dyn rcode_protocol::ContextManager>(),
@@ -3870,7 +3905,7 @@ impl RuntimeCore {
                 ) {
                     let execution = crate::context::TurnContextExecution::new(
                         turn_scope.clone(), Arc::clone(lease), agent.agent_id.clone(),
-                    );
+                    ).with_trace_handle(Arc::downgrade(session));
                     let target = ModelSpec {
                         provider: attempt.request.provider.clone(),
                         model: attempt.request.model.clone(),
@@ -4734,6 +4769,7 @@ impl RuntimeCore {
                 let projection = if let Some(projection) = recovered_projection.take() {
                     projection
                 } else {
+                    execution.clear_pending_decisions();
                     let result = {
                         let callback = manager.before_dispatch(
                             &attempt_execution, &attempt_request, &target, effective_window,
@@ -4883,6 +4919,7 @@ impl RuntimeCore {
                 Err(error) => return Err(LlmFailure::PreDispatch(error)),
             };
 
+            let trace_execution = manager.as_ref().map(|_| execution);
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,
@@ -4902,6 +4939,8 @@ impl RuntimeCore {
                     timeout_ms,
                     tail_messages,
                     prompt_binding,
+                    effective_window,
+                    trace_execution,
                     next_llm_call_id,
                 )
                 .await
@@ -4946,6 +4985,18 @@ impl RuntimeCore {
                 let provider_request =
                     projected.as_ref().unwrap_or(&attempt_request);
                 let provider_call = async {
+                    if let Some(execution) = trace_execution {
+                        publish_provider_dispatch_trace(
+                            session,
+                            agent,
+                            turn_id,
+                            execution,
+                            llm_call_id,
+                            target.clone(),
+                            effective_window,
+                            provider_request,
+                        );
+                    }
                     crate::injection_wake::acknowledge_request_reports(
                         session,
                         &agent.agent_id,
@@ -5029,6 +5080,7 @@ impl RuntimeCore {
                             return Err(LlmFailure::Overflow(error));
                         }
                         if let Some(manager) = manager.as_ref() {
+                            execution.clear_pending_decisions();
                             let result = {
                                 let callback = manager.on_overflow(
                                     &attempt_execution, &overflow_request, &target, effective_window,
@@ -5132,6 +5184,8 @@ impl RuntimeCore {
         timeout_ms: u64,
         tail_messages: Vec<DialogMessage>,
         prompt_binding: crate::volatile::AcceptedPromptBinding,
+        effective_window: Option<u64>,
+        trace_execution: Option<&crate::context::TurnContextExecution>,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
         self.ensure_provider_available(turn_scope, &request.provider)
@@ -5159,7 +5213,24 @@ impl RuntimeCore {
         };
         let projected = projected_provider_request(provider.as_ref(), &request, &tail_messages);
         let provider_request = projected.as_ref().unwrap_or(&request);
+        let trace_target = ModelSpec {
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            thinking_level: request.thinking_level.clone(),
+        };
         let provider_call = async {
+            if let Some(execution) = trace_execution {
+                publish_provider_dispatch_trace(
+                    session,
+                    agent,
+                    turn_id,
+                    execution,
+                    llm_call_id,
+                    trace_target,
+                    effective_window,
+                    provider_request,
+                );
+            }
             crate::injection_wake::acknowledge_request_reports(
                 session,
                 &agent.agent_id,

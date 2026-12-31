@@ -8,7 +8,7 @@ use common::{
     FakeProvider, Gate, Harness, MemoryStore, PromptCacheOutcome, PromptCacheProvider,
     PromptCacheRespond, Respond,
 };
-use rcode_agent_runtime::AgentRuntimeConfig;
+use rcode_agent_runtime::{AgentRuntimeConfig, TimeContextMode};
 use rcode_core::{
     BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey,
 };
@@ -24,6 +24,11 @@ use rcode_protocol::{
     TurnInputHookPayload, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
     FilePolicy, ShellPolicy, BGTASK_KEY, BGTASK_REPORT_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
     TOOL_PRESENTATION_KEY, TURN_DISPLAY_ANCHOR_KEY,
+};
+use rcode_protocol::{
+    ContextDecision, ContextDecisionAction, ContextDecisionReason, ContextDispatchTrace,
+    ContextExecution, ContextManager, ContextProjection, ContextRequestCounts, ContextRuntime,
+    ContextStatus,
 };
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
@@ -9734,6 +9739,1333 @@ async fn accepted_root_message_ids_survive_persisted_reopen_and_fork() {
         lease.release().await.unwrap();
 
         let _ = std::fs::remove_dir_all(dir);
+    })
+    .await;
+}
+
+// Spec: PROTO-API-14, AGT-API-04, CTX-ACC-06: real-lease identity projection traces,
+// per-attempt fallback attribution, measured usage distinctions, and rejected projections.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityProjectionMode {
+    Identity,
+    DropFirstToolResult,
+}
+
+struct IdentityContextManager {
+    mode: IdentityProjectionMode,
+    normalize_calls: AtomicUsize,
+    before_requests: Mutex<Vec<LlmRequest>>,
+    canonical: Mutex<Vec<Vec<DialogMessage>>>,
+    prior_traces: Mutex<Vec<Option<Arc<ContextDispatchTrace>>>>,
+    staged: Mutex<Vec<Vec<ContextDecision>>>,
+}
+
+impl IdentityContextManager {
+    fn new(mode: IdentityProjectionMode) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            normalize_calls: AtomicUsize::new(0),
+            before_requests: Mutex::new(Vec::new()),
+            canonical: Mutex::new(Vec::new()),
+            prior_traces: Mutex::new(Vec::new()),
+            staged: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn last_staged(&self) -> Vec<ContextDecision> {
+        self.staged
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait::async_trait]
+impl ContextManager for IdentityContextManager {
+    fn normalize_images(
+        &self,
+        images: &[rcode_protocol::ImageInput],
+    ) -> CoreResult<Vec<rcode_protocol::ImageAttachment>> {
+        self.normalize_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(images
+            .iter()
+            .map(|_| rcode_protocol::ImageAttachment {
+                mime_type: "image/png".to_string(),
+                data_base64: "aW1hZ2U=".to_string(),
+            })
+            .collect())
+    }
+
+    async fn status(&self, _execution: &dyn ContextExecution) -> CoreResult<ContextStatus> {
+        Ok(ContextStatus::default())
+    }
+
+    async fn before_dispatch(
+        &self,
+        execution: &dyn ContextExecution,
+        request: &LlmRequest,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<ContextProjection> {
+        let canonical = execution
+            .lease()
+            .load_messages(execution.agent_id())
+            .await?;
+        let prior = execution.dispatch_trace();
+        let decisions = canonical
+            .iter()
+            .map(|message| ContextDecision {
+                refs: message
+                    .id
+                    .as_ref()
+                    .map(|id| vec![format!("context://history/{}", id.as_str())])
+                    .unwrap_or_default(),
+                action: ContextDecisionAction::Included,
+                reason: ContextDecisionReason::Retained,
+                token_delta: None,
+            })
+            .collect::<Vec<_>>();
+        execution.stage_decisions(decisions.clone());
+        self.before_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.canonical.lock().unwrap().push(canonical);
+        self.prior_traces.lock().unwrap().push(prior);
+        self.staged.lock().unwrap().push(decisions);
+        let mut messages = request.messages.clone();
+        if self.mode == IdentityProjectionMode::DropFirstToolResult {
+            if let Some(index) = messages.iter().position(|message| message.role == Role::Tool) {
+                messages.remove(index);
+            }
+        }
+        Ok(ContextProjection {
+            messages,
+            native: None,
+        })
+    }
+
+    async fn after_response(
+        &self,
+        _execution: &dyn ContextExecution,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+        _response: &LlmResponse,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn on_overflow(
+        &self,
+        _execution: &dyn ContextExecution,
+        _request: &LlmRequest,
+        _target: &rcode_protocol::ModelSpec,
+        _effective_window: Option<u64>,
+    ) -> CoreResult<Option<ContextProjection>> {
+        Ok(None)
+    }
+}
+
+fn expected_request_counts(request: &LlmRequest) -> ContextRequestCounts {
+    let mut counts = ContextRequestCounts {
+        messages: request.messages.len() as u64,
+        tools: request.tools.len() as u64,
+        ..Default::default()
+    };
+    let mut text_bytes = request.system_prompt.as_deref().map_or(0, str::len) as u64;
+    for message in &request.messages {
+        text_bytes += message.content.len() as u64;
+        let Some(images) = message
+            .extra
+            .get(rcode_protocol::IMAGE_ATTACHMENTS_KEY)
+            .and_then(|envelope| envelope.get("images"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for image in images {
+            counts.images += 1;
+            counts.image_bytes += image
+                .get("data_base64")
+                .and_then(serde_json::Value::as_str)
+                .map_or(0, str::len) as u64;
+        }
+    }
+    counts.text_bytes = text_bytes;
+    counts.schema_bytes = request
+        .tools
+        .iter()
+        .map(|tool| serde_json::to_string(tool).unwrap().len() as u64)
+        .sum();
+    counts
+}
+
+async fn open_trace(
+    harness: &Harness,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Option<Arc<ContextDispatchTrace>> {
+    let runtime: Arc<dyn ContextRuntime> = harness
+        .root
+        .require_service::<dyn ContextRuntime>()
+        .expect("context runtime service");
+    let execution: Box<dyn ContextExecution> = runtime
+        .open(&harness.root, session_id, agent_id)
+        .await
+        .expect("authorized context open");
+    let trace = execution.dispatch_trace();
+    execution.close().await.expect("close context execution");
+    trace
+}
+
+async fn attach_seeded_root_session(
+    harness: &Harness,
+    store: &MemoryStore,
+    session_id: &SessionId,
+    seeded: Vec<DialogMessage>,
+) -> AgentId {
+    let meta = rcode_protocol::SessionMeta {
+        session_id: session_id.clone(),
+        title: None,
+        directory: None,
+        created_at_ms: 0,
+        tags: Vec::new(),
+        metadata: std::collections::BTreeMap::new(),
+        extra: serde_json::Map::new(),
+    };
+    store.create_session(meta).await.expect("seed session");
+    let agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
+    let lease = store
+        .lease_session(session_id)
+        .await
+        .expect("seed history lease");
+    for message in seeded {
+        lease
+            .append_message(&agent_id, message)
+            .await
+            .expect("append seeded history");
+    }
+    lease.release().await.expect("release seed history lease");
+    harness
+        .controller
+        .attach_session(common::operation_context(), session_id)
+        .await
+        .expect("attach seeded session");
+    agent_id
+}
+
+#[tokio::test]
+async fn identity_projection_trace_counts_staged_decisions_and_measured_usage() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let measured = TokenMeasurements {
+            input_tokens: Some(12),
+            output_tokens: Some(4),
+            cache_read_input_tokens: Some(3),
+            cache_write_input_tokens: Some(2),
+        };
+        let responder: Respond = Arc::new(
+            move |_scope: Scope,
+                  _request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async move {
+                    let mut response = common::text_response("counted");
+                    response.usage.measured = measured;
+                    Ok(response)
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let manager = IdentityContextManager::new(IdentityProjectionMode::Identity);
+        let store = MemoryStore::new();
+        let provider_setup = Arc::clone(&provider);
+        let manager_setup = Arc::clone(&manager);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, tools| {
+            providers.declare_provider(as_provider(provider_setup));
+            root.register_service::<dyn ContextManager>(manager_setup).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup)).unwrap();
+            tools.register(Arc::new(LookupTestTool) as Arc<dyn Tool>).unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, |_scope, payload| {
+                if let Some(prompt) = payload.request.system_prompt.as_mut() {
+                    prompt.push_str("\nHOOK-ADDED");
+                } else {
+                    payload.request.system_prompt = Some("HOOK-ADDED".to_string());
+                }
+                payload.request.tools.push(ToolDefinition {
+                    name: "hooked".to_string(),
+                    description: "hook-added tool".to_string(),
+                    parameters: Vec::new(),
+                    raw_json_schema: None,
+                });
+                Box::pin(async { Ok(HookOutcome::Continue) })
+            })
+            .unwrap();
+        let session = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let outcome = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("ctx-counts"),
+                "look".to_string(),
+                vec![rcode_protocol::ImageInput::Bytes {
+                    mime_type: None,
+                    bytes: vec![1].into(),
+                }],
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("counts turn result")
+            .outcome;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(manager.normalize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.call_count(), 1);
+        let request = provider.request(0);
+        let prompt = request.system_prompt.as_deref().expect("composed prompt");
+        assert!(prompt.ends_with("HOOK-ADDED"));
+        assert_eq!(request.tools.len(), 2);
+        let expected = expected_request_counts(&request);
+        assert_eq!(expected.messages, request.messages.len() as u64);
+        assert_eq!(expected.tools, 2);
+        assert_eq!(expected.images, 1);
+        assert_eq!(expected.image_bytes, "aW1hZ2U=".len() as u64);
+        assert!(expected.schema_bytes > 0);
+        assert_eq!(
+            expected.text_bytes,
+            prompt.len() as u64
+                + request
+                    .messages
+                    .iter()
+                    .map(|message| message.content.len() as u64)
+                    .sum::<u64>()
+        );
+
+        let trace = open_trace(&harness, &session.session_id, &agent_id)
+            .await
+            .expect("context manager publishes dispatch trace");
+        assert_eq!(trace.counts, expected);
+        assert_eq!(trace.decisions, manager.last_staged());
+        assert!(!trace.decisions.is_empty());
+        assert!(trace.decisions.iter().all(|decision| {
+            decision.action == ContextDecisionAction::Included
+                && decision.reason == ContextDecisionReason::Retained
+                && decision.token_delta.is_none()
+        }));
+        assert_eq!(trace.measurements, Some(measured));
+        let canonical = manager.canonical.lock().unwrap().clone();
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical[0].len(), 1);
+        assert_eq!(canonical[0][0].content, "look");
+
+        let wire = serde_json::to_string(&trace).unwrap();
+        assert!(!wire.contains("look"));
+        assert!(!wire.contains("HOOK-ADDED"));
+        assert!(!wire.contains("aW1hZ2U="));
+        assert!(!wire.contains("hook-added tool"));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_trace_distinguishes_known_missing_measured_zero_and_cached_usage() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let missing = TokenMeasurements::default();
+        let zero = TokenMeasurements {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            cache_read_input_tokens: Some(0),
+            cache_write_input_tokens: Some(0),
+        };
+        let cached = TokenMeasurements {
+            input_tokens: Some(11),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(7),
+            cache_write_input_tokens: Some(2),
+        };
+        let responder: Respond = Arc::new(
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let input = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    let measured = match input.as_str() {
+                        "missing" => missing,
+                        "zero" => zero,
+                        "cached" => cached,
+                        _ => missing,
+                    };
+                    let mut response = common::text_response(&format!("reply:{input}"));
+                    response.usage.measured = measured;
+                    if input == "zero" {
+                        response.usage.input_tokens = 0;
+                        response.usage.output_tokens = 0;
+                    } else if input == "cached" {
+                        response.usage.input_tokens = 11;
+                        response.usage.output_tokens = 5;
+                    }
+                    Ok(response)
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let manager = IdentityContextManager::new(IdentityProjectionMode::Identity);
+        let store = MemoryStore::new();
+        let provider_setup = Arc::clone(&provider);
+        let manager_setup = Arc::clone(&manager);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_setup));
+            root.register_service::<dyn ContextManager>(manager_setup).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup)).unwrap();
+        })
+        .await;
+        let session = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let mut responses = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+        let mut previous_generation = 0;
+        for (turn, input, expected) in [
+            ("missing-usage", "missing", missing),
+            ("zero-usage", "zero", zero),
+            ("cached-usage", "cached", cached),
+        ] {
+            let outcome = harness
+                .controller
+                .submit_turn_and_wait(
+                    common::operation_context(),
+                    &session.session_id,
+                    TurnId::new(turn),
+                    input.to_string(),
+                    Vec::new(),
+                    "test".to_string(),
+                    None,
+                )
+                .await
+                .expect("usage turn result")
+                .outcome;
+            assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+            let event = responses.recv().await.expect("response completed event");
+            assert_eq!(event.payload.usage.measured, expected);
+            let trace = open_trace(&harness, &session.session_id, &agent_id)
+                .await
+                .expect("usage dispatch trace");
+            assert_eq!(trace.measurements, Some(expected));
+            assert!(trace.generation > previous_generation);
+            previous_generation = trace.generation;
+            if input == "missing" {
+                let measured = trace.measurements.expect("accepted response attached");
+                assert!(measured.input_tokens.is_none());
+                assert!(measured.output_tokens.is_none());
+                assert!(measured.cache_read_input_tokens.is_none());
+                assert!(measured.cache_write_input_tokens.is_none());
+            }
+            if input == "zero" {
+                let measured = trace.measurements.expect("accepted response attached");
+                assert_eq!(measured.input_tokens, Some(0));
+                assert_eq!(measured.cache_read_input_tokens, Some(0));
+                assert_ne!(trace.measurements, Some(missing));
+            }
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn seeded_fallback_history() -> Vec<DialogMessage> {
+    vec![
+        {
+            let mut message = DialogMessage::user("seed-question", 1);
+            message.id = Some(rcode_protocol::MessageId::new("seed-u"));
+            message.extra.insert(
+                "seed_meta".to_string(),
+                serde_json::json!("keep-user"),
+            );
+            message
+        },
+        {
+            let mut message = DialogMessage::assistant("seed-answer", Vec::new(), 2);
+            message.id = Some(rcode_protocol::MessageId::new("seed-a"));
+            message.extra.insert(
+                "seed_meta".to_string(),
+                serde_json::json!("keep-assistant"),
+            );
+            message
+        },
+    ]
+}
+
+/// Normalizes only generated user-message identity/timing so baseline and identity runs can
+/// compare the complete submitted request shape.
+fn normalize_request_for_ab(request: &LlmRequest) -> serde_json::Value {
+    let mut value = serde_json::to_value(request).unwrap();
+    let messages = value
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("request messages serialize as an array");
+    for message in messages {
+        let seeded = message
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| id.starts_with("seed-"));
+        if !seeded {
+            let object = message
+                .as_object_mut()
+                .expect("message serializes as an object");
+            object.remove("id");
+            object.insert(
+                "timestamp_ms".to_string(),
+                serde_json::Value::from(0),
+            );
+        }
+    }
+    value
+}
+
+struct FallbackFixtureRun {
+    outcome_status: TurnCompletionStatus,
+    outcome_content: Option<String>,
+    primary_calls: usize,
+    fallback_one_calls: usize,
+    fallback_two_calls: usize,
+    primary_requests: Vec<LlmRequest>,
+    fallback_one_requests: Vec<LlmRequest>,
+    fallback_two_requests: Vec<LlmRequest>,
+    manager_requests: Vec<LlmRequest>,
+    manager_prior_traces: Vec<Option<Arc<ContextDispatchTrace>>>,
+    manager_canonical: Vec<Vec<DialogMessage>>,
+    manager_last_staged: Vec<ContextDecision>,
+    trace: Option<Arc<ContextDispatchTrace>>,
+    history: Vec<DialogMessage>,
+    seeded: Vec<DialogMessage>,
+    meta_before: rcode_protocol::SessionMeta,
+    meta_after: rcode_protocol::SessionMeta,
+}
+
+async fn run_fallback_fixture(with_manager: bool) -> FallbackFixtureRun {
+    let config = AgentRuntimeConfig {
+        default_provider: "primary".to_string(),
+        default_model: "m".to_string(),
+        fallback_models: vec![
+            "fallback-one/m:default".to_string(),
+            "fallback-two/m:default".to_string(),
+        ],
+        stream_responses: false,
+        max_retries: 0,
+        auto_create_session: false,
+        time_context: TimeContextMode::Off,
+        ..AgentRuntimeConfig::default()
+    };
+    let primary = FakeProvider::new(
+        "primary",
+        Arc::new(
+            |_scope: Scope,
+             _request: LlmRequest,
+             _index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async {
+                    Err(CoreError::External {
+                        extension: "ctx-tests".to_string(),
+                        message: "primary failed".to_string(),
+                    })
+                })
+            },
+        ),
+    );
+    let fallback_one = FakeProvider::new(
+        "fallback-one",
+        Arc::new(
+            |_scope: Scope,
+             _request: LlmRequest,
+             _index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async {
+                    Err(CoreError::External {
+                        extension: "ctx-tests".to_string(),
+                        message: "fallback-one failed".to_string(),
+                    })
+                })
+            },
+        ),
+    );
+    let fallback_two_measured = TokenMeasurements {
+        input_tokens: Some(5),
+        output_tokens: Some(3),
+        cache_read_input_tokens: Some(2),
+        cache_write_input_tokens: None,
+    };
+    let fallback_two = FakeProvider::new(
+        "fallback-two",
+        Arc::new(
+            move |_scope: Scope,
+                  _request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async move {
+                    let mut response = common::text_response("fallback two done");
+                    response.usage.measured = fallback_two_measured;
+                    Ok(response)
+                })
+            },
+        ),
+    );
+    let manager = IdentityContextManager::new(IdentityProjectionMode::Identity);
+    let store = MemoryStore::new();
+    let primary_setup = Arc::clone(&primary);
+    let fallback_one_setup = Arc::clone(&fallback_one);
+    let fallback_two_setup = Arc::clone(&fallback_two);
+    let manager_setup = Arc::clone(&manager);
+    let store_setup = Arc::clone(&store);
+    let harness = Harness::start(&config, move |root, providers, _tools| {
+        providers.declare_provider(as_provider(primary_setup));
+        providers.declare_provider(as_provider(fallback_one_setup));
+        providers.declare_provider(as_provider(fallback_two_setup));
+        if with_manager {
+            root.register_service::<dyn ContextManager>(manager_setup).unwrap();
+        }
+        root.register_service::<dyn SessionStore>(as_store(store_setup)).unwrap();
+    })
+    .await;
+    let session_id = SessionId::new("ctx-fallback-session");
+    let seeded = seeded_fallback_history();
+    let agent_id =
+        attach_seeded_root_session(&harness, &store, &session_id, seeded.clone()).await;
+    let meta_before = store
+        .load_session(&session_id)
+        .await
+        .expect("load fallback metadata before turn");
+    let outcome = harness
+        .controller
+        .submit_turn_and_wait(
+            common::operation_context(),
+            &session_id,
+            TurnId::new("ctx-fallback"),
+            "go".to_string(),
+            Vec::new(),
+            "test".to_string(),
+            None,
+        )
+        .await
+        .expect("fallback turn result")
+        .outcome;
+    let meta_after = store
+        .load_session(&session_id)
+        .await
+        .expect("load fallback metadata after turn");
+    let history = harness
+        .controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load canonical history");
+    let trace = open_trace(&harness, &session_id, &agent_id).await;
+    let manager_requests = manager.before_requests.lock().unwrap().clone();
+    let manager_prior_traces = manager.prior_traces.lock().unwrap().clone();
+    let manager_canonical = manager.canonical.lock().unwrap().clone();
+    let manager_last_staged = manager.last_staged();
+    let primary_calls = primary.call_count();
+    let fallback_one_calls = fallback_one.call_count();
+    let fallback_two_calls = fallback_two.call_count();
+    let primary_requests = primary.requests();
+    let fallback_one_requests = fallback_one.requests();
+    let fallback_two_requests = fallback_two.requests();
+    harness.stop().await;
+    FallbackFixtureRun {
+        outcome_status: outcome.status,
+        outcome_content: outcome.final_content,
+        primary_calls,
+        fallback_one_calls,
+        fallback_two_calls,
+        primary_requests,
+        fallback_one_requests,
+        fallback_two_requests,
+        manager_requests,
+        manager_prior_traces,
+        manager_canonical,
+        manager_last_staged,
+        trace,
+        history,
+        seeded,
+        meta_before,
+        meta_after,
+    }
+}
+
+struct RetryFixtureRun {
+    outcome_status: TurnCompletionStatus,
+    outcome_content: Option<String>,
+    calls: usize,
+    provider_requests: Vec<LlmRequest>,
+    manager_requests: Vec<LlmRequest>,
+    manager_prior_traces: Vec<Option<Arc<ContextDispatchTrace>>>,
+    manager_canonical: Vec<Vec<DialogMessage>>,
+    manager_last_staged: Vec<ContextDecision>,
+    trace: Option<Arc<ContextDispatchTrace>>,
+    history: Vec<DialogMessage>,
+    seeded: Vec<DialogMessage>,
+    meta_before: rcode_protocol::SessionMeta,
+    meta_after: rcode_protocol::SessionMeta,
+}
+
+async fn run_retry_fixture(with_manager: bool) -> RetryFixtureRun {
+    let config = AgentRuntimeConfig {
+        default_provider: "retry-primary".to_string(),
+        default_model: "m".to_string(),
+        stream_responses: false,
+        max_retries: 1,
+        auto_create_session: false,
+        time_context: TimeContextMode::Off,
+        ..AgentRuntimeConfig::default()
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_responder = Arc::clone(&attempts);
+    let provider = FakeProvider::new(
+        "retry-primary",
+        Arc::new(
+            move |_scope: Scope,
+                  _request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let attempt = attempts_responder.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if attempt == 0 {
+                        return Err(CoreError::External {
+                            extension: "ctx-tests".to_string(),
+                            message: "transient retry failure".to_string(),
+                        });
+                    }
+                    let mut response = common::text_response("retry done");
+                    response.usage.measured = TokenMeasurements {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                        cache_read_input_tokens: Some(1),
+                        cache_write_input_tokens: Some(0),
+                    };
+                    Ok(response)
+                })
+            },
+        ),
+    );
+    let manager = IdentityContextManager::new(IdentityProjectionMode::Identity);
+    let store = MemoryStore::new();
+    let provider_setup = Arc::clone(&provider);
+    let manager_setup = Arc::clone(&manager);
+    let store_setup = Arc::clone(&store);
+    let harness = Harness::start(&config, move |root, providers, _tools| {
+        providers.declare_provider(as_provider(provider_setup));
+        if with_manager {
+            root.register_service::<dyn ContextManager>(manager_setup).unwrap();
+        }
+        root.register_service::<dyn SessionStore>(as_store(store_setup)).unwrap();
+    })
+    .await;
+    let session_id = SessionId::new("ctx-retry-session");
+    let seeded = seeded_fallback_history();
+    let agent_id =
+        attach_seeded_root_session(&harness, &store, &session_id, seeded.clone()).await;
+    let meta_before = store
+        .load_session(&session_id)
+        .await
+        .expect("load retry metadata before turn");
+    let outcome = harness
+        .controller
+        .submit_turn_and_wait(
+            common::operation_context(),
+            &session_id,
+            TurnId::new("ctx-retry"),
+            "retry".to_string(),
+            Vec::new(),
+            "test".to_string(),
+            None,
+        )
+        .await
+        .expect("retry turn result")
+        .outcome;
+    let meta_after = store
+        .load_session(&session_id)
+        .await
+        .expect("load retry metadata after turn");
+    let history = harness
+        .controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load retry history");
+    let trace = open_trace(&harness, &session_id, &agent_id).await;
+    let manager_requests = manager.before_requests.lock().unwrap().clone();
+    let manager_prior_traces = manager.prior_traces.lock().unwrap().clone();
+    let manager_canonical = manager.canonical.lock().unwrap().clone();
+    let manager_last_staged = manager.last_staged();
+    let calls = provider.call_count();
+    let provider_requests = provider.requests();
+    harness.stop().await;
+    RetryFixtureRun {
+        outcome_status: outcome.status,
+        outcome_content: outcome.final_content,
+        calls,
+        provider_requests,
+        manager_requests,
+        manager_prior_traces,
+        manager_canonical,
+        manager_last_staged,
+        trace,
+        history,
+        seeded,
+        meta_before,
+        meta_after,
+    }
+}
+
+#[tokio::test]
+async fn dispatch_trace_attributes_fallback_attempts_independently() {
+    within(async {
+        let identity = run_fallback_fixture(true).await;
+        assert_eq!(identity.outcome_status, TurnCompletionStatus::Completed);
+        assert_eq!(identity.outcome_content.as_deref(), Some("fallback two done"));
+        assert_eq!(identity.primary_calls, 1);
+        assert_eq!(identity.fallback_one_calls, 1);
+        assert_eq!(identity.fallback_two_calls, 1);
+
+        let seeded = identity.seeded.clone();
+        let requests = identity.manager_requests.clone();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&requests[0]).unwrap(),
+            serde_json::to_value(&identity.primary_requests[0]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&requests[1]).unwrap(),
+            serde_json::to_value(&identity.fallback_one_requests[0]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&requests[2]).unwrap(),
+            serde_json::to_value(&identity.fallback_two_requests[0]).unwrap()
+        );
+        let first_request = &identity.primary_requests[0];
+        let second_request = &identity.fallback_one_requests[0];
+        let final_request = &identity.fallback_two_requests[0];
+        assert_eq!(first_request.provider, "primary");
+        assert_eq!(second_request.provider, "fallback-one");
+        assert_eq!(final_request.provider, "fallback-two");
+
+        let prior = identity.manager_prior_traces.clone();
+        assert_eq!(prior.len(), 3);
+        assert!(prior[0].is_none());
+        let first_trace = prior[1]
+            .as_ref()
+            .expect("primary attempt trace is visible before fallback-one");
+        assert_eq!(first_trace.target.provider, "primary");
+        assert_eq!(first_trace.target.model, "m");
+        assert_eq!(first_trace.counts, expected_request_counts(first_request));
+        assert_eq!(first_trace.measurements, None);
+        let second_trace = prior[2]
+            .as_ref()
+            .expect("fallback-one attempt trace is visible before fallback-two");
+        assert_eq!(second_trace.target.provider, "fallback-one");
+        assert_eq!(second_trace.counts, expected_request_counts(second_request));
+        assert_eq!(second_trace.measurements, None);
+
+        let trace = identity
+            .trace
+            .as_ref()
+            .expect("authorized open exposes final attempt trace");
+        assert_eq!(trace.target.provider, "fallback-two");
+        assert_eq!(trace.target.model, "m");
+        assert_eq!(trace.call_id, 2);
+        assert_eq!(trace.counts, expected_request_counts(final_request));
+        assert_eq!(
+            trace.measurements,
+            Some(TokenMeasurements {
+                input_tokens: Some(5),
+                output_tokens: Some(3),
+                cache_read_input_tokens: Some(2),
+                cache_write_input_tokens: None,
+            })
+        );
+        assert_eq!(trace.decisions, identity.manager_last_staged);
+        assert!(!trace.decisions.is_empty());
+
+        let canonical = identity.manager_canonical.clone();
+        assert_eq!(canonical.len(), 3);
+        for attempt in &canonical {
+            assert_eq!(&attempt[..seeded.len()], &seeded[..]);
+            assert_eq!(attempt.len(), seeded.len() + 1);
+        }
+        let history = identity.history.clone();
+        assert_eq!(&history[..seeded.len()], &seeded[..]);
+        assert_eq!(history.len(), seeded.len() + 2);
+        assert_eq!(history[seeded.len()].content, "go");
+        assert_eq!(history[seeded.len() + 1].content, "fallback two done");
+
+        let baseline = run_fallback_fixture(false).await;
+        assert_eq!(baseline.outcome_status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            baseline.outcome_content.as_deref(),
+            Some("fallback two done")
+        );
+        assert_eq!(baseline.primary_calls, 1);
+        assert_eq!(baseline.fallback_one_calls, 1);
+        assert_eq!(baseline.fallback_two_calls, 1);
+        assert!(baseline.manager_requests.is_empty());
+        assert!(baseline.manager_prior_traces.is_empty());
+        assert!(baseline.manager_canonical.is_empty());
+        assert!(baseline.manager_last_staged.is_empty());
+        assert!(
+            baseline.trace.is_none(),
+            "extension-absence baseline publishes no dispatch trace"
+        );
+        for (baseline_request, identity_request) in [
+            (&baseline.primary_requests[0], &identity.primary_requests[0]),
+            (
+                &baseline.fallback_one_requests[0],
+                &identity.fallback_one_requests[0],
+            ),
+            (
+                &baseline.fallback_two_requests[0],
+                &identity.fallback_two_requests[0],
+            ),
+        ] {
+            assert_eq!(
+                normalize_request_for_ab(baseline_request),
+                normalize_request_for_ab(identity_request)
+            );
+        }
+        assert_eq!(baseline.seeded, seeded);
+        assert_eq!(identity.seeded, seeded);
+        for run in [&baseline, &identity] {
+            assert_eq!(&run.history[..seeded.len()], &seeded[..]);
+            assert_eq!(run.history.len(), seeded.len() + 2);
+            assert_eq!(run.history[seeded.len()].content, "go");
+            assert_eq!(run.history[seeded.len() + 1].content, "fallback two done");
+            assert_eq!(
+                serde_json::to_value(&run.meta_before).unwrap(),
+                serde_json::to_value(&run.meta_after).unwrap()
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&baseline.meta_before).unwrap(),
+            serde_json::to_value(&identity.meta_before).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&baseline.meta_after).unwrap(),
+            serde_json::to_value(&identity.meta_after).unwrap()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_trace_retry_matches_baseline_requests_and_canonical_metadata() {
+    within(async {
+        let identity = run_retry_fixture(true).await;
+        assert_eq!(identity.outcome_status, TurnCompletionStatus::Completed);
+        assert_eq!(identity.outcome_content.as_deref(), Some("retry done"));
+        assert_eq!(identity.calls, 2);
+        assert_eq!(identity.provider_requests.len(), 2);
+        assert_eq!(identity.manager_requests.len(), 2);
+        for attempt in 0..2 {
+            assert_eq!(
+                serde_json::to_value(&identity.manager_requests[attempt]).unwrap(),
+                serde_json::to_value(&identity.provider_requests[attempt]).unwrap()
+            );
+        }
+        let prior = identity.manager_prior_traces.clone();
+        assert_eq!(prior.len(), 2);
+        assert!(prior[0].is_none());
+        let first_trace = prior[1]
+            .as_ref()
+            .expect("first retry attempt trace is visible before retry");
+        assert_eq!(first_trace.target.provider, "retry-primary");
+        assert_eq!(first_trace.target.model, "m");
+        assert_eq!(
+            first_trace.counts,
+            expected_request_counts(&identity.provider_requests[0])
+        );
+        assert_eq!(first_trace.measurements, None);
+
+        let trace = identity
+            .trace
+            .as_ref()
+            .expect("authorized open exposes retry attempt trace");
+        assert_eq!(trace.target.provider, "retry-primary");
+        assert_eq!(trace.target.model, "m");
+        assert_eq!(trace.call_id, 1);
+        assert_eq!(
+            trace.counts,
+            expected_request_counts(&identity.provider_requests[1])
+        );
+        assert_eq!(
+            trace.measurements,
+            Some(TokenMeasurements {
+                input_tokens: Some(4),
+                output_tokens: Some(2),
+                cache_read_input_tokens: Some(1),
+                cache_write_input_tokens: Some(0),
+            })
+        );
+        assert_eq!(trace.decisions, identity.manager_last_staged);
+        assert!(!trace.decisions.is_empty());
+
+        let seeded = identity.seeded.clone();
+        let canonical = identity.manager_canonical.clone();
+        assert_eq!(canonical.len(), 2);
+        for attempt in &canonical {
+            assert_eq!(&attempt[..seeded.len()], &seeded[..]);
+            assert_eq!(attempt.len(), seeded.len() + 1);
+        }
+        let history = identity.history.clone();
+        assert_eq!(&history[..seeded.len()], &seeded[..]);
+        assert_eq!(history.len(), seeded.len() + 2);
+        assert_eq!(history[seeded.len()].content, "retry");
+        assert_eq!(history[seeded.len() + 1].content, "retry done");
+
+        let baseline = run_retry_fixture(false).await;
+        assert_eq!(baseline.outcome_status, TurnCompletionStatus::Completed);
+        assert_eq!(baseline.outcome_content.as_deref(), Some("retry done"));
+        assert_eq!(baseline.calls, 2);
+        assert_eq!(baseline.provider_requests.len(), 2);
+        assert!(baseline.manager_requests.is_empty());
+        assert!(baseline.manager_prior_traces.is_empty());
+        assert!(baseline.manager_canonical.is_empty());
+        assert!(baseline.manager_last_staged.is_empty());
+        assert!(
+            baseline.trace.is_none(),
+            "extension-absence baseline publishes no dispatch trace"
+        );
+        assert_eq!(
+            baseline
+                .provider_requests
+                .iter()
+                .map(normalize_request_for_ab)
+                .collect::<Vec<_>>(),
+            identity
+                .provider_requests
+                .iter()
+                .map(normalize_request_for_ab)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(baseline.seeded, seeded);
+        assert_eq!(identity.seeded, seeded);
+        for run in [&baseline, &identity] {
+            assert_eq!(&run.history[..seeded.len()], &seeded[..]);
+            assert_eq!(run.history.len(), seeded.len() + 2);
+            assert_eq!(run.history[seeded.len()].content, "retry");
+            assert_eq!(run.history[seeded.len() + 1].content, "retry done");
+            assert_eq!(
+                serde_json::to_value(&run.meta_before).unwrap(),
+                serde_json::to_value(&run.meta_after).unwrap()
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&baseline.meta_before).unwrap(),
+            serde_json::to_value(&identity.meta_before).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&baseline.meta_after).unwrap(),
+            serde_json::to_value(&identity.meta_after).unwrap()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_trace_ignores_synthetic_rejected_and_incomplete_attempts() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let rejected_measured = TokenMeasurements {
+            input_tokens: Some(8),
+            output_tokens: Some(8),
+            cache_read_input_tokens: Some(1),
+            cache_write_input_tokens: Some(1),
+        };
+        let incomplete_measured = TokenMeasurements {
+            input_tokens: Some(6),
+            output_tokens: Some(6),
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: Some(0),
+        };
+        let responder: Respond = Arc::new(
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let input = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    match input.as_str() {
+                        "rejected" => {
+                            let mut response = common::text_response("rejected answer");
+                            response.finish_reason = FinishReason::Error;
+                            response.usage.measured = rejected_measured;
+                            Ok(response)
+                        }
+                        "incomplete" => {
+                            let mut response = common::tool_response(
+                                "partial",
+                                vec![common::tool_call("call-1", "lookup", &[])],
+                            );
+                            response.finish_reason = FinishReason::Error;
+                            response.usage.measured = incomplete_measured;
+                            Ok(response)
+                        }
+                        _ => Ok(common::text_response("unexpected")),
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let manager = IdentityContextManager::new(IdentityProjectionMode::Identity);
+        let store = MemoryStore::new();
+        let provider_setup = Arc::clone(&provider);
+        let manager_setup = Arc::clone(&manager);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_setup));
+            root.register_service::<dyn ContextManager>(manager_setup).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup)).unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, |_scope, payload| {
+                let input = payload
+                    .request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                if input == "synthetic" {
+                    let mut response = common::text_response("synthetic answer");
+                    response.usage.measured = TokenMeasurements {
+                        input_tokens: Some(9),
+                        output_tokens: Some(9),
+                        cache_read_input_tokens: None,
+                        cache_write_input_tokens: None,
+                    };
+                    payload.short_circuit_response = Some(response);
+                    return Box::pin(async { Ok(HookOutcome::ShortCircuit) });
+                }
+                Box::pin(async { Ok(HookOutcome::Continue) })
+            })
+            .unwrap();
+        let session = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let mut responses = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+
+        let synthetic = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("synthetic"),
+                "synthetic".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("synthetic turn result")
+            .outcome;
+        assert_eq!(synthetic.status, TurnCompletionStatus::Completed);
+        assert_eq!(synthetic.final_content.as_deref(), Some("synthetic answer"));
+        assert_eq!(provider.call_count(), 0);
+        let synthetic_event = responses.recv().await.expect("synthetic response event");
+        assert_eq!(synthetic_event.payload.llm_call_id, None);
+        assert!(open_trace(&harness, &session.session_id, &agent_id)
+            .await
+            .is_none());
+
+        let rejected = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("rejected"),
+                "rejected".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("rejected turn result")
+            .outcome;
+        assert_eq!(rejected.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 1);
+        let rejected_event = responses.recv().await.expect("rejected response event");
+        assert_eq!(rejected_event.payload.llm_call_id, None);
+        assert_eq!(rejected_event.payload.usage.measured, rejected_measured);
+        let rejected_trace = open_trace(&harness, &session.session_id, &agent_id)
+            .await
+            .expect("rejected completion still records dispatch counts");
+        assert_eq!(
+            rejected_trace.counts,
+            expected_request_counts(&provider.request(0))
+        );
+        assert_eq!(rejected_trace.measurements, None);
+
+        let incomplete = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session.session_id,
+                TurnId::new("incomplete"),
+                "incomplete".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("incomplete turn result")
+            .outcome;
+        assert_eq!(incomplete.status, TurnCompletionStatus::Failed);
+        assert!(incomplete
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("incomplete or failed finish reason"));
+        assert_eq!(provider.call_count(), 2);
+        let incomplete_trace = open_trace(&harness, &session.session_id, &agent_id)
+            .await
+            .expect("incomplete completion still records dispatch counts");
+        assert_eq!(
+            incomplete_trace.counts,
+            expected_request_counts(&provider.request(1))
+        );
+        assert_eq!(incomplete_trace.measurements, None);
+        assert!(incomplete_trace.generation > rejected_trace.generation);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn projection_splitting_complete_tool_group_fails_before_dispatch() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            max_retries: 0,
+            auto_create_session: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            text_responder("must not dispatch"),
+        );
+        let manager = IdentityContextManager::new(IdentityProjectionMode::DropFirstToolResult);
+        let store = MemoryStore::new();
+        let provider_setup = Arc::clone(&provider);
+        let manager_setup = Arc::clone(&manager);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(as_provider(provider_setup));
+            root.register_service::<dyn ContextManager>(manager_setup).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup)).unwrap();
+        })
+        .await;
+        let session_id = SessionId::new("ctx-rejected-projection");
+        let seeded = vec![
+            {
+                let mut message = DialogMessage::user("seed", 1);
+                message.id = Some(rcode_protocol::MessageId::new("reject-u"));
+                message
+            },
+            {
+                let mut message = DialogMessage::assistant(
+                    "seed tool call",
+                    vec![common::tool_call("seed-call", "lookup", &[])],
+                    2,
+                );
+                message.id = Some(rcode_protocol::MessageId::new("reject-a"));
+                message
+            },
+            {
+                let mut message =
+                    DialogMessage::tool_outcome_unknown("seed-call".to_string(), 3);
+                message.id = Some(rcode_protocol::MessageId::new("reject-t"));
+                message
+            },
+        ];
+        let agent_id =
+            attach_seeded_root_session(&harness, &store, &session_id, seeded.clone()).await;
+        let outcome = harness
+            .controller
+            .submit_turn_and_wait(
+                common::operation_context(),
+                &session_id,
+                TurnId::new("ctx-rejected-projection"),
+                "continue".to_string(),
+                Vec::new(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("rejected projection result")
+            .outcome;
+        assert_eq!(outcome.status, TurnCompletionStatus::Failed);
+        assert!(outcome
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing an ordered tool result"));
+        assert_eq!(provider.call_count(), 0);
+        assert_eq!(manager.before_requests.lock().unwrap().len(), 1);
+        assert!(open_trace(&harness, &session_id, &agent_id)
+            .await
+            .is_none());
+        let history = harness
+            .controller
+            .load_session_messages(&session_id)
+            .await
+            .expect("load canonical history");
+        assert_eq!(&history[..seeded.len()], &seeded[..]);
+        assert_eq!(history.len(), seeded.len() + 1);
+        assert_eq!(history[seeded.len()].content, "continue");
+        harness.stop().await;
     })
     .await;
 }

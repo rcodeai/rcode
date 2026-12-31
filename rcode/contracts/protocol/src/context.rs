@@ -1,9 +1,10 @@
 //! Shared context capabilities and opaque state (`PROTO-API-14`).
 
-use crate::{AgentId, DialogMessage, ImageAttachment, ImageInput, LlmRequest, LlmResponse, ModelSpec, NativeContinuationDialect, SessionId, SessionLease};
+use crate::{AgentId, DialogMessage, ImageAttachment, ImageInput, LlmRequest, LlmResponse, ModelSpec, NativeContinuationDialect, SessionId, SessionLease, TokenMeasurements};
 use rcode_core::{CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub const NATIVE_COMPACTION_KEY: &str = "native_compaction_v1";
 
@@ -65,6 +66,64 @@ pub struct ContextProjection {
     pub native: Option<NativeCompaction>,
 }
 
+/// Action applied to one scoped source unit during projection (`PROTO-API-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextDecisionAction {
+    Included,
+    Omitted,
+    Replaced,
+    /// Ambiguous legacy attribution.
+    Unknown,
+}
+
+/// Why one scoped source unit received its projection action (`PROTO-API-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextDecisionReason {
+    Retained,
+    Protected,
+    Summary,
+    Handoff,
+    Pruned,
+    Native,
+    Omitted,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDecision {
+    pub refs: Vec<String>,
+    pub action: ContextDecisionAction,
+    pub reason: ContextDecisionReason,
+    pub token_delta: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRequestCounts {
+    pub messages: u64,
+    pub tools: u64,
+    pub images: u64,
+    pub text_bytes: u64,
+    pub schema_bytes: u64,
+    pub image_bytes: u64,
+    pub text_tokens: Option<u64>,
+    pub schema_tokens: Option<u64>,
+    pub media_tokens: Option<u64>,
+    pub output_reserve_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextDispatchTrace {
+    pub generation: u64,
+    pub call_id: u64,
+    pub target: ModelSpec,
+    pub window: Option<u64>,
+    pub counts: ContextRequestCounts,
+    pub measurements: Option<TokenMeasurements>,
+    pub decisions: Vec<ContextDecision>,
+}
+
 #[async_trait::async_trait]
 pub trait ContextExecution: Send + Sync {
     fn scope(&self) -> &Scope;
@@ -87,6 +146,12 @@ pub trait ContextExecution: Send + Sync {
         }
         self.lease().save_agent_blob(self.agent_id(), namespace, expected_revision, &blob).await
     }
+    /// Stages diagnostic projection decisions without reporting a dispatch (`PROTO-API-14`).
+    fn stage_decisions(&self, _decisions: Vec<ContextDecision>) {}
+    /// Returns the most recent actual dispatch diagnostic snapshot, if any (`PROTO-API-14`).
+    fn dispatch_trace(&self) -> Option<Arc<ContextDispatchTrace>> {
+        None
+    }
     async fn close(self: Box<Self>) -> CoreResult<()>;
 }
 
@@ -105,4 +170,137 @@ pub trait ContextManager: Send + Sync {
     async fn before_dispatch(&self, execution: &dyn ContextExecution, request: &LlmRequest, target: &ModelSpec, effective_window: Option<u64>) -> CoreResult<ContextProjection>;
     async fn after_response(&self, execution: &dyn ContextExecution, target: &ModelSpec, effective_window: Option<u64>, response: &LlmResponse) -> CoreResult<()>;
     async fn on_overflow(&self, execution: &dyn ContextExecution, request: &LlmRequest, target: &ModelSpec, effective_window: Option<u64>) -> CoreResult<Option<ContextProjection>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dispatch_trace_wire_shape_is_exact_and_roundtrips() {
+        let trace = ContextDispatchTrace {
+            generation: 7,
+            call_id: 3,
+            target: ModelSpec::parse("p/m:high").unwrap(),
+            window: Some(100),
+            counts: ContextRequestCounts {
+                messages: 2,
+                tools: 1,
+                images: 1,
+                text_bytes: 11,
+                schema_bytes: 22,
+                image_bytes: 33,
+                text_tokens: Some(10),
+                schema_tokens: None,
+                media_tokens: None,
+                output_reserve_tokens: Some(20),
+            },
+            measurements: Some(TokenMeasurements {
+                input_tokens: Some(1),
+                output_tokens: Some(2),
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: Some(4),
+            }),
+            decisions: vec![ContextDecision {
+                refs: vec!["msg-1".into()],
+                action: ContextDecisionAction::Replaced,
+                reason: ContextDecisionReason::Summary,
+                token_delta: Some(-5),
+            }],
+        };
+        let wire = serde_json::to_value(&trace).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "generation": 7,
+                "call_id": 3,
+                "target": {"provider": "p", "model": "m", "thinking_level": "high"},
+                "window": 100,
+                "counts": {
+                    "messages": 2,
+                    "tools": 1,
+                    "images": 1,
+                    "text_bytes": 11,
+                    "schema_bytes": 22,
+                    "image_bytes": 33,
+                    "text_tokens": 10,
+                    "schema_tokens": null,
+                    "media_tokens": null,
+                    "output_reserve_tokens": 20,
+                },
+                "measurements": {
+                    "input_tokens": 1,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": null,
+                    "cache_write_input_tokens": 4,
+                },
+                "decisions": [{
+                    "refs": ["msg-1"],
+                    "action": "replaced",
+                    "reason": "summary",
+                    "token_delta": -5,
+                }],
+            })
+        );
+        assert_eq!(serde_json::from_value::<ContextDispatchTrace>(wire).unwrap(), trace);
+    }
+
+    #[test]
+    fn decision_actions_and_reasons_serialize_snake_case() {
+        for (action, expected) in [
+            (ContextDecisionAction::Included, "included"),
+            (ContextDecisionAction::Omitted, "omitted"),
+            (ContextDecisionAction::Replaced, "replaced"),
+            (ContextDecisionAction::Unknown, "unknown"),
+        ] {
+            let wire = serde_json::to_value(action).unwrap();
+            assert_eq!(wire, json!(expected));
+            assert_eq!(serde_json::from_value::<ContextDecisionAction>(wire).unwrap(), action);
+        }
+        for (reason, expected) in [
+            (ContextDecisionReason::Retained, "retained"),
+            (ContextDecisionReason::Protected, "protected"),
+            (ContextDecisionReason::Summary, "summary"),
+            (ContextDecisionReason::Handoff, "handoff"),
+            (ContextDecisionReason::Pruned, "pruned"),
+            (ContextDecisionReason::Native, "native"),
+            (ContextDecisionReason::Omitted, "omitted"),
+            (ContextDecisionReason::Other, "other"),
+        ] {
+            let wire = serde_json::to_value(reason).unwrap();
+            assert_eq!(wire, json!(expected));
+            assert_eq!(serde_json::from_value::<ContextDecisionReason>(wire).unwrap(), reason);
+        }
+    }
+
+    #[test]
+    fn request_counts_default_to_zero_and_nested_types_emit_no_extra_fields() {
+        assert_eq!(ContextRequestCounts::default(), ContextRequestCounts {
+            messages: 0,
+            tools: 0,
+            images: 0,
+            text_bytes: 0,
+            schema_bytes: 0,
+            image_bytes: 0,
+            text_tokens: None,
+            schema_tokens: None,
+            media_tokens: None,
+            output_reserve_tokens: None,
+        });
+        assert_eq!(
+            serde_json::to_value(ContextRequestCounts::default()).unwrap(),
+            json!({
+                "messages": 0, "tools": 0, "images": 0,
+                "text_bytes": 0, "schema_bytes": 0, "image_bytes": 0,
+                "text_tokens": null, "schema_tokens": null,
+                "media_tokens": null, "output_reserve_tokens": null,
+            })
+        );
+        assert_eq!(serde_json::to_value(ModelSpec::parse("p/m:default").unwrap()).unwrap(), json!({"provider": "p", "model": "m"}));
+        assert_eq!(
+            serde_json::to_value(TokenMeasurements::default()).unwrap(),
+            json!({"input_tokens": null, "output_tokens": null, "cache_read_input_tokens": null, "cache_write_input_tokens": null})
+        );
+    }
 }

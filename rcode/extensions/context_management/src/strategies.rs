@@ -77,7 +77,7 @@ fn unit_retention(canonical: &[DialogMessage], start: usize, end: usize) -> Opti
 }
 
 fn unit_refs(canonical: &[DialogMessage], scope: u64, start: usize, end: usize) -> CoreResult<Vec<String>> {
-    (start..end).map(|index| files::source_reference(canonical, scope, index)).collect()
+    (start..end).map(|index| files::source_ref(canonical, scope, index)).collect()
 }
 
 fn marker(strategy: &str, source_refs: &[String], note: Option<&str>) -> String {
@@ -454,7 +454,7 @@ mod tests {
         let config = serde_json::json!({"threshold": 0.9});
         let binding = binding(&model, &config);
         let scope = files::scope_fingerprint("session-1", "agent-1");
-        let ref_result = files::source_reference(&canonical, scope, 3).unwrap();
+        let ref_result = files::source_ref(&canonical, scope, 3).unwrap();
         let gen = generation(&canonical);
         let (replacement, report) = prune(&ref_result, &canonical, &state, &binding, &gen).unwrap();
         let (unit_start, unit_end) = unit_for(&canonical, 3);
@@ -473,7 +473,7 @@ mod tests {
         let content = &replacement.replacement[0].content;
         assert!(content.contains("context://history/"));
         for index in unit_start..unit_end {
-            let reference = files::source_reference(&canonical, scope, index).unwrap();
+            let reference = files::source_ref(&canonical, scope, index).unwrap();
             assert!(content.contains(&reference));
             assert_eq!(files::resolve_source_reference(&canonical, scope, &reference).unwrap(), index);
             assert_eq!(
@@ -502,19 +502,19 @@ mod tests {
         let binding = binding(&model, &config);
         let scope = files::scope_fingerprint("session-1", "agent-1");
         let gen = generation(&canonical);
-        let source_ref = files::source_reference(&canonical, scope, 3).unwrap();
+        let source_ref = files::source_ref(&canonical, scope, 3).unwrap();
         assert!(prune(&source_ref, &canonical, &state, &binding, &gen).is_ok());
         assert!(prune(&source_ref, &canonical, &state, &BindingParams { session_id: "session-1", agent_id: "other", target: &model, config: &config }, &gen).is_err());
-        let current_user_ref = files::source_reference(&canonical, scope, 4).unwrap();
+        let current_user_ref = files::source_ref(&canonical, scope, 4).unwrap();
         assert!(prune(&current_user_ref, &canonical, &state, &binding, &gen).is_err());
-        let system_ref = files::source_reference(&canonical, scope, 0).unwrap();
+        let system_ref = files::source_ref(&canonical, scope, 0).unwrap();
         assert!(prune(&system_ref, &canonical, &state, &binding, &gen).is_err());
         canonical[3].content = "changed".into();
         // Stale source reference and stale generation both fail closed.
         assert!(prune(&source_ref, &canonical, &state, &binding, &gen).is_err());
         let stale_gen = generation(&canonical);
         assert!(prune(&source_ref, &canonical, &state, &binding, &stale_gen).is_err());
-        let ref_result = files::source_reference(&canonical, scope, 3).unwrap();
+        let ref_result = files::source_ref(&canonical, scope, 3).unwrap();
         let (replacement, _) = prune(&ref_result, &canonical, &state, &binding, &stale_gen).unwrap();
         let mut applied = ProjectionState::default();
         applied.replacements.push(replacement.clone());
@@ -538,7 +538,7 @@ mod tests {
         let binding = binding(&model, &config);
         let scope = files::scope_fingerprint("session-1", "agent-1");
         let gen = generation(&canonical);
-        let result_ref = files::source_reference(&canonical, scope, 2).unwrap();
+        let result_ref = files::source_ref(&canonical, scope, 2).unwrap();
         let error = prune(&result_ref, &canonical, &state, &binding, &gen).err().unwrap().to_string();
         assert!(error.contains("unknown tool outcome") || error.contains("unique error evidence"), "{error}");
         assert_eq!(canonical[2].extra.get(TOOL_RESULT_OUTCOME_KEY).and_then(Value::as_str), Some(TOOL_RESULT_OUTCOME_UNKNOWN));
@@ -547,7 +547,7 @@ mod tests {
 
     fn error_ref(canonical: &[DialogMessage], scope: u64) -> String {
         let index = canonical.iter().position(|message| message.role == Role::Tool && is_error_result(message)).unwrap();
-        files::source_reference(canonical, scope, index).unwrap()
+        files::source_ref(canonical, scope, index).unwrap()
     }
 
     #[test]

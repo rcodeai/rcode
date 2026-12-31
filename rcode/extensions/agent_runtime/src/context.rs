@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
-use rcode_protocol::{keys, AgentBlob, AgentId, ContextExecution, ContextManager, ContextRuntime, ContextStatus, LlmRequest, LlmResponse, ModelSpec, NativeCompaction, ProviderRegistry, SessionId, SessionLease, SessionModelConfig, TurnId};
+use rcode_protocol::{keys, AgentBlob, AgentId, ContextDecision, ContextDispatchTrace, ContextExecution, ContextManager, ContextRuntime, ContextStatus, LlmRequest, LlmResponse, ModelSpec, NativeCompaction, ProviderRegistry, SessionId, SessionLease, SessionModelConfig, TurnId};
 use crate::runtime::{ChildInspectionLease, RuntimeCore, SessionHandle, live_session};
 use crate::injection::InjectionQueue;
 use crate::util::lock_or_recover;
@@ -257,13 +257,28 @@ pub(crate) struct TurnContextExecution {
     native_attempt: Option<NativeAttempt>,
     replay_validator: Option<Arc<ReplayValidator>>,
     native_preparer: Option<Arc<NativeRequestPreparer>>,
+    pending_decisions: Arc<crate::dispatch_trace::PendingDecisions>,
+    trace_handle: Option<Weak<SessionHandle>>,
     _cancellation_link: Option<CancellationLink>,
 }
 
 impl TurnContextExecution {
     pub(crate) fn new(scope: Scope, lease: Arc<dyn SessionLease>, agent: AgentId) -> Self {
         let saves = Arc::new(SaveState::new(Arc::clone(&lease), agent.clone(), None));
-        Self { scope, lease, agent, inspection: None, owns_inspection: false, saves, native_attempt: None, replay_validator: None, native_preparer: None, _cancellation_link: None }
+        Self {
+            scope,
+            lease,
+            agent,
+            inspection: None,
+            owns_inspection: false,
+            saves,
+            native_attempt: None,
+            replay_validator: None,
+            native_preparer: None,
+            pending_decisions: Arc::new(crate::dispatch_trace::PendingDecisions::new()),
+            trace_handle: None,
+            _cancellation_link: None,
+        }
     }
 
     fn from_inspection(
@@ -285,6 +300,8 @@ impl TurnContextExecution {
             native_attempt: None,
             replay_validator: None,
             native_preparer: None,
+            pending_decisions: Arc::new(crate::dispatch_trace::PendingDecisions::new()),
+            trace_handle: None,
             _cancellation_link: cancellation_link,
         }
     }
@@ -305,8 +322,27 @@ impl TurnContextExecution {
             native_attempt: Some(NativeAttempt { target, provider, admission }),
             replay_validator: None,
             native_preparer: None,
+            pending_decisions: Arc::clone(&self.pending_decisions),
+            trace_handle: self.trace_handle.clone(),
             _cancellation_link: None,
         }
+    }
+
+    /// Binds the exact authorized live handle whose memory-only trace store this execution
+    /// bridges; a retired handle yields no trace and is never replaced by a later handle.
+    pub(crate) fn with_trace_handle(mut self, handle: Weak<SessionHandle>) -> Self {
+        self.trace_handle = Some(handle);
+        self
+    }
+
+    /// Clears staged decisions before a fresh projection is prepared.
+    pub(crate) fn clear_pending_decisions(&self) {
+        self.pending_decisions.clear();
+    }
+
+    /// Consumes the staged decisions for the current projection at provider dispatch start.
+    pub(crate) fn take_pending_decisions(&self) -> Vec<ContextDecision> {
+        self.pending_decisions.take()
     }
 
     /// Settles saves already admitted on this execution, surfacing the actual lease outcome.
@@ -399,6 +435,15 @@ impl ContextExecution for TurnContextExecution {
     fn scope(&self) -> &Scope { &self.scope }
     fn lease(&self) -> &dyn SessionLease { self.lease.as_ref() }
     fn agent_id(&self) -> &AgentId { &self.agent }
+
+    fn stage_decisions(&self, decisions: Vec<ContextDecision>) {
+        self.pending_decisions.stage(decisions);
+    }
+
+    fn dispatch_trace(&self) -> Option<Arc<ContextDispatchTrace>> {
+        let handle = self.trace_handle.as_ref()?.upgrade()?;
+        handle.dispatch_traces.get(&self.agent)
+    }
 
     fn resolve_models(&self, selection: Option<&str>) -> CoreResult<Vec<ModelSpec>> {
         let meta = self.scope.get_inherited(&keys::SESSION_META)?
@@ -652,7 +697,7 @@ impl ContextRuntime for RuntimeContext {
             let inspection = runtime.borrow_context_lease(&handle, scope, &lease).await?;
             return Ok(Box::new(TurnContextExecution::from_inspection(
                 actual_scope, agent_id.clone(), inspection, None,
-            )));
+            ).with_trace_handle(Arc::downgrade(&handle))));
         }
         let inspection = tokio::select! {
             biased;
@@ -662,7 +707,7 @@ impl ContextRuntime for RuntimeContext {
         let (actual_scope, link) = link_cancellation(scope, &actual_scope);
         Ok(Box::new(TurnContextExecution::from_inspection(
             actual_scope, agent_id.clone(), inspection, Some(link),
-        )))
+        ).with_trace_handle(Arc::downgrade(&handle))))
     }
 
     async fn status(&self, scope: &Scope, session_id: &SessionId, agent_id: &AgentId) -> CoreResult<ContextStatus> {
@@ -703,7 +748,7 @@ impl ContextRuntime for RuntimeContext {
                 };
                 let execution = TurnContextExecution::from_inspection(
                     actual_scope.clone(), agent_id.clone(), inspection, None,
-                );
+                ).with_trace_handle(Arc::downgrade(&handle));
                 let result = tokio::select! {
                     biased;
                     _ = scope.cancellation().cancelled() => Err(CoreError::Cancelled),
@@ -2120,5 +2165,129 @@ mod tests {
                 "a borrowed lease must remain active after close"
             );
         }
+    }
+
+    #[test]
+    fn pending_decisions_are_shared_across_attempts_and_never_exposed() {
+        use std::sync::atomic::AtomicUsize;
+        let root = Scope::new_root(Default::default());
+        let registry = Arc::new(ProviderRegistry::new(&root));
+        root.register_service::<ProviderRegistry>(registry.clone()).unwrap();
+        let owner = registry
+            .claim_owner(
+                "pending-test",
+                rcode_protocol::ProviderDeclaration::physical(|_| {
+                    Ok(vec![("p".into(), "p".into())])
+                }),
+            )
+            .unwrap();
+        root.config_store().freeze_startup().unwrap();
+        registry.publish_initial().unwrap();
+        let provider: Arc<dyn rcode_protocol::LlmProvider> = Arc::new(NativeCallCounter(
+            Arc::new(AtomicUsize::new(0)),
+            false,
+        ));
+        owner
+            .replace_all(registry.generation(), vec![Arc::clone(&provider)])
+            .unwrap();
+        let admission = Arc::new(registry.capture_owners("p", "p").unwrap());
+        let lease = ControlledSaveLease::new("pending-shared", SaveReply::Applied);
+        let base = TurnContextExecution::new(
+            root,
+            lease,
+            AgentId::new("pending-shared.agent-0"),
+        );
+        let attempt = base.with_native_attempt(
+            ModelSpec::parse("p/m:default").unwrap(),
+            provider,
+            admission,
+        );
+        let decision = ContextDecision {
+            refs: vec!["context://history/m1".to_string()],
+            action: rcode_protocol::ContextDecisionAction::Included,
+            reason: rcode_protocol::ContextDecisionReason::Retained,
+            token_delta: None,
+        };
+        attempt.stage_decisions(vec![decision.clone()]);
+        assert!(
+            base.dispatch_trace().is_none(),
+            "pending decisions are never exposed as a dispatch trace"
+        );
+        assert_eq!(base.take_pending_decisions(), vec![decision.clone()]);
+        attempt.stage_decisions(vec![decision.clone()]);
+        base.clear_pending_decisions();
+        assert!(
+            attempt.take_pending_decisions().is_empty(),
+            "a fresh projection clears the shared pending slot"
+        );
+        base.stage_decisions(vec![decision.clone()]);
+        assert_eq!(
+            attempt.take_pending_decisions(),
+            vec![decision.clone()],
+            "a recovered projection preserves shared pending decisions"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_trace_bridge_is_bound_by_authorized_open_and_hides_pending() {
+        let fixture = context_fixture(1_000).await;
+        let handle = live_session(&fixture.runtime, &fixture.session_id).unwrap();
+        let execution = fixture
+            .bridge
+            .open(&fixture.root, &fixture.session_id, &fixture.agent)
+            .await
+            .unwrap();
+        let decision = ContextDecision {
+            refs: vec!["context://history/m1".to_string()],
+            action: rcode_protocol::ContextDecisionAction::Included,
+            reason: rcode_protocol::ContextDecisionReason::Retained,
+            token_delta: Some(3),
+        };
+        execution.stage_decisions(vec![decision.clone()]);
+        assert!(
+            execution.dispatch_trace().is_none(),
+            "staging decisions alone never reports a dispatch"
+        );
+        let target = ModelSpec::parse("p/m:default").unwrap();
+        let snapshot = handle.dispatch_traces.publish(
+            fixture.agent.clone(),
+            TurnId::new("turn-1"),
+            9,
+            target.clone(),
+            Some(128),
+            rcode_protocol::ContextRequestCounts {
+                messages: 2,
+                tools: 1,
+                ..rcode_protocol::ContextRequestCounts::default()
+            },
+            vec![decision.clone()],
+        );
+        let trace = execution
+            .dispatch_trace()
+            .expect("authorized open bridges the live handle trace");
+        assert_eq!(trace.generation, snapshot.generation);
+        assert_eq!(trace.call_id, 9);
+        assert_eq!(trace.target, target);
+        assert_eq!(trace.window, Some(128));
+        assert_eq!(trace.counts.messages, 2);
+        assert_eq!(trace.counts.tools, 1);
+        assert_eq!(trace.decisions, vec![decision]);
+        let measured = rcode_protocol::TokenMeasurements {
+            input_tokens: Some(0),
+            output_tokens: None,
+            ..rcode_protocol::TokenMeasurements::default()
+        };
+        assert!(handle.dispatch_traces.attach_measurements(
+            &fixture.agent,
+            &TurnId::new("turn-1"),
+            9,
+            measured,
+        ));
+        let updated = execution
+            .dispatch_trace()
+            .expect("measured trace stays bridged");
+        assert_eq!(updated.measurements, Some(measured));
+        assert!(updated.generation > trace.generation);
+        execution.close().await.unwrap();
     }
 }

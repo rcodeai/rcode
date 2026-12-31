@@ -9,11 +9,12 @@ use rcode_core::{
     ConfigDocument, CoreError, CoreResult, Engine, EngineBuilder, EventReceiver, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    topics, AgentBlob, AgentId, ContextExecution, ContextManager, ContextProjection,
-    DialogMessage, ImageAttachment, ImageAttachments, ImageInput, LlmProvider, LlmRequest,
-    LlmResponse, ModelSpec, NativeCompaction, OperationSource, Role, SessionId, SessionLease,
-    SessionStore, TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
-    IMAGE_ATTACHMENTS_KEY,
+    topics, AgentBlob, AgentId, ContextDecisionAction, ContextDecisionReason, ContextExecution,
+    ContextManager, ContextProjection, ContextRequestCounts, ContextRuntime, DialogMessage,
+    ImageAttachment, ImageAttachments, ImageInput, LlmProvider, LlmRequest, LlmResponse,
+    ModelSpec, NativeCompaction, OperationContext, OperationIdIssuer, OperationSource, Role,
+    SessionController, SessionId, SessionLease, SessionStore, TokenMeasurements, ToolRegistry,
+    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent, IMAGE_ATTACHMENTS_KEY,
 };
 use std::future::Future;
 use std::path::Path;
@@ -130,6 +131,23 @@ async fn stop_engine(root: &Scope, task: tokio::task::JoinHandle<CoreResult<()>>
         .await
         .expect("engine task joins")
         .expect("engine lifecycle succeeds");
+}
+
+async fn open_authorized_trace(
+    root: &Scope,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Option<Arc<rcode_protocol::ContextDispatchTrace>> {
+    let runtime = root
+        .require_service::<dyn ContextRuntime>()
+        .expect("context runtime service");
+    let execution = runtime
+        .open(root, session_id, agent_id)
+        .await
+        .expect("authorized context open");
+    let trace = execution.dispatch_trace();
+    execution.close().await.expect("close context execution");
+    trace
 }
 
 async fn submit_turn(
@@ -467,6 +485,99 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
         .iter()
         .any(|message| wire_text(message) == context_wire::ROOT_FIRST_RESPONSE));
 
+    let trace = open_authorized_trace(&root, &session_id, &root_agent)
+        .await
+        .expect("recovered dispatch publishes a context trace");
+    assert!(trace.generation > 0);
+    assert_eq!(trace.call_id, 1);
+    assert_eq!(trace.target, model_target());
+    assert_eq!(trace.window, None);
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    let definitions = registry.definitions(None);
+    let expected_schema_bytes = definitions
+        .iter()
+        .map(|tool| {
+            serde_json::to_string(tool)
+                .expect("serialize tool definition")
+                .len() as u64
+        })
+        .sum::<u64>();
+    let expected_text_bytes = wire_text(&recovered_messages[0]).len() as u64
+        + recovered_messages[1..]
+            .iter()
+            .map(|message| wire_text(message).len() as u64)
+            .sum::<u64>();
+    assert_eq!(
+        requests[3]["tools"]
+            .as_array()
+            .expect("recovered request tools")
+            .len(),
+        definitions.len()
+    );
+    assert_eq!(
+        trace.counts,
+        ContextRequestCounts {
+            messages: 3,
+            tools: definitions.len() as u64,
+            images: 1,
+            text_bytes: expected_text_bytes,
+            schema_bytes: expected_schema_bytes,
+            image_bytes: TINY_PNG_BASE64.len() as u64,
+            text_tokens: None,
+            schema_tokens: None,
+            media_tokens: None,
+            output_reserve_tokens: None,
+        }
+    );
+    assert_eq!(
+        trace.measurements,
+        Some(TokenMeasurements {
+            input_tokens: Some(23),
+            output_tokens: Some(7),
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: None,
+        })
+    );
+    assert_eq!(trace.decisions.len(), 3);
+    assert_eq!(
+        trace
+            .decisions
+            .iter()
+            .map(|decision| (decision.action, decision.reason, decision.token_delta))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                ContextDecisionAction::Included,
+                ContextDecisionReason::Retained,
+                None,
+            ),
+            (
+                ContextDecisionAction::Replaced,
+                ContextDecisionReason::Summary,
+                None,
+            ),
+            (
+                ContextDecisionAction::Included,
+                ContextDecisionReason::Retained,
+                None,
+            ),
+        ]
+    );
+    for decision in &trace.decisions {
+        assert_eq!(decision.refs.len(), 1);
+        assert!(!decision.refs[0].is_empty());
+    }
+    let mut decision_refs = trace
+        .decisions
+        .iter()
+        .map(|decision| decision.refs[0].clone())
+        .collect::<Vec<_>>();
+    decision_refs.sort();
+    decision_refs.dedup();
+    assert_eq!(decision_refs.len(), 3);
+
     let store = root
         .require_service::<dyn SessionStore>()
         .expect("session store service");
@@ -598,6 +709,13 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
     };
 
     lease.release().await.expect("release JSONL session lease");
+    let runtime = root
+        .require_service::<dyn ContextRuntime>()
+        .expect("context runtime service");
+    assert!(
+        runtime.open(&root, &session_id, &fork_agent).await.is_err(),
+        "store-only forked child has no live authorized execution or inherited trace"
+    );
     assert!(lease
         .append_message(&fork_agent, DialogMessage::user("stale-after-release", 0))
         .await
@@ -662,6 +780,18 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
 
     let (reopened, reopened_task) = start_engine(data_dir, provider).await;
     let reopened_root = reopened.root_scope();
+    let reopened_controller = reopened_root
+        .require_service::<dyn SessionController>()
+        .expect("reopened session controller service");
+    let issuer = reopened_root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    let attached = reopened_controller
+        .attach_session(
+            OperationContext::new(issuer.issue().expect("issue reopen attach operation id")),
+            &session_id,
+        )
+        .await
+        .expect("attach reopened JSONL session");
+    assert_eq!(attached.outcome.session_id, session_id);
     let reopened_store = reopened_root
         .require_service::<dyn SessionStore>()
         .expect("reopened session store service");
@@ -750,6 +880,12 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
         .release()
         .await
         .expect("release reopened JSONL lease");
+    assert!(
+        open_authorized_trace(&reopened_root, &session_id, &root_agent)
+            .await
+            .is_none(),
+        "reattached session must not inherit the prior dispatch trace"
+    );
     stop_engine(&reopened_root, reopened_task).await;
 
     assert_eq!(

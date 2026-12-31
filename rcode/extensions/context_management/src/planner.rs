@@ -313,6 +313,28 @@ async fn publish_projection(
     state::save(execution, state).await
 }
 
+fn stage_projection(
+    execution: &dyn ContextExecution,
+    canonical: &[DialogMessage],
+    effective_messages: &[DialogMessage],
+    projection: &ProjectionState,
+    native: Option<&NativeCompaction>,
+    request: &LlmRequest,
+    target: &ModelSpec,
+    binding: &BindingParams<'_>,
+) {
+    projection::decisions::stage(
+        execution,
+        canonical,
+        effective_messages,
+        projection,
+        native,
+        request,
+        target,
+        binding,
+    );
+}
+
 fn measured_used(observation: &ContextObservation, target: &ModelSpec) -> Option<u64> {
     if &observation.model != target {
         return None;
@@ -817,6 +839,16 @@ pub(crate) async fn before_dispatch(
         } else {
             check_cancel(execution)?;
         }
+        stage_projection(
+            execution,
+            &canonical,
+            &effective_messages,
+            &projection,
+            native.as_ref(),
+            request,
+            target,
+            &binding,
+        );
         return Ok(ContextProjection {
             messages: effective_messages,
             native,
@@ -885,6 +917,16 @@ pub(crate) async fn before_dispatch(
     } else {
         check_cancel(execution)?;
     }
+    stage_projection(
+        execution,
+        &canonical,
+        &effective_messages,
+        &projection,
+        native.as_ref(),
+        request,
+        target,
+        &binding,
+    );
     Ok(ContextProjection {
         messages: effective_messages,
         native,
@@ -977,6 +1019,16 @@ pub(crate) async fn on_overflow(
         !outcome_validated,
     )
     .await?;
+    stage_projection(
+        execution,
+        &canonical,
+        &effective_messages,
+        &projection,
+        native.as_ref(),
+        request,
+        target,
+        &binding,
+    );
     Ok(Some(ContextProjection {
         messages: effective_messages,
         native,
@@ -1605,6 +1657,8 @@ mod tests {
         reject_projection: Option<String>,
         summary_calls: AtomicUsize,
         replay_calls: AtomicUsize,
+        staged: Mutex<Vec<rcode_protocol::ContextDecision>>,
+        stage_calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1678,6 +1732,11 @@ mod tests {
             }
         }
 
+        fn stage_decisions(&self, decisions: Vec<rcode_protocol::ContextDecision>) {
+            self.stage_calls.fetch_add(1, Ordering::SeqCst);
+            *self.staged.lock().unwrap() = decisions;
+        }
+
         async fn close(self: Box<Self>) -> CoreResult<()> {
             Ok(())
         }
@@ -1706,6 +1765,8 @@ mod tests {
             reject_projection: None,
             summary_calls: AtomicUsize::new(0),
             replay_calls: AtomicUsize::new(0),
+            staged: Mutex::new(Vec::new()),
+            stage_calls: AtomicUsize::new(0),
         }
     }
 
@@ -2070,8 +2131,38 @@ mod tests {
                 .unwrap_err();
             assert!(failure.to_string().contains("replay rejected"), "{failure}");
             assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 0);
             let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
             assert_eq!(blob.revision, 1);
+        });
+    }
+
+    #[test]
+    fn before_dispatch_stages_identity_decisions_once() {
+        block_on(async {
+            let canonical = identified(vec![
+                DialogMessage::system("sys", 0),
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("answer", Vec::new(), 2),
+            ]);
+            let execution = self::execution(canonical.clone(), None);
+            let projection = before_dispatch(
+                &execution,
+                &request(canonical.clone()),
+                &target(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(projection.messages, canonical);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 1);
+            let staged = execution.staged.lock().unwrap().clone();
+            assert_eq!(staged.len(), 3);
+            assert!(staged
+                .iter()
+                .all(|decision| decision.action == rcode_protocol::ContextDecisionAction::Included));
+            assert!(staged.iter().all(|decision| !decision.refs.is_empty()));
+            assert!(staged.iter().all(|decision| decision.token_delta.is_none()));
         });
     }
 
@@ -2433,7 +2524,7 @@ mod tests {
                 config: &config_value,
             };
             let parent_scope = files::scope_fingerprint("session.one", "session.one.agent-0");
-            let source_ref = files::source_reference(&canonical, parent_scope, 2).unwrap();
+            let source_ref = files::source_ref(&canonical, parent_scope, 2).unwrap();
             let generation = projection::source_generation(&canonical).unwrap();
             let (replacement, _) = strategies::prune(
                 &source_ref,
@@ -2500,7 +2591,7 @@ mod tests {
             let rebound = &stored.replacements[0];
             assert_eq!(rebound.agent_id, "session.one.agent-1");
             let child_scope = files::scope_fingerprint("session.one", "session.one.agent-1");
-            let child_ref = files::source_reference(&canonical, child_scope, 2).unwrap();
+            let child_ref = files::source_ref(&canonical, child_scope, 2).unwrap();
             let marker = &rebound.replacement[0].content;
             assert!(marker.contains(&child_ref), "{marker}");
             assert!(!marker.contains(&parent_ref_text), "{marker}");
@@ -2737,6 +2828,11 @@ mod tests {
             .any(|message| message.role == rcode_protocol::Role::System
                 && message.content == "summary of answer"));
         assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 1);
+        assert!(execution.staged.lock().unwrap().iter().any(|decision| {
+            decision.action == rcode_protocol::ContextDecisionAction::Replaced
+                && decision.reason == rcode_protocol::ContextDecisionReason::Summary
+        }));
         let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
         let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
         let armed = persisted.target_policy.as_ref().unwrap();
@@ -3147,6 +3243,7 @@ mod tests {
             .unwrap_err();
             assert!(failure.to_string().contains("runtime replay rejected"), "{failure}");
             assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 0);
             let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
             assert_eq!(blob.revision, 1);
             let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
@@ -3343,6 +3440,7 @@ mod tests {
             .unwrap();
             assert!(result.is_none());
             assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 0);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 0);
             let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
             assert_eq!(blob.revision, 1);
             assert_eq!(blob.payload, original.payload);
@@ -3378,6 +3476,12 @@ mod tests {
                 .iter()
                 .any(|message| message.content == "overflow summary"));
             assert_eq!(execution.lease.saves.load(Ordering::SeqCst), 1);
+            assert_eq!(execution.stage_calls.load(Ordering::SeqCst), 1);
+            assert!(execution.staged.lock().unwrap().iter().any(|decision| {
+                decision.action == rcode_protocol::ContextDecisionAction::Replaced
+                    && decision.reason == rcode_protocol::ContextDecisionReason::Summary
+                    && decision.token_delta.is_none()
+            }));
             let blob = execution.lease.blob.lock().unwrap().clone().unwrap();
             let persisted: StoredState = serde_json::from_slice(&blob.payload).unwrap();
             let armed = persisted.target_policy.as_ref().unwrap();
