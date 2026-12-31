@@ -1109,6 +1109,53 @@ async fn native_compaction_preserves_tool_pair_and_hook_privacy() {
     stop_engine(&root, task).await;
 }
 
+/// An inactive real context manager leaves a fresh request unchanged and does not invent usage.
+#[tokio::test]
+async fn c23_inactive_context_manager_preserves_provider_wire_and_unknown_usage() {
+    let temporary = tempfile::tempdir().expect("create parity workspace");
+    let session = SessionId::new("c23-wire-parity");
+    let agent = AgentId::new(format!("{}.agent-0", session.0));
+    let mut captured = Vec::new();
+
+    for with_context in [false, true] {
+        let data_dir = temporary.path().join(if with_context { "managed" } else { "standalone" });
+        let mut document = parity_config(&data_dir);
+        document.get_mut("context_management").unwrap()["triggers"] = serde_json::json!([]);
+        document.get_mut("tool_runtime").unwrap()["workspace_root"] =
+            serde_json::json!(temporary.path().to_string_lossy().to_string());
+        let (provider, wire) = context_wire::spawn_missing_usage();
+        let (engine, task) = start_engine_with_optional_context(provider, document, with_context).await;
+        let root = engine.root_scope();
+        assert_eq!(root.require_service::<dyn ContextManager>().is_ok(), with_context);
+        let mut completed = root.event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All).unwrap();
+        let mut responses = root.event_bus()
+            .subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All).unwrap();
+        let turn = submit_turn(&root, &mut completed, &session, "c23-turn",
+            "c23 deterministic prompt", Vec::new()).await;
+        assert_eq!(turn.status, TurnCompletionStatus::Completed);
+        assert_eq!(turn.final_content.as_deref(), Some(context_wire::ROOT_FIRST_RESPONSE));
+        let response = bounded("c23 response", responses.recv()).await.expect("response event");
+        assert_eq!(response.payload.usage.measured, TokenMeasurements::default());
+        assert_no_pending_event(&mut responses, "response-completed").await;
+        let requests = wire.requests();
+        let bodies = wire.bodies();
+        let paths = wire.paths();
+        assert_eq!(requests.len(), 1, "one real provider request");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(wire_text(wire_messages(&requests[0]).last().unwrap()), "c23 deterministic prompt");
+        if with_context {
+            let trace = open_authorized_trace(&root, &session, &agent)
+                .await.expect("real manager observed the dispatch");
+            assert!(trace.measurements.as_ref().is_none_or(TokenMeasurements::is_empty));
+        }
+        captured.push((paths, bodies));
+        stop_engine(&root, task).await;
+    }
+    assert_eq!(captured[0], captured[1], "provider path and exact request body must match");
+}
+
 fn copy_test_directory(source: &std::path::Path, destination: &std::path::Path) {
     std::fs::create_dir_all(destination).expect("create snapshot directory");
     for entry in std::fs::read_dir(source).expect("read snapshot directory") {

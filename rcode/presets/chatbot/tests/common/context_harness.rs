@@ -108,18 +108,29 @@ pub(crate) async fn start_engine_with_config(
     provider: Arc<dyn LlmProvider>,
     config_document: ConfigDocument,
 ) -> (Arc<Engine>, tokio::task::JoinHandle<CoreResult<()>>) {
-    let engine = EngineBuilder::new()
+    start_engine_with_optional_context(provider, config_document, true).await
+}
+
+pub(crate) async fn start_engine_with_optional_context(
+    provider: Arc<dyn LlmProvider>,
+    config_document: ConfigDocument,
+    with_context: bool,
+) -> (Arc<Engine>, tokio::task::JoinHandle<CoreResult<()>>) {
+    let builder = EngineBuilder::new()
         .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
         .expect("register agent_runtime")
         .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
         .expect("register session_store")
         .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
-        .expect("register tool_runtime")
-        .register_arc(
+        .expect("register tool_runtime");
+    let builder = if with_context {
+        builder.register_arc(
             rcode_context_management::create_extension().expect("context_management factory"),
-        )
-        .expect("register context_management")
-        .register(ProviderPlugin::new(provider))
+        ).expect("register context_management")
+    } else {
+        builder
+    };
+    let engine = builder.register(ProviderPlugin::new(provider))
         .expect("register context wire provider plugin")
         .with_initial_config(config_document)
         .with_drain_timeout(Duration::from_secs(30))

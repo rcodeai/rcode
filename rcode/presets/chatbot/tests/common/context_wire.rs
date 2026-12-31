@@ -153,6 +153,7 @@ impl EnvSource for FixtureEnv {
 /// Captured wire activity and ownership of the loopback server task.
 pub struct Wire {
     requests: Arc<Mutex<Vec<Value>>>,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     paths: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
@@ -163,6 +164,9 @@ impl Wire {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+    pub fn bodies(&self) -> Vec<Vec<u8>> {
+        self.bodies.lock().unwrap().clone()
     }
     pub fn paths(&self) -> Vec<String> {
         self.paths.lock().unwrap().clone()
@@ -181,6 +185,7 @@ enum Mode {
     Independent,
     Artifact,
     Native,
+    MissingUsage,
 }
 
 /// Spawns the deterministic loopback wire and returns its concrete provider.
@@ -199,6 +204,10 @@ pub fn spawn_artifact() -> (Arc<dyn LlmProvider>, Wire) {
 }
 pub fn spawn_native() -> (Arc<dyn LlmProvider>, Wire) {
     spawn_with_mode(Mode::Native)
+}
+
+pub fn spawn_missing_usage() -> (Arc<dyn LlmProvider>, Wire) {
+    spawn_with_mode(Mode::MissingUsage)
 }
 
 
@@ -227,6 +236,8 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
     };
 
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let captured_bodies = Arc::clone(&bodies);
     let paths = Arc::new(Mutex::new(Vec::new()));
     let captured_paths = Arc::clone(&paths);
     let captured = Arc::clone(&requests);
@@ -253,6 +264,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
                     false
                 } else {
                     recorded.push(request.clone());
+                    captured_bodies.lock().unwrap().push(body);
                     captured_paths.lock().unwrap().push(path);
                     true
                 }
@@ -266,6 +278,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
             let streaming = request.get("stream").and_then(Value::as_bool) == Some(true);
             if streaming {
                 let reply = match (mode, root_calls) {
+                    (Mode::MissingUsage, 0) => Reply::MissingUsage,
                     (Mode::Native, 0) => Reply::NativeSse(false, ROOT_FIRST_RESPONSE),
                     (Mode::Native, 1) => Reply::Overflow,
                     (Mode::Native, 2) => Reply::NativeSse(true, ""),
@@ -375,7 +388,7 @@ fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
         }
     });
 
-    (provider, Wire { requests, paths, task })
+    (provider, Wire { requests, bodies, paths, task })
 }
 
 fn settings(addr: SocketAddr) -> ProviderSettings {
@@ -387,6 +400,7 @@ fn settings(addr: SocketAddr) -> ProviderSettings {
 }
 
 enum Reply {
+    MissingUsage,
     RootSse {
         id: &'static str,
         content: &'static str,
@@ -412,6 +426,21 @@ enum Reply {
 
 async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
     match reply {
+        Reply::MissingUsage => {
+            let frames = [
+                format!("data: {}\n\n", json!({
+                    "id": "chatcmpl-context-wire-no-usage", "model": MODEL,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ROOT_FIRST_RESPONSE},
+                        "finish_reason": null}]
+                })),
+                format!("data: {}\n\n", json!({
+                    "id": "chatcmpl-context-wire-no-usage", "model": MODEL,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                })),
+                "data: [DONE]\n\n".to_string(),
+            ];
+            write_sse_body(socket, &frames.concat()).await
+        }
         Reply::NativeSse(tool, text) => {
             let output = if tool {
                 json!([
