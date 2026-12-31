@@ -5,6 +5,7 @@ mod provider_test_support;
 #[cfg(unix)]
 mod unix {
     use super::provider_test_support::{MockServer, Reply};
+    use rcode_protocol::IMAGE_ATTACHMENTS_KEY;
     use serde_json::{json, Value};
     use std::net::SocketAddr;
     use std::path::Path;
@@ -16,6 +17,9 @@ mod unix {
 
     const RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+    const TINY_PNG_BASE64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const PNG_SESSION_ID: &str = "daemon-real-png-session";
 
     fn daemon_command(
         home: &Path,
@@ -89,10 +93,14 @@ mod unix {
             frame
         }
 
+        async fn send_frame(&mut self, frame: &[u8]) {
+            self.stdin.write_all(frame).await.expect("write JSON-RPC frame");
+            self.stdin.write_all(b"\n").await.expect("terminate JSON-RPC frame");
+            self.stdin.flush().await.expect("flush JSON-RPC frame");
+        }
+
         async fn request_any(&mut self, request: &[u8], expected_id: u64) -> Value {
-            self.stdin.write_all(request).await.expect("write JSON-RPC request");
-            self.stdin.write_all(b"\n").await.expect("terminate JSON-RPC request");
-            self.stdin.flush().await.expect("flush JSON-RPC request");
+            self.send_frame(request).await;
 
             loop {
                 let frame = self.read_frame().await;
@@ -914,6 +922,52 @@ mod unix {
             ),
             "data: [DONE]\n\n".to_string(),
         ])
+    }
+
+    fn image_provider_reply(content: &str, prompt_tokens: u64, completion_tokens: u64) -> Reply {
+        Reply::sse(vec![
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [
+                        {"index": 0, "delta": {"content": content}, "finish_reason": "stop"}
+                    ],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens
+                    }
+                })
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ])
+    }
+
+    fn write_config_with_frame_limit(path: &Path, log_file: &Path, max_frame_bytes: usize) {
+        write_config(path, log_file);
+        let contents = std::fs::read_to_string(path).expect("read temporary daemon config");
+        let updated = contents.replacen(
+            "max_frame_bytes = 1048576",
+            &format!("max_frame_bytes = {max_frame_bytes}"),
+            1,
+        );
+        assert_ne!(contents, updated, "base config must contain the frame limit line");
+        std::fs::write(path, updated).expect("write frame-limited daemon config");
+    }
+
+    fn append_real_png_provider_config(path: &Path, provider: &MockServer) {
+        let base_url = serde_json::to_string(&format!("{}/v1", provider.base_url()))
+            .expect("serialize loopback provider URL for TOML");
+        append_config(
+            path,
+            &format!(
+                "\n[agent_runtime]\nauto_create_session = true\n\
+                 [llm_providers.providers.openai]\n\
+                 kind = \"openai_compat\"\n\
+                 base_url = {base_url}\n\
+                 auto_discover = false\n\
+                 models = [{{ id = \"gpt-4o-mini\", display_name = \"GPT-4o mini\", context_window = 8192 }}]\n"
+            ),
+        );
     }
 
     async fn create_session(daemon: &mut StdioDaemon, id: u64, title: &str) -> String {
@@ -3268,6 +3322,284 @@ mod unix {
 
         let stdout = daemon.terminate("-TERM").await;
         assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    }
+
+    // Spec: CTX-API-06, DMN-ACC-02, DMN-EXC-03, PROTO-API-01, PROTO-API-12.
+    #[tokio::test]
+    async fn stdio_daemon_real_png_turn_respects_frame_limit_and_records_provider_store() {
+        let temp = tempfile::tempdir().expect("create isolated real PNG directory");
+        let limited_home = temp.path().join("limited-home");
+        let limited_tmp = temp.path().join("limited-tmp");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        for directory in [&limited_home, &limited_tmp, &home, &tmpdir] {
+            std::fs::create_dir_all(directory).expect("create isolated real PNG directory");
+        }
+        let limited_config = temp.path().join("limited.toml");
+        let limited_log = temp.path().join("limited.log");
+        let config = temp.path().join("normal.toml");
+        let log_file = temp.path().join("normal.log");
+        write_config_with_frame_limit(&limited_config, &limited_log, 1024);
+        write_config(&config, &log_file);
+
+        let limited_provider = MockServer::start(vec![provider_reply(
+            "unexpected frame-limit dispatch",
+        )])
+        .await;
+        let provider = MockServer::start(vec![image_provider_reply("image turn reply", 23, 7)]).await;
+        append_real_png_provider_config(&limited_config, &limited_provider);
+        append_real_png_provider_config(&config, &provider);
+
+        let input = format!(
+            "describe the attached real PNG fixture {}",
+            "context ".repeat(130)
+        );
+        let turn_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "turn.submit",
+            "params": {
+                "session_id": PNG_SESSION_ID,
+                "input": &input,
+                "images": [{
+                    "mime_type": "image/png",
+                    "data_base64": TINY_PNG_BASE64
+                }]
+            }
+        }))
+        .expect("encode real PNG turn request");
+        assert!(
+            turn_request.len() > 1024,
+            "the shared real PNG turn request must exceed the 1024-byte frame limit: {}",
+            turn_request.len()
+        );
+
+        // Same bytes first rejected by the daemon's configured frame limit.
+        let mut limited = StdioDaemon::spawn(&limited_home, &limited_tmp, Some(&limited_config), &[]).await;
+        limited.send_frame(&turn_request).await;
+        let oversize = limited.read_frame().await;
+        assert_eq!(oversize["id"], Value::Null);
+        assert_eq!(oversize["error"]["code"], json!(-32600));
+        assert_eq!(oversize["error"]["message"], json!("Invalid Request"));
+        let limited_health = limited
+            .request(br#"{"jsonrpc":"2.0","id":2,"method":"health","params":{}}"#, 2)
+            .await;
+        assert_eq!(limited_health["result"]["status"], json!("ok"));
+        let limited_sessions = limited
+            .request(br#"{"jsonrpc":"2.0","id":3,"method":"session.list","params":{}}"#, 3)
+            .await;
+        assert_eq!(limited_sessions["result"], json!([]));
+        let limited_stdout = limited.terminate("-TERM").await;
+        let limited_frames = limited_stdout
+            .iter()
+            .map(|line| parse_jsonrpc_line(line))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            limited_frames
+                .iter()
+                .filter(|frame| frame["error"]["code"] == json!(-32600))
+                .count(),
+            1
+        );
+        assert_eq!(
+            limited_frames
+                .iter()
+                .filter(|frame| frame["id"] == json!(2))
+                .count(),
+            1
+        );
+        assert_eq!(limited_provider.request_count(), 0);
+        let limited_meta = limited_home
+            .join(".rcode")
+            .join("local")
+            .join("sessions")
+            .join(PNG_SESSION_ID)
+            .join("data")
+            .join("meta.json");
+        assert!(
+            !limited_meta.exists(),
+            "a frame-rejected turn must not commit a session"
+        );
+
+        // Same bytes accepted by the normal test frame limit.
+        let mut daemon = StdioDaemon::spawn(&home, &tmpdir, Some(&config), &[]).await;
+        let accepted = daemon.request(&turn_request, 1).await;
+        let operation_id = accepted["result"]["operation_id"]
+            .as_str()
+            .expect("accepted real PNG turn returns an operation envelope")
+            .to_owned();
+        let outcome = &accepted["result"]["outcome"];
+        assert_eq!(outcome["operation_id"].as_str(), Some(operation_id.as_str()));
+        assert_eq!(outcome["session_id"].as_str(), Some(PNG_SESSION_ID));
+        assert_eq!(outcome["status"].as_str(), Some("completed"));
+        assert_eq!(outcome["final_content"].as_str(), Some("image turn reply"));
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one accepted turn reaches the provider once");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/chat/completions");
+        let body = requests[0].json();
+        assert_eq!(body["stream"], json!(true));
+        let messages = body["messages"].as_array().expect("provider messages array");
+        let user_messages = messages
+            .iter()
+            .filter(|message| message["role"] == json!("user"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            user_messages.len(),
+            1,
+            "first real PNG turn sends exactly one image-bearing user message: {body}"
+        );
+        let blocks = user_messages[0]["content"]
+            .as_array()
+            .expect("real image user content blocks");
+        assert_eq!(
+            blocks,
+            &vec![
+                json!({"type": "text", "text": &input}),
+                json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:image/png;base64,{TINY_PNG_BASE64}")
+                    }
+                }),
+            ]
+        );
+
+        let commands = daemon
+            .request(br#"{"jsonrpc":"2.0","id":2,"method":"command.list","params":{}}"#, 2)
+            .await;
+        let specs = commands["result"].as_array().expect("command.list specs");
+        let context_spec = specs
+            .iter()
+            .find(|spec| spec["name"] == json!("/context"))
+            .expect("registered /context command");
+        assert_eq!(context_spec["summary"], json!("inspect context usage"));
+        let compact_spec = specs
+            .iter()
+            .find(|spec| spec["name"] == json!("/compact"))
+            .expect("registered /compact command");
+        assert_eq!(compact_spec["summary"], json!("compact session context"));
+
+        let context_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "command.execute",
+            "params": {"input": "/context", "session_id": PNG_SESSION_ID}
+        }))
+        .expect("encode scoped /context read");
+        let context = daemon.request(&context_request, 3).await;
+        assert!(context["result"].get("operation_id").is_none());
+        assert_eq!(context["result"]["is_error"], json!(false));
+        let context_text = context["result"]["content"]
+            .as_str()
+            .expect("/context returns direct plain text");
+        assert!(
+            context_text.contains("Last accepted request: openai/gpt-4o-mini"),
+            "{context_text}"
+        );
+        assert!(context_text.contains("Input tokens: 23"), "{context_text}");
+        assert!(context_text.contains("Output tokens: 7"), "{context_text}");
+        assert!(context_text.contains("Used tokens: 30"), "{context_text}");
+        assert!(context_text.contains("Context window: 8192"), "{context_text}");
+        assert!(context_text.contains("Input budget:"), "{context_text}");
+
+        let unscoped_context = daemon
+            .request_any(
+                br#"{"jsonrpc":"2.0","id":4,"method":"command.execute","params":{"input":"/context"}}"#,
+                4,
+            )
+            .await;
+        assert_eq!(unscoped_context["error"]["code"], json!(-32000));
+        assert!(unscoped_context["error"].get("data").is_none());
+
+        let unscoped_compact = daemon
+            .request_any(
+                br#"{"jsonrpc":"2.0","id":5,"method":"command.execute","params":{"input":"/compact"}}"#,
+                5,
+            )
+            .await;
+        assert_eq!(unscoped_compact["error"]["code"], json!(-32000));
+        assert!(unscoped_compact["error"]["data"]["operation_id"]
+            .as_str()
+            .is_some_and(|operation_id| !operation_id.is_empty()));
+
+        let invalid_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "turn.submit",
+            "params": {
+                "session_id": PNG_SESSION_ID,
+                "input": "mixed valid and invalid image batch",
+                "images": [
+                    {"mime_type": "image/png", "data_base64": TINY_PNG_BASE64},
+                    {"mime_type": "image/png", "data_base64": "bm90IGEgcG5n"}
+                ]
+            }
+        }))
+        .expect("encode invalid mixed image batch");
+        let rejected = daemon.request_any(&invalid_request, 6).await;
+        assert_eq!(rejected["error"]["code"], json!(-32000));
+        assert!(rejected["error"]["data"]["operation_id"]
+            .as_str()
+            .is_some_and(|operation_id| !operation_id.is_empty()));
+        assert_eq!(
+            provider.request_count(),
+            1,
+            "an invalid mixed image batch must not dispatch a provider call"
+        );
+
+        let after_invalid_context = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "command.execute",
+            "params": {"input": "/context", "session_id": PNG_SESSION_ID}
+        }))
+        .expect("encode post-rejection /context read");
+        let after_invalid = daemon.request(&after_invalid_context, 7).await;
+        assert_eq!(
+            after_invalid["result"]["content"].as_str(),
+            Some(context_text),
+            "an invalid mixed image batch must not commit context state"
+        );
+
+        let normal_stdout = daemon.terminate("-TERM").await;
+        assert!(normal_stdout
+            .iter()
+            .any(|line| parse_jsonrpc_line(line)["id"] == json!(7)));
+
+        let session_data = home
+            .join(".rcode")
+            .join("local")
+            .join("sessions")
+            .join(PNG_SESSION_ID)
+            .join("data");
+        let agent_history = session_data
+            .join("agents")
+            .join(format!("{PNG_SESSION_ID}.agent-0.jsonl"));
+        let encoded = std::fs::read_to_string(&agent_history)
+            .expect("read durable agent JSONL history");
+        let stored = encoded
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("parse stored dialog message"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stored.len(),
+            2,
+            "only the accepted real PNG turn commits user and assistant messages"
+        );
+        assert_eq!(stored[0]["role"], json!("user"));
+        assert_eq!(stored[0]["content"], json!(input.as_str()));
+        assert_eq!(
+            stored[0]["extra"][IMAGE_ATTACHMENTS_KEY]["version"],
+            json!(1)
+        );
+        assert_eq!(
+            stored[0]["extra"][IMAGE_ATTACHMENTS_KEY]["images"],
+            json!([{"mime_type": "image/png", "data_base64": TINY_PNG_BASE64}])
+        );
+        assert_eq!(stored[1]["role"], json!("assistant"));
+        assert_eq!(stored[1]["content"], json!("image turn reply"));
     }
 
 }

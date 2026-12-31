@@ -225,6 +225,196 @@ mod tests {
         out.into_inner()
     }
 
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = u32::MAX;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(data);
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        chunk
+    }
+
+    fn png_chunks(png: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut chunks = Vec::new();
+        let mut pos = 8;
+        while pos + 12 <= png.len() {
+            let size = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
+            chunks.push((kind, &png[pos + 8..pos + 8 + size]));
+            pos += 12 + size;
+        }
+        chunks
+    }
+
+    fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut png = fixture(ImageFormat::Png, 2, 2);
+        assert_eq!(&png[12..16], b"IHDR");
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
+    }
+
+    fn animated_png() -> Vec<u8> {
+        let base = fixture(ImageFormat::Png, 1, 1);
+        let chunks = png_chunks(&base);
+        let ihdr = chunks.iter().find(|entry| entry.0 == *b"IHDR").expect("IHDR").1;
+        let idat: Vec<u8> = chunks.iter().filter(|entry| entry.0 == *b"IDAT")
+            .flat_map(|entry| entry.1.iter().copied()).collect();
+        let frame_control = |sequence: u32| {
+            let mut data = Vec::with_capacity(26);
+            data.extend_from_slice(&sequence.to_be_bytes());
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(&1u16.to_be_bytes());
+            data.extend_from_slice(&2u16.to_be_bytes());
+            data.push(0);
+            data.push(0);
+            png_chunk(b"fcTL", &data)
+        };
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&png_chunk(b"IHDR", ihdr));
+        let mut actl = Vec::with_capacity(8);
+        actl.extend_from_slice(&2u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(&png_chunk(b"acTL", &actl));
+        png.extend_from_slice(&frame_control(0));
+        png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        png.extend_from_slice(&frame_control(1));
+        let mut fdat = Vec::with_capacity(4 + idat.len());
+        fdat.extend_from_slice(&2u32.to_be_bytes());
+        fdat.extend_from_slice(&idat);
+        png.extend_from_slice(&png_chunk(b"fdAT", &fdat));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn riff_chunk(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(8 + data.len() + (data.len() & 1));
+        chunk.extend_from_slice(fourcc);
+        chunk.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(data);
+        if data.len() & 1 != 0 { chunk.push(0); }
+        chunk
+    }
+
+    fn animated_webp() -> Vec<u8> {
+        let base = fixture(ImageFormat::WebP, 2, 2);
+        let mut pos = 12;
+        let (fourcc, frame) = loop {
+            assert!(pos + 8 <= base.len(), "WebP fixture has no frame chunk");
+            let kind: [u8; 4] = base[pos..pos + 4].try_into().unwrap();
+            let size = u32::from_le_bytes(base[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let data = &base[pos + 8..pos + 8 + size];
+            if &kind == b"VP8 " || &kind == b"VP8L" { break (kind, data); }
+            pos += 8 + size + (size & 1);
+        };
+        let mut vp8x = Vec::with_capacity(10);
+        vp8x.extend_from_slice(&[0x02, 0, 0, 0]);
+        vp8x.extend_from_slice(&[1, 0, 0]);
+        vp8x.extend_from_slice(&[1, 0, 0]);
+        let mut body = Vec::new();
+        body.extend_from_slice(&riff_chunk(b"VP8X", &vp8x));
+        body.extend_from_slice(&riff_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+        for _ in 0..2 {
+            let mut frame_data = Vec::new();
+            frame_data.extend_from_slice(&[0, 0, 0]);
+            frame_data.extend_from_slice(&[0, 0, 0]);
+            frame_data.extend_from_slice(&[1, 0, 0]);
+            frame_data.extend_from_slice(&[1, 0, 0]);
+            frame_data.extend_from_slice(&[10, 0, 0]);
+            frame_data.push(0);
+            frame_data.extend_from_slice(&riff_chunk(&fourcc, frame));
+            body.extend_from_slice(&riff_chunk(b"ANMF", &frame_data));
+        }
+        let mut webp = Vec::with_capacity(12 + body.len());
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&body);
+        webp
+    }
+
+    fn multi_picture_jpeg() -> Vec<u8> {
+        let base = fixture(ImageFormat::Jpeg, 2, 2);
+        let mpf = b"MPF\0MM\x00\x2a\x00\x00\x00\x08";
+        let mut jpeg = Vec::with_capacity(base.len() + 4 + mpf.len());
+        jpeg.extend_from_slice(&base[..2]);
+        jpeg.extend_from_slice(&[0xff, 0xe2]);
+        jpeg.extend_from_slice(&((mpf.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(mpf);
+        jpeg.extend_from_slice(&base[2..]);
+        jpeg
+    }
+
+    fn jpeg_with_dimensions(width: u16, height: u16) -> Vec<u8> {
+        let mut jpeg = fixture(ImageFormat::Jpeg, 2, 2);
+        let mut pos = 2;
+        while jpeg.get(pos) == Some(&0xff) {
+            while jpeg.get(pos) == Some(&0xff) { pos += 1; }
+            let marker = *jpeg.get(pos).expect("jpeg marker");
+            pos += 1;
+            if marker == 0xda || marker == 0xd9 { break; }
+            if marker == 0x01 || (0xd0..=0xd7).contains(&marker) { continue; }
+            let length = u16::from_be_bytes(
+                jpeg.get(pos..pos + 2).expect("jpeg segment length").try_into().unwrap()
+            ) as usize;
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                jpeg[pos + 3..pos + 5].copy_from_slice(&height.to_be_bytes());
+                jpeg[pos + 5..pos + 7].copy_from_slice(&width.to_be_bytes());
+                return jpeg;
+            }
+            pos += length;
+        }
+        panic!("jpeg fixture has no SOF marker");
+    }
+
+    #[test]
+    fn oversized_dimension_headers_fail_before_pixel_allocation() {
+        let cases = [
+            ("png", png_with_dimensions(65_535, 65_535)),
+            ("jpeg", jpeg_with_dimensions(u16::MAX, u16::MAX)),
+        ];
+        for (format, bytes) in cases {
+            let error = normalize_one(&bytes, None, MAX_IMAGE).expect_err(format);
+            match error {
+                CoreError::LimitExceeded { resource, limit } => {
+                    assert_eq!(resource, "image pixels", "{format}");
+                    assert_eq!(limit, MAX_PIXELS as usize, "{format}");
+                }
+                other => panic!("{format}: expected image pixel limit, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_real_animated_and_multi_picture_inputs() {
+        let cases = [
+            ("png", animated_png(), "image normalization: animated PNG images are not supported"),
+            ("webp", animated_webp(), "image normalization: animated WebP images are not supported"),
+            ("jpeg", multi_picture_jpeg(), "image normalization: multi-picture JPEG images are not supported"),
+        ];
+        for (format, bytes, expected) in cases {
+            let error = normalize_one(&bytes, None, MAX_IMAGE).expect_err(format);
+            assert_eq!(error.to_string(), expected, "{format}");
+        }
+    }
+
     #[test]
     fn formats_inputs_and_validation() {
         for (format, mime) in [(ImageFormat::Png, "image/png"), (ImageFormat::Jpeg, "image/jpeg"), (ImageFormat::WebP, "image/webp")] {

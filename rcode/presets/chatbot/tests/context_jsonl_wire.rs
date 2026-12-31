@@ -12,8 +12,8 @@ use rcode_protocol::{
     topics, AgentBlob, AgentId, ContextExecution, ContextManager, ContextProjection,
     DialogMessage, ImageAttachment, ImageAttachments, ImageInput, LlmProvider, LlmRequest,
     LlmResponse, ModelSpec, NativeCompaction, OperationSource, Role, SessionId, SessionLease,
-    SessionStore, ToolRegistry, TurnCompletedEvent, TurnCompletionStatus, TurnId,
-    TurnSubmittedEvent, IMAGE_ATTACHMENTS_KEY,
+    SessionStore, TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    IMAGE_ATTACHMENTS_KEY,
 };
 use std::future::Future;
 use std::path::Path;
@@ -25,8 +25,14 @@ const WAIT: Duration = Duration::from_secs(10);
 const CONTEXT_NAMESPACE: &str = "context_management";
 const OLD_INPUT: &str = "context-wire-old-user";
 const IMAGE_INPUT: &str = "context-wire-new-image-user";
+const TOOL_READ_INPUT: &str = "context-wire-read-image-user";
 const TINY_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const TINY_PNG_BYTES: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
+    0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1,
+    39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 async fn bounded<T>(label: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(WAIT, future)
@@ -63,6 +69,22 @@ fn config(data_dir: &Path) -> ConfigDocument {
             "strategy_order": ["incremental_summary"]
         }),
     );
+    config.insert(
+        "tool_runtime".to_string(),
+        serde_json::json!({
+            "workspace_root": data_dir.to_string_lossy().to_string(),
+            "default_timeout_ms": 5_000,
+            "max_output_bytes": 1_024,
+            "max_parallel_calls": 1,
+            "enable_builtin_fs": true,
+            "enable_builtin_subagent_tool": false,
+            "enable_custom_subagent": false
+        }),
+    );
+    config.insert(
+        "shell".to_string(),
+        serde_json::json!({ "enabled": false }),
+    );
     config
 }
 
@@ -75,6 +97,8 @@ async fn start_engine(
         .expect("register agent_runtime")
         .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
         .expect("register session_store")
+        .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
+        .expect("register tool_runtime")
         .register_arc(
             rcode_context_management::create_extension().expect("context_management factory"),
         )
@@ -86,9 +110,6 @@ async fn start_engine(
         .with_shutdown_timeout(Duration::from_secs(5))
         .build()
         .expect("build context wire integration engine");
-    let root = engine.root_scope();
-    root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
-        .expect("register tool registry");
     let engine = Arc::new(engine);
     engine
         .init()
@@ -735,6 +756,167 @@ async fn context_overflow_summary_image_wire_reopens_and_forks_on_jsonl() {
         wire.requests().len(),
         4,
         "JSONL reopen and public context observation issue no provider calls"
+    );
+    drop(wire);
+}
+
+/// `CTX-API-06`, `CTX-ACC-05`, `TOOL-API-04`, `TOOL-ACC-03`, `PROTO-API-01`, `PROTO-API-14`,
+/// `LLM-API-03`, `PBOT-API-01`: a real `read` tool call on a local PNG normalizes the image once
+/// through the actual `ContextManager`, persists one canonical tool-result image attachment, and
+/// sends the corresponding OpenAI-compatible image block on the next root request.
+#[tokio::test]
+async fn read_tool_local_png_normalizes_once_to_canonical_tool_result_and_image_wire() {
+    let temporary = tempfile::tempdir().expect("create isolated data directory");
+    let data_dir = temporary.path();
+    let image_path = data_dir.join(context_wire::TOOL_READ_PATH);
+    std::fs::write(&image_path, TINY_PNG_BYTES).expect("write local PNG for the read tool");
+    let session_id = SessionId::new("chatbot-context-wire-read-tool");
+    let root_agent = AgentId::new(format!("{}.agent-0", session_id.0));
+    let (provider, wire) = context_wire::spawn_independent();
+    let (engine, engine_task) = start_engine(data_dir, provider).await;
+    let root = engine.root_scope();
+    let _manager = root
+        .require_service::<dyn ContextManager>()
+        .expect("actual context manager service");
+    let mut completed = root
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("subscribe to turn completions");
+
+    let turn = submit_turn(
+        &root,
+        &mut completed,
+        &session_id,
+        "context-wire-read-tool-turn",
+        TOOL_READ_INPUT,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(turn.status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        turn.final_content.as_deref(),
+        Some(context_wire::TOOL_READ_FINAL_RESPONSE)
+    );
+
+    let requests = wire.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected the tool-call root request and the final root request"
+    );
+    for request in &requests {
+        assert_eq!(request["model"].as_str(), Some(context_wire::MODEL));
+        assert_eq!(request["stream"].as_bool(), Some(true));
+    }
+
+    let first_messages = wire_messages(&requests[0]);
+    assert_eq!(first_messages.len(), 2);
+    assert_eq!(first_messages[0]["role"].as_str(), Some("system"));
+    assert_eq!(first_messages[1]["role"].as_str(), Some("user"));
+    assert_eq!(wire_text(&first_messages[1]), TOOL_READ_INPUT);
+    assert!(first_messages
+        .iter()
+        .all(|message| wire_images(message).is_empty()));
+    assert!(requests[0]["tools"]
+        .as_array()
+        .is_some_and(|tools| tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "read")));
+
+    let second_messages = wire_messages(&requests[1]);
+    let tool_call_message = second_messages
+        .iter()
+        .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+        .expect("second root request carries the assistant tool call");
+    let tool_calls = tool_call_message["tool_calls"]
+        .as_array()
+        .expect("assistant tool_calls array");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(
+        tool_calls[0]["id"].as_str(),
+        Some(context_wire::TOOL_READ_CALL_ID)
+    );
+    assert_eq!(tool_calls[0]["function"]["name"].as_str(), Some("read"));
+    let arguments: serde_json::Value = serde_json::from_str(
+        tool_calls[0]["function"]["arguments"]
+            .as_str()
+            .expect("read tool arguments JSON text"),
+    )
+    .expect("parse read tool arguments");
+    assert_eq!(
+        arguments["path"].as_str(),
+        Some(context_wire::TOOL_READ_PATH)
+    );
+
+    let tool_result_message = second_messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("second root request carries the canonical tool result");
+    assert_eq!(
+        tool_result_message["tool_call_id"].as_str(),
+        Some(context_wire::TOOL_READ_CALL_ID)
+    );
+    let tool_output = wire_text(tool_result_message);
+    assert!(tool_output.starts_with("Image: "));
+    assert!(tool_output.ends_with("context-wire-read.png"));
+    assert!(wire_images(tool_result_message).is_empty());
+
+    let image_message = second_messages
+        .iter()
+        .find(|message| !wire_images(message).is_empty())
+        .expect("OpenAI-compatible wire carries the tool-result image block");
+    assert_eq!(image_message["role"].as_str(), Some("user"));
+    assert_eq!(
+        wire_images(image_message),
+        vec![format!("data:image/png;base64,{TINY_PNG_BASE64}")]
+    );
+    assert!(wire_text(image_message).contains(context_wire::TOOL_READ_CALL_ID));
+
+    let store = root
+        .require_service::<dyn SessionStore>()
+        .expect("session store service");
+    let lease = bounded(
+        "acquire read-tool JSONL session lease",
+        store.lease_session(&session_id),
+    )
+    .await
+    .expect("acquire real JSONL session lease");
+    let canonical = lease
+        .load_messages(&root_agent)
+        .await
+        .expect("load canonical read-tool history");
+    assert_eq!(canonical.len(), 4);
+    assert_eq!(canonical[0].role, Role::User);
+    assert_eq!(canonical[0].content, TOOL_READ_INPUT);
+    assert!(canonical[0].extra.get(IMAGE_ATTACHMENTS_KEY).is_none());
+    assert_eq!(canonical[1].role, Role::Assistant);
+    assert_eq!(canonical[1].tool_calls.len(), 1);
+    assert_eq!(canonical[1].tool_calls[0].id, context_wire::TOOL_READ_CALL_ID);
+    assert_eq!(canonical[1].tool_calls[0].name, "read");
+    assert_eq!(
+        canonical[1].tool_calls[0]
+            .arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str),
+        Some(context_wire::TOOL_READ_PATH)
+    );
+    assert_eq!(canonical[2].role, Role::Tool);
+    assert_eq!(
+        canonical[2].tool_call_id.as_deref(),
+        Some(context_wire::TOOL_READ_CALL_ID)
+    );
+    assert_eq!(canonical[2].content, tool_output);
+    assert_image_attachments(&canonical[2]);
+    assert_eq!(canonical[3].role, Role::Assistant);
+    assert_eq!(canonical[3].content, context_wire::TOOL_READ_FINAL_RESPONSE);
+    assert!(canonical.iter().all(|message| message.id.is_some()));
+    lease.release().await.expect("release JSONL session lease");
+    stop_engine(&root, engine_task).await;
+
+    assert_eq!(
+        wire.requests().len(),
+        2,
+        "canonical history verification issues no provider calls"
     );
     drop(wire);
 }

@@ -121,6 +121,7 @@ pub(crate) fn subagent_status_with_retry(
     status
 }
 
+#[cfg(feature = "tui")]
 pub(crate) fn tool_display_title(presentation: &ToolPresentation) -> String {
     single_line_display_text(&presentation.title)
         .or_else(|| single_line_display_text(&presentation.name))

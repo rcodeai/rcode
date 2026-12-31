@@ -1,9 +1,11 @@
 //! Shared loopback HTTP/SSE fixture backed by the concrete OpenAI-compatible provider.
 //!
-//! The scripted wire serves one pre-overflow root stream, exactly one structured
+//! The default scripted wire serves one pre-overflow root stream, exactly one structured
 //! `context_length_exceeded` root failure, one non-streaming summary completion, and one recovered
-//! root stream. Requests beyond the scripted sequence receive HTTP 500 without extension, and the
-//! server task stops cleanly when the returned [`Wire`] is dropped.
+//! root stream. The independent mode serves one root stream issuing a real `read` tool call
+//! for [`TOOL_READ_PATH`] followed by one root stream carrying the final response. Requests
+//! beyond the scripted sequence receive HTTP 500 without extension, and the server task stops
+//! cleanly when the returned [`Wire`] is dropped.
 
 #![allow(dead_code)]
 
@@ -29,6 +31,12 @@ pub const ROOT_FIRST_RESPONSE: &str = "context-wire-root-1";
 pub const SUMMARY_RESPONSE: &str = "context-wire-summary";
 /// Assistant content returned by the recovered streaming root request.
 pub const ROOT_RECOVERED_RESPONSE: &str = "context-wire-recovered";
+/// Workspace-relative local PNG path read by the independent tool-image mode.
+pub const TOOL_READ_PATH: &str = "context-wire-read.png";
+/// Tool-call id issued by the independent tool-image mode's first root stream.
+pub const TOOL_READ_CALL_ID: &str = "context-wire-read-call";
+/// Assistant content returned after the independent mode's real `read` tool result.
+pub const TOOL_READ_FINAL_RESPONSE: &str = "context-wire-read-final";
 
 const API_KEY_ENV: &str = "CONTEXT_WIRE_KEY";
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -63,8 +71,23 @@ impl Drop for Wire {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Overflow,
+    Independent,
+}
+
 /// Spawns the deterministic loopback wire and returns its concrete provider.
 pub fn spawn() -> (Arc<dyn LlmProvider>, Wire) {
+    spawn_with_mode(Mode::Overflow)
+}
+
+/// Spawns an independent deterministic wire for the read-tool image scenario.
+pub fn spawn_independent() -> (Arc<dyn LlmProvider>, Wire) {
+    spawn_with_mode(Mode::Independent)
+}
+
+fn spawn_with_mode(mode: Mode) -> (Arc<dyn LlmProvider>, Wire) {
     let std_listener =
         StdTcpListener::bind("127.0.0.1:0").expect("bind loopback context wire server");
     let addr = std_listener
@@ -115,31 +138,46 @@ pub fn spawn() -> (Arc<dyn LlmProvider>, Wire) {
 
             let streaming = request.get("stream").and_then(Value::as_bool) == Some(true);
             if streaming {
-                let reply = match root_calls {
-                    0 => Reply::RootSse {
+                let reply = match (mode, root_calls) {
+                    (Mode::Overflow, 0) => Reply::RootSse {
                         id: "chatcmpl-context-wire-root-1",
                         content: ROOT_FIRST_RESPONSE,
                         prompt_tokens: 13,
                         completion_tokens: 5,
                         total_tokens: 18,
                     },
-                    1 => Reply::Overflow,
-                    2 => Reply::RootSse {
+                    (Mode::Overflow, 1) => Reply::Overflow,
+                    (Mode::Overflow, 2) => Reply::RootSse {
                         id: "chatcmpl-context-wire-recovered",
                         content: ROOT_RECOVERED_RESPONSE,
                         prompt_tokens: 23,
                         completion_tokens: 7,
                         total_tokens: 30,
                     },
+                    (Mode::Independent, 0) => Reply::ToolCallSse {
+                        id: "chatcmpl-context-wire-tool-call",
+                        call_id: TOOL_READ_CALL_ID,
+                        tool_name: "read",
+                        path: TOOL_READ_PATH,
+                        prompt_tokens: 11,
+                        completion_tokens: 4,
+                        total_tokens: 15,
+                    },
+                    (Mode::Independent, 1) => Reply::RootSse {
+                        id: "chatcmpl-context-wire-tool-final",
+                        content: TOOL_READ_FINAL_RESPONSE,
+                        prompt_tokens: 17,
+                        completion_tokens: 4,
+                        total_tokens: 21,
+                    },
                     _ => Reply::Status(500),
                 };
                 root_calls += 1;
                 let _ = write_reply(&mut socket, reply).await;
             } else {
-                let reply = if summary_calls == 0 {
-                    Reply::SummaryJson
-                } else {
-                    Reply::Status(500)
+                let reply = match (mode, summary_calls) {
+                    (Mode::Overflow, 0) => Reply::SummaryJson,
+                    _ => Reply::Status(500),
                 };
                 summary_calls += 1;
                 let _ = write_reply(&mut socket, reply).await;
@@ -163,6 +201,15 @@ enum Reply {
     RootSse {
         id: &'static str,
         content: &'static str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    },
+    ToolCallSse {
+        id: &'static str,
+        call_id: &'static str,
+        tool_name: &'static str,
+        path: &'static str,
         prompt_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
@@ -213,14 +260,59 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
                 ),
                 "data: [DONE]\n\n".to_string(),
             ];
-            let body = frames.concat();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            socket.write_all(head.as_bytes()).await?;
-            socket.write_all(body.as_bytes()).await?;
-            socket.shutdown().await
+            write_sse_body(socket, &frames.concat()).await
+        }
+        Reply::ToolCallSse {
+            id,
+            call_id,
+            tool_name,
+            path,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        } => {
+            let arguments = json!({"path": path}).to_string();
+            let frames = [
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": id,
+                        "model": MODEL,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": arguments},
+                                }],
+                            },
+                            "finish_reason": null,
+                        }],
+                    })
+                ),
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": id,
+                        "model": MODEL,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls",
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": total_tokens,
+                        },
+                    })
+                ),
+                "data: [DONE]\n\n".to_string(),
+            ];
+            write_sse_body(socket, &frames.concat()).await
         }
         Reply::SummaryJson => {
             let body = json!({
@@ -253,6 +345,16 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
             write_regular(socket, status, reason, "application/json", &body).await
         }
     }
+}
+
+async fn write_sse_body(socket: &mut TcpStream, body: &str) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body.as_bytes()).await?;
+    socket.shutdown().await
 }
 
 async fn write_error(
